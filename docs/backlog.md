@@ -183,7 +183,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-15a | Review evidence: dismissals and cross-claim confirmations ([#7](https://github.com/elliott-davis/lightsout/issues/7)) | AGT-4, SEC-11 | WI-15 | todo |
 | WI-16 | Dark-merge oracle evaluation | PIP-13, PIP-4, INT-10 (comparison) | WI-13 | done |
 | WI-16a | Oracle: exercise the call-site fallback on first introduction ([#14](https://github.com/elliott-davis/lightsout/issues/14)) | PIP-13 | WI-16 | todo |
-| WI-16b | Oracle: contract-pinned allowed nondeterminism ([#15](https://github.com/elliott-davis/lightsout/issues/15)) | PIP-13 | WI-16 | todo |
+| WI-16b | Oracle: contract-pinned allowed nondeterminism ([#15](https://github.com/elliott-davis/lightsout/issues/15)) | PIP-13 | WI-16 | deferred: post-v1 unless WI-38 needs it |
 | WI-17 | Non-switchable changes | PIP-9 | WI-14, WI-15 | todo |
 | WI-18 | Verify orchestrator and merge | PIP-1, PIP-2, SEC-2, SEC-4, NFR-6 | WI-13–WI-17, WI-10 | todo |
 
@@ -209,6 +209,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 - **WI-16** Compare baseline and merge-group candidate on responses, reads, writes, events and queued jobs. Dark
   features and Tasks require equivalence (PIP-4). An authorized Fix permits only its delta (INT-10). Record both
   SHAs, configs, the oracle revision and the result.
+  Decided 2026-11-22 ([#15](https://github.com/elliott-davis/lightsout/issues/15)): exact-only comparison is acceptable for v1. Allowed nondeterminism is pinned through the oracle revision, since the trusted harness normalizes. WI-16b is post-v1 unless WI-38 needs it.
   From WI-23: take the first-introduced switches from switches.Compare(baselineSet, candidateSet).New, detected at the exact SHAs. Run the candidate with each of them explicitly off through a flagd override, and record the override values. Refuse on verdict error, or when any status is not default-off.
 - **WI-17** Declared effects, affected callers, rollout order, recovery steps and owner approval of the exact revision.
   An errant flag-off side effect blocks. Expand and contract run as separate trains.
@@ -386,6 +387,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 
 - **WI-38** The scripted scenarios from PRD "V1 scope", section A: flag-off guard, forced Acceptance failure and repair, a
   failed revert with a line stop, and the A-alone interaction refused and then repaired. Scale targets of 10 sessions and 20 PRs a day (NFR-9).
+  Checkpoint from WI-16b ([#15](https://github.com/elliott-davis/lightsout/issues/15)): v1's oracle compares exactly, and the pinned harness removes nondeterminism. If the OTel Demo harness can't be made deterministic, build the `comparisonPolicy` pin with `tolerance-ms` only before closing Milestone A.
 - **WI-39** A clean install with external routes denied, two full runs through Union, retained flow evidence and
   the BOM, and a role qualification record for each enabled role.
 
