@@ -227,6 +227,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
     - **Before publishing:** check PolicyRevision and InstallRevision against the current trusted revisions, recheck gate registration, re-evaluate right before publishing, and publish on the CandidateSHA.
     - **Dispositions.** pending means retry; blocked means repair or rerun; error means retry, then audit. Unvouched running records hold a change at pending indefinitely, so add a pending-timeout policy with escalation and an audit entry.
     - **Merge** requires the gate plus WI-14 (CON-6 also stops caller-workflow tampering for reusable gates), WI-15 and WI-16. Audit the Decision; escape gate names and reasons in check output. SEC-4 scans are registered factory-owned baseline gates.
+  From WI-23d ([#11](https://github.com/elliott-davis/lightsout/issues/11)): a `needs-authorization` switch outcome merges only like lights-on (CON-8): every mandatory gate plus a current code owner of the switch definition file approving the exact head revision, checked at merge time (SEC-10).
   From WI-15:
     - **Dispatch.** Assignments use unguessable IDs. Each role gets its own session, never a coder session. Rounds have a monotonic Seq and a RoundID is never reused; a one-role follow-up is a new round. A round is superseded when the head changes. On Escalated, assign a contract owner exactly once.
     - **Context manifest.** Spec, diff, callers of changed interfaces, contracts, history and public tests, all read-only; never coder reasoning, transcripts or holdouts. Acceptance test: a changed interface yields a caller item for an unchanged caller.
@@ -257,6 +258,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-23a | Switch detection residual limits ([#9](https://github.com/elliott-davis/lightsout/issues/9)) | FLG-2 | WI-23 | todo |
 | WI-23b | Switch detection: Kubernetes delivery path and evaluator DoS ([#8](https://github.com/elliott-davis/lightsout/issues/8)) | FLG-2 | WI-23 | todo |
 | WI-23c | Switch detection: kyaml node-budget noise on large CRDs, slow tests ([#20](https://github.com/elliott-davis/lightsout/issues/20)) | FLG-2 | WI-23b | todo |
+| WI-23d | Switch comparison: route changes to existing switches to code-owner approval ([#11](https://github.com/elliott-davis/lightsout/issues/11)) | FLG-2 (P2) | WI-23b | todo |
 
 - **WI-19** Intake state, versioned proposals and authenticated decisions recorded on the issue (INT-1). The refined idea's
   affected paths and duplicate or conflicting issues (INT-2). A proposed and confirmed type mapped to GitHub
@@ -281,7 +283,8 @@ lands. Design notes for larger items live in [docs/design/](design/).
   From WI-16: produce `oracle.FixAuthorization`: `ID`, `Repo`, `Issue`, `Oracle` (contract.GateKey) and exact-scalar `Deltas` {Case, Boundary, Record, Operation, Field, Before, After}, each authorizing exactly one difference. Bind it with authz to the issue; the struct carries `ContractRevision` (must equal the Effective's), `OracleRevision` and `CaseManifest` (hex digest), so an authorization approved for one oracle pin cannot be replayed under another. Also owned here: INT-10's "a contract can require a switch" and PIP-4's reclassification of behavioural work as a Feature or authorized Fix.
 - **WI-23** Detect OpenFeature manifests and flagd config, and make new switches default off (FLG-2). Record switch
   identity, owner, age, default and qualification status, and show them on GitHub (FLG-3).
-  Done with follow-ups: WI-23b ([#8](https://github.com/elliott-davis/lightsout/issues/8), HIGH: Kubernetes ConfigMap and FeatureFlag delivery bypasses and an evaluator DoS) and WI-23a ([#9](https://github.com/elliott-davis/lightsout/issues/9), residual limits). Open decisions: where `tools/fdump` lives ([#10](https://github.com/elliott-davis/lightsout/issues/10)) and how P2 applies to existing switches ([#11](https://github.com/elliott-davis/lightsout/issues/11)).
+  Done with follow-ups: WI-23b ([#8](https://github.com/elliott-davis/lightsout/issues/8), HIGH: Kubernetes ConfigMap and FeatureFlag delivery bypasses and an evaluator DoS) and WI-23a ([#9](https://github.com/elliott-davis/lightsout/issues/9), residual limits). Open decision: where `tools/fdump` lives ([#10](https://github.com/elliott-davis/lightsout/issues/10)).
+  P2 and existing switches, decided 2026-11-22 ([#11](https://github.com/elliott-davis/lightsout/issues/11)): a changed runtime definition of an existing switch that isn't default-off at the head, and a removed switch, give `needs-authorization` rather than `blocked` (WI-23d). A new switch that isn't default-off stays `blocked`.
   WI-23b decision (2026-11-22): one more review round limited to the security items (empty-text keys, failures in our own re-decode become problems, list-depth and embedded-JSON budgets, the cancellation test). The noise and test-speed items moved to WI-23c ([#20](https://github.com/elliott-davis/lightsout/issues/20)).
 
 ## Phase 5: Acceptance, Union and recovery
