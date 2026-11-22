@@ -93,12 +93,16 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-10 | State store and event loop (lands as WI-10a–c, see design/state.md) | NFR-5 (event paths), NFR-4 (durable store) | WI-05, WI-08 | in progress |
 | WI-10a | Store: interfaces, PostgreSQL and in-memory, audit backend, checkpoints | NFR-4, NFR-5 | WI-05, WI-08 | done |
 | WI-10b | Webhook ingestion over an OpenAPI-first chi surface | NFR-5 | WI-10a | done |
-| WI-10c | Event loop | NFR-5 | WI-10b | todo |
+| WI-10c | Event loop | NFR-5 | WI-10b | in progress |
 | WI-10d | Store privilege check: exact allowlist, no owning roles ([#6](https://github.com/elliott-davis/lightsout/issues/6)) | NFR-4, NFR-5 | WI-10a | done |
 | WI-10e | Store: default-ACL check refuses a harmless global function default ([#16](https://github.com/elliott-davis/lightsout/issues/16)) | NFR-4 | WI-10d | todo |
 | WI-10f | Webhook ingestion: per-source limits for unauthenticated connections ([#17](https://github.com/elliott-davis/lightsout/issues/17)) | NFR-5, SEC-1 | WI-10b | todo |
+| WI-10g | Loop: reconcile a hint lost to a header-swapped replay ([#24](https://github.com/elliott-davis/lightsout/issues/24)) | NFR-5 | WI-10c, WI-12b | todo |
 | WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | todo |
-| WI-12 | GitHub adapter | INTG-1 | WI-08 | todo |
+| WI-12 | GitHub adapter (lands as WI-12a–c, see design/github.md) | INTG-1 | WI-08 | in progress |
+| WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | in progress |
+| WI-12b | Write interfaces and `factory serve` wiring ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
+| WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b | todo |
 
 - **WI-08** `internal/forge`: issues and comments with authenticated authors and edit state; issue types and
   `type:` labels; sub-issues; content and tree at a revision; check runs with producer and workflow identity; merge
