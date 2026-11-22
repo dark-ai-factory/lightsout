@@ -256,6 +256,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-23 | Switch convention detection and records | FLG-2, FLG-3 | WI-08 | done |
 | WI-23a | Switch detection residual limits ([#9](https://github.com/elliott-davis/lightsout/issues/9)) | FLG-2 | WI-23 | todo |
 | WI-23b | Switch detection: Kubernetes delivery path and evaluator DoS ([#8](https://github.com/elliott-davis/lightsout/issues/8)) | FLG-2 | WI-23 | todo |
+| WI-23c | Switch detection: kyaml node-budget noise on large CRDs, slow tests ([#20](https://github.com/elliott-davis/lightsout/issues/20)) | FLG-2 | WI-23b | todo |
 
 - **WI-19** Intake state, versioned proposals and authenticated decisions recorded on the issue (INT-1). The refined idea's
   affected paths and duplicate or conflicting issues (INT-2). A proposed and confirmed type mapped to GitHub
@@ -281,6 +282,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 - **WI-23** Detect OpenFeature manifests and flagd config, and make new switches default off (FLG-2). Record switch
   identity, owner, age, default and qualification status, and show them on GitHub (FLG-3).
   Done with follow-ups: WI-23b ([#8](https://github.com/elliott-davis/lightsout/issues/8), HIGH: Kubernetes ConfigMap and FeatureFlag delivery bypasses and an evaluator DoS) and WI-23a ([#9](https://github.com/elliott-davis/lightsout/issues/9), residual limits). Open decisions: where `tools/fdump` lives ([#10](https://github.com/elliott-davis/lightsout/issues/10)) and how P2 applies to existing switches ([#11](https://github.com/elliott-davis/lightsout/issues/11)).
+  WI-23b decision (2026-11-22): one more review round limited to the security items (empty-text keys, failures in our own re-decode become problems, list-depth and embedded-JSON budgets, the cancellation test). The noise and test-speed items moved to WI-23c ([#20](https://github.com/elliott-davis/lightsout/issues/20)).
 
 ## Phase 5: Acceptance, Union and recovery
 
