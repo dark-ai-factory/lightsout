@@ -302,3 +302,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **A gate is only as strict as its least-modelled consumer.** When the factory decides what a change "does" by emulating a downstream tool, it must enumerate every delivery path the contract allows. It treats the union as the truth, and it fails closed on any path it doesn't model (FLG-2, P4).
 - **Differentials need an oracle per consumer.** One exact differential gave false confidence. Each modelled consumer needs its own recorded oracle, and the gate must name the consumers it covers.
 - **"Dead code" claims are evidence-bound like any other.** Removing a check to kill a surviving mutant needs a proof of unreachability, or a reviewer's attempt to reach it. Otherwise keep the check and accept the equivalent mutant.
+
+## 24. The repo's own line-ending rule rewrote a test fixture
+
+**What happened.** WI-23b's differential corpus includes two inputs with CRLF line endings (`own-crlf.yaml`, `own-kyaml-crlf.yaml`), recorded against the real decoders.
+- **The rewrite:** the repo's `.gitattributes` says `* text=auto eol=lf`. Committing the work-in-progress before a rebase stored both files with LF, and the rebase checkout then rewrote the working copies to LF as well. The CRLF tests no longer contained a CR, and their expected records still described the CRLF input.
+- **How it was caught:** only by git's one-line warning ("CRLF will be replaced by LF the next time Git touches it"), followed by `git ls-files --eol`. No test failed, because the LF input happens to decode to the same objects.
+- **The fix:** the original bytes were recovered from a reviewer's copy of the tree, and `internal/switches/testdata/** -text` now stores corpus files byte-exact.
+
+**Product implication.**
+- **The repository's own configuration transforms content (SEC-1, PIP-2).** `.gitattributes` filters, `eol`, `ident` and smudge/clean rules run on every checkout the factory makes. A gate or test that reads bytes must read them from the object at a SHA, not from a filtered checkout, or must check that the checkout matches the blob (note 19 is the same class).
+- **Byte-level fixtures need byte-level assertions.** A test whose meaning depends on a CR, a BOM or an escape should assert that the byte is present (note 22), so a transformation fails the test rather than silently weakening it.
