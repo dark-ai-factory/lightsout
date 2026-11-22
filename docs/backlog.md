@@ -28,6 +28,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-03 | Effective contract resolver and relational validation | CON-3, CON-5, CON-7, CON-9, CON-12, AGD-3, SEC-5 | WI-01, WI-02 | done |
 | WI-02a | Accept numeric-looking gate pins as strings ([#1](https://github.com/elliott-davis/lightsout/issues/1)) | CON-4 | WI-02 | todo |
 | WI-03a | Bound cross-stack source merging in Resolve ([#2](https://github.com/elliott-davis/lightsout/issues/2)) | CON-3 (availability), SEC-1 | WI-03 | todo |
+| WI-03b | Pin Unicode normalization behavior and take x/text 0.44 ([#21](https://github.com/elliott-davis/lightsout/issues/21), supersedes PR #13) | SEC-5, CON-7 | WI-03 | todo |
 | WI-04 | Incremental validation, explain, gate registry check, CLI | CON-13, CON-4 | WI-03 | done |
 | WI-04a | Incremental scope versus the whole-set compile budget ([#3](https://github.com/elliott-davis/lightsout/issues/3)) | CON-13 (availability) | WI-04 | todo |
 | WI-05 | Append-only audit log | NFR-4, RUN-5, AGT-6 | — | done |
