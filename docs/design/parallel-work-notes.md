@@ -302,6 +302,7 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **A gate is only as strict as its least-modelled consumer.** When the factory decides what a change "does" by emulating a downstream tool, it must enumerate every delivery path the contract allows. It treats the union as the truth, and it fails closed on any path it doesn't model (FLG-2, P4).
 - **Differentials need an oracle per consumer.** One exact differential gave false confidence. Each modelled consumer needs its own recorded oracle, and the gate must name the consumers it covers.
 - **"Dead code" claims are evidence-bound like any other.** Removing a check to kill a surviving mutant needs a proof of unreachability, or a reviewer's attempt to reach it. Otherwise keep the check and accept the equivalent mutant.
+- **It recurred one level down (round 4).** The kyaml model was rebuilt on the real encoder, and its corpus was recorded with real kio. The security reviewer then showed that `kubectl -k`, Flux and Argo CD never call that writer: they go through `Resource.AsYAML`, which has yaml.v3 value semantics. A plain `defaultVariant: on` that main blocks passed. The recorded oracle was real, but for the wrong consumer. A differential proves fidelity to its oracle, not that the oracle is the consumer. Each consumer's oracle should be the consumer's own entry point (`krusty` build, not `kio`).
 
 ## 24. The repo's own line-ending rule rewrote a test fixture
 
