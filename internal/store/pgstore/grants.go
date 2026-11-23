@@ -31,6 +31,7 @@ func runtimeTableGrants() []tableGrant {
 		{"deliveries", []string{privSelect, privInsert}},
 		{"state_rows", []string{privSelect, privInsert, privUpdate}},
 		{"work_items", []string{privSelect, privInsert, privUpdate}},
+		{"subject_sched", []string{privSelect, privInsert, privUpdate}},
 	}
 }
 

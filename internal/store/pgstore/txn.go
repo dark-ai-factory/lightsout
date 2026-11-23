@@ -191,6 +191,125 @@ func (t *txn) Enqueue(ctx context.Context, w store.WorkItem) error {
 	return enqueue(ctx, t.tx, w)
 }
 
+const subjectCols = `forge, repo, subject_type, subject_id, version, wanted, done, allocated, outstanding`
+
+func scanSubject(row pgx.Row) (store.Subject, error) {
+	var s store.Subject
+	err := row.Scan(&s.Key.Forge, &s.Key.Repo, &s.Key.Type, &s.Key.ID, &s.Version, &s.Wanted, &s.Done, &s.Allocated, &s.Outstanding)
+	return s, err
+}
+
+// GetSubject implements [store.Txn].
+func (t *txn) GetSubject(ctx context.Context, key store.SubjectKey) (store.Subject, error) {
+	if err := t.check(ctx); err != nil {
+		return store.Subject{}, err
+	}
+	if err := key.Validate(); err != nil {
+		return store.Subject{}, err
+	}
+	s, err := scanSubject(t.tx.QueryRow(ctx,
+		`SELECT `+subjectCols+` FROM ONLY subject_sched WHERE forge = $1 AND repo = $2 AND subject_type = $3 AND subject_id = $4`,
+		key.Forge, key.Repo, key.Type, key.ID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.Subject{}, store.ErrNotFound
+	}
+	if err != nil {
+		return store.Subject{}, mapErr("get subject", err)
+	}
+	return s, nil
+}
+
+// PutSubject implements [store.Txn]. An update is conditional on the version and on no counter moving backwards.
+func (t *txn) PutSubject(ctx context.Context, s store.Subject, expect store.Version) (store.Version, error) {
+	if err := t.check(ctx); err != nil {
+		return 0, err
+	}
+	if err := s.Validate(); err != nil {
+		return 0, err
+	}
+	if expect < 0 {
+		return 0, fmt.Errorf("%w: expected version %d", store.ErrInvalid, expect)
+	}
+	var v store.Version
+	var err error
+	if expect == 0 {
+		err = t.tx.QueryRow(ctx,
+			`INSERT INTO subject_sched (`+subjectCols+`) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8)
+			 ON CONFLICT (forge, repo, subject_type, subject_id) DO NOTHING RETURNING version`,
+			s.Key.Forge, s.Key.Repo, s.Key.Type, s.Key.ID, s.Wanted, s.Done, s.Allocated, s.Outstanding).Scan(&v)
+	} else {
+		err = t.tx.QueryRow(ctx,
+			`UPDATE ONLY subject_sched SET version = version + 1, wanted = $6, done = $7, allocated = $8, outstanding = $9
+			 WHERE forge = $1 AND repo = $2 AND subject_type = $3 AND subject_id = $4 AND version = $5
+			   AND wanted <= $6 AND done <= $7 AND allocated <= $8 RETURNING version`,
+			s.Key.Forge, s.Key.Repo, s.Key.Type, s.Key.ID, int64(expect), s.Wanted, s.Done, s.Allocated, s.Outstanding).Scan(&v)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Tell a lost race from a write that moves a counter backwards.
+			have, gerr := t.GetSubject(ctx, s.Key)
+			if gerr == nil && have.Version == expect {
+				return 0, fmt.Errorf("%w: subject counters moved backwards", store.ErrInvalid)
+			}
+		}
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, store.ErrConflict
+	}
+	if err != nil {
+		return 0, mapErr("put subject", err)
+	}
+	return v, nil
+}
+
+// keyCols is the subject key as the scan's order and cursor see it: byte order, which the partial indexes use.
+func keyCols(alias string) string {
+	return alias + `forge COLLATE "C", ` + alias + `repo COLLATE "C", ` + alias + `subject_type COLLATE "C", ` + alias + `subject_id COLLATE "C"`
+}
+
+// dirtySubjectsQuery is the repair scan. Its first arm walks the partial index of dirty subjects with nothing
+// outstanding; its second walks the subjects that have something outstanding (all in-flight work) and probes each one's work item for a dead letter. Each
+// arm is ordered and limited by the key, so neither reads more than a batch, and a keyset cursor pages through them.
+// $1 is the limit and $2..$5 the key to start after.
+func dirtySubjectsQuery() string {
+	const cursor = ` > ($2::text COLLATE "C", $3::text COLLATE "C", $4::text COLLATE "C", $5::text COLLATE "C")`
+	return `SELECT ` + subjectCols + ` FROM (
+  (SELECT ` + subjectCols + ` FROM ONLY subject_sched
+     WHERE wanted > done AND outstanding = '' AND (` + keyCols("") + `)` + cursor + `
+     ORDER BY ` + keyCols("") + ` LIMIT $1)
+  UNION ALL
+  (SELECT s.forge, s.repo, s.subject_type, s.subject_id, s.version, s.wanted, s.done, s.allocated, s.outstanding
+     FROM ONLY work_items w JOIN ONLY subject_sched s ON s.outstanding = w.key
+     WHERE w.dead AND s.wanted > s.done AND s.outstanding <> '' AND (` + keyCols("s.") + `)` + cursor + `
+     ORDER BY ` + keyCols("s.") + ` LIMIT $1)
+) u ORDER BY ` + keyCols("") + ` LIMIT $1`
+}
+
+// DirtySubjects implements [store.Txn].
+func (t *txn) DirtySubjects(ctx context.Context, after store.SubjectKey, limit int) ([]store.Subject, error) {
+	if err := t.check(ctx); err != nil {
+		return nil, err
+	}
+	if err := store.ValidateSubjectLimit(limit); err != nil {
+		return nil, err
+	}
+	rows, err := t.tx.Query(ctx, dirtySubjectsQuery(), limit, after.Forge, after.Repo, after.Type, after.ID)
+	if err != nil {
+		return nil, mapErr("list dirty subjects", err)
+	}
+	defer rows.Close()
+	var out []store.Subject
+	for rows.Next() {
+		s, err := scanSubject(rows)
+		if err != nil {
+			return nil, mapErr("scan subject", err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapErr("list dirty subjects", err)
+	}
+	return out, nil
+}
+
 // enqueue inserts the work item. A duplicate key is [store.ErrDuplicateWork].
 func enqueue(ctx context.Context, q queryer, w store.WorkItem) error {
 	payload := []byte(w.Payload)

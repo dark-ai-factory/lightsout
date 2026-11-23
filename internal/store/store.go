@@ -215,6 +215,18 @@ type Txn interface {
 	Put(ctx context.Context, row Row, expect Version, expectRevision string) (Version, error)
 	// Enqueue adds a work item, or returns [ErrDuplicateWork] if the key exists.
 	Enqueue(ctx context.Context, w WorkItem) error
+	// GetSubject returns the subject's scheduling state, or [ErrNotFound].
+	GetSubject(ctx context.Context, key SubjectKey) (Subject, error)
+	// PutSubject writes s. With expect 0 it creates the subject and fails with [ErrConflict] if it exists.
+	// Otherwise it updates only if the stored version is expect, else [ErrConflict]. A write that moves Wanted, Done or
+	// Allocated backwards is [ErrInvalid]. It returns the new version.
+	PutSubject(ctx context.Context, s Subject, expect Version) (Version, error)
+	// DirtySubjects lists up to limit subjects that need a re-read (Wanted > Done) and have none outstanding, or
+	// whose outstanding work item is dead (so it will never run), ordered by the key's fields in byte order (forge,
+	// repo, type, ID), starting after the key `after` (the zero key starts from the beginning). A caller pages
+	// through them with the last key of a batch as the next `after`, so a subject behind many that keep failing is
+	// still reached. It is the repair scan's input.
+	DirtySubjects(ctx context.Context, after SubjectKey, limit int) ([]Subject, error)
 	// Complete marks the leased item done. It returns [ErrLeaseLost] unless the lease's generation is current and
 	// the lease has not expired: once the store's clock reaches Lease.Expires the holder is fenced out even if the
 	// item has not been leased again, so a slow holder cannot act on an item another worker may be about to take.

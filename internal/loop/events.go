@@ -1,0 +1,497 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package loop
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/elliott-davis/lightsout/internal/api"
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/store"
+)
+
+// Work kinds this package handles. KindForgeEvent is what webhook ingest enqueues.
+const (
+	KindForgeEvent = api.WorkKind
+	KindReread     = "reread"
+)
+
+// Subject types. Only comments act in v1.
+const (
+	subjectComment = "comment"
+	typeMembership = "membership"
+)
+
+// EventsConfig configures [Events].
+type EventsConfig struct {
+	// Forge and InstallationID are this install's. A work item for another forge is dead-lettered.
+	Forge          string
+	InstallationID string
+	// RepairBatch is how many dirty subjects one repair pass handles. Default 100.
+	RepairBatch int
+	// RepairEvery is how often the repair task runs. Default 30 seconds.
+	RepairEvery time.Duration
+}
+
+// EventsDeps are [Events]' dependencies. All are required.
+type EventsDeps struct {
+	// Store is used for the snapshot read of a subject's wanted count and by the repair scan. State changes go
+	// through the loop's transaction (see [Outcome]), never through this.
+	Store  store.Store
+	Scope  Scope
+	Reader Reader
+	// Commands routes a comment's command to authorization and the state change.
+	Commands *Router
+	Logger   *slog.Logger
+}
+
+// Events handles webhook hints and the durable per-subject re-reads they coalesce into (NFR-5).
+//
+// A forge-event item says only "re-read X". It scope-checks every repository the hint names and, in one
+// transaction, bumps the subject's wanted counter and, if no re-read is outstanding, enqueues one. A delivery that
+// finds a re-read outstanding therefore still leaves its mark in the counter, so the re-read that is running
+// cannot finish without noticing that another one is still needed (a deduplicated delivery never loses a re-read).
+// The re-read item takes a snapshot of the counter before it reads, re-reads the authoritative objects, and when
+// it finishes records done = snapshot and, if more was wanted meanwhile, enqueues its successor in the same
+// transaction. Work keys are "reread/<subject>/<n>" and n only increases, so a key is never reused.
+type Events struct {
+	cfg EventsConfig
+	d   EventsDeps // a private copy of the dependencies
+
+	mu     sync.Mutex
+	cursor store.SubjectKey // where the repair scan resumes, so it rotates through every dirty subject
+}
+
+// NewEvents returns the event handlers.
+func NewEvents(d EventsDeps, cfg EventsConfig) (*Events, error) {
+	switch {
+	case d.Store == nil:
+		return nil, errors.New("loop: nil store")
+	case d.Scope == nil:
+		return nil, errors.New("loop: nil scope")
+	case d.Reader == nil:
+		return nil, errors.New("loop: nil reader")
+	case d.Commands == nil:
+		return nil, errors.New("loop: nil command router")
+	case d.Logger == nil:
+		return nil, errors.New("loop: nil logger")
+	case cfg.Forge == "" || cfg.InstallationID == "":
+		return nil, errors.New("loop: events need a forge and an installation ID")
+	case cfg.RepairBatch < 0 || cfg.RepairEvery < 0:
+		return nil, errors.New("loop: negative events configuration")
+	}
+	if cfg.RepairBatch == 0 {
+		cfg.RepairBatch = 100
+	}
+	if cfg.RepairEvery == 0 {
+		cfg.RepairEvery = 30 * time.Second
+	}
+	return &Events{cfg: cfg, d: d}, nil
+}
+
+// Handlers returns the handlers to register with the loop.
+func (e *Events) Handlers() map[string]Handler {
+	return map[string]Handler{
+		KindForgeEvent: {Handle: e.handleEvent},
+		KindReread:     {Handle: e.handleReread, Dead: e.deadReread},
+	}
+}
+
+// Task returns the repair scan as a periodic task for [Deps.Tasks].
+func (e *Events) Task() Task {
+	return Task{Name: "repair-subjects", Every: e.cfg.RepairEvery, Run: func(ctx context.Context) error {
+		_, err := e.Repair(ctx)
+		return err
+	}}
+}
+
+// eventPayload is the work item ingest enqueues (internal/api, workPayload). It is decoded strictly: an unknown
+// or duplicate key is a malformed item, not something to guess at.
+type eventPayload struct {
+	Version    int             `json:"v"`
+	Forge      string          `json:"forge"`
+	DeliveryID string          `json:"delivery_id"`
+	Hint       forge.EventHint `json:"hint"`
+}
+
+// rereadPayload names the subject to re-read. It carries no hint content: what to read is derived from the key,
+// and everything read is re-checked against scope at execution.
+type rereadPayload struct {
+	Version int              `json:"v"`
+	Subject store.SubjectKey `json:"subject"`
+}
+
+// parseReread decodes a re-read payload strictly and checks its subject.
+func parseReread(raw []byte) (rereadPayload, bool) {
+	var p rereadPayload
+	if err := decodeStrict(raw, &p); err != nil {
+		return rereadPayload{}, false
+	}
+	return p, p.Version == 1 && p.Subject.Validate() == nil
+}
+
+func decodeStrict(raw []byte, v any) error {
+	return json.Unmarshal(raw, v, json.RejectUnknownMembers(true))
+}
+
+// handleEvent turns one delivery's hint into a bump of its subject's wanted counter.
+func (e *Events) handleEvent(ctx context.Context, item store.WorkItem) (Outcome, error) {
+	var p eventPayload
+	if err := decodeStrict(item.Payload, &p); err != nil || p.Version != 1 {
+		return Outcome{}, Permanent(ReasonInvalid, nil)
+	}
+	if p.Forge != e.cfg.Forge {
+		return Outcome{}, Permanent(ReasonWrongForge, nil)
+	}
+	// Every repository the hint names must be in scope, as at ingest: scope may have changed since, and the hint is
+	// never authority. An installation-level event is checked by installation alone (empty repository ID).
+	repos := p.Hint.ScopedRepositoryIDs()
+	if len(repos) == 0 {
+		repos = []string{""}
+	}
+	if err := e.checkScope(ctx, p.Hint.InstallationID, repos...); err != nil {
+		return Outcome{}, err
+	}
+	key, err := subjectKey(p.Forge, p.Hint)
+	if err != nil {
+		return Outcome{}, err
+	}
+	return Apply(func(ctx context.Context, tx store.Txn) error { return e.want(ctx, tx, key) }), nil
+}
+
+// checkScope returns a [PermanentError] with [ReasonOutOfScope] if any repo is out of scope, and the scope's own
+// error (transient) if it cannot answer.
+func (e *Events) checkScope(ctx context.Context, installation string, repos ...string) error {
+	for _, r := range repos {
+		ok, err := e.d.Scope.Allowed(ctx, e.cfg.Forge, installation, r)
+		if err != nil {
+			return fmt.Errorf("check scope: %w", err)
+		}
+		if !ok {
+			return Permanent(ReasonOutOfScope, nil)
+		}
+	}
+	return nil
+}
+
+// subjectKey derives the subject a hint is about. The ID is the forge's own object ID from the hint, which does
+// not change when an issue is transferred. A closed table maps events to subject types.
+func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
+	typ, ok := map[string]string{
+		"issue_comment":             subjectComment,
+		"issues":                    "issue",
+		"sub_issues":                "issue",
+		"pull_request":              "pr",
+		"pull_request_review":       "review",
+		"check_run":                 "check-run",
+		"check_suite":               "check-suite",
+		"workflow_job":              "job",
+		"workflow_run":              "run",
+		"merge_group":               "merge-group",
+		"push":                      "ref",
+		"installation":              "install",
+		"installation_repositories": "install",
+		"member":                    "member",
+		"membership":                typeMembership,
+		"repository":                "repo",
+	}[h.Event]
+	if !ok {
+		return store.SubjectKey{}, Permanent(ReasonInvalid, nil)
+	}
+	s := h.Subject
+	var id string
+	switch {
+	case s.Ref != "" && (h.Event == "push" || h.Event == "merge_group"):
+		sum := sha256.Sum256([]byte(s.Ref)) // a ref can be long and holds characters a key must not
+		id = "ref-" + hex.EncodeToString(sum[:])
+	case s.ID != "":
+		id = s.ID
+	case s.Number != "":
+		id = "n" + s.Number
+	case s.SHA != "":
+		id = s.SHA
+	default:
+		id = h.InstallationID
+	}
+	if h.RepositoryID == "" && !repoless[h.Event] {
+		return store.SubjectKey{}, Permanent(ReasonInvalid, nil) // a repository-bound event with no repository
+	}
+	key := store.SubjectKey{Forge: forgeName, Repo: h.RepositoryID, Type: typ, ID: id}
+	if err := key.Validate(); err != nil {
+		return store.SubjectKey{}, Permanent(ReasonInvalid, nil)
+	}
+	return key, nil
+}
+
+// repoless are the events that name no repository of their own: they are scope-checked by installation alone. Any
+// other event must carry its repository.
+var repoless = map[string]bool{"installation": true, "installation_repositories": true, "membership": true}
+
+func rereadKey(key store.SubjectKey, n int64) string {
+	return "reread/" + key.String() + "/" + strconv.FormatInt(n, 10)
+}
+
+// next makes s's next re-read outstanding and returns its work item. n never repeats for a subject, so the key is
+// fresh. The caller must write s with [commit] before the item is enqueued.
+func next(s *store.Subject) (store.WorkItem, error) {
+	s.Allocated++
+	s.Outstanding = rereadKey(s.Key, s.Allocated)
+	payload, err := json.Marshal(rereadPayload{Version: 1, Subject: s.Key})
+	if err != nil {
+		return store.WorkItem{}, fmt.Errorf("marshal reread payload: %w", err)
+	}
+	return store.WorkItem{Key: s.Outstanding, Kind: KindReread, Payload: payload}, nil
+}
+
+// commit writes s with the version it was read at, and only then enqueues w if there is one. The order matters on
+// PostgreSQL: two transactions that both mean to allocate the same key must lose on the subject's compare-and-swap
+// ([store.ErrConflict], a retry), not on the work item's unique key (which would look like a producer collision and
+// dead-letter the delivery).
+func commit(ctx context.Context, tx store.Txn, s store.Subject, w *store.WorkItem) error {
+	if _, err := tx.PutSubject(ctx, s, s.Version); err != nil {
+		return fmt.Errorf("write subject: %w", err)
+	}
+	if w == nil {
+		return nil
+	}
+	if err := tx.Enqueue(ctx, *w); err != nil {
+		return fmt.Errorf("enqueue reread: %w", err)
+	}
+	return nil
+}
+
+// want records one more request for the subject and makes sure a re-read is outstanding.
+func (e *Events) want(ctx context.Context, tx store.Txn, key store.SubjectKey) error {
+	s, err := tx.GetSubject(ctx, key)
+	if errors.Is(err, store.ErrNotFound) {
+		s, err = store.Subject{Key: key}, nil
+	}
+	if err != nil {
+		return fmt.Errorf("get subject: %w", err)
+	}
+	s.Wanted++
+	var w *store.WorkItem
+	if s.Outstanding == "" {
+		it, nerr := next(&s)
+		if nerr != nil {
+			return nerr
+		}
+		w = &it
+	}
+	return commit(ctx, tx, s, w)
+}
+
+// rereadError carries the failing run's snapshot of the subject's wanted counter to the dead-letter hook, so a
+// permanent failure settles only what that run covered.
+type rereadError struct {
+	Snapshot int64
+	Err      error
+}
+
+func (f *rereadError) Error() string { return f.Err.Error() }
+func (f *rereadError) Unwrap() error { return f.Err }
+
+// handleReread re-reads the subject's authoritative objects. NFR-5.
+func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Outcome, err error) {
+	p, ok := parseReread(item.Payload)
+	if !ok {
+		return Outcome{}, Permanent(ReasonInvalid, nil)
+	}
+	key := p.Subject
+	if key.Forge != e.cfg.Forge {
+		return Outcome{}, Permanent(ReasonWrongForge, nil)
+	}
+	// The snapshot is taken before anything is read: every request counted in it is reflected in what is read next,
+	// and a request that arrives later stays counted as wanted.
+	var snap int64
+	serr := e.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		s, gerr := tx.GetSubject(ctx, key)
+		snap = s.Wanted
+		return gerr
+	})
+	if errors.Is(serr, store.ErrNotFound) {
+		return Outcome{}, Permanent(ReasonNoSubject, nil)
+	}
+	if serr != nil {
+		return Outcome{}, fmt.Errorf("snapshot subject: %w", serr)
+	}
+	fail := func(err error) error { return &rereadError{Snapshot: snap, Err: err} }
+	defer func() {
+		if r := recover(); r != nil {
+			e.d.Logger.ErrorContext(ctx, "reread_panicked", "panic_type", fmt.Sprintf("%T", r))
+			out, err = Outcome{}, fail(Permanent(ReasonPanic, nil))
+		}
+	}()
+	if cerr := e.checkScope(ctx, e.cfg.InstallationID, key.Repo); cerr != nil {
+		return Outcome{}, fail(cerr)
+	}
+
+	act := noAction
+	switch key.Type {
+	case subjectComment:
+		var cerr error
+		if act, cerr = e.comment(ctx, key, item.Key); cerr != nil {
+			return Outcome{}, fail(cerr)
+		}
+	default:
+		// Placeholder: issues, pull requests, reviews, checks and the rest are re-read by the intake state machine
+		// (WI-19) and the verify orchestrator (WI-18). Until they land, the re-read is recorded as handled so the
+		// subject settles instead of re-queueing forever.
+		e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
+	}
+	// Every callback is guarded here as well as by the loop, so a panic or error carries the snapshot.
+	guarded := func(fn func(context.Context, store.Txn) error) func(context.Context, store.Txn) error {
+		return func(ctx context.Context, tx store.Txn) (gerr error) {
+			defer func() {
+				if r := recover(); r != nil {
+					e.d.Logger.ErrorContext(ctx, "reread_panicked", "panic_type", fmt.Sprintf("%T", r))
+					gerr = fail(Permanent(ReasonPanic, nil))
+				}
+			}()
+			if gerr = fn(ctx, tx); gerr != nil {
+				return fail(gerr)
+			}
+			return nil
+		}
+	}
+	settle := func(ctx context.Context, tx store.Txn) error { return e.settle(ctx, tx, item.Key, key, snap) }
+	apply := func(ctx context.Context, tx store.Txn) error {
+		if err := settle(ctx, tx); err != nil {
+			return err
+		}
+		return act(ctx, tx)
+	}
+	return Apply(guarded(apply)).WithFallback(guarded(settle)), nil
+}
+
+// settle records that a re-read covered the snapshot, and enqueues the successor if more was wanted since, in the
+// same transaction. Increments that arrived after the snapshot are preserved: only Done moves.
+func (e *Events) settle(ctx context.Context, tx store.Txn, itemKey string, key store.SubjectKey, snap int64) error {
+	s, err := tx.GetSubject(ctx, key)
+	if err != nil {
+		return fmt.Errorf("get subject: %w", err)
+	}
+	s.Done = max(s.Done, min(snap, s.Wanted))
+	if s.Outstanding == itemKey {
+		s.Outstanding = ""
+	}
+	var w *store.WorkItem
+	if s.Dirty() && s.Outstanding == "" {
+		it, nerr := next(&s)
+		if nerr != nil {
+			return nerr
+		}
+		w = &it
+	}
+	return commit(ctx, tx, s, w)
+}
+
+// deadReread clears the outstanding re-read of a dead-lettered item, atomically with the dead letter. Whether the
+// subject stays dirty depends on why. After a transient failure that used every attempt ([ReasonMaxAttempts]) it
+// stays dirty, so the repair scan allocates a fresh re-read without another webhook. After a permanent one (out of
+// scope, malformed, a panic) re-reading cannot help until something changes, so the subject is settled, but only up
+// to the failing run's snapshot of wanted: a delivery that was coalesced into the run after that snapshot is still
+// owed a re-read, and its successor is enqueued here. A run whose snapshot is unknown settles everything, since a
+// successor could only fail the same way.
+func (e *Events) deadReread(ctx context.Context, tx store.Txn, item store.WorkItem, reason string, cause error) error {
+	p, ok := parseReread(item.Payload)
+	if !ok {
+		return nil // nothing was ever outstanding for a payload that names no subject
+	}
+	s, err := tx.GetSubject(ctx, p.Subject)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get subject: %w", err)
+	}
+	if s.Outstanding != item.Key {
+		return nil
+	}
+	s.Outstanding = ""
+	var w *store.WorkItem
+	if reason != ReasonMaxAttempts {
+		var rf *rereadError
+		if errors.As(cause, &rf) {
+			s.Done = max(s.Done, min(rf.Snapshot, s.Wanted))
+		} else {
+			s.Done = s.Wanted
+		}
+		if s.Dirty() {
+			it, nerr := next(&s)
+			if nerr != nil {
+				return nerr
+			}
+			w = &it
+		}
+	}
+	return commit(ctx, tx, s, w)
+}
+
+// Repair finds subjects that need a re-read but have none that can run (none outstanding, or the outstanding item
+// is dead) and allocates a fresh one for each, without needing another webhook. It returns how many it scheduled.
+// Each subject is repaired in its own transaction, and one subject's failure is logged and skipped: it never stops
+// the pass.
+//
+// The scan pages through the subjects in key order with a cursor that persists between passes (when it reaches the
+// end it starts over), so a subject behind a full batch of ones that keep failing is still reached in a bounded
+// number of passes: the failing ones cannot hold the front of the line.
+func (e *Events) Repair(ctx context.Context) (int, error) {
+	e.mu.Lock()
+	after := e.cursor
+	e.mu.Unlock()
+	var dirty []store.Subject
+	if err := e.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		var err error
+		dirty, err = tx.DirtySubjects(ctx, after, e.cfg.RepairBatch)
+		return err
+	}); err != nil {
+		return 0, fmt.Errorf("scan dirty subjects: %w", err)
+	}
+	e.mu.Lock()
+	if len(dirty) < e.cfg.RepairBatch {
+		e.cursor = store.SubjectKey{} // reached the end: the next pass starts over
+	} else {
+		e.cursor = dirty[len(dirty)-1].Key
+	}
+	e.mu.Unlock()
+	n := 0
+	for _, d := range dirty {
+		repaired := false
+		err := e.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+			repaired = false
+			s, err := tx.GetSubject(ctx, d.Key)
+			if err != nil {
+				return err
+			}
+			if s.Version != d.Version || !s.Dirty() {
+				return nil // changed since the scan: someone else has it
+			}
+			it, nerr := next(&s)
+			if nerr != nil {
+				return nerr
+			}
+			repaired = true
+			return commit(ctx, tx, s, &it)
+		})
+		switch {
+		case err == nil && repaired:
+			n++
+		case err == nil, errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrRetry):
+			// done, or lost a race: the next pass sees the new state
+		default:
+			e.d.Logger.WarnContext(ctx, "repair_subject_failed", "subject_type", d.Key.Type, "error_type", fmt.Sprintf("%T", err))
+		}
+	}
+	return n, nil
+}

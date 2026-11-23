@@ -70,6 +70,7 @@ type Txn interface {
     Get(ctx, kind Kind, id string) (Row, error)                  // Kind: issue, change, feature, train
     Put(ctx, row Row, expect Version, expectRevision string) (Version, error)
     Enqueue(ctx, WorkItem) error
+    GetSubject / PutSubject / DirtySubjects                     // WI-10c: durable per-subject re-read scheduling (CAS on version)
     Complete(ctx, Lease) error                                   // fenced
     Reschedule(ctx, Lease, notBefore time.Time) error            // fenced; clears the lease, attempts++
     DeadLetter(ctx, Lease, reason string) error                  // fenced; never leased again
@@ -250,15 +251,63 @@ func WriteCheckpoints(ctx, st Store, sink checkpoint.Sink, opts VerifyOptions) e
 
 ## Event loop (WI-10c)
 
-- **Ownership:** `errgroup`-owned workers lease work items.
-- **Handlers:** each one re-reads forge state and is idempotent through CAS.
-- **Completion:** fenced by lease generation, so an expired holder's completion is rejected.
-- **Forge writes:** an ambiguous forge write, such as a timeout after a push or a comment, is reconciled by re-reading before retrying.
-- **Retries:** backoff and jitter come from an injected clock and randomness. They honour RetryAfter on rate limits, and `ErrIncomplete` retries.
-- **Decision routing:**
-  1. Parse a strict, closed command grammar.
-  2. Build `authz.Decision` from the re-read object.
-  3. Resolve the Target from store state.
-  4. Call `Authorize` with the Txn.
-  5. Apply the CAS on version plus `Target.Revision` in the same Txn.
-- **Rate limiting:** per principal and per repo, before `Authorize`. `DeniedError.Reason` is never echoed.
+As built: `internal/loop` (workers, dispositions, coalescing, command routing) and `internal/server` (serving lifecycle).
+
+**What NFR-5 covers here.** WI-10c's coverage of NFR-5 is the **comment-command path**: a comment is re-read, parsed, authorized through `authz.Authorize` and applied with a CAS in one transaction. Issue, pull-request, review, check and other events are re-read **placeholders** (recorded as handled, so their subjects settle) until the intake state machine (WI-19) and the verify orchestrator (WI-18) give them handlers.
+
+### Workers and the transaction
+
+- **Ownership:** `loop.Loop`, `loop.Events` and `loop.Router` keep a private copy of their dependencies (nothing the caller changes after `New` reaches them). `loop.Loop` runs under one `errgroup`: a dispatcher, one goroutine per leased item, and the periodic tasks. `Run(ctx)` stops leasing on cancel and **drains**: in-flight handlers run on a context detached from the cancel, so each still ends within its own lease deadline. `Step(ctx)` runs one lease-and-process round for tests and one-shot tools.
+- **Lease only what can start now.** The dispatcher holds one slot per busy worker and leases `min(LeaseBatch, idle workers)` items.
+- **Deadline.** A handler's context ends `Reserve` (default a fifth of the TTL) before `Lease.Expires`, so there is time to reschedule or dead-letter. The clock, the sleeper (`Sleep(ctx, d)`) and the jitter source are all injected, so no test sleeps.
+- **The loop owns the transaction.** A `Handler.Handle(ctx, item)` re-reads forge state outside any transaction and returns an `Outcome`: `loop.Apply(fn)` or `loop.NoOp()` (the zero value is invalid and dead-letters with `no-outcome`). The loop runs `fn(ctx, tx)` and `tx.Complete(lease)` in **one** `Store.Tx`. The state change, `Consume`, the grant's audit append and the completion therefore commit together, fenced by the lease generation: a holder whose lease lapsed before `Complete` gets `ErrLeaseLost`, everything rolls back, and the loop drops the item (the takeover produces exactly one effect). A handler never holds a `Txn` outside `fn`.
+- **Refusals.** If `fn` fails with an error wrapping `loop.ErrRefused` (a command that was denied, replayed or stale) and the outcome has a `WithFallback`, the loop rolls back and runs the fallback and the completion in a second transaction. That is how a re-read still records "done" after its command was refused, with no grant, no consumed decision and no state change left behind.
+
+- **Forge writes:** the loop writes nothing to the forge yet, so there is nothing to reconcile. When a handler first posts a comment or pushes (WI-18, WI-19), an ambiguous write (a timeout after the push) is reconciled by re-reading before retrying, using the same `RetryError`/re-read path.
+
+### Dispositions
+
+Chosen from typed errors only, never from error text. Each is written in its own fenced transaction (`Reschedule`, or `DeadLetter` plus the handler's optional `Dead` hook in the same transaction).
+
+| Error | Disposition |
+| --- | --- |
+| `store.ErrLeaseLost` | drop (another holder owns the item) |
+| `*loop.RetryError{After}` | reschedule after `After` (zero: backoff) |
+| `*forge.RateLimitError` | reschedule at `RetryAfter`, capped at `MaxRetryAfter` |
+| `forge.ErrIncomplete`, `store.ErrRetry`, `store.ErrConflict` (CAS race), a deadline, any untyped error | exponential backoff from `BackoffBase` to `BackoffMax`, jittered into the upper half |
+| `*loop.PermanentError{Code}`, `store.ErrInvalid`, `store.ErrDuplicateWork`, `ErrRefused` without a fallback | dead letter with a short fixed reason code |
+| `*authz.DeniedError` | dead letter `denied` only when it is a real denial (the error tree is the denial alone). A denial joined with another error is **transient**: `ReasonRoleError` (the role lookup failed) or a denial that could not be audited. It is retried |
+| a panic in any handler-supplied callback (Handle, Apply, the fallback, the Dead hook, a verb's Apply, TargetChoice or Paths) | recovered; the transaction it ran in rolls back and the item is dead-lettered `panic` (a panicking Dead hook is retried once without the hook). An errgroup does not recover a goroutine's panic, so nothing handler-supplied runs unguarded |
+
+A retry whose attempt count reaches `MaxAttempts` becomes a dead letter `max-attempts`. Reason codes are fixed strings and never contain error text.
+
+### Durable per-subject coalescing
+
+A deduplicated delivery (receipts are keyed by body digest) must never lose a re-read that is still needed, so scheduling state is durable: a `subject_sched` table (migration 0003, additive) keyed by `store.SubjectKey{Forge, Repo, Type, ID}` (`ID` is the forge's own object ID from the hint) with `wanted`, `done`, `allocated`, the `outstanding` work key and a CAS `version`. Counters never move backwards (`Put` refuses it, both stores). `Txn.GetSubject`, `PutSubject` and `DirtySubjects` are the interface.
+
+- **Write order.** The subject's CAS (`PutSubject`) is always written **before** the re-read is enqueued. On PostgreSQL two transactions racing to allocate the same key then lose on the subject's version (`ErrConflict`, a retry), never on the work item's unique key (which would dead-letter a delivery as a "duplicate").
+- **`forge-event`** (`loop.Events`): strict payload decode (unknown or duplicate keys, wrong version or forge are `invalid`/`wrong-forge` dead letters; a repository-bound event with no repository is `invalid`); **every** repository the hint names, or the installation alone if it names none, is checked against the injected `loop.Scope`; then, in one `Apply`, `wanted++` and, if nothing is outstanding, enqueue `reread/<forge>/<repo>/<type>/<id>/<n>` and record it as outstanding. `n` only grows, so a work key is never reused for the life of the installation. Out of scope is a dead letter `out-of-scope` that creates no state. `loop.StaticScope` is a config-backed `Scope` in which an empty repository ID answers from the installation set alone and never matches a repository entry.
+- **`reread`**: snapshot `wanted` (before any read); check the subject's repository against scope; re-read the authoritative objects through `loop.Reader` (consumer-defined, satisfied by the forge fake); re-check the object's *actual* repository against scope (a transfer can have moved it out); dispatch by subject type. Comments go to the command router. Every other type is a recorded **placeholder**, to be filled by the intake state machine (WI-19) and the verify orchestrator (WI-18). Then, in `Apply`, `done = max(done, snapshot)`, and if `wanted > done` the successor is enqueued atomically and becomes outstanding, otherwise outstanding is cleared. Increments that arrived after the snapshot are preserved.
+- **Dead-lettered re-read:** the `Dead` hook (which also receives the cause) clears `outstanding` in the same transaction as the dead letter. After `max-attempts` the subject **stays dirty**, and `Events.Repair` (the `repair-subjects` task in `Loop.Run`, on the injected sleeper) allocates a fresh key without another webhook. After a *permanent* failure (out of scope, malformed, a panic) re-reading cannot help until something changes, so the subject is settled **only up to the failing run's snapshot of `wanted`**: a delivery coalesced into the run after its snapshot is still owed a re-read, and its successor is enqueued by the same hook. The scan also treats an `outstanding` key whose work item is dead as clear, so a subject cannot wedge. (Completion always clears `outstanding` in the same transaction, so a completed item is never left outstanding.) The in-memory cursor is lost on restart, so a process that restarts more often than one full rotation could still starve a subject; tracked in [#29](https://github.com/elliott-davis/lightsout/issues/29). One subject's repair failure is logged and skipped; it never aborts the pass. The scan **pages with a cursor** in byte order of the key (`DirtySubjects(after, limit)`), kept between passes and reset at the end, so a subject behind a full batch of failing ones is reached in a bounded number of passes. Its SQL is two index-driven arms (a partial index on dirty subjects with nothing outstanding, in `COLLATE "C"` order, and a probe from subjects that have something outstanding to their dead work item), checked by an `EXPLAIN` test to use no sequential scan of `subject_sched`.
+- **Not yet carried:** the subject row holds no hint context, so a re-read knows only the key. WI-18 and WI-19 need more than that for issues and pull requests (a PR number for a review, a node ID for an issue). They add a context column to `subject_sched` when they get there.
+
+### Decision routing (comments)
+
+`loop.Router` handles a re-read comment, in this order:
+
+1. **Closed grammar, strictly.** GitHub renders a comment, so a line-based scan cannot know what the human saw (a lazy blockquote continuation, an HTML comment, `<details>`, a link-reference title, a fence indented 1-3 spaces or with a mismatched fence all hide or quote a line). The rule is therefore: the whole comment, after trimming trailing whitespace and leading blank lines, is **exactly one line** `/lightsout <verb> <revision> [<choice>]` at column 0, tokens separated by exactly one space. Anything else (text above or below, a quote, an indented line, a line break inside, a bare CR) is no command. Only registered verbs exist, each with a fixed argument schema (a 40- or 64-digit lowercase hex revision, and for a choice verb a 64-digit hex digest). Unknown verbs, extra or missing arguments, an oversized body, invalid UTF-8 and any control or format character in a comment that starts with the command mean **no action**, with a fixed `ReplyCode` that never echoes the text. Real verbs arrive with WI-11 and WI-19; only test verbs are registered in v1.
+2. **Rate limit** per principal and per repository on the injected clock, **before** anything durable, since every denial is an audit write. The limiter is a token bucket that lets reservations go into debt, like `rate.Limiter.Reserve`, so a deferred command's wait is its own place in a first-in-first-out queue:
+   - **Deferred, not dropped.** The router returns a `RetryError{After: its own slot, Deferred: true}`: the item retries once, at its turn, and a deferral never counts toward `MaxAttempts` (the loop never dead-letters on one). Re-reads of one comment per backlog are therefore bounded (one deferral, then its turn).
+   - **Capped.** A command that would wait longer than `MaxDeferral` (default 1 hour, on the injected clock) is **refused** with the fixed `rate-limited` reply and its subject settles, so a flood cannot leave anything dirty forever. A refused command spends no tokens.
+   - **Charged once per work item, not per decision ID.** The item's own retries (a CAS conflict, a role-lookup failure) find their slot and are free, but an edit of a comment keeps its decision ID yet causes a new re-read item, which is charged again: editing cannot write audited denials for free. Slot memory is bounded separately from the buckets and is evicted in expiry order.
+   - **The author is known only from the re-read.** The signed hint names no author, so nothing can be limited by author before the comment is read; the limit uses only the re-read author and repository, and is never authorization.
+   Parse failures and rate-limited requests are **not** audited: the limiter protects the audit backend.
+3. **Re-read.** The comment (author, location, edit state) and its issue come from the forge. The authz `Location` is built only from what the forge says now (the comment's repository, the issue's, and the repository the delivery named) and compared by `Authorize` with the `Target` from the store row. A comment in another repository than the hint names, an issue that moved, or a transferred row is therefore denied as `wrong-place`, and a missing row (no revision) as `malformed`, **by `Authorize` itself, and audited on the denial chain** like any other denial. Not audited: a deleted comment (it was never parsed, so it is not a command we can name) and an issue that cannot be re-read at all.
+4. **Decision** from the re-read comment. `Authenticated` is set because the comment was just re-read through the factory's authenticated forge client: the author, repository, edit state and time are the forge's own answer, not the webhook's (which only said "re-read X"). ID `<forge>:issue-comment:<comment ID>` (never the delivery ID), `ChannelIssueComment`, integrity from the edit state (`EditUnknown` and edited deny), the author's stable ID.
+5. **Inside the loop's one transaction:** resolve the `authz.Target` from the store row (revision from `current_revision`), call `Authorize` with that `Txn`, then `Put` the new row with the expected version **and** `Target.Revision`. A revision that moved after the check is `ErrConflict`: everything rolls back and the retry denies the now-stale decision. A real denial, a replay or a missing row is `ErrRefused`; the reply code is the single `refused`, so "stale" cannot be told from "no role". `DeniedError.Reason` is never logged or echoed (it is in the denial chain).
+
+### HTTP serving and lifecycle (`internal/server`)
+
+- `server.New` builds the `http.Server` for WI-10b's handler with `ReadHeaderTimeout` (5 s), `ReadTimeout`, `WriteTimeout` (30 s), `IdleTimeout` (60 s) and `MaxHeaderBytes` (64 KiB) set by default. The ingest handler bounds body size and concurrency but not slow clients.
+- `server.Readiness` is the handler's `Readiness`: never ready until startup verification passed, then a check (a cheap store round trip) at most once per TTL on the injected clock, with a failure cached too. The check runs on a context of its own with its own timeout, never a probe's, so a disconnecting probe cannot poison the cache; concurrent probes share one result and each waits only as long as its own context allows.
+- `Server.Run(ctx)`: (1) `store.VerifyChains` against the checkpoints, refusing to start on a mismatch or a chain without a checkpoint (`Bootstrap` is a deliberate opt-in), before any listener, readiness or worker; (2) the HTTP server, the loop and a periodic checkpoint writer under one `errgroup`; (3) on cancel the HTTP server stops accepting and finishes in-flight requests, the loop drains, and only then is the final checkpoint written, so it covers everything the workers committed. `cmd/factory serve` is wired in WI-12b.

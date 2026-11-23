@@ -66,6 +66,29 @@ constraint state_rows.state_rows_repo_check type=c validated=t def=CHECK (((leng
 constraint state_rows.state_rows_schema_version_check type=c validated=t def=CHECK ((schema_version >= 1))
 constraint state_rows.state_rows_version_check type=c validated=t def=CHECK ((version >= 1))
 index state_rows.state_rows_pkey valid=t def=CREATE UNIQUE INDEX state_rows_pkey ON state_rows USING btree (kind, id)
+table subject_sched relkind=r persistence=p am=heap
+column subject_sched.forge type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column subject_sched.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column subject_sched.subject_type type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column subject_sched.subject_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column subject_sched.version type=bigint notnull=t default= generated= identity= collation=
+column subject_sched.wanted type=bigint notnull=t default= generated= identity= collation=
+column subject_sched.done type=bigint notnull=t default= generated= identity= collation=
+column subject_sched.allocated type=bigint notnull=t default= generated= identity= collation=
+column subject_sched.outstanding type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+constraint subject_sched.subject_sched_allocated_check type=c validated=t def=CHECK ((allocated >= 0))
+constraint subject_sched.subject_sched_check type=c validated=t def=CHECK (((done >= 0) AND (done <= wanted)))
+constraint subject_sched.subject_sched_forge_check type=c validated=t def=CHECK (((length(forge) >= 1) AND (length(forge) <= 32)))
+constraint subject_sched.subject_sched_outstanding_check type=c validated=t def=CHECK ((length(outstanding) <= 256))
+constraint subject_sched.subject_sched_pkey type=p validated=t def=PRIMARY KEY (forge, repo, subject_type, subject_id)
+constraint subject_sched.subject_sched_repo_check type=c validated=t def=CHECK ((length(repo) <= 32))
+constraint subject_sched.subject_sched_subject_id_check type=c validated=t def=CHECK (((length(subject_id) >= 1) AND (length(subject_id) <= 80)))
+constraint subject_sched.subject_sched_subject_type_check type=c validated=t def=CHECK (((length(subject_type) >= 1) AND (length(subject_type) <= 32)))
+constraint subject_sched.subject_sched_version_check type=c validated=t def=CHECK ((version >= 1))
+constraint subject_sched.subject_sched_wanted_check type=c validated=t def=CHECK ((wanted >= 0))
+index subject_sched.subject_sched_dirty valid=t def=CREATE INDEX subject_sched_dirty ON subject_sched USING btree (forge COLLATE "C", repo COLLATE "C", subject_type COLLATE "C", subject_id COLLATE "C") WHERE ((wanted > done) AND (outstanding = ''::text))
+index subject_sched.subject_sched_outstanding valid=t def=CREATE INDEX subject_sched_outstanding ON subject_sched USING btree (outstanding) WHERE ((wanted > done) AND (outstanding <> ''::text))
+index subject_sched.subject_sched_pkey valid=t def=CREATE UNIQUE INDEX subject_sched_pkey ON subject_sched USING btree (forge, repo, subject_type, subject_id)
 sequence work_items_seq_seq type=bigint start=1 increment=1 min=1 max=9223372036854775807 cache=1 cycle=f
 table work_items relkind=r persistence=p am=heap
 column work_items.seq type=bigint notnull=t default= generated= identity=a collation=

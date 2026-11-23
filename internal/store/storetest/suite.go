@@ -8,6 +8,7 @@ package storetest
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -120,6 +121,12 @@ func (e *Env) Tx(fn func(tx store.Txn) error) error {
 // Run runs every conformance case against stores from f.
 func Run(t *testing.T, f Factory) {
 	t.Helper()
+	RunCases(t, f)
+}
+
+// RunCases runs the named conformance cases (all of them if none is named) against stores from f.
+func RunCases(t *testing.T, f Factory, only ...string) {
+	t.Helper()
 	cases := []struct {
 		name string
 		run  func(*Env)
@@ -163,8 +170,19 @@ func Run(t *testing.T, f Factory) {
 		{"Chains_MissingCheckpointRefused_NFR4", chainsNeedCheckpoint},
 		{"Checkpoint_RewriteBetweenReadsRefused_NFR4", checkpointRewriteRace},
 		{"Authorize_EndToEndAndReplayDenial_SEC10", authorizeIntegration},
+		{"Subjects_CAS_NFR5", subjectCAS},
+		{"Subjects_CountersNeverMoveBackwards_NFR5", subjectMonotone},
+		{"Subjects_RollbackWithEnqueue_NFR4", subjectRollback},
+		{"Subjects_DirtyScan_NFR5", subjectDirtyScan},
+		{"Subjects_DirtyOrderAndLimit_NFR5", subjectDirtyOrder},
+		{"Subjects_DirtyLimit_NFR5", subjectDirtyLimit},
+		{"Subjects_DirtyCursor_NFR5", subjectDirtyCursor},
+		{"Subjects_DeadOutstandingIsDirty_NFR5", subjectDeadOutstandingIsDirty},
 	}
 	for _, c := range cases {
+		if len(only) > 0 && !slices.Contains(only, c.name) {
+			continue
+		}
 		t.Run(c.name, func(t *testing.T) {
 			clock := NewClock()
 			st := f(t, clock.Now)

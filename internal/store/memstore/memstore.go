@@ -18,12 +18,14 @@ package memstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +59,7 @@ type state struct {
 	consumed   map[string]struct{}
 	deliveries map[deliveryKey]store.Digest
 	work       map[string]workRec
+	subjects   map[store.SubjectKey]store.Subject
 	nextSeq    int
 	decisions  []audit.Entry
 }
@@ -67,6 +70,7 @@ func newState() *state {
 		consumed:   map[string]struct{}{},
 		deliveries: map[deliveryKey]store.Digest{},
 		work:       map[string]workRec{},
+		subjects:   map[store.SubjectKey]store.Subject{},
 	}
 }
 
@@ -78,6 +82,7 @@ func (s *state) clone() *state {
 		consumed:   maps.Clone(s.consumed),
 		deliveries: maps.Clone(s.deliveries),
 		work:       maps.Clone(s.work),
+		subjects:   maps.Clone(s.subjects),
 		nextSeq:    s.nextSeq,
 		decisions:  slices.Clone(s.decisions),
 	}
@@ -381,6 +386,81 @@ func (t *txn) enqueue(w store.WorkItem) error {
 	t.st.nextSeq++
 	t.st.work[w.Key] = workRec{item: w, seq: t.st.nextSeq}
 	return nil
+}
+
+// GetSubject implements [store.Txn].
+func (t *txn) GetSubject(ctx context.Context, key store.SubjectKey) (store.Subject, error) {
+	if err := t.check(ctx); err != nil {
+		return store.Subject{}, err
+	}
+	if err := key.Validate(); err != nil {
+		return store.Subject{}, err
+	}
+	s, ok := t.st.subjects[key]
+	if !ok {
+		return store.Subject{}, store.ErrNotFound
+	}
+	return s, nil
+}
+
+// PutSubject implements [store.Txn].
+func (t *txn) PutSubject(ctx context.Context, s store.Subject, expect store.Version) (store.Version, error) {
+	if err := t.check(ctx); err != nil {
+		return 0, err
+	}
+	if err := s.Validate(); err != nil {
+		return 0, err
+	}
+	if expect < 0 {
+		return 0, fmt.Errorf("%w: expected version %d", store.ErrInvalid, expect)
+	}
+	have, ok := t.st.subjects[s.Key]
+	if expect == 0 {
+		if ok {
+			return 0, store.ErrConflict
+		}
+		s.Version = 1
+	} else {
+		if !ok || have.Version != expect {
+			return 0, store.ErrConflict
+		}
+		if err := store.CheckSubjectUpdate(have, s); err != nil {
+			return 0, err
+		}
+		s.Version = have.Version + 1
+	}
+	t.st.subjects[s.Key] = s
+	return s.Version, nil
+}
+
+func compareKeys(a, b store.SubjectKey) int {
+	return cmp.Or(strings.Compare(a.Forge, b.Forge), strings.Compare(a.Repo, b.Repo),
+		strings.Compare(a.Type, b.Type), strings.Compare(a.ID, b.ID))
+}
+
+// DirtySubjects implements [store.Txn].
+func (t *txn) DirtySubjects(ctx context.Context, after store.SubjectKey, limit int) ([]store.Subject, error) {
+	if err := t.check(ctx); err != nil {
+		return nil, err
+	}
+	if err := store.ValidateSubjectLimit(limit); err != nil {
+		return nil, err
+	}
+	var out []store.Subject
+	for _, s := range t.st.subjects {
+		if !s.Dirty() || compareKeys(s.Key, after) <= 0 {
+			continue
+		}
+		if w, ok := t.st.work[s.Outstanding]; s.Outstanding == "" || (ok && w.dead) {
+			out = append(out, s)
+		}
+	}
+	// Byte order of each key field in turn, like ORDER BY ... COLLATE "C" in the PostgreSQL store.
+	slices.SortFunc(out, func(a, b store.Subject) int { return compareKeys(a.Key, b.Key) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func canonicalOrEmpty(raw json.RawMessage) json.RawMessage {

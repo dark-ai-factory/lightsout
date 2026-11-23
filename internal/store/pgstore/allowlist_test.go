@@ -577,18 +577,19 @@ func TestOpenRefusesSubscription_PG(t *testing.T) { // NFR-4
 }
 
 // TestUpgradeFromFirstMigration_PG: a database migrated only to 0001 (triggers enabled for origin sessions only) is
-// refused until Migrate applies 0002, after which Open works.
+// refused until Migrate applies 0002 and 0003, after which Open works.
 func TestUpgradeFromFirstMigration_PG(t *testing.T) { // NFR-4
 	baseURL(t)
 	f := newFixture(t)
-	f.exec(t, `DELETE FROM schema_migrations WHERE version = 2`)
+	f.exec(t, `DELETE FROM schema_migrations WHERE version >= 2`)
+	f.exec(t, `DROP TABLE subject_sched`) // migration 3 created it
 	for _, tbl := range []string{"audit_chain_heads", "audit_entries", "consumed_decisions", "deliveries"} {
 		f.exec(t, `ALTER TABLE `+tbl+` ENABLE TRIGGER USER`) // what 0001 left: enabled for origin only
 	}
 	if err := runtimeOpen(t, f.roleURL(t)); !errors.Is(err, pgstore.ErrSchema) {
 		t.Fatalf("Open on a database at migration 1: err = %v, want ErrSchema", err)
 	}
-	migrate(t, f.owner, "")
+	migrate(t, f.owner, f.role) // the new table needs the runtime role's grants too
 	if err := runtimeOpen(t, f.roleURL(t)); err != nil {
 		t.Errorf("Open after Migrate: %v", err)
 	}
