@@ -93,14 +93,17 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-10 | State store and event loop (lands as WI-10a–c, see design/state.md) | NFR-5 (event paths), NFR-4 (durable store) | WI-05, WI-08 | in progress |
 | WI-10a | Store: interfaces, PostgreSQL and in-memory, audit backend, checkpoints | NFR-4, NFR-5 | WI-05, WI-08 | done |
 | WI-10b | Webhook ingestion over an OpenAPI-first chi surface | NFR-5 | WI-10a | done |
-| WI-10c | Event loop | NFR-5 | WI-10b | in progress |
+| WI-10c | Event loop (NFR-5 coverage: the comment-command path; issue, review and check events are re-read placeholders until WI-18/WI-19) | NFR-5 | WI-10b | done (pending signed commit) |
 | WI-10d | Store privilege check: exact allowlist, no owning roles ([#6](https://github.com/elliott-davis/lightsout/issues/6)) | NFR-4, NFR-5 | WI-10a | done |
 | WI-10e | Store: default-ACL check refuses a harmless global function default ([#16](https://github.com/elliott-davis/lightsout/issues/16)) | NFR-4 | WI-10d | todo |
 | WI-10f | Webhook ingestion: per-source limits for unauthenticated connections ([#17](https://github.com/elliott-davis/lightsout/issues/17)) | NFR-5, SEC-1 | WI-10b | todo |
 | WI-10g | Loop: reconcile a hint lost to a header-swapped replay ([#24](https://github.com/elliott-davis/lightsout/issues/24)) | NFR-5 | WI-10c, WI-12b | todo |
+| WI-10h | Loop: refuse decisions from comments posted through an app ([#27](https://github.com/elliott-davis/lightsout/issues/27)) | SEC-10 | WI-10c, WI-12a | todo |
+| WI-10i | Loop: role-less commenters can starve approvals via the deferral queue; slot memory and attempt accounting ([#29](https://github.com/elliott-davis/lightsout/issues/29)) | NFR-5, SEC-10 | WI-10c | todo |
 | WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | todo |
 | WI-12 | GitHub adapter (lands as WI-12a–c, see design/github.md) | INTG-1 | WI-08 | in progress |
-| WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | in progress |
+| WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | done (pending signed commit) |
+| WI-12d | GitHub adapter: mid-list pagination deletions, bypass types that keep EnforceAdmins ([#28](https://github.com/elliott-davis/lightsout/issues/28)) | SEC-10, SEC-2 | WI-12a | todo |
 | WI-12b | Write interfaces and `factory serve` wiring ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
 | WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b | todo |
 
@@ -168,7 +171,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 - **WI-12** `internal/forge/github`: go-github implementation of WI-08, GitHub App auth, issue types, Checks
   publishing and the merge queue. Contract tests run the same suite against the fake and against recorded fixtures.
   From WI-16: register the oracle harness's Ed25519 public key at install, scoped to one repo and one oracle (`oracle.HarnessKey`), and expose it as `oracle.Input.HarnessKeys`; call `oracle.ValidHarnessKey` at registration to refuse small-order keys; the harness private key must never enter either sandbox or any step of the oracle job that runs candidate code. The harness uploads `lightsout-oracle-report` and `lightsout-oracle-report.sig` (`oracle.SignReport`).
-  From WI-08: implement forgetest.Harness over recorded fixtures. Tests: url.PathEscape of identity values; an invalid tree name means Tree errors; modes 120000/160000; Compare beyond 3000 files and truncated trees are recovered or give ErrIncomplete. JobExecution.Provenance is Complete only when every field, including reusable-workflow repo/commit, came from the API.
+  From WI-08: implement forgetest.Harness over recorded fixtures. Tests: url.PathEscape of identity values; an invalid tree name means Tree errors; modes 120000/160000; Compare at or beyond 300 files (the compare route's limit; 3000 is the single-commit route's) and truncated trees are recovered or give ErrIncomplete. JobExecution.Provenance is Complete only when every field, including reusable-workflow repo/commit, came from the API.
   From WI-09: verify CODEOWNERS wildcard-last-segment descent (`*.js` vs `lib.js/x.ts`), inline `# comment` among owners, and unknown-owner lines against recorded GitHub behavior. IsTeamMember maps GitHub's `state: pending` to false (active membership only).
   From WI-13:
     - **Callee identity.** Fill JobExecution's WorkflowRepo (stable repo ID), WorkflowPath and WorkflowCommit with the executed (callee) workflow. Bind job_workflow_ref and job_workflow_sha to the specific job, for example through job-scoped OIDC claims joined by check-run ID; if that fails, Provenance is Incomplete.
@@ -183,6 +186,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI | Work item | Requirement IDs | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | WI-13 | Gate-of-record evaluation | PIP-2, CON-4 (execution match), SEC-11 (foreign check) | WI-03, WI-08 | done |
+| WI-13a | Gate registration rules and caller binding for reusable workflows ([#26](https://github.com/elliott-davis/lightsout/issues/26)) | PIP-2, SEC-11 | WI-13, WI-12a | todo |
 | WI-14 | Path, protected-path and PR shape gates | CON-7, CON-6, INT-18, INT-19 | WI-11 | todo |
 | WI-15 | Review policy and evidence rule | AGT-3, AGT-4, AGT-5, SEC-5, AGD-3, CON-8, INT-20 | WI-03, WI-06 | done |
 | WI-15a | Review evidence: dismissals and cross-claim confirmations ([#7](https://github.com/elliott-davis/lightsout/issues/7)) | AGT-4, SEC-11 | WI-15 | todo |
@@ -233,6 +237,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
     - **Before publishing:** check PolicyRevision and InstallRevision against the current trusted revisions, recheck gate registration, re-evaluate right before publishing, and publish on the CandidateSHA.
     - **Dispositions.** pending means retry; blocked means repair or rerun; error means retry, then audit. Unvouched running records hold a change at pending indefinitely, so add a pending-timeout policy with escalation and an audit entry.
     - **Merge** requires the gate plus WI-14 (CON-6 also stops caller-workflow tampering for reusable gates), WI-15 and WI-16. Audit the Decision; escape gate names and reasons in check output. SEC-4 scans are registered factory-owned baseline gates.
+  Open decision ([#25](https://github.com/elliott-davis/lightsout/issues/25)): how the install check reads ruleset bypass actors, which GitHub shows only to a token with write access to the ruleset. Until it is decided, BranchRules is incomplete on real GitHub and the install check cannot pass.
   From WI-23d ([#11](https://github.com/elliott-davis/lightsout/issues/11)): a `needs-authorization` switch outcome merges only like lights-on (CON-8): every mandatory gate plus a current code owner of the switch definition file approving the exact head revision, checked at merge time (SEC-10).
   From WI-15:
     - **Dispatch.** Assignments use unguessable IDs. Each role gets its own session, never a coder session. Rounds have a monotonic Seq and a RoundID is never reused; a one-role follow-up is a new round. A round is superseded when the head changes. On Escalated, assign a contract owner exactly once.
@@ -262,7 +267,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-22 | Unflagged Fix authorization | INT-17, INT-10 | WI-03, WI-20 | todo |
 | WI-23 | Switch convention detection and records | FLG-2, FLG-3 | WI-08 | done |
 | WI-23a | Switch detection residual limits ([#9](https://github.com/elliott-davis/lightsout/issues/9)) | FLG-2 | WI-23 | todo |
-| WI-23b | Switch detection: Kubernetes delivery path and evaluator DoS ([#8](https://github.com/elliott-davis/lightsout/issues/8)) | FLG-2 | WI-23 | todo |
+| WI-23b | Switch detection: Kubernetes delivery path and evaluator DoS ([#8](https://github.com/elliott-davis/lightsout/issues/8)) | FLG-2 | WI-23 | parked after round 5 (uncommitted; design decision needed, see #8) |
 | WI-23c | Switch detection: kyaml node-budget noise on large CRDs, slow tests ([#20](https://github.com/elliott-davis/lightsout/issues/20)) | FLG-2 | WI-23b | todo |
 | WI-23d | Switch comparison: route changes to existing switches to code-owner approval ([#11](https://github.com/elliott-davis/lightsout/issues/11)) | FLG-2 (P2) | WI-23b | todo |
 | WI-23e | CI: rebuild the differential recorders and check their corpora ([#10](https://github.com/elliott-davis/lightsout/issues/10)) | FLG-2, NFR-8 | WI-23b | todo |
@@ -273,6 +278,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
   cover no covering contract, forbidden paths needed and multi-repo work (INT-12).
   From WI-06: implement the ideator `RoleSource`. The ideator must be a verified human who is eligible under the intake policy. A bot-opened issue has no ideator until one is bound, a transfer needs a fresh binding, and any delegation is audited. Proposal revisions are 40- or 64-hex digests, unique per subject and new on every edit, including reverts. The `decide-split` Choice is the digest of the kept set. Store the rejection comment with the state change. Decide whether submitting an idea is itself an audited decision.
   From WI-08: SetIssueType reports native or label; define precedence when a stray type: label exists. A transfer (TransferredFrom set) needs a fresh ideator binding. Splits use AddSubIssue/ListSubIssues.
+  From WI-12a: `forge.Issue.IsPullRequest` is set when the issue API returns a pull request. Intake must refuse it (a PR is not an idea), with a denial test.
   From WI-21: implement `holdout.IntentSource` for each suite: the current approved scenario (intent) revision, whether an unapproved edit is pending, and the approved public scenario IDs. A pending edit blocks every use of the previous approval.
 - **WI-20** Ideator approval of the exact scenario revision before any spec (INT-4). Spec and plan committed under a
   factory path keyed by switch or issue ID (INT-5). The plan is a dependency graph whose first PR adds the switch, off (INT-14).

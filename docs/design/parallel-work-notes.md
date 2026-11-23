@@ -314,3 +314,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **The repository's own configuration transforms content (SEC-1, PIP-2).** `.gitattributes` filters, `eol`, `ident` and smudge/clean rules run on every checkout the factory makes. A gate or test that reads bytes must read them from the object at a SHA, not from a filtered checkout, or must check that the checkout matches the blob (note 19 is the same class).
 - **Byte-level fixtures need byte-level assertions.** A test whose meaning depends on a CR, a BOM or an escape should assert that the byte is present (note 22), so a transformation fails the test rather than silently weakening it.
+
+## 25. Parallel test suites exhausted the host's sockets
+
+**What happened.** During the WI-10c and WI-12a review rounds, up to seven agents ran at once, several of them against the local PostgreSQL container (each test creates and drops its own database).
+- **The failure:** two agents' `make test-postgres` runs failed with `connect: can't assign requested address`. macOS had about 15,000 sockets in TIME_WAIT from the earlier runs' short-lived connections, and the ephemeral port range was spent.
+- **How it was handled:** each agent waited for the sockets to drain and re-ran, and the run passed. One failed run leaked three per-test databases. The agent dropped them by exact name, not by prefix (note 21).
+- **Why it matters:** the failure looked like a database or code problem. An agent that didn't recognise it could have "fixed" a test, or reported a flaky store.
+
+**Product implication.**
+- **Shared host resources are part of the sandbox budget (RUN-1, RUN-4).** Ports, sockets, file descriptors and connection slots are consumed by every concurrent verification run. The factory must give each run its own network namespace or connection budget, or schedule runs within a known host capacity.
+- **Infrastructure errors must be classified, not retried blindly or blamed on the change (PIP-2, REC-1).** A failure from resource exhaustion is an environment fault. It should be retried on a fresh runner and recorded as such, never counted as the change failing a gate.
+- **Connection-heavy tests need pooling.** A test suite that opens a new connection per case multiplies the cost of parallelism.
