@@ -116,6 +116,24 @@ After the checks pass, `Authorize` appends the grant entry through `tx` and retu
 and the audit seq. If the append fails, it returns an error and the caller rolls back, so the consumption is undone
 too. The `Grant` is evidence for the caller's records. It is not a reusable capability.
 
+`Check(ctx, d, t)` runs exactly the checks above up to and including the role check (10), with the same reasons and the same denial auditing, and nothing
+more. It never consumes, never appends a grant and takes no `Tx`. A pass is not a grant and is never authority: it lets a caller audit a bad decision and keep a
+good one as pending evidence that is authorized later, at execution, with `Authorize` or `AuthorizeAll`. It can't detect a replay.
+
+#### Batches (WI-11)
+
+Contract activation needs one owner decision per owner area, authorized together. A transaction that authorizes several decisions must `Consume` every decision ID in
+sorted order before its first `Append`, or PostgreSQL can deadlock (see the `Txn` doc in `internal/store`). Calling `Authorize` once per decision would interleave them,
+so `AuthorizeAll(ctx, tx, []Request{{Decision, Target}, ...})` does it in three phases:
+
+1. In request order, run `Check` for each. The first failure is returned as the denial `Authorize` would return, audited the same way. Nothing is consumed or appended.
+   A decision ID used twice in one batch is a `replayed` denial at its second use.
+2. `Consume` every decision ID in sorted (byte-wise) order. `ErrReplayed` is an audited `replayed` denial for that request. Any other error is a wrapped plain error.
+3. `Append` each grant entry in request order and return the grants in request order. An append failure is a wrapped plain error.
+
+A nil `tx`, an empty batch or more than `MaxBatch` (64) requests is a plain error with nothing audited. As with `Authorize`, on any non-nil error the caller must not
+commit: its rollback undoes the earlier consumes.
+
 ### Audit evidence
 
 The audit actor is the verified principal as `<forge>:<id>`: `ActorHuman` for an authenticated user, and `ActorExternal` for an authenticated bot or app,

@@ -77,6 +77,9 @@ const (
 	KindChange  Kind = "change"
 	KindFeature Kind = "feature"
 	KindTrain   Kind = "train"
+	// KindRepo is a managed repository's active contract-policy pointer (CON-2). Its ID is the forge repository ID and
+	// equals Row.Repo, CurrentRevision is the active policy commit SHA and the payload is opaque to the store.
+	KindRepo Kind = "repo"
 )
 
 // Version is a row's compare-and-swap counter. It starts at 1 when the row is created. It is distinct from the
@@ -92,7 +95,8 @@ const (
 // Row is one piece of state. Invariants live in the columns and the evolving payload is versioned JSON.
 type Row struct {
 	Kind Kind
-	// ID is the stable forge node ID (for an issue, its node ID, which survives a transfer).
+	// ID is the stable forge node ID (for an issue, its node ID, which survives a transfer; for a repo row, the
+	// forge repository ID).
 	ID string
 	// Repo is the current repository. It may change when an issue is transferred.
 	Repo string
@@ -115,7 +119,7 @@ type Row struct {
 // Validate checks the row's own invariants. The error wraps [ErrInvalid].
 func (r Row) Validate() error {
 	switch r.Kind {
-	case KindIssue, KindChange, KindFeature, KindTrain:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo:
 	default:
 		return invalidf("row kind %q", string(r.Kind))
 	}
@@ -124,6 +128,9 @@ func (r Row) Validate() error {
 	}
 	if err := checkKey("row repo", r.Repo); err != nil {
 		return err
+	}
+	if r.Kind == KindRepo && r.Repo != r.ID {
+		return invalidf("repo row repo %q must equal its id %q", r.Repo, r.ID)
 	}
 	if r.CurrentRevision != "" && !validDigest(r.CurrentRevision) {
 		return invalidf("current revision is not a 40- or 64-digit lowercase hex digest")
@@ -427,7 +434,7 @@ func ValidateKey(name, s string) error { return checkKey(name, s) }
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {
 	switch kind {
-	case KindIssue, KindChange, KindFeature, KindTrain:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo:
 	default:
 		return invalidf("row kind %q", string(kind))
 	}

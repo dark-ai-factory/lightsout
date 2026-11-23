@@ -189,9 +189,16 @@ type appDTO struct {
 	ID int64 `json:"id"`
 }
 
+// invalidAppID marks an object that is present but names no valid app: whatever made the comment, it was not a
+// person typing, so the object must still count as "via an app" (SEC-10, #27) and never fail open.
+const invalidAppID = "invalid-app"
+
 func (a *appDTO) id() string {
-	if a == nil || a.ID <= 0 {
+	switch {
+	case a == nil:
 		return ""
+	case a.ID <= 0:
+		return invalidAppID
 	}
 	return strconv.FormatInt(a.ID, 10)
 }

@@ -122,12 +122,15 @@ type fakeTx struct {
 	done bool
 	// consumeCalls counts calls to Consume, so a test can assert a denial never reached it.
 	consumeCalls int
+	// calls records "consume:<id>" and "append" in call order, so a test can assert the order.
+	calls []string
 }
 
 func (x *fakeTx) Consume(_ context.Context, id string) error {
 	x.s.mu.Lock()
 	defer x.s.mu.Unlock()
 	x.consumeCalls++
+	x.calls = append(x.calls, "consume:"+id)
 	if x.s.consumed[id] {
 		return ErrReplayed
 	}
@@ -139,6 +142,7 @@ func (x *fakeTx) Consume(_ context.Context, id string) error {
 func (x *fakeTx) Append(ctx context.Context, r audit.Record) (audit.Entry, error) {
 	x.s.mu.Lock()
 	defer x.s.mu.Unlock()
+	x.calls = append(x.calls, "append")
 	if x.s.failAppd {
 		return audit.Entry{}, errors.New("disk full")
 	}

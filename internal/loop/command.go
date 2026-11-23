@@ -64,12 +64,57 @@ type Verb struct {
 	Apply func(ctx context.Context, row store.Row, g authz.Grant) (store.Row, error)
 }
 
+// validVerbName reports whether name is [a-z][a-z-]*, at most 32 bytes.
+func validVerbName(name string) bool {
+	n := len(name)
+	return n >= 1 && n <= 32 && name[0] >= 'a' && name[0] <= 'z' && strings.Trim(name, "abcdefghijklmnopqrstuvwxyz-") == ""
+}
+
 func (v Verb) validate() error {
-	if n := len(v.Name); n < 1 || n > 32 || v.Name[0] < 'a' || v.Name[0] > 'z' || strings.Trim(v.Name, "abcdefghijklmnopqrstuvwxyz-") != "" {
+	if !validVerbName(v.Name) {
 		return fmt.Errorf("loop: verb name %q must match [a-z][a-z-]*, at most 32 bytes", v.Name)
 	}
 	if v.Operation == "" || v.Apply == nil || (v.Choice && v.TargetChoice == nil) {
 		return fmt.Errorf("loop: verb %q needs an operation, an Apply and, with a choice, a TargetChoice", v.Name)
+	}
+	return nil
+}
+
+// ChangeCommand is a command on a pull request, handed to a [ChangeHandler] after the router re-read it.
+type ChangeCommand struct {
+	// Comment is the re-read comment.
+	Comment forge.Comment
+	// PR is the re-read issue view of the pull request (IsPullRequest is true).
+	PR forge.Issue
+	// Command is the parsed command line.
+	Command Command
+	// Decision is built by the router with [CommentDecision]. Its Location is the repository scope of the comment's
+	// repository and the subject {change, the repository the router's subject rule picks, PR.NodeID}.
+	Decision authz.Decision
+}
+
+// ChangeHandler handles a command on a pull request. It builds its own authz target for each execution, so the
+// router holds no row for a change.
+type ChangeHandler interface {
+	// HandleChangeCommand runs after the re-read and the rate limit, outside any transaction, and returns the
+	// function the loop runs in its transaction. An error wrapping [ErrRefused] means no action.
+	HandleChangeCommand(ctx context.Context, cmd ChangeCommand) (func(ctx context.Context, tx store.Txn) error, error)
+}
+
+// ChangeVerb is a registered command that acts on a pull request. It takes only a revision, no choice, and shares
+// one namespace with [Verb].
+type ChangeVerb struct {
+	Name      string
+	Operation authz.Operation
+	Handler   ChangeHandler
+}
+
+func (v ChangeVerb) validate() error {
+	if !validVerbName(v.Name) {
+		return fmt.Errorf("loop: change verb name %q must match [a-z][a-z-]*, at most 32 bytes", v.Name)
+	}
+	if v.Operation == "" || v.Handler == nil {
+		return fmt.Errorf("loop: change verb %q needs an operation and a handler", v.Name)
 	}
 	return nil
 }
@@ -100,8 +145,10 @@ type RouterDeps struct {
 	Reader Reader
 	Now    func() time.Time
 	Logger *slog.Logger
-	// Verbs are the registered commands. Real verbs arrive with WI-11 and WI-19.
+	// Verbs are the registered issue commands. Real issue verbs arrive with WI-19.
 	Verbs []Verb
+	// ChangeVerbs are the registered pull-request commands (optional). Their names share a namespace with Verbs.
+	ChangeVerbs []ChangeVerb
 }
 
 // Router turns a re-read comment into at most one authorized state change (NFR-5, SEC-10).
@@ -116,6 +163,8 @@ type Router struct {
 	d         RouterDeps // a private copy of the dependencies
 	cfg       RouterConfig
 	verbs     map[string]Verb
+	changes   map[string]ChangeVerb
+	grammar   *Grammar
 	principal *limiter
 	repo      *limiter
 
@@ -146,16 +195,33 @@ func NewRouter(d RouterDeps, cfg RouterConfig) (*Router, error) {
 	case cfg.MaxBuckets < 0:
 		return nil, errors.New("loop: negative bucket bound")
 	}
-	r := &Router{d: d, cfg: cfg, verbs: map[string]Verb{}}
+	r := &Router{d: d, cfg: cfg, verbs: map[string]Verb{}, changes: map[string]ChangeVerb{}}
+	names := map[string]bool{}
 	for _, v := range d.Verbs {
 		if err := v.validate(); err != nil {
 			return nil, err
 		}
-		if _, dup := r.verbs[v.Name]; dup {
+		if _, dup := names[v.Name]; dup {
 			return nil, fmt.Errorf("loop: verb %q registered twice", v.Name)
 		}
+		names[v.Name] = v.Choice
 		r.verbs[v.Name] = v
 	}
+	for _, v := range d.ChangeVerbs {
+		if err := v.validate(); err != nil {
+			return nil, err
+		}
+		if _, dup := names[v.Name]; dup {
+			return nil, fmt.Errorf("loop: verb %q registered twice", v.Name)
+		}
+		names[v.Name] = false
+		r.changes[v.Name] = v
+	}
+	g, err := NewGrammar(names)
+	if err != nil {
+		return nil, err
+	}
+	r.grammar = g
 	pp, rp := cfg.PerPrincipal, cfg.PerRepo
 	if pp == (Limit{}) {
 		pp = Limit{Burst: 5, Every: 10 * time.Second}
@@ -182,14 +248,54 @@ func NewRouter(d RouterDeps, cfg RouterConfig) (*Router, error) {
 	return r, nil
 }
 
-// command is a parsed command line.
+// command is a parsed command line resolved to its registered verb: an issue verb, or (change != nil) a change
+// verb, whose verb holds only the name and operation.
 type command struct {
 	verb     Verb
+	change   *ChangeVerb
 	revision string
 	choice   string
 }
 
-// parse extracts the command in body. The grammar is closed and deliberately strict, because the comment's text is
+// Command is a parsed command line: "/lightsout <verb> <revision> [<choice>]".
+type Command struct {
+	Verb, Revision, Choice string
+}
+
+// Grammar is the closed command grammar over a fixed set of verb names. Contract activation re-reads a comment by ID
+// at execution and uses a Grammar and [CommentDecision] to parse it and build its decision exactly as the [Router]
+// does (without the rate limiter).
+type Grammar struct {
+	verbs map[string]bool // name -> takes a choice
+}
+
+// NewGrammar returns the grammar of the given verbs, each name mapped to whether the verb takes a choice. A name
+// must match [a-z][a-z-]*, at most 32 bytes.
+func NewGrammar(verbs map[string]bool) (*Grammar, error) {
+	g := &Grammar{verbs: make(map[string]bool, len(verbs))}
+	for name, choice := range verbs {
+		if !validVerbName(name) {
+			return nil, fmt.Errorf("loop: verb name %q must match [a-z][a-z-]*, at most 32 bytes", name)
+		}
+		g.verbs[name] = choice
+	}
+	return g, nil
+}
+
+// parse resolves the command in body to a registered verb.
+func (r *Router) parse(body string) (command, ReplyCode) {
+	c, code := r.grammar.Parse(body)
+	if code != "" {
+		return command{}, code
+	}
+	if v, ok := r.verbs[c.Verb]; ok {
+		return command{verb: v, revision: c.Revision, choice: c.Choice}, ""
+	}
+	cv := r.changes[c.Verb]
+	return command{verb: Verb{Name: cv.Name, Operation: cv.Operation}, change: &cv, revision: c.Revision}, ""
+}
+
+// Parse extracts the command in body. The grammar is closed and deliberately strict, because the comment's text is
 // all the human typed and GitHub renders it, so anything that could render as quoted, hidden or code must not act:
 //
 //   - the whole comment, after trimming trailing spaces, tabs, CRs and LFs and leading blank lines, is exactly one
@@ -204,39 +310,39 @@ type command struct {
 //
 // It returns [ReplyNoCommand] for a comment that does not start with the command. It never returns text from the
 // body.
-func (r *Router) parse(body string) (command, ReplyCode) {
+func (g *Grammar) Parse(body string) (Command, ReplyCode) {
 	line := strings.TrimRight(strings.TrimLeft(body, "\r\n"), " \t\r\n")
 	if !strings.HasPrefix(line, commandPrefix) {
-		return command{}, ReplyNoCommand
+		return Command{}, ReplyNoCommand
 	}
 	if len(body) > maxBodyBytes || len(line) > maxCommandLine || !utf8.ValidString(body) || hasHidden(body) ||
 		strings.ContainsAny(line, "\r\n") {
-		return command{}, ReplySyntax
+		return Command{}, ReplySyntax
 	}
 	toks := strings.Split(line, " ")
 	for _, t := range toks {
 		if t == "" {
-			return command{}, ReplySyntax
+			return Command{}, ReplySyntax
 		}
 	}
 	if toks[0] != commandPrefix || len(toks) < 2 {
-		return command{}, ReplySyntax
+		return Command{}, ReplySyntax
 	}
-	v, ok := r.verbs[toks[1]]
+	choice, ok := g.verbs[toks[1]]
 	if !ok {
-		return command{}, ReplyUnknownVerb
+		return Command{}, ReplyUnknownVerb
 	}
 	args := toks[2:]
 	want := 1
-	if v.Choice {
+	if choice {
 		want = 2
 	}
-	if len(args) != want || !isHexDigest(args[0], 40, 64) || (v.Choice && !isHexDigest(args[1], 64)) {
-		return command{}, ReplyBadArgs
+	if len(args) != want || !isHexDigest(args[0], 40, 64) || (choice && !isHexDigest(args[1], 64)) {
+		return Command{}, ReplyBadArgs
 	}
-	c := command{verb: v, revision: args[0]}
-	if v.Choice {
-		c.choice = args[1]
+	c := Command{Verb: toks[1], Revision: args[0]}
+	if choice {
+		c.Choice = args[1]
 	}
 	return c, ""
 }
@@ -314,10 +420,53 @@ func (r *Router) Route(ctx context.Context, c forge.Comment, hintRepo, workKey s
 	case err != nil:
 		return nil, "", fmt.Errorf("get issue: %w", err)
 	}
+	if cmd.change != nil {
+		return r.routeChange(ctx, c, issue, hintRepo, cmd)
+	}
 	return r.apply(c, issue, hintRepo, cmd), "", nil
 }
 
-func (r *Router) decisionID(c forge.Comment) string { return r.cfg.Forge + ":issue-comment:" + c.ID }
+// routeChange hands a command on a pull request to its handler. A change verb on a plain issue names no change, so
+// nothing is audited.
+func (r *Router) routeChange(ctx context.Context, c forge.Comment, pr forge.Issue, hintRepo string, cmd command) (func(ctx context.Context, tx store.Txn) error, ReplyCode, error) {
+	if !pr.IsPullRequest {
+		return nil, ReplyRefused, nil
+	}
+	loc := authz.Location{
+		Scope:   authz.Scope{Kind: authz.ScopeRepo, ID: string(c.Repo)},
+		Subject: audit.Subject{Kind: audit.SubjectChange, Repo: subjectRepo(c, pr, hintRepo), ID: pr.NodeID},
+	}
+	parsed := Command{Verb: cmd.verb.Name, Revision: cmd.revision}
+	fn, err := cmd.change.Handler.HandleChangeCommand(ctx, ChangeCommand{
+		Comment: c, PR: pr, Command: parsed, Decision: CommentDecision(r.cfg.Forge, c, loc, cmd.change.Operation, parsed),
+	})
+	switch {
+	case errors.Is(err, ErrRefused):
+		r.d.Logger.InfoContext(ctx, "command_refused", "reply", ReplyRefused)
+		return nil, ReplyRefused, nil
+	case err != nil:
+		return nil, "", fmt.Errorf("handle change command: %w", err)
+	case fn == nil:
+		return nil, "", Permanent(ReasonInvalid, errors.New("change handler returned no function"))
+	}
+	return func(ctx context.Context, tx store.Txn) error {
+		err := fn(ctx, tx)
+		if err != nil && !errors.Is(err, ErrRefused) && errors.Is(err, authz.ErrDenied) && !transientDenial(err) {
+			// A real denial, audited by Authorize on the denial chain. The reason is never put in the reply or the log.
+			return r.refuse(ctx, ReplyRefused)
+		}
+		return err
+	}, "", nil
+}
+
+// subjectRepo is the repository the subject is said to live in: the issue's, or the one the delivery named if the
+// comment's own repository disagrees with it, so Authorize denies the mismatch as wrong-place.
+func subjectRepo(c forge.Comment, issue forge.Issue, hintRepo string) string {
+	if string(c.Repo) != hintRepo {
+		return hintRepo
+	}
+	return string(issue.Repo)
+}
 
 type chargeVerdict int
 
@@ -393,13 +542,10 @@ func (r *Router) apply(c forge.Comment, issue forge.Issue, hintRepo string, cmd 
 		// must also be the one the delivery named. The target comes from the store row. Authorize compares them, so a
 		// comment in another repository, an issue that moved, a transferred row or a hint that disagrees is denied
 		// as wrong-place and audited on the denial chain, like every other denial.
-		subjectRepo := string(issue.Repo)
-		if string(c.Repo) != hintRepo {
-			subjectRepo = hintRepo
-		}
+		subRepo := subjectRepo(c, issue, hintRepo)
 		loc := authz.Location{
 			Scope:   authz.Scope{Kind: authz.ScopeRepo, ID: string(c.Repo)},
-			Subject: audit.Subject{Kind: audit.SubjectIssue, Repo: subjectRepo, ID: issue.NodeID},
+			Subject: audit.Subject{Kind: audit.SubjectIssue, Repo: subRepo, ID: issue.NodeID},
 		}
 		target := authz.Target{Operation: cmd.verb.Operation, Scope: loc.Scope, Subject: audit.Subject{Kind: audit.SubjectIssue, Repo: string(c.Repo), ID: issue.NodeID}}
 		if !missing {
@@ -413,7 +559,7 @@ func (r *Router) apply(c forge.Comment, issue forge.Issue, hintRepo string, cmd 
 				target.Paths = cmd.verb.Paths(row)
 			}
 		} // a missing row has no revision, which Authorize denies (and audits) as malformed
-		grant, err := r.d.Authz.Authorize(ctx, tx, r.decision(c, loc, cmd), target)
+		grant, err := r.d.Authz.Authorize(ctx, tx, CommentDecision(r.cfg.Forge, c, loc, cmd.verb.Operation, Command{Verb: cmd.verb.Name, Revision: cmd.revision, Choice: cmd.choice}), target)
 		if err != nil {
 			if errors.Is(err, authz.ErrDenied) && !transientDenial(err) {
 				// A real denial. Authorize audited it on the denial chain, which survives this rollback. The reason
@@ -445,11 +591,15 @@ func (r *Router) refuse(ctx context.Context, code ReplyCode) error {
 	return fmt.Errorf("%w: %s", ErrRefused, code)
 }
 
-// decision builds the authz decision from the re-read comment. Everything but the revision, choice and operation
-// comes from the forge, not from the text. Authenticated is set because the comment was just re-read through the
-// factory's authenticated forge client: the author, repository, edit state and time are the forge's own answer, not
-// the webhook's (the webhook only said "re-read X").
-func (r *Router) decision(c forge.Comment, loc authz.Location, cmd command) authz.Decision {
+// CommentDecision builds the authz decision from a re-read comment. Everything but the revision, choice and
+// operation comes from the forge, not from the text. Authenticated is set unconditionally, so it is correct ONLY for
+// a comment just re-read through the factory's authenticated forge client: the author, repository, edit state and
+// time are then the forge's own answer, not the webhook's (the webhook only said "re-read X"). The caller must never
+// pass a comment from a payload.
+//
+// A comment posted through an app is not its author's word (#27): whatever the author's actor kind, the principal is
+// then an app, which authz denies as "not a person".
+func CommentDecision(forgeName string, c forge.Comment, loc authz.Location, op authz.Operation, cmd Command) authz.Decision {
 	integrity := authz.IntegrityUnknown // EditUnknown (and anything new) fails closed
 	switch c.Edit {
 	case forge.EditOriginal:
@@ -468,17 +618,20 @@ func (r *Router) decision(c forge.Comment, loc authz.Location, cmd command) auth
 		kind = authz.PrincipalApp
 	case forge.ActorUnknown:
 	}
+	if c.ViaApp != "" {
+		kind = authz.PrincipalApp
+	}
 	return authz.Decision{
 		// The canonical forge ID of the comment: forge, event kind and event ID. Never the delivery ID, which
 		// differs between redeliveries of the same comment (NFR-5).
-		ID:            r.decisionID(c),
+		ID:            forgeName + ":issue-comment:" + c.ID,
 		Channel:       authz.ChannelIssueComment,
 		Principal:     authz.Principal{Forge: c.Author.Forge, ID: c.Author.ID, Login: c.Author.Login, Kind: kind},
 		Authenticated: true,
 		Location:      loc,
-		Operation:     cmd.verb.Operation,
-		Revision:      cmd.revision,
-		Choice:        cmd.choice,
+		Operation:     op,
+		Revision:      cmd.Revision,
+		Choice:        cmd.Choice,
 		Integrity:     integrity,
 		Created:       c.Created,
 	}

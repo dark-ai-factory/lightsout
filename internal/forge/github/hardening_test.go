@@ -263,6 +263,33 @@ func TestViaAppIsReported(t *testing.T) { // SEC-10
 	}
 }
 
+// A performed_via_github_app object that is present but invalid (no usable ID) still counts as via an app, for
+// comments and reviews alike: it must never read as "not via an app" (#27, SEC-10).
+func TestViaAppPresentButInvalidCountsAsViaApp(t *testing.T) {
+	t.Parallel()
+	for name, obj := range map[string]string{
+		"zero id": `{"id":0}`, "negative id": `{"id":-5}`, "no id": `{"slug":"bot"}`, "empty object": `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixtureServer(t)
+			comment := strings.Replace(commentA, `"issue_url"`, `"performed_via_github_app":`+obj+`,"issue_url"`, 1)
+			f.json(repoAPI+"/issues/7/comments", "["+comment+"]")
+			f.graphql(`[{"__typename":"IssueComment","id":"IC_101","lastEditedAt":null}]`)
+			got, err := f.client().ListComments(t.Context(), repoID, 7)
+			if err != nil || len(got) != 1 || got[0].ViaApp == "" {
+				t.Fatalf("ListComments = %+v, %v: an invalid app object read as not via an app", got, err)
+			}
+			g := newFixtureServer(t)
+			g.json(repoAPI+"/pulls/4/reviews/11", `{"id":11,"node_id":"R_11","user":`+userJSON+`,"body":"x","state":"APPROVED","commit_id":"`+sha1a+`","performed_via_github_app":`+obj+`}`)
+			g.graphql(`[{"__typename":"PullRequestReview","id":"R_11","lastEditedAt":null}]`)
+			if r, err := g.client().GetReview(t.Context(), repoID, 4, "11"); err != nil || r.ViaApp == "" {
+				t.Fatalf("GetReview = %+v, %v: an invalid app object read as not via an app", r, err)
+			}
+		})
+	}
+}
+
 // ---- pagination ----
 
 func TestUnfollowableLinksAreIncomplete(t *testing.T) { // INTG-1

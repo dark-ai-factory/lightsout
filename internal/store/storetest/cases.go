@@ -661,3 +661,74 @@ func chainsRich(e *Env) { // NFR-4: every record field survives storage, so the 
 		e.T.Fatal(err)
 	}
 }
+
+func newRepoRow(id string) store.Row {
+	return store.Row{Kind: store.KindRepo, ID: id, Repo: id, CurrentRevision: Rev(1), SchemaVersion: 1, Payload: json.RawMessage(`{"policy":"p"}`)}
+}
+
+func repoRoundTrip(e *Env) { // CON-2: a repository's policy pointer is a row of its own kind
+	ctx := e.T.Context()
+	want := newRepoRow("R_kgDOrepo1")
+	if err := e.Tx(func(tx store.Txn) error {
+		_, err := tx.Put(ctx, want, 0, "")
+		return err
+	}); err != nil {
+		e.T.Fatal(err)
+	}
+	var got store.Row
+	if err := e.Tx(func(tx store.Txn) (err error) {
+		got, err = tx.Get(ctx, store.KindRepo, want.ID)
+		return err
+	}); err != nil {
+		e.T.Fatal(err)
+	}
+	want.Version = 1
+	if diff := cmp.Diff(want, got, cmp.Transformer("payload", func(b json.RawMessage) any {
+		var v any
+		if err := json.Unmarshal(b, &v); err != nil {
+			e.T.Fatal(err)
+		}
+		return v
+	})); diff != "" {
+		e.T.Fatalf("repo row mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func repoMismatch(e *Env) { // CON-2: a repo row's Repo is its ID
+	r := newRepoRow("R_kgDOrepo1")
+	r.Repo = "R_kgDOother"
+	err := e.Tx(func(tx store.Txn) error {
+		_, err := tx.Put(e.T.Context(), r, 0, "")
+		return err
+	})
+	e.wantErr(err, store.ErrInvalid, "repo row with Repo != ID")
+}
+
+func repoCreateRace(e *Env) { // CON-2: of several racing creates of an absent repo row, exactly one wins
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Go(func() {
+			errs[i] = e.Store.Tx(e.T.Context(), func(ctx context.Context, tx store.Txn) error {
+				_, err := tx.Put(ctx, newRepoRow("R_kgDOrace"), 0, "")
+				return err
+			})
+		})
+	}
+	wg.Wait()
+	wins, conflicts := 0, 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			wins++
+		case errors.Is(err, store.ErrConflict):
+			conflicts++
+		default:
+			e.T.Errorf("unexpected error: %v", err)
+		}
+	}
+	if wins != 1 || conflicts != n-1 {
+		e.T.Fatalf("wins = %d, conflicts = %d, want 1 and %d", wins, conflicts, n-1)
+	}
+}

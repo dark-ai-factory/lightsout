@@ -45,13 +45,13 @@ lint-fix: ## Run golangci-lint with auto-fix
 test: ## Run tests with race detector
 	go test -race -shuffle=on -count=1 ./...
 
-test-postgres: ## Run the store and event-loop tests against LIGHTSOUT_TEST_POSTGRES_URL; any skipped test fails
+test-postgres: ## Run the store, event-loop and activation tests against LIGHTSOUT_TEST_POSTGRES_URL; any skipped test fails
 	@test -n "$$LIGHTSOUT_TEST_POSTGRES_URL" || { echo "LIGHTSOUT_TEST_POSTGRES_URL is not set" >&2; exit 2; }
 	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; rc=0; \
-	go test -race -shuffle=on -count=1 -v ./internal/store/... ./internal/loop/... > "$$out" 2>&1 || rc=$$?; \
+	go test -race -shuffle=on -count=1 -v ./internal/store/... ./internal/loop/... ./internal/activation/... > "$$out" 2>&1 || rc=$$?; \
 	if [ "$$rc" -ne 0 ]; then cat "$$out"; exit "$$rc"; fi; \
 	grep -E '^(ok|FAIL|-test.shuffle)' "$$out"; \
-	if grep -q -- '--- SKIP' "$$out"; then grep -- '--- SKIP' "$$out"; echo "PostgreSQL store or loop tests were skipped" >&2; exit 1; fi
+	if grep -q -- '--- SKIP' "$$out"; then grep -- '--- SKIP' "$$out"; echo "PostgreSQL store, loop or activation tests were skipped" >&2; exit 1; fi
 
 cover: ## Write coverage.out and print a summary
 	go test -race -count=1 -coverprofile=coverage.out ./...

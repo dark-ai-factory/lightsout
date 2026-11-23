@@ -39,6 +39,22 @@ func TestRowValidate(t *testing.T) { // SEC-1
 	}
 }
 
+func TestRepoRowValidate(t *testing.T) { // CON-2
+	t.Parallel()
+	ok := store.Row{Kind: store.KindRepo, ID: "R_kgDOabc", Repo: "R_kgDOabc", SchemaVersion: 1, Payload: []byte(`{}`)}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ValidateRowKey(store.KindRepo, ok.ID); err != nil {
+		t.Errorf("ValidateRowKey: %v", err)
+	}
+	bad := ok
+	bad.Repo = "R_kgDOother"
+	if err := bad.Validate(); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("Repo != ID: err = %v, want ErrInvalid", err)
+	}
+}
+
 func TestWorkItemValidate(t *testing.T) { // SEC-1
 	t.Parallel()
 	if err := (store.WorkItem{Key: "k", Kind: "x", Payload: []byte(`null`)}).Validate(); !errors.Is(err, store.ErrInvalid) {

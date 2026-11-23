@@ -250,7 +250,8 @@ type rigOpts struct {
 	handlers func(map[string]loop.Handler)
 	noVerbs  bool
 	verbs    []loop.Verb // replaces the default verb when set
-	second   bool        // a second repository, with an issue, that is also in scope
+	changes  []loop.ChangeVerb
+	second   bool // a second repository, with an issue, that is also in scope
 }
 
 func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
@@ -323,7 +324,7 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 		verbs = o.verbs
 	}
 	r.router, err = loop.NewRouter(loop.RouterDeps{
-		Authz: indirectAuthz{r: r, real: az}, Reader: reader, Now: now, Logger: log, Verbs: verbs,
+		Authz: indirectAuthz{r: r, real: az}, Reader: reader, Now: now, Logger: log, Verbs: verbs, ChangeVerbs: o.changes,
 	}, withForge(o.router))
 	if err != nil {
 		t.Fatal(err)

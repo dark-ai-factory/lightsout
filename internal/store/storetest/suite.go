@@ -178,6 +178,9 @@ func RunCases(t *testing.T, f Factory, only ...string) {
 		{"Subjects_DirtyLimit_NFR5", subjectDirtyLimit},
 		{"Subjects_DirtyCursor_NFR5", subjectDirtyCursor},
 		{"Subjects_DeadOutstandingIsDirty_NFR5", subjectDeadOutstandingIsDirty},
+		{"RepoRows_RoundTrip_CON2", repoRoundTrip},
+		{"RepoRows_RepoMustEqualID_CON2", repoMismatch},
+		{"RepoRows_CreateRace_CON2", repoCreateRace},
 	}
 	for _, c := range cases {
 		if len(only) > 0 && !slices.Contains(only, c.name) {

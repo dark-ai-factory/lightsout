@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -114,23 +115,11 @@ func (a *Authorizer) Authorize(ctx context.Context, tx Tx, d Decision, t Target)
 	if tx == nil {
 		return Grant{}, errors.New("authz: nil transaction")
 	}
-	pol, known := a.policy[d.Operation]
-	if r := a.check(d, t, pol, known); r != "" {
-		return Grant{}, a.deny(ctx, d, t, r, false)
-	}
-	// Logins can be renamed or recycled, so the role source resolves by forge and ID only.
-	p := d.Principal
-	p.Login = ""
-	ok, err := a.roles.HasRole(ctx, p, pol.Role, cloneTarget(t))
-	switch {
-	case err != nil:
-		// Fail closed. The cause is joined so the caller can see it, but it is never put in the audit record.
-		return Grant{}, errors.Join(a.deny(ctx, d, t, ReasonRoleError, true), fmt.Errorf("check role: %w", err))
-	case !ok:
-		return Grant{}, a.deny(ctx, d, t, ReasonNoRole, true)
+	if err := a.vet(ctx, d, t); err != nil {
+		return Grant{}, err
 	}
 	// Consume runs only after every binding passed, so a wrong-target attempt cannot burn a valid approval.
-	if err = tx.Consume(ctx, d.ID); err != nil {
+	if err := tx.Consume(ctx, d.ID); err != nil {
 		if errors.Is(err, ErrReplayed) {
 			return Grant{}, a.deny(ctx, d, t, ReasonReplayed, true)
 		}
@@ -141,6 +130,98 @@ func (a *Authorizer) Authorize(ctx context.Context, tx Tx, d Decision, t Target)
 		return Grant{}, fmt.Errorf("append grant entry: %w", err)
 	}
 	return Grant{DecisionID: d.ID, Target: cloneTarget(t), Seq: e.Seq}, nil
+}
+
+// MaxBatch is the largest number of requests [Authorizer.AuthorizeAll] accepts.
+const MaxBatch = 64
+
+// Request is one decision and the target it is to be authorized for, in a batch.
+type Request struct {
+	Decision Decision
+	Target   Target
+}
+
+// Check runs exactly the checks [Authorizer.Authorize] runs before it consumes anything: the binding checks and
+// then the role check, in the same order, with the same denial reasons and the same denial auditing.
+//
+// A pass is not a grant and is never authority. Check never consumes the decision, never appends a grant and takes
+// no transaction, so it cannot detect a replay. It lets a caller audit a bad decision and keep a good one as pending
+// evidence that is authorized later, at execution time, with Authorize or [Authorizer.AuthorizeAll].
+func (a *Authorizer) Check(ctx context.Context, d Decision, t Target) error {
+	return a.vet(ctx, d, t)
+}
+
+// AuthorizeAll authorizes every request in one transaction, for an action that needs several decisions at once.
+// It runs in three phases. First, in request order, each request gets the checks of [Authorizer.Check]. The first
+// failure is returned as the denial Authorize would return, and nothing is consumed or appended. A decision ID
+// that appears twice is denied as replayed at its second use. Second, every decision ID is consumed in sorted
+// (byte-wise) order, which keeps concurrent batches from deadlocking on each other. An [ErrReplayed] from Consume
+// is an audited replayed denial for that request. Third, every grant entry is appended in request order, so no
+// append happens before the last Consume. The grants are returned in request order.
+//
+// A nil tx, an empty batch or more than [MaxBatch] requests is a plain error, with nothing audited or consumed.
+// As with Authorize, on any non-nil error the caller must not commit and must roll back tx: earlier consumes in
+// the same batch are undone only by that rollback.
+func (a *Authorizer) AuthorizeAll(ctx context.Context, tx Tx, reqs []Request) ([]Grant, error) {
+	switch {
+	case tx == nil:
+		return nil, errors.New("authz: nil transaction")
+	case len(reqs) == 0:
+		return nil, errors.New("authz: empty batch")
+	case len(reqs) > MaxBatch:
+		return nil, fmt.Errorf("authz: batch of %d requests exceeds the limit of %d", len(reqs), MaxBatch)
+	}
+	byID := make(map[string]int, len(reqs))
+	for i := range reqs {
+		r := &reqs[i]
+		if err := a.vet(ctx, r.Decision, r.Target); err != nil {
+			return nil, err
+		}
+		if _, dup := byID[r.Decision.ID]; dup {
+			return nil, a.deny(ctx, r.Decision, r.Target, ReasonReplayed, true)
+		}
+		byID[r.Decision.ID] = i
+	}
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		if err := tx.Consume(ctx, id); err != nil {
+			if errors.Is(err, ErrReplayed) {
+				r := reqs[byID[id]]
+				return nil, a.deny(ctx, r.Decision, r.Target, ReasonReplayed, true)
+			}
+			return nil, fmt.Errorf("consume decision: %w", err)
+		}
+	}
+	grants := make([]Grant, 0, len(reqs))
+	for i := range reqs {
+		r := &reqs[i]
+		e, err := tx.Append(ctx, a.grantRecord(r.Decision, r.Target))
+		if err != nil {
+			return nil, fmt.Errorf("append grant entry: %w", err)
+		}
+		grants = append(grants, Grant{DecisionID: r.Decision.ID, Target: cloneTarget(r.Target), Seq: e.Seq})
+	}
+	return grants, nil
+}
+
+// vet is the one implementation of "binding checks, then role" shared by Authorize, Check and AuthorizeAll. It
+// audits and returns the denial, if any.
+func (a *Authorizer) vet(ctx context.Context, d Decision, t Target) error {
+	pol, known := a.policy[d.Operation]
+	if r := a.check(d, t, pol, known); r != "" {
+		return a.deny(ctx, d, t, r, false)
+	}
+	// Logins can be renamed or recycled, so the role source resolves by forge and ID only.
+	p := d.Principal
+	p.Login = ""
+	ok, err := a.roles.HasRole(ctx, p, pol.Role, cloneTarget(t))
+	switch {
+	case err != nil:
+		// Fail closed. The cause is joined so the caller can see it, but it is never put in the audit record.
+		return errors.Join(a.deny(ctx, d, t, ReasonRoleError, true), fmt.Errorf("check role: %w", err))
+	case !ok:
+		return a.deny(ctx, d, t, ReasonNoRole, true)
+	}
+	return nil
 }
 
 // check runs the pre-role checks and returns the first failing reason, or "".

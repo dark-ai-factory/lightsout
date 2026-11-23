@@ -98,13 +98,16 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-10e | Store: default-ACL check refuses a harmless global function default ([#16](https://github.com/elliott-davis/lightsout/issues/16)) | NFR-4 | WI-10d | todo |
 | WI-10f | Webhook ingestion: per-source limits for unauthenticated connections ([#17](https://github.com/elliott-davis/lightsout/issues/17)) | NFR-5, SEC-1 | WI-10b | todo |
 | WI-10g | Loop: reconcile a hint lost to a header-swapped replay ([#24](https://github.com/elliott-davis/lightsout/issues/24)) | NFR-5 | WI-10c, WI-12b | todo |
-| WI-10h | Loop: refuse decisions from comments posted through an app ([#27](https://github.com/elliott-davis/lightsout/issues/27)) | SEC-10 | WI-10c, WI-12a | todo |
+| WI-10h | Loop: refuse decisions from comments posted through an app ([#27](https://github.com/elliott-davis/lightsout/issues/27)) | SEC-10 | WI-10c, WI-12a | done (WI-11 commit; the review-evidence half is a WI-18 note) |
 | WI-10i | Loop: role-less commenters can starve approvals via the deferral queue; slot memory and attempt accounting ([#29](https://github.com/elliott-davis/lightsout/issues/29)) | NFR-5, SEC-10 | WI-10c | todo |
-| WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | todo |
+| WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | done (WI-11 commit) |
+| WI-11b | Activation: merge wiring, production gate evidence, abandoned and aged approvals ([#30](https://github.com/elliott-davis/lightsout/issues/30)) | CON-2, CON-6 | WI-11, WI-18 | todo |
+| WI-11c | Activation: revalidate every managed repo on an install change, install generation fence ([#31](https://github.com/elliott-davis/lightsout/issues/31)) | CON-2, CON-4 | WI-11 | todo |
 | WI-12 | GitHub adapter (lands as WI-12a–c, see design/github.md) | INTG-1 | WI-08 | in progress |
 | WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | done (cf69d63) |
 | WI-12d | GitHub adapter: mid-list pagination deletions, bypass types that keep EnforceAdmins ([#28](https://github.com/elliott-davis/lightsout/issues/28)) | SEC-10, SEC-2 | WI-12a | todo |
-| WI-12b | Write interfaces and `factory serve` wiring ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
+| WI-12e | GitHub adapter: report content-driven size limits as ErrTooLarge, truncated Commits as non-empty; label pre-planning intake refusals ([#32](https://github.com/elliott-davis/lightsout/issues/32)) | NFR-5, SEC-10 | WI-12a, WI-11 | todo |
+| WI-12b | Write interfaces, `factory serve` wiring and publishing the activation plan ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
 | WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b | todo |
 
 - **WI-08** `internal/forge`: issues and comments with authenticated authors and edit state; issue types and
@@ -168,6 +171,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
   From WI-09: build the owner RoleSource from codeowners.Load at the previously trusted base SHA, never the proposal head. Take that SHA from the protected default ref, never from the PR payload's base (GitHub serves fork commits by SHA). A Load error (ParseError, ErrSymlink, ErrTooLarge, ErrIncomplete) denies; never fall back. Record File.Revision() and File.Path() in the activation audit. RoleContractOwner checks the contract file paths being activated, which matches what GitHub's own code-owner review enforces (authz.md). Use one Target per owner area. Tests: a proposal that edits or adds .github/CODEOWNERS to make the approver an owner is denied; a repo A RoleSource never authorizes in repo B.
   From WI-07: activating a new install revision runs a full Compile plus CheckGates across every managed repo and reports failures without deactivating anything. Bind contract activation evidence to Effective.Revision plus Effective.InstallRevision.
   From WI-16: call `oracle.ValidateManifest` on every `darkMergeOracle.caseManifest` at activation, reading the file at the proposal revision and checking its SHA-256 against the pin. An oversized case matrix (over 4096 observations) or a boundary set that differs from the declared observables fails activation before CI runs.
+  Landed as designed in [design/activation.md](design/activation.md): approvals are pending comment IDs authorized together at execution (`authz.AuthorizeAll`), and a policy activates only when its approved head is observed merged on the default branch. The active policy pointer is the store row of kind `repo`.
 - **WI-12** `internal/forge/github`: go-github implementation of WI-08, GitHub App auth, issue types, Checks
   publishing and the merge queue. Contract tests run the same suite against the fake and against recorded fixtures.
   From WI-16: register the oracle harness's Ed25519 public key at install, scoped to one repo and one oracle (`oracle.HarnessKey`), and expose it as `oracle.Input.HarnessKeys`; call `oracle.ValidHarnessKey` at registration to refuse small-order keys; the harness private key must never enter either sandbox or any step of the oracle job that runs candidate code. The harness uploads `lightsout-oracle-report` and `lightsout-oracle-report.sig` (`oracle.SignReport`).
@@ -209,6 +213,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
   rules don't trust contract-declared `generated` paths alone.
   From WI-03: `Effective` has no change-level verdict. Build "all writable, or all read-only plus owner approval; mixed fails" from `Paths[i].Access`. Uncovered, Protected, `ErrInvalidPath` and `ErrTooComplex` all fail. Use the smallest `ReviewBudgetLines` across paths. `Generated` is an override, so never trust it alone. Escape raw path text in any output.
   From WI-09: CON-7 path exceptions pass Paths = exactly the read-only paths touched, with CODEOWNERS at the trusted base. A CODEOWNERS Load error is a failed gate with its own ID. A product PR that adds, modifies, deletes or symlinks any codeowners.Locations() path, or a case or normalization variant of one, fails as protected (CON-6).
+  From WI-11: read contracts and CODEOWNERS at the active policy revision (the `repo` row's CurrentRevision; none means generation 0, so use the install baseline only) and classify every Path and PreviousPath in one `Policy.Resolve`. A factory product change that touches any protected path fails. `contract.Load` now refuses `.factory.yml` and every folded variant of the contract name (`contract.IsContractFileName`), so a product PR adding one must fail here, or every later load in that repo fails closed.
 - **WI-15** Reviewer context excludes coder reasoning and holdouts (AGT-3). Provisional blocks carry location,
   invariant, consequence and verification plan, with confirmation or dismissal on evidence (AGT-4, P4). A round cap
   escalates to an owner (AGT-5). Sensitive paths need security signoff (SEC-5). Lights-on needs current owner
@@ -272,6 +277,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-23d | Switch comparison: route changes to existing switches to code-owner approval ([#11](https://github.com/elliott-davis/lightsout/issues/11)) | FLG-2 (P2) | WI-23b | todo |
 | WI-23e | CI: rebuild the differential recorders and check their corpora ([#10](https://github.com/elliott-davis/lightsout/issues/10)) | FLG-2, NFR-8 | WI-23b | todo |
 
+  From WI-11 ([#30](https://github.com/elliott-davis/lightsout/issues/30)): call `activation.Approve` right before enqueueing a protected proposal (alone in its merge group), with a production `GateEvidence` proving the previous policy's gates passed on that exact member. Call `activation.Observe` for its observed merge, and report a `*BlockedError` from it as a policy breach. The review-evidence path must refuse a review with `Review.ViaApp` set, with an audited denial ([#27](https://github.com/elliott-davis/lightsout/issues/27), WI-10h's second half).
 - **WI-19** Intake state, versioned proposals and authenticated decisions recorded on the issue (INT-1). The refined idea's
   affected paths and duplicate or conflicting issues (INT-2). A proposed and confirmed type mapped to GitHub
   issue types or `type:` labels (INT-3). No owner gate at intake (INT-8). Splits become sub-issues (INT-11). Refusal reasons
