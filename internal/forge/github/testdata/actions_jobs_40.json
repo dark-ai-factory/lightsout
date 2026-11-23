@@ -1,0 +1,18 @@
+{
+ "total_count": 1,
+ "jobs": [
+  {
+   "id": 401,
+   "run_id": 40,
+   "run_attempt": 1,
+   "name": "gate",
+   "status": "completed",
+   "conclusion": "success",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "workflow_name": "CI",
+   "check_run_url": "https://api.github.com/repos/acme/app/check-runs/401"
+  }
+ ]
+}

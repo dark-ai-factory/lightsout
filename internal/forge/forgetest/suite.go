@@ -103,6 +103,8 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		{"PIP-2_supersession_is_per_producer_and_workflow", testSupersessionIsPerProducer},
 		{"CON-4_conclusion_only_when_completed", testCheckRunConclusionNeedsCompletion},
 		{"INTG-1_close_draft_and_ref_validation", testPullRequestStateChanges},
+		{"INTG-1_compare_at_the_forge_file_limit_is_complete_or_incomplete", testCompareFileLimit},
+		{"INTG-1_check_run_output_is_kept_and_bounded", testCheckRunOutput},
 	}
 	for _, op := range []string{"ListComments", "ListReviews", "Compare", "Commits", "ListJobExecutions", "Tree"} {
 		suite = append(suite, struct {
@@ -336,8 +338,12 @@ func testPermissions(e *env) {
 	// A revoked actor has no access, whatever it held.
 	check(t, perms.SetRepoPermission(ctx, e.repo, e.coder.ID, forge.PermAdmin))
 	check(t, ids.RevokeActor(ctx, e.coder.ID))
-	if p := try(e.h.RepoPermission(ctx, e.repo, e.coder.ID)).get(t); p.AtLeast(forge.PermRead) {
+	// A forge that deletes accounts answers 404 for both a revoked and an unknown actor, so ErrNotFound is as good
+	// as PermNone here: either way the actor has no access.
+	if p, err := e.h.RepoPermission(ctx, e.repo, e.coder.ID); err == nil && p.AtLeast(forge.PermRead) {
 		t.Fatalf("revoked actor has %s", p)
+	} else if err != nil {
+		wantErr(t, err, forge.ErrNotFound)
 	}
 }
 
@@ -394,6 +400,8 @@ func testCreateIssueIdempotent(e *env) {
 	if inOther.Repo != other || inOther.NodeID == a.NodeID {
 		t.Fatalf("the same key in another repo returned %+v", inOther)
 	}
+	// This checks sequential retries only. Exactly-once under concurrency or a lost reply needs the control plane's
+	// durable intent per (repo, key): no adapter can promise it alone (see [forge.IssueWriter]).
 	// After a transfer a retry in the original repo returns either the transferred issue (wherever it lives now) or
 	// a new issue there. An adapter emulates keys with a repo-scoped marker, so it may do the second.
 	try(e.h.TransferIssue(e.ctx(), e.repo, a.Number, other)).get(t)
@@ -660,6 +668,12 @@ func testPullRequestIsAnIssue(e *env) {
 	got := try(e.h.GetIssue(e.ctx(), e.repo, pr.Number)).get(t)
 	if got.Number != pr.Number || !slices.Contains(got.Labels, "needs-review") || got.Type != "feature" {
 		t.Fatalf("issue view of a pull request = %+v", got)
+	}
+	if !got.IsPullRequest {
+		t.Fatalf("the issue view of a pull request is not flagged: %+v", got)
+	}
+	if plain := e.newIssue("plain", "plain-not-a-pr"); try(e.h.GetIssue(e.ctx(), e.repo, plain.Number)).get(t).IsPullRequest {
+		t.Fatal("an ordinary issue is flagged as a pull request")
 	}
 	other := try(e.h.AddRepo(e.ctx(), "other", true)).get(t)
 	_, err := e.h.TransferIssue(e.ctx(), e.repo, pr.Number, other)
@@ -1230,7 +1244,12 @@ func testCheckForeignProducer(e *env) {
 	foreign := try(e.h.AddCheckRun(e.ctx(), forge.CheckRun{
 		Repo: e.repo, HeadSHA: e.base, Name: "ci/test", ProducerAppID: evilApp, Status: forge.CheckCompleted, Conclusion: forge.ConclusionSuccess,
 	})).get(t)
-	check(t, e.job(func(j *forge.JobExecution) { j.ProducerAppID = evilApp }))
+	// A foreign app's synthetic Actions job exists only in a forge that can be told to invent one (the fake).
+	// TODO(WI-12c): record a real same-name foreign check run and a single-leg rerun for the adapter's harness.
+	_, foreignJobs := e.h.(ForeignJobs)
+	if foreignJobs {
+		check(t, e.job(func(j *forge.JobExecution) { j.ProducerAppID = evilApp }))
+	}
 	runs := try(e.h.ListCheckRuns(e.ctx(), e.repo, e.base)).get(t)
 	if len(runs) != 2 {
 		t.Fatalf("ListCheckRuns = %+v, want 2", runs)
@@ -1241,6 +1260,9 @@ func testCheckForeignProducer(e *env) {
 	}
 	if producers[own.ID] != e.h.FactoryAppID() || producers[foreign.ID] != evilApp {
 		t.Fatalf("producers = %v: same-name runs must keep their true producer", producers)
+	}
+	if !foreignJobs {
+		return
 	}
 	jobs := try(e.h.ListJobExecutions(e.ctx(), e.repo, e.base)).get(t)
 	if len(jobs) != 1 || jobs[0].ProducerAppID != evilApp {
@@ -2001,4 +2023,72 @@ func testPullRequestStateChanges(e *env) {
 	wantErr(t, qs.ClosePullRequest(e.ctx(), e.repo, pr.Number), forge.ErrConflict)
 	// A ref name must be a full one.
 	wantErr(t, e.h.SetRef(e.ctx(), e.repo, "feature", e.base), forge.ErrInvalid)
+}
+
+// testCompareFileLimit checks the boundary of [forge.CompareFileLimit]. Below it the answer is exact. At or above
+// it a forge that cut its own answer short is indistinguishable from one that did not, so an adapter must recover
+// the whole list or give ErrIncomplete: both pass, a list of the wrong length never does.
+func testCompareFileLimit(e *env) {
+	t := e.t
+	for _, n := range []int{forge.CompareFileLimit - 1, forge.CompareFileLimit, forge.CompareFileLimit + 1} {
+		entries := make([]gittree.Entry, 0, n)
+		for i := range n {
+			entries = append(entries, blob(fmt.Sprintf("many/f%04d.txt", i), "x"))
+		}
+		head := e.commit(e.base, fmt.Sprintf("%d files", n), entries...)
+		got, err := e.h.Compare(e.ctx(), e.repo, e.base, head)
+		switch {
+		case errors.Is(err, forge.ErrIncomplete):
+			if n < forge.CompareFileLimit {
+				t.Errorf("%d files: ErrIncomplete below the limit", n)
+			}
+			if got != nil {
+				t.Errorf("%d files: ErrIncomplete with a partial result of %d", n, len(got))
+			}
+		case err != nil:
+			t.Errorf("%d files: %v", n, err)
+		default:
+			if len(got) != n {
+				t.Fatalf("%d files: Compare returned %d (a cut-short list reads as complete)", n, len(got))
+			}
+			for i := range got {
+				if got[i].Status != forge.FileAdded {
+					t.Fatalf("%d files: %+v", n, got[i])
+				}
+			}
+		}
+	}
+}
+
+func testCheckRunOutput(e *env) {
+	t := e.t
+	full := strings.Repeat("é", forge.MaxCheckOutputChars)
+	in := forge.CheckRunInput{
+		HeadSHA: e.base, Name: "factory/switches", Status: forge.CheckCompleted, Conclusion: forge.ConclusionSuccess,
+		Output: forge.CheckOutput{Title: "switches", Summary: full, Text: "ok"},
+	}
+	cr := try(e.h.CreateCheckRun(e.ctx(), e.repo, in)).get(t)
+	if cr.Output.Summary != full || cr.Output.Title != "switches" {
+		t.Fatalf("created run output was not kept: %d characters", len([]rune(cr.Output.Summary)))
+	}
+	// The limit counts characters, not bytes, and no field is silently truncated.
+	for name, mut := range map[string]func(*forge.CheckOutput){
+		"title":   func(o *forge.CheckOutput) { o.Title = full + "x" },
+		"summary": func(o *forge.CheckOutput) { o.Summary = full + "x" },
+		"text":    func(o *forge.CheckOutput) { o.Text = full + "x" },
+	} {
+		over := in
+		mut(&over.Output)
+		over.Name = "over-" + name
+		_, err := e.h.CreateCheckRun(e.ctx(), e.repo, over)
+		if !errors.Is(err, forge.ErrTooLarge) {
+			t.Errorf("%s over the limit: error = %v, want ErrTooLarge", name, err)
+		}
+	}
+	runs := try(e.h.ListCheckRuns(e.ctx(), e.repo, e.base)).get(t)
+	for i := range runs {
+		if runs[i].Name != in.Name {
+			t.Errorf("a rejected output left check run %q behind", runs[i].Name)
+		}
+	}
 }

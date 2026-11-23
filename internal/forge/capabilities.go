@@ -25,7 +25,9 @@ type PermissionReader interface {
 	// GetRepo returns the repository's current description. An unknown repo is ErrNotFound.
 	GetRepo(ctx context.Context, repo RepoID) (Repo, error)
 	// RepoPermission returns the actor's effective permission on the repo, read live with no cache. A revoked or
-	// deleted actor has PermNone. An unknown actor or repo is ErrNotFound.
+	// deleted actor has PermNone or is ErrNotFound: a forge that deletes accounts (GitHub answers 404 for both a
+	// deleted and an unknown account) cannot tell the two apart, so a consumer must treat both as no access.
+	// An unknown repo is ErrNotFound.
 	RepoPermission(ctx context.Context, repo RepoID, actorID string) (Permission, error)
 	// GetTeam returns the team, with its privacy. An unknown team is ErrNotFound. Org and team are lowercase.
 	GetTeam(ctx context.Context, org, team string) (Team, error)
@@ -36,6 +38,7 @@ type PermissionReader interface {
 
 // IssueReader reads issues and comments.
 type IssueReader interface {
+	// GetIssue reads an issue, or the issue view of a pull request, which has [Issue].IsPullRequest set.
 	GetIssue(ctx context.Context, repo RepoID, number int) (Issue, error)
 	// GetIssueByNodeID finds an issue by its stable node ID, wherever it lives now.
 	GetIssueByNodeID(ctx context.Context, nodeID string) (Issue, error)
@@ -49,8 +52,15 @@ type IssueReader interface {
 
 // IssueWriter changes issues.
 type IssueWriter interface {
-	// CreateIssue returns the existing issue when idempotencyKey was already used in the repo, wherever that issue
-	// lives now: keys are per repo and follow the issue across a transfer. Callers check Repo.
+	// CreateIssue returns the existing issue when idempotencyKey was already used in the repo. Keys are per repo.
+	// After a transfer an adapter may return the transferred issue (callers check Repo) or create a new issue in the
+	// original repo, because it can only find a prior issue by a marker it wrote.
+	//
+	// An adapter alone cannot make this exactly-once. A forge has no create-if-absent, so "search, then create"
+	// races with a concurrent create or with a create whose reply was lost, and search indexes lag. The guarantee
+	// holds only if the control plane serializes durable intent per (original repo, idempotencyKey) and treats an
+	// unresolved create (a timeout, a 5xx or a canceled call) as blocked until a read-back finds the issue or proves
+	// its absence. The fake is strict and the conformance suite checks sequential retries only.
 	CreateIssue(ctx context.Context, in NewIssue, idempotencyKey string) (Issue, error)
 	UpdateIssueBody(ctx context.Context, repo RepoID, number int, body string) error
 	// SetIssueType falls back to a "type:<t>" label when the repo has no issue types, and says which it used.
@@ -75,6 +85,10 @@ type PRReader interface {
 type DiffReader interface {
 	// Compare returns the complete changed-file list of headSHA against the merge base of baseSHA and headSHA, as
 	// GitHub's three-dot compare does, or ErrIncomplete. Two commits with no common ancestor are ErrNotFound.
+	// A forge may cut its own comparison short at [CompareFileLimit] files, so an answer of CompareFileLimit or more
+	// files is ambiguous: an adapter must then recover the complete list from the merge base's and the head's
+	// trees, or return ErrIncomplete. It never returns a list it cannot show to be complete.
+	// ChangedFile modes come from the trees, because GitHub's compare lists no modes.
 	// Renames are best effort: a policy consumer must treat a rename as a removal of PreviousPath and an addition
 	// of Path.
 	Compare(ctx context.Context, repo RepoID, baseSHA, headSHA string) ([]ChangedFile, error)
@@ -91,6 +105,8 @@ type CheckReader interface {
 
 // CheckWriter publishes the factory's own checks. The producer is always the factory identity.
 type CheckWriter interface {
+	// CreateCheckRun publishes a check run. An Output field over [MaxCheckOutputChars] characters is ErrTooLarge:
+	// the caller truncates (with an "N more" line, as switches.Render does) and the writer never truncates silently.
 	CreateCheckRun(ctx context.Context, repo RepoID, in CheckRunInput) (CheckRun, error)
 	// UpdateCheckRun changes a check run the factory created. Another app's run is ErrForbidden.
 	UpdateCheckRun(ctx context.Context, repo RepoID, id string, status CheckStatus, conclusion CheckConclusion) (CheckRun, error)

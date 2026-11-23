@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
 )
@@ -143,8 +144,20 @@ func checkConclusion(status forge.CheckStatus, conclusion forge.CheckConclusion)
 	return nil
 }
 
+// checkOutput enforces GitHub's size limit on every output field. It never truncates: that is the caller's job.
+func checkOutput(o forge.CheckOutput) error {
+	fields := [...]struct{ name, v string }{{"title", o.Title}, {"summary", o.Summary}, {"text", o.Text}}
+	for _, f := range fields {
+		if n := utf8.RuneCountInString(f.v); n > forge.MaxCheckOutputChars {
+			return fmt.Errorf("check run output %s has %d characters, over the limit of %d: %w", f.name, n, forge.MaxCheckOutputChars, forge.ErrTooLarge)
+		}
+	}
+	return nil
+}
+
 // CreateCheckRun implements [forge.CheckWriter]. The producer is the factory's app ID. HeadSHA must be a full SHA
-// of an existing commit (ErrNotFound), and a completed run needs a conclusion (ErrInvalid).
+// of an existing commit (ErrNotFound), a completed run needs a conclusion (ErrInvalid), and an output field over
+// [forge.MaxCheckOutputChars] characters is ErrTooLarge.
 func (f *Forge) CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge.CheckRunInput) (forge.CheckRun, error) {
 	release, err := f.acquire(ctx)
 	if err != nil {
@@ -162,9 +175,13 @@ func (f *Forge) CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge.
 	if err != nil {
 		return forge.CheckRun{}, err
 	}
+	err = checkOutput(in.Output)
+	if err != nil {
+		return forge.CheckRun{}, err
+	}
 	cr := &forge.CheckRun{
 		ID: fmt.Sprintf("k%d", f.next()), Repo: r.id, HeadSHA: in.HeadSHA, Name: in.Name,
-		ProducerAppID: f.factoryApp, Status: in.Status, Conclusion: in.Conclusion, Started: f.clock(),
+		ProducerAppID: f.factoryApp, Status: in.Status, Conclusion: in.Conclusion, Started: f.clock(), Output: in.Output,
 	}
 	if in.Status == forge.CheckCompleted {
 		cr.Completed = cr.Started
@@ -204,3 +221,8 @@ func (f *Forge) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string
 	}
 	return forge.CheckRun{}, fmt.Errorf("check run %q: %w", id, forge.ErrNotFound)
 }
+
+// AllowsForeignProducerJobs marks the fake as able to store a job execution from any producer, including a
+// foreign app's synthetic Actions job. GitHub cannot be made to produce one on demand: see
+// [forgetest.ForeignJobs].
+func (f *Forge) AllowsForeignProducerJobs() {}

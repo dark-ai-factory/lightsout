@@ -161,6 +161,10 @@ type Issue struct {
 	Created         time.Time
 	Updated         time.Time
 	TransferredFrom RepoID // set when the issue was transferred, to the repo it came from
+	// IsPullRequest is true when the issue is the issue view of a pull request. GitHub numbers pull requests and
+	// issues together, and labels, types and comments work on both. Intake of ideas reads issues only, so it must
+	// refuse an Issue with IsPullRequest set.
+	IsPullRequest bool
 }
 
 // NewIssue is the input to CreateIssue. The author is always the factory identity. On a repo without native issue
@@ -184,6 +188,10 @@ type Comment struct {
 	Body    string
 	Created time.Time
 	Edit    EditState
+	// ViaApp is the stable ID of the GitHub App the comment was made through, or empty. Text a bot wrote on a
+	// person's behalf is not that person's word: a decision that depends on the author's intent must refuse a
+	// comment with ViaApp set (tracked as #27, WI-10h on the loop side).
+	ViaApp string
 }
 
 // PRState is the state of a pull request.
@@ -244,6 +252,7 @@ type Review struct {
 	Submitted time.Time
 	Edit      EditState
 	Body      string
+	ViaApp    string // as for [Comment]
 }
 
 // CheckStatus is the progress of a check run.
@@ -292,6 +301,20 @@ type CheckRun struct {
 	Conclusion    CheckConclusion
 	Started       time.Time
 	Completed     time.Time
+	Output        CheckOutput
+}
+
+// MaxCheckOutputChars is GitHub's limit on each of a check run's output summary and text, in characters
+// (runes). The title has the same bound here.
+const MaxCheckOutputChars = 65535
+
+// CompareFileLimit is the number of files at which a forge's comparison may have been cut short. See
+// [DiffReader.Compare].
+const CompareFileLimit = 300
+
+// CheckOutput is the text a check run shows. A check run's Output is the whole of it: the forge keeps no more.
+type CheckOutput struct {
+	Title, Summary, Text string
 }
 
 // CheckRunInput is what the factory supplies to create a check run. The producer is the factory identity and is
@@ -300,6 +323,7 @@ type CheckRunInput struct {
 	HeadSHA, Name string
 	Status        CheckStatus
 	Conclusion    CheckConclusion
+	Output        CheckOutput
 }
 
 // Provenance says whether every field of a [JobExecution] was established. The zero value is Incomplete, so a
@@ -319,6 +343,12 @@ func (p Provenance) String() string {
 // JobExecution is the gate-of-record evidence (PIP-2, CON-4): a job that ran, with full provenance. Consumers
 // block on Incomplete provenance. The forge layer never fills a missing field in. Consumers must still require
 // exactly one non-superseded execution per job key: a superseded success is stale evidence.
+//
+// Provenance is Complete only when every field came from the forge's API for this very job. The executed
+// (callee) workflow's repo, path and commit of a job in a reusable workflow are not in GitHub's jobs API: they are
+// job-specific evidence (such as the job's OIDC job_workflow_ref and job_workflow_sha claims) that must be joined
+// to the job by check-run ID. Without it the job is Incomplete, and the callee fields stay empty. So is a job
+// whose workflow file's commit is not the run's head commit (a pull_request event runs the merge commit).
 type JobExecution struct {
 	Repo           RepoID
 	CandidateSHA   string // the commit or merge-group SHA the job ran on

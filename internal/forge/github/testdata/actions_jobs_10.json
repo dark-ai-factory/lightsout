@@ -1,0 +1,70 @@
+{
+ "total_count": 5,
+ "jobs": [
+  {
+   "id": 101,
+   "run_id": 10,
+   "run_attempt": 1,
+   "name": "test (linux, 1.22)",
+   "status": "completed",
+   "conclusion": "failure",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "workflow_name": "CI",
+   "check_run_url": "https://api.github.com/repos/acme/app/check-runs/101"
+  },
+  {
+   "id": 102,
+   "run_id": 10,
+   "run_attempt": 1,
+   "name": "test (mac, 1.22)",
+   "status": "completed",
+   "conclusion": "failure",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "workflow_name": "CI",
+   "check_run_url": "https://api.github.com/repos/acme/app/check-runs/102"
+  },
+  {
+   "id": 103,
+   "run_id": 10,
+   "run_attempt": 2,
+   "name": "test (mac, 1.22)",
+   "status": "completed",
+   "conclusion": "success",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "started_at": "2026-03-01T11:00:00Z",
+   "completed_at": "2026-03-01T11:05:00Z",
+   "workflow_name": "CI",
+   "check_run_url": "https://api.github.com/repos/acme/app/check-runs/103"
+  },
+  {
+   "id": 104,
+   "run_id": 10,
+   "run_attempt": 1,
+   "name": "lint",
+   "status": "completed",
+   "conclusion": "skipped",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "workflow_name": "CI",
+   "check_run_url": "https://api.github.com/repos/acme/app/check-runs/104"
+  },
+  {
+   "id": 105,
+   "run_id": 10,
+   "run_attempt": 1,
+   "name": "deploy",
+   "status": "completed",
+   "conclusion": "startup_failure",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "workflow_name": "CI",
+   "check_run_url": "https://api.github.com/repos/acme/app/check-runs/105"
+  }
+ ]
+}

@@ -79,13 +79,23 @@ func (m EntryMode) FileMode() fs.FileMode {
 	return 0
 }
 
-// Entry is one tree entry. Data is the blob bytes or the symlink target, and is not copied by [New].
+// Entry is one tree entry. Data is the blob bytes or the symlink target, and is not copied by [New]. For
+// [NewLazy], an entry of mode blob, executable or symlink with nil Data and a SHA is loaded each time it is read
+// (never cached, so a long-lived tree holds no content), and Size is its declared length. Size must be positive,
+// except for the empty blob [EmptyBlobSHA].
 type Entry struct {
 	Path string
 	Mode EntryMode
 	Data []byte
 	SHA  string
+	Size int
 }
+
+// EmptyBlobSHA is the git object ID of the empty blob, the only lazy entry that may have size 0.
+const EmptyBlobSHA = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+// Loader reads the content of a lazy blob or symlink entry by its SHA. It must return exactly size bytes.
+type Loader func(sha string, size int) ([]byte, error)
 
 // Limits bound a tree. A zero field means the default. MaxEntries counts every node, synthesized directories
 // included, and MaxPathBytes bounds the total bytes of all node paths, so a few very deep paths cannot blow up
@@ -117,6 +127,8 @@ type node struct {
 	name     string
 	mode     EntryMode // ModeTree for directories, including synthesized ones
 	data     []byte
+	size     int  // len(data), or the declared size of a lazy entry
+	lazy     bool // data is read through FS.load on use
 	sha      string
 	explicit bool
 	children []string // full paths, sorted by base name
@@ -126,6 +138,7 @@ type node struct {
 // for concurrent use.
 type FS struct {
 	nodes      map[string]*node
+	load       Loader
 	lim        Limits
 	pathBytes  int
 	totalBytes int
@@ -148,11 +161,21 @@ var (
 // [forge.ErrTooLarge]. Missing intermediate directories are synthesized. A ".git" name is allowed here, so a
 // consumer such as contract.Load can detect a nested repository; the factory's own write path refuses it.
 func New(entries []Entry, lim Limits) (*FS, error) {
+	return NewLazy(entries, lim, nil)
+}
+
+// NewLazy is [New] for an adapter that lists a tree without its content. An entry of mode blob, executable or
+// symlink with nil Data and a non-empty SHA is read through load when it is opened, never at construction, and its
+// Size is checked against the limits up front: an oversized file fails the whole tree, as in [New]. A load that
+// fails, or returns a different number of bytes than declared, is an error of that read (wrapping
+// [forge.ErrIncomplete] when the length differs). The tree stays safe for concurrent use if load is. A nil load
+// makes every entry eager.
+func NewLazy(entries []Entry, lim Limits, load Loader) (*FS, error) {
 	lim = lim.withDefaults()
 	if len(entries) > lim.MaxEntries {
 		return nil, fmt.Errorf("gittree: %d entries exceed the limit of %d: %w", len(entries), lim.MaxEntries, forge.ErrTooLarge)
 	}
-	t := &FS{nodes: map[string]*node{".": {name: ".", mode: ModeTree, explicit: true}}, lim: lim}
+	t := &FS{nodes: map[string]*node{".": {name: ".", mode: ModeTree, explicit: true}}, lim: lim, load: load}
 	for _, e := range entries {
 		if err := t.add(e); err != nil {
 			return nil, err
@@ -218,10 +241,23 @@ func (t *FS) add(e Entry) error {
 	if e.Mode <= ModeInvalid || e.Mode > ModeTree {
 		return invalid(e.Path, "invalid mode")
 	}
-	if len(e.Data) > t.lim.MaxFileBytes {
-		return fmt.Errorf("gittree: %q has %d bytes, over the limit of %d: %w", e.Path, len(e.Data), t.lim.MaxFileBytes, forge.ErrTooLarge)
+	lazy := t.load != nil && e.Data == nil && e.SHA != "" && (e.Mode == ModeBlob || e.Mode == ModeExecutable || e.Mode == ModeSymlink)
+	if lazy && e.Size <= 0 {
+		if e.SHA != EmptyBlobSHA || e.Mode == ModeSymlink {
+			// A listing that gives no size would skip every check against the loaded bytes, so only the empty
+			// blob may have none.
+			return invalid(e.Path, "lazy entry without a size")
+		}
+		lazy = false // the empty blob: its content is known
 	}
-	t.totalBytes += len(e.Data)
+	size := len(e.Data)
+	if lazy {
+		size = e.Size
+	}
+	if size > t.lim.MaxFileBytes {
+		return fmt.Errorf("gittree: %q has %d bytes, over the limit of %d: %w", e.Path, size, t.lim.MaxFileBytes, forge.ErrTooLarge)
+	}
+	t.totalBytes += size
 	if t.totalBytes > t.lim.MaxTotalBytes {
 		return fmt.Errorf("gittree: content exceeds %d bytes: %w", t.lim.MaxTotalBytes, forge.ErrTooLarge)
 	}
@@ -253,7 +289,7 @@ func (t *FS) add(e Entry) error {
 		n.sha = e.SHA
 		return nil
 	}
-	return t.newNode(e.Path, &node{name: e.Path[start:], mode: e.Mode, data: e.Data, sha: e.SHA, explicit: true})
+	return t.newNode(e.Path, &node{name: e.Path[start:], mode: e.Mode, data: e.Data, size: size, lazy: lazy, sha: e.SHA, explicit: true})
 }
 
 // resolve finds name, refusing a symlink in any directory component. When strict, a symlink or gitlink as the
@@ -295,10 +331,26 @@ func (t *FS) resolve(op, name string, strict bool) (*node, error) {
 }
 
 func (t *FS) tooLarge(op, name string, n *node) error {
-	if len(n.data) > t.lim.MaxFileBytes && (n.mode == ModeBlob || n.mode == ModeExecutable) {
-		return &fs.PathError{Op: op, Path: name, Err: fmt.Errorf("%d bytes exceed the limit of %d: %w", len(n.data), t.lim.MaxFileBytes, forge.ErrTooLarge)}
+	if n.size > t.lim.MaxFileBytes && (n.mode == ModeBlob || n.mode == ModeExecutable) {
+		return &fs.PathError{Op: op, Path: name, Err: fmt.Errorf("%d bytes exceed the limit of %d: %w", n.size, t.lim.MaxFileBytes, forge.ErrTooLarge)}
 	}
 	return nil
+}
+
+// content returns the node's bytes, loading a lazy node. A loaded length that differs from the declared size is
+// forge.ErrIncomplete, so a truncated blob never reads as the file.
+func (t *FS) content(op, name string, n *node) ([]byte, error) {
+	if !n.lazy {
+		return n.data, nil
+	}
+	data, err := t.load(n.sha, n.size)
+	if err != nil {
+		return nil, &fs.PathError{Op: op, Path: name, Err: err}
+	}
+	if len(data) != n.size {
+		return nil, &fs.PathError{Op: op, Path: name, Err: fmt.Errorf("loaded %d bytes, declared %d: %w", len(data), n.size, forge.ErrIncomplete)}
+	}
+	return data, nil
 }
 
 // Open implements [fs.FS]. A symlink in any component is [forge.ErrSymlink], and a gitlink cannot be opened.
@@ -310,10 +362,14 @@ func (t *FS) Open(name string) (fs.File, error) {
 	if n.mode == ModeTree {
 		return &dir{t: t, n: n, path: name}, nil
 	}
-	if err := t.tooLarge("open", name, n); err != nil {
+	if tl := t.tooLarge("open", name, n); tl != nil {
+		return nil, tl
+	}
+	data, err := t.content("open", name, n)
+	if err != nil {
 		return nil, err
 	}
-	return &file{Reader: bytes.NewReader(n.data), info: infoOf(n)}, nil
+	return &file{Reader: bytes.NewReader(data), info: infoOf(n)}, nil
 }
 
 // ReadFile implements [fs.ReadFileFS]. The returned slice is a copy.
@@ -325,10 +381,14 @@ func (t *FS) ReadFile(name string) ([]byte, error) {
 	if n.mode == ModeTree {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: errors.New("is a directory")}
 	}
-	if err := t.tooLarge("readfile", name, n); err != nil {
+	if tl := t.tooLarge("readfile", name, n); tl != nil {
+		return nil, tl
+	}
+	data, err := t.content("readfile", name, n)
+	if err != nil {
 		return nil, err
 	}
-	return bytes.Clone(n.data), nil
+	return bytes.Clone(data), nil
 }
 
 // Stat implements [fs.StatFS]. It behaves like [FS.Lstat]: a final symlink or gitlink is reported, not followed,
@@ -380,10 +440,14 @@ func (t *FS) ReadLink(name string) (string, error) {
 	if n.mode != ModeSymlink {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: errors.New("not a symlink")}
 	}
-	if len(n.data) > t.lim.MaxFileBytes {
-		return "", &fs.PathError{Op: "readlink", Path: name, Err: fmt.Errorf("link target of %d bytes: %w", len(n.data), forge.ErrTooLarge)}
+	if n.size > t.lim.MaxFileBytes {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: fmt.Errorf("link target of %d bytes: %w", n.size, forge.ErrTooLarge)}
 	}
-	return string(n.data), nil
+	data, err := t.content("readlink", name, n)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
 type info struct{ n *node }
@@ -395,7 +459,7 @@ func (i info) Size() int64 {
 	if i.n.mode == ModeTree {
 		return 0
 	}
-	return int64(len(i.n.data))
+	return int64(i.n.size)
 }
 func (i info) Mode() fs.FileMode  { return i.n.mode.FileMode() }
 func (i info) ModTime() time.Time { return time.Time{} }

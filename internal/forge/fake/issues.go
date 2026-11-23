@@ -44,7 +44,9 @@ func (f *Forge) GetIssue(ctx context.Context, repo forge.RepoID, number int) (fo
 	if err != nil {
 		return forge.Issue{}, err
 	}
-	return cloneIssue(i), nil
+	c := cloneIssue(i)
+	_, c.IsPullRequest = r.prs[number]
+	return c, nil
 }
 
 // GetIssueByNodeID implements [forge.IssueReader]. The node ID survives a transfer.
@@ -58,7 +60,11 @@ func (f *Forge) GetIssueByNodeID(ctx context.Context, nodeID string) (forge.Issu
 	if !ok {
 		return forge.Issue{}, fmt.Errorf("issue node %q: %w", nodeID, forge.ErrNotFound)
 	}
-	return cloneIssue(i), nil
+	c := cloneIssue(i)
+	if r, ok := f.repos[i.Repo]; ok {
+		_, c.IsPullRequest = r.prs[i.Number]
+	}
+	return c, nil
 }
 
 // setType records an issue type natively or, on a repo without issue types, as a "type:<t>" label.
@@ -478,4 +484,24 @@ func idOrder(a, b string) int {
 	x, _ := strconv.Atoi(a[1:])
 	y, _ := strconv.Atoi(b[1:])
 	return x - y
+}
+
+// SetCommentViaApp records that a comment was made through the GitHub App with the given stable ID, as GitHub
+// reports in performed_via_github_app. Reads then return it in [forge.Comment].ViaApp.
+func (f *Forge) SetCommentViaApp(ctx context.Context, repo forge.RepoID, id, appID string) error {
+	release, err := f.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	r, err := f.repo(repo)
+	if err != nil {
+		return err
+	}
+	c, err := f.comment(r, id)
+	if err != nil {
+		return err
+	}
+	c.ViaApp = appID
+	return nil
 }

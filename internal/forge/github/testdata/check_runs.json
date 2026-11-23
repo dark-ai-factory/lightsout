@@ -1,0 +1,185 @@
+{
+ "total_count": 10,
+ "check_runs": [
+  {
+   "id": 101,
+   "name": "test (linux, 1.22)",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "failure",
+   "app": {
+    "id": 15368,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 102,
+   "name": "test (mac, 1.22)",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "failure",
+   "app": {
+    "id": 15368,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 103,
+   "name": "test (mac, 1.22)",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "id": 15368,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 104,
+   "name": "lint",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "skipped",
+   "app": {
+    "id": 15368,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 105,
+   "name": "deploy",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "startup_failure",
+   "app": {
+    "id": 15368,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 201,
+   "name": "call / build",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "id": 15368,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 301,
+   "name": "test",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "id": 15368,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 999,
+   "name": "gate",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "success",
+   "app": {
+    "id": 4242,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 500,
+   "name": "stale-one",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "stale",
+   "app": {
+    "id": 4242,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  },
+  {
+   "id": 501,
+   "name": "needs-you",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "status": "completed",
+   "conclusion": "action_required",
+   "app": {
+    "id": 4242,
+    "slug": "x"
+   },
+   "started_at": "2026-03-01T10:00:00Z",
+   "completed_at": "2026-03-01T10:05:00Z",
+   "output": {
+    "title": null,
+    "summary": null,
+    "text": null
+   }
+  }
+ ]
+}

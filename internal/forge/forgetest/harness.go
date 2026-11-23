@@ -123,3 +123,10 @@ type QueueSetup interface {
 type FaultInjector interface {
 	InjectIncomplete(ctx context.Context, op string) error
 }
+
+// ForeignJobs marks a harness whose forge can be made to hold a job execution from a foreign producer: a
+// synthetic Actions job of another app with the same name as the factory's. GitHub cannot be made to produce one,
+// so only the fake implements it, and the one check that needs it is skipped for a recorded-fixture adapter.
+type ForeignJobs interface {
+	AllowsForeignProducerJobs()
+}

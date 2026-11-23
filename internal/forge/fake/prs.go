@@ -272,3 +272,18 @@ func (f *Forge) GetReview(ctx context.Context, repo forge.RepoID, pr int, id str
 	}
 	return *rv, nil
 }
+
+// SetReviewViaApp is [Forge.SetCommentViaApp] for a review.
+func (f *Forge) SetReviewViaApp(ctx context.Context, repo forge.RepoID, pr int, id, appID string) error {
+	release, err := f.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	rv, err := f.review(repo, pr, id)
+	if err != nil {
+		return err
+	}
+	rv.ViaApp = appID
+	return nil
+}

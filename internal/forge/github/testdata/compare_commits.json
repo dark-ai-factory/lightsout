@@ -1,0 +1,22 @@
+{
+  "merge_base_commit": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "total_commits": 3,
+  "files": [],
+  "commits": [
+    {"sha": "cccccccccccccccccccccccccccccccccccccccc",
+     "parents": [{"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, {"sha": "dddddddddddddddddddddddddddddddddddddddd"}],
+     "commit": {"author": {"name": "Ann", "email": "ann@example.com", "date": "2026-01-03T00:00:00Z"},
+                "committer": {"name": "GitHub", "email": "noreply@github.com", "date": "2026-01-03T00:00:00Z"},
+                "message": "Merge\n\nSigned-off-by: Ann <ann@example.com>", "verification": {"verified": true}}},
+    {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "parents": [{"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+     "commit": {"author": {"name": "Ann", "email": "ann@example.com", "date": "2026-01-01T00:00:00Z"},
+                "committer": {"name": "Ann", "email": "ann@example.com", "date": "2026-01-01T00:00:00Z"},
+                "message": "first", "verification": {"verified": false}}},
+    {"sha": "dddddddddddddddddddddddddddddddddddddddd",
+     "parents": [{"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+     "commit": {"author": {"name": "Bob", "email": "bob@example.com", "date": "2026-01-02T00:00:00Z"},
+                "committer": {"name": "Bob", "email": "bob@example.com", "date": "2026-01-02T00:00:00Z"},
+                "message": "second", "verification": {"verified": false}}}
+  ]
+}

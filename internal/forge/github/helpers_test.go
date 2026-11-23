@@ -1,0 +1,194 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package github_test
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/elliott-davis/lightsout/internal/forge/github"
+)
+
+var testNow = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+const (
+	repoID  = "1000"
+	sha1a   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sha1b   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	sha1c   = "cccccccccccccccccccccccccccccccccccccccc"
+	repoAPI = "/repositories/" + repoID
+)
+
+type staticToken string
+
+func (s staticToken) Token(context.Context) (string, error) { return string(s), nil }
+
+// fixtureServer serves hand-written, GitHub-shaped fixtures by escaped request path, and records what was asked.
+type fixtureServer struct {
+	t        *testing.T
+	srv      *httptest.Server
+	mu       sync.Mutex
+	handlers map[string]http.HandlerFunc
+	paths    []string // escaped path of every request, in order
+	auth     []string // Authorization header of every request
+	missed   []string
+}
+
+func newFixtureServer(t *testing.T) *fixtureServer {
+	t.Helper()
+	f := &fixtureServer{t: t, handlers: map[string]http.HandlerFunc{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fixtureServer) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.paths = append(f.paths, r.URL.EscapedPath())
+	f.auth = append(f.auth, r.Header.Get("Authorization"))
+	h, ok := f.handlers[r.URL.EscapedPath()]
+	if !ok {
+		f.missed = append(f.missed, r.Method+" "+r.URL.RequestURI())
+	}
+	f.mu.Unlock()
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Not Found","documentation_url":"https://docs.github.com/rest"}`))
+		return
+	}
+	h(w, r)
+}
+
+// on registers a handler for an exact escaped path.
+func (f *fixtureServer) on(path string, h http.HandlerFunc) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.handlers[path] = h
+}
+
+// json serves a fixture: a file under testdata (when body ends in .json) or the literal JSON text.
+func (f *fixtureServer) json(path, body string) {
+	f.t.Helper()
+	if strings.HasSuffix(body, ".json") {
+		b, err := os.ReadFile(filepath.Join("testdata", body))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		body = string(b)
+	}
+	f.on(path, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+}
+
+// status serves an error answer with the given headers.
+func (f *fixtureServer) status(path string, code int, body string, headers map[string]string) {
+	f.on(path, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	})
+}
+
+// graphql serves the nodes query with the given nodes JSON array, in request order.
+func (f *fixtureServer) graphql(nodes string) {
+	f.json("/graphql", `{"data":{"nodes":`+nodes+`}}`)
+}
+
+func (f *fixtureServer) client(opts ...func(*github.Config)) *github.Client {
+	f.t.Helper()
+	cfg := github.Config{
+		BaseURL: f.srv.URL + "/", Tokens: staticToken("tok"), Clock: func() time.Time { return testNow },
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	c, err := github.New(cfg)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return c
+}
+
+func (f *fixtureServer) requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.paths...)
+}
+
+func (f *fixtureServer) unexpected() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.missed...)
+}
+
+// linkPages serves a list in pages of the given bodies, with Link headers pointing at the next page.
+func (f *fixtureServer) linkPages(path string, pages ...string) {
+	f.on(path, func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			_, _ = fmt.Sscan(p, &page)
+		}
+		if page < 1 || page > len(pages) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if page < len(pages) {
+			w.Header().Set("Link", fmt.Sprintf(`<http://example.invalid%s?page=%d>; rel="next"`, path, page+1))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(pages[page-1]))
+	})
+}
+
+// gitBlobSHA is the git object ID of a blob.
+func gitBlobSHA(data string) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00%s", len(data), data)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// graphqlEcho answers the nodes query for whatever IDs it is asked, as comments that were never edited.
+func (f *fixtureServer) graphqlEcho() {
+	f.on("/graphql", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Variables struct {
+				IDs []string `json:"ids"`
+			} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			f.t.Error(err)
+		}
+		nodes := make([]string, len(q.Variables.IDs))
+		for i, id := range q.Variables.IDs {
+			nodes[i] = `{"__typename":"IssueComment","id":"` + id + `","lastEditedAt":null}`
+		}
+		_, _ = w.Write([]byte(`{"data":{"nodes":[` + strings.Join(nodes, ",") + `]}}`))
+	})
+}

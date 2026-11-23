@@ -1,0 +1,83 @@
+{
+ "total_count": 4,
+ "workflow_runs": [
+  {
+   "id": 10,
+   "name": "CI",
+   "event": "merge_group",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "run_attempt": 2,
+   "path": ".github/workflows/ci.yml@refs/heads/gh-readonly-queue/main/pr-1",
+   "status": "completed",
+   "conclusion": "failure",
+   "repository": {
+    "id": 1000,
+    "full_name": "acme/app"
+   },
+   "head_repository": {
+    "id": 1000
+   },
+   "referenced_workflows": []
+  },
+  {
+   "id": 20,
+   "name": "CI",
+   "event": "merge_group",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "run_attempt": 1,
+   "path": ".github/workflows/caller.yml@refs/heads/gh-readonly-queue/main/pr-1",
+   "status": "completed",
+   "conclusion": "failure",
+   "repository": {
+    "id": 1000,
+    "full_name": "acme/app"
+   },
+   "head_repository": {
+    "id": 1000
+   },
+   "referenced_workflows": [
+    {
+     "path": "acme/shared/.github/workflows/build.yml@refs/heads/main",
+     "sha": "dddddddddddddddddddddddddddddddddddddddd",
+     "ref": "refs/heads/main"
+    }
+   ]
+  },
+  {
+   "id": 30,
+   "name": "CI",
+   "event": "pull_request",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "run_attempt": 1,
+   "path": ".github/workflows/ci.yml",
+   "status": "completed",
+   "conclusion": "failure",
+   "repository": {
+    "id": 1000,
+    "full_name": "acme/app"
+   },
+   "head_repository": {
+    "id": 1000
+   },
+   "referenced_workflows": []
+  },
+  {
+   "id": 40,
+   "name": "CI",
+   "event": "merge_group",
+   "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+   "run_attempt": 1,
+   "path": ".github/workflows/ci.yml@refs/heads/gh-readonly-queue/main/pr-1",
+   "status": "completed",
+   "conclusion": "failure",
+   "repository": {
+    "id": 1000,
+    "full_name": "acme/app"
+   },
+   "head_repository": {
+    "id": 1000
+   },
+   "referenced_workflows": []
+  }
+ ]
+}
