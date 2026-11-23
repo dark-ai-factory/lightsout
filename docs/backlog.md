@@ -93,7 +93,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-10 | State store and event loop (lands as WI-10a–c, see design/state.md) | NFR-5 (event paths), NFR-4 (durable store) | WI-05, WI-08 | in progress |
 | WI-10a | Store: interfaces, PostgreSQL and in-memory, audit backend, checkpoints | NFR-4, NFR-5 | WI-05, WI-08 | done |
 | WI-10b | Webhook ingestion over an OpenAPI-first chi surface | NFR-5 | WI-10a | done |
-| WI-10c | Event loop (NFR-5 coverage: the comment-command path; issue, review and check events are re-read placeholders until WI-18/WI-19) | NFR-5 | WI-10b | done (pending signed commit) |
+| WI-10c | Event loop (NFR-5 coverage: the comment-command path; issue, review and check events are re-read placeholders until WI-18/WI-19) | NFR-5 | WI-10b | done (6cd9fce) |
 | WI-10d | Store privilege check: exact allowlist, no owning roles ([#6](https://github.com/elliott-davis/lightsout/issues/6)) | NFR-4, NFR-5 | WI-10a | done |
 | WI-10e | Store: default-ACL check refuses a harmless global function default ([#16](https://github.com/elliott-davis/lightsout/issues/16)) | NFR-4 | WI-10d | todo |
 | WI-10f | Webhook ingestion: per-source limits for unauthenticated connections ([#17](https://github.com/elliott-davis/lightsout/issues/17)) | NFR-5, SEC-1 | WI-10b | todo |
@@ -102,7 +102,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-10i | Loop: role-less commenters can starve approvals via the deferral queue; slot memory and attempt accounting ([#29](https://github.com/elliott-davis/lightsout/issues/29)) | NFR-5, SEC-10 | WI-10c | todo |
 | WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | todo |
 | WI-12 | GitHub adapter (lands as WI-12a–c, see design/github.md) | INTG-1 | WI-08 | in progress |
-| WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | done (pending signed commit) |
+| WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | done (cf69d63) |
 | WI-12d | GitHub adapter: mid-list pagination deletions, bypass types that keep EnforceAdmins ([#28](https://github.com/elliott-davis/lightsout/issues/28)) | SEC-10, SEC-2 | WI-12a | todo |
 | WI-12b | Write interfaces and `factory serve` wiring ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
 | WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b | todo |
