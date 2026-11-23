@@ -98,9 +98,9 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-10e | Store: default-ACL check refuses a harmless global function default ([#16](https://github.com/elliott-davis/lightsout/issues/16)) | NFR-4 | WI-10d | todo |
 | WI-10f | Webhook ingestion: per-source limits for unauthenticated connections ([#17](https://github.com/elliott-davis/lightsout/issues/17)) | NFR-5, SEC-1 | WI-10b | todo |
 | WI-10g | Loop: reconcile a hint lost to a header-swapped replay ([#24](https://github.com/elliott-davis/lightsout/issues/24)) | NFR-5 | WI-10c, WI-12b | todo |
-| WI-10h | Loop: refuse decisions from comments posted through an app ([#27](https://github.com/elliott-davis/lightsout/issues/27)) | SEC-10 | WI-10c, WI-12a | done (WI-11 commit; the review-evidence half is a WI-18 note) |
+| WI-10h | Loop: refuse decisions from comments posted through an app ([#27](https://github.com/elliott-davis/lightsout/issues/27)) | SEC-10 | WI-10c, WI-12a | done (7c3fefd; the review-evidence half is a WI-18 note) |
 | WI-10i | Loop: role-less commenters can starve approvals via the deferral queue; slot memory and attempt accounting ([#29](https://github.com/elliott-davis/lightsout/issues/29)) | NFR-5, SEC-10 | WI-10c | todo |
-| WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | done (WI-11 commit) |
+| WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | done (7c3fefd) |
 | WI-11b | Activation: merge wiring, production gate evidence, abandoned and aged approvals ([#30](https://github.com/elliott-davis/lightsout/issues/30)) | CON-2, CON-6 | WI-11, WI-18 | todo |
 | WI-11c | Activation: revalidate every managed repo on an install change, install generation fence ([#31](https://github.com/elliott-davis/lightsout/issues/31)) | CON-2, CON-4 | WI-11 | todo |
 | WI-12 | GitHub adapter (lands as WI-12a–c, see design/github.md) | INTG-1 | WI-08 | in progress |
