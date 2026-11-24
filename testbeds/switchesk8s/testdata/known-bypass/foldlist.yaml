@@ -1,0 +1,20 @@
+apiVersion: core.openfeature.dev/v1beta1
+kind: FeatureFlagList
+junk: {? : x}
+items:
+- apiVersion: core.openfeature.dev/v1beta1
+  kind: FeatureFlag
+  metadata: {name: ff}
+  spec:
+    flagSpec:
+      flags:
+        evil:
+          state: ENABLED
+          variants:
+            ? >-
+              y
+
+                z
+            : true
+            "off": false
+          defaultVariant: "y\n\n  z"

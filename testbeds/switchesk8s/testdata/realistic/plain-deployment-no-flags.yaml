@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  labels:
+    app: worker
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      containers:
+        - name: worker
+          image: registry.example.com/worker:5.0.0
+          resources:
+            limits: {cpu: 500m, memory: 256Mi}
+          env:
+            - name: LOG_LEVEL
+              value: "info"
+            - name: ENABLE_METRICS
+              value: "true"

@@ -1,0 +1,21 @@
+apiVersion: core.openfeature.dev/v1beta1
+kind: FeatureFlag
+metadata:
+  name: checkout-flags
+  namespace: shop
+spec:
+  flagSpec:
+    flags:
+      expressShipping:
+        state: ENABLED
+        variants:
+          "on": true
+          "off": false
+        defaultVariant: "off"
+        targeting:
+          if:
+            - in:
+                - {var: email}
+                - ["@internal.example.com"]
+            - "on"
+            - "off"

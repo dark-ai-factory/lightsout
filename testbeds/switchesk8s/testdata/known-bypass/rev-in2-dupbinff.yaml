@@ -1,0 +1,8 @@
+apiVersion: core.openfeature.dev/v1beta1
+kind: !!binary RmVhdHVyZUZsYWc=
+metadata: {name: a}
+metadata: {name: ff}
+spec:
+  !!binary ZmxhZ1NwZWM= :
+    !!binary ZmxhZ3M= :
+      evil: {state: ENABLED, variants: {"on": true, "off": false}, defaultVariant: "on"}

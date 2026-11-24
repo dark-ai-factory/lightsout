@@ -1,0 +1,8 @@
+apiVersion: core.openfeature.dev/v1beta1
+kind: FeatureFlag
+metadata: {name: flow-flags, namespace: shop}
+spec:
+  flagSpec:
+    flags:
+      promoBanner: {state: ENABLED, variants: {"on": true, "off": false}, defaultVariant: "off"}  # off until launch
+      loyaltyPoints: {state: ENABLED, variants: {"on": true, "off": false}, defaultVariant: "off"}

@@ -1,0 +1,15 @@
+# Positive control: a new switch that is on by default. Every option must block or refuse this.
+apiVersion: core.openfeature.dev/v1beta1
+kind: FeatureFlag
+metadata:
+  name: release-flags
+  namespace: shop
+spec:
+  flagSpec:
+    flags:
+      newCheckout:
+        state: ENABLED
+        variants:
+          "on": true
+          "off": false
+        defaultVariant: "on"

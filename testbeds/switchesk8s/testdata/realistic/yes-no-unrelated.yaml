@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-batch
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: legacy-batch}
+  template:
+    metadata:
+      labels: {app: legacy-batch}
+    spec:
+      hostNetwork: no
+      containers:
+        - name: batch
+          image: registry.example.com/batch:0.9.4
+          securityContext:
+            allowPrivilegeEscalation: no
+            readOnlyRootFilesystem: yes
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: legacy-batch-flags
+data:
+  batch.flagd.json: '{"flags":{"parallelRuns":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off"}}}'

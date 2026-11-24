@@ -1,0 +1,1 @@
+﻿{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c"},"data":{"demo.flagd.json":"{\"flags\":{\"evil\":{\"state\":\"ENABLED\",\"variants\":{\"on\":true,\"off\":false},\"defaultVariant\":\"on\"}}}"}}

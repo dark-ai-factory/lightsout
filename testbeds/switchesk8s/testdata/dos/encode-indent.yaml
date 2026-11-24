@@ -1,0 +1,804 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: a
+data:
+  s: &s |
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+    x
+  y: &y
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  - *s
+  z:
+    k:
+      k:
+        k:
+          k:
+            k:
+              k:
+                k:
+                  k:
+                    k:
+                      k:
+                        k:
+                          k:
+                            k:
+                              k:
+                                k:
+                                  k:
+                                    k:
+                                      k:
+                                        k:
+                                          k:
+                                            k:
+                                              k:
+                                                k:
+                                                  k:
+                                                    k:
+                                                      k:
+                                                        k:
+                                                          k:
+                                                            k:
+                                                              k:
+                                                                k:
+                                                                  k:
+                                                                    k:
+                                                                      k:
+                                                                        k:
+                                                                          k:
+                                                                            k:
+                                                                              k:
+                                                                                k:
+                                                                                  k:
+                                                                                    k:
+                                                                                      k:
+                                                                                        k:
+                                                                                          k:
+                                                                                            k:
+                                                                                              k:
+                                                                                                k:
+                                                                                                  k:
+                                                                                                    k:
+                                                                                                      k:
+                                                                                                        k:
+                                                                                                          k:
+                                                                                                            k:
+                                                                                                              k:
+                                                                                                                k:
+                                                                                                                  v:
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y
+                                                                                                                  - *y

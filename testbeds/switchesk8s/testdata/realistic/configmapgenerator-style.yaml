@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flagd-config-t9f77hb2k5
+  labels:
+    app.kubernetes.io/part-of: payments
+data:
+  payments.flagd.json: "{\n  \"flags\": {\n    \"instantRefunds\": {\n      \"state\": \"ENABLED\",\n      \"variants\": {\"on\": true, \"off\": false},\n      \"defaultVariant\": \"off\"\n    }\n  }\n}\n"

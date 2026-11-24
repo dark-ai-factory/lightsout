@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: crlf-flags
+data:
+  a.flagd.json: |
+    {"flags":{"crlfFlag":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off"}}}

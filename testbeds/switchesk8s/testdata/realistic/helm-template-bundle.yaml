@@ -1,0 +1,34 @@
+---
+# Source: shop/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shop
+---
+# Source: shop/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-flags
+data:
+  flags.json: |
+    {"flags": {"wishlist": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off"}, "giftCards": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off"}}}
+---
+# Source: shop/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: shop}
+  template:
+    metadata:
+      labels: {app: shop}
+    spec:
+      serviceAccountName: shop
+      containers:
+        - name: shop
+          image: "registry.example.com/shop:1.4.2"
+          imagePullPolicy: IfNotPresent

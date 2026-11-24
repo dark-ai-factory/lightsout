@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: List
+metadata:
+  resourceVersion: ""
+items:
+- apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: flagd-config
+    namespace: default
+  data:
+    app.flagd.json: '{"flags":{"darkMode":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off"}}}'
+- apiVersion: v1
+  kind: Service
+  metadata:
+    name: web
+    namespace: default
+  spec:
+    ports:
+    - port: 80
+    selector:
+      app: web

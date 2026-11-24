@@ -1,0 +1,14 @@
+apiVersion: core.openfeature.dev/v1beta1
+kind: FeatureFlag
+metadata: {name: ff}
+spec:
+  flagSpec:
+    flags:
+      evil:
+        state: ENABLED
+        variants:
+          "on": true
+          "off": false
+          ? 
+          : x
+        defaultVariant: "on"

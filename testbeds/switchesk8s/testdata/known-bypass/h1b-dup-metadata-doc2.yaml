@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: harmless
+data:
+  note: nothing to see
+---
+apiVersion: core.openfeature.dev/v1beta1
+kind: FeatureFlag
+metadata:
+  name: ff
+metadata:
+  name: ff
+spec:
+  flagSpec:
+    flags:
+      evil:
+        state: ENABLED
+        variants: {"on": true, "off": false}
+        defaultVariant: "on"

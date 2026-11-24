@@ -2,3 +2,6 @@
 
 # Mark generated paths so they collapse in review diffs:
 # api/gen/** linguist-generated=true
+
+# Byte-exact fixtures: CR, BOM and NEL bytes are the point of these inputs (field note 24).
+testbeds/switchesk8s/testdata/** -text

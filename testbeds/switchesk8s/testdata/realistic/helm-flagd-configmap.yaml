@@ -1,0 +1,36 @@
+---
+# Source: shop/templates/flagd-configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-flagd-config
+  labels:
+    helm.sh/chart: shop-1.4.2
+    app.kubernetes.io/name: shop
+    app.kubernetes.io/instance: shop
+    app.kubernetes.io/managed-by: Helm
+data:
+  demo.flagd.json: |
+    {
+      "$schema": "https://flagd.dev/schema/v0/flags.json",
+      "flags": {
+        "newCheckout": {
+          "description": "New checkout flow",
+          "state": "ENABLED",
+          "variants": {
+            "on": true,
+            "off": false
+          },
+          "defaultVariant": "off"
+        },
+        "recommendationCache": {
+          "description": "Cache recommendations",
+          "state": "ENABLED",
+          "variants": {
+            "on": true,
+            "off": false
+          },
+          "defaultVariant": "off"
+        }
+      }
+    }
