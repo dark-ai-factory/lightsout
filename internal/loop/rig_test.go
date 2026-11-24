@@ -251,6 +251,8 @@ type rigOpts struct {
 	noVerbs  bool
 	verbs    []loop.Verb // replaces the default verb when set
 	changes  []loop.ChangeVerb
+	issues   loop.IssueRereader // enables the issue re-read
+	iverbs   []loop.IssueVerb
 	second   bool // a second repository, with an issue, that is also in scope
 }
 
@@ -324,12 +326,12 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 		verbs = o.verbs
 	}
 	r.router, err = loop.NewRouter(loop.RouterDeps{
-		Authz: indirectAuthz{r: r, real: az}, Reader: reader, Now: now, Logger: log, Verbs: verbs, ChangeVerbs: o.changes,
+		Authz: indirectAuthz{r: r, real: az}, Reader: reader, Now: now, Logger: log, Verbs: verbs, ChangeVerbs: o.changes, IssueVerbs: o.iverbs,
 	}, withForge(o.router))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.events, err = loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log},
+	r.events, err = loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues},
 		loop.EventsConfig{Forge: forgeName, InstallationID: installation})
 	if err != nil {
 		t.Fatal(err)

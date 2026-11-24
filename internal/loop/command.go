@@ -149,6 +149,9 @@ type RouterDeps struct {
 	Verbs []Verb
 	// ChangeVerbs are the registered pull-request commands (optional). Their names share a namespace with Verbs.
 	ChangeVerbs []ChangeVerb
+	// IssueVerbs are the registered issue commands that act through a handler (optional), such as the intake
+	// state machine's. Their names share a namespace with Verbs and ChangeVerbs.
+	IssueVerbs []IssueVerb
 }
 
 // Router turns a re-read comment into at most one authorized state change (NFR-5, SEC-10).
@@ -164,6 +167,7 @@ type Router struct {
 	cfg       RouterConfig
 	verbs     map[string]Verb
 	changes   map[string]ChangeVerb
+	issues    map[string]IssueVerb
 	grammar   *Grammar
 	principal *limiter
 	repo      *limiter
@@ -195,7 +199,7 @@ func NewRouter(d RouterDeps, cfg RouterConfig) (*Router, error) {
 	case cfg.MaxBuckets < 0:
 		return nil, errors.New("loop: negative bucket bound")
 	}
-	r := &Router{d: d, cfg: cfg, verbs: map[string]Verb{}, changes: map[string]ChangeVerb{}}
+	r := &Router{d: d, cfg: cfg, verbs: map[string]Verb{}, changes: map[string]ChangeVerb{}, issues: map[string]IssueVerb{}}
 	names := map[string]bool{}
 	for _, v := range d.Verbs {
 		if err := v.validate(); err != nil {
@@ -216,6 +220,16 @@ func NewRouter(d RouterDeps, cfg RouterConfig) (*Router, error) {
 		}
 		names[v.Name] = false
 		r.changes[v.Name] = v
+	}
+	for _, v := range d.IssueVerbs {
+		if err := v.validate(); err != nil {
+			return nil, err
+		}
+		if _, dup := names[v.Name]; dup {
+			return nil, fmt.Errorf("loop: verb %q registered twice", v.Name)
+		}
+		names[v.Name] = v.Choice
+		r.issues[v.Name] = v
 	}
 	g, err := NewGrammar(names)
 	if err != nil {
@@ -253,6 +267,7 @@ func NewRouter(d RouterDeps, cfg RouterConfig) (*Router, error) {
 type command struct {
 	verb     Verb
 	change   *ChangeVerb
+	issue    *IssueVerb
 	revision string
 	choice   string
 }
@@ -290,6 +305,9 @@ func (r *Router) parse(body string) (command, ReplyCode) {
 	}
 	if v, ok := r.verbs[c.Verb]; ok {
 		return command{verb: v, revision: c.Revision, choice: c.Choice}, ""
+	}
+	if iv, ok := r.issues[c.Verb]; ok {
+		return command{verb: Verb{Name: iv.Name, Operation: iv.Operation, Choice: iv.Choice}, issue: &iv, revision: c.Revision, choice: c.Choice}, ""
 	}
 	cv := r.changes[c.Verb]
 	return command{verb: Verb{Name: cv.Name, Operation: cv.Operation}, change: &cv, revision: c.Revision}, ""
@@ -423,6 +441,9 @@ func (r *Router) Route(ctx context.Context, c forge.Comment, hintRepo, workKey s
 	if cmd.change != nil {
 		return r.routeChange(ctx, c, issue, hintRepo, cmd)
 	}
+	if cmd.issue != nil {
+		return r.routeIssue(ctx, c, issue, hintRepo, cmd)
+	}
 	return r.apply(c, issue, hintRepo, cmd), "", nil
 }
 
@@ -440,19 +461,43 @@ func (r *Router) routeChange(ctx context.Context, c forge.Comment, pr forge.Issu
 	fn, err := cmd.change.Handler.HandleChangeCommand(ctx, ChangeCommand{
 		Comment: c, PR: pr, Command: parsed, Decision: CommentDecision(r.cfg.Forge, c, loc, cmd.change.Operation, parsed),
 	})
+	return r.wrapHandled(ctx, fn, err, "handle change command", "change handler returned no function")
+}
+
+// routeIssue hands a command on an issue to its handler. An issue verb on a pull request names no issue, so
+// nothing is audited and the handler is not called (INT-1: intake reads issues only).
+func (r *Router) routeIssue(ctx context.Context, c forge.Comment, issue forge.Issue, hintRepo string, cmd command) (func(ctx context.Context, tx store.Txn) error, ReplyCode, error) {
+	if issue.IsPullRequest {
+		r.d.Logger.InfoContext(ctx, "command_refused", "reply", ReplyRefused)
+		return nil, ReplyRefused, nil
+	}
+	loc := authz.Location{
+		Scope:   authz.Scope{Kind: authz.ScopeRepo, ID: string(c.Repo)},
+		Subject: audit.Subject{Kind: audit.SubjectIssue, Repo: subjectRepo(c, issue, hintRepo), ID: issue.NodeID},
+	}
+	parsed := Command{Verb: cmd.verb.Name, Revision: cmd.revision, Choice: cmd.choice}
+	fn, err := cmd.issue.Handler.HandleIssueCommand(ctx, IssueCommand{
+		Comment: c, Issue: issue, Command: parsed, Decision: CommentDecision(r.cfg.Forge, c, loc, cmd.issue.Operation, parsed),
+	})
+	return r.wrapHandled(ctx, fn, err, "handle issue command", "issue handler returned no function")
+}
+
+// wrapHandled turns a handler's result into the router's: ErrRefused means no action, another error is a failure to
+// handle, and no function is a permanent invalid. The returned function maps a real denial (audited by Authorize on
+// the denial chain) to a refusal, whose reason is never put in the reply or the log.
+func (r *Router) wrapHandled(ctx context.Context, fn func(ctx context.Context, tx store.Txn) error, err error, what, noFn string) (func(ctx context.Context, tx store.Txn) error, ReplyCode, error) {
 	switch {
 	case errors.Is(err, ErrRefused):
 		r.d.Logger.InfoContext(ctx, "command_refused", "reply", ReplyRefused)
 		return nil, ReplyRefused, nil
 	case err != nil:
-		return nil, "", fmt.Errorf("handle change command: %w", err)
+		return nil, "", fmt.Errorf("%s: %w", what, err)
 	case fn == nil:
-		return nil, "", Permanent(ReasonInvalid, errors.New("change handler returned no function"))
+		return nil, "", Permanent(ReasonInvalid, errors.New(noFn))
 	}
 	return func(ctx context.Context, tx store.Txn) error {
 		err := fn(ctx, tx)
-		if err != nil && !errors.Is(err, ErrRefused) && errors.Is(err, authz.ErrDenied) && !transientDenial(err) {
-			// A real denial, audited by Authorize on the denial chain. The reason is never put in the reply or the log.
+		if err != nil && !errors.Is(err, ErrRefused) && errors.Is(err, authz.ErrDenied) && !TransientDenial(err) {
 			return r.refuse(ctx, ReplyRefused)
 		}
 		return err
@@ -561,7 +606,7 @@ func (r *Router) apply(c forge.Comment, issue forge.Issue, hintRepo string, cmd 
 		} // a missing row has no revision, which Authorize denies (and audits) as malformed
 		grant, err := r.d.Authz.Authorize(ctx, tx, CommentDecision(r.cfg.Forge, c, loc, cmd.verb.Operation, Command{Verb: cmd.verb.Name, Revision: cmd.revision, Choice: cmd.choice}), target)
 		if err != nil {
-			if errors.Is(err, authz.ErrDenied) && !transientDenial(err) {
+			if errors.Is(err, authz.ErrDenied) && !TransientDenial(err) {
 				// A real denial. Authorize audited it on the denial chain, which survives this rollback. The reason
 				// is never put in the reply or the log.
 				return r.refuse(ctx, ReplyRefused)
@@ -663,6 +708,12 @@ func (e *Events) comment(ctx context.Context, key store.SubjectKey, workKey stri
 	}
 	if act == nil {
 		e.d.Logger.InfoContext(ctx, "comment_no_action", "reply", code)
+		if code == ReplyNoCommand && e.d.Issues != nil {
+			// A plain comment is conversation the issue's intake state may depend on: ask for an issue re-read. Only
+			// a comment with no command does, so a malformed, unknown, rate-limited or refused one costs nothing more.
+			issueKey := IssueSubject(e.cfg.Forge, c.Repo, c.Issue)
+			return func(ctx context.Context, tx store.Txn) error { return WantReread(ctx, tx, issueKey) }, nil
+		}
 		return noAction, nil
 	}
 	return act, nil

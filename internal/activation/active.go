@@ -33,14 +33,58 @@ type Active struct {
 	OwnersErr error
 }
 
-// Active reads the repository's active policy fresh from the forge: the contract set at the active revision, which
-// must be exactly the set the activation recorded, compiled under the install baseline, and the CODEOWNERS at the same
-// revision. Nothing is cached across calls (SEC-10).
+// ActivePolicy is the trusted policy of a repository at its active revision, without CODEOWNERS.
+type ActivePolicy struct {
+	// Revision is the active revision, the commit the policy was read at.
+	Revision   string
+	Generation int
+	Policy     *contract.Policy
+}
+
+// ActivePolicy reads the repository's active policy fresh from the forge exactly as [Activator.Active] does (the
+// contract set at the active revision, which must be exactly the set the activation recorded, compiled under the
+// install baseline), but never loads or checks CODEOWNERS. Intake uses it to ask whether the contracts cover the
+// paths an idea would change, which needs no owner (INT-8). Its errors are those of Active.
+func (a *Activator) ActivePolicy(ctx context.Context, repo forge.RepoID) (*ActivePolicy, error) {
+	_, _, out, err := a.activePolicy(ctx, repo)
+	return out, err
+}
+
+// FenceGenerationTx returns the repository's active policy generation as the activation recorded it, read in tx, or 0
+// when there is no activation (as [ErrNoActivePolicy] says), and fences the read: it rewrites the repository row
+// unchanged with a compare-and-swap on the version it read, exactly as an activation's own write is made (observe.go).
+// Two transactions that rewrite the row can not both commit, so a transaction that holds this fence either commits
+// before an activation does (which then finds the row moved and retries) or fails with [store.ErrConflict], and the
+// generation it returned is the active one at its commit. A plain read does not give that on PostgreSQL (READ
+// COMMITTED). No row writes nothing and returns 0.
 //
-// No active policy is [ErrNoActivePolicy]. A contract set that does not load, is not the recorded one or does not
-// compile is a *[BlockedError]. A failed CODEOWNERS load or digest check that a retry cannot clear goes into
-// [Active].OwnersErr and the policy is still returned. A transient failure is a plain error.
-func (a *Activator) Active(ctx context.Context, repo forge.RepoID) (*Active, error) {
+// The cost is contention: every transaction that calls it takes the repository's row for writing, so two of them on
+// one repository commit one after the other, and an activation waits for (or loses to) any that is open. Call it only
+// where the generation decides something, as the command of a proposal that is still current. It reads the store row
+// only, never the forge, so a policy that is blocked at the active revision still has its generation here: a caller
+// that must treat that as no policy compares it with what [Activator.ActivePolicy] said. tx must be a transaction of
+// the store the activation state lives in.
+func (a *Activator) FenceGenerationTx(ctx context.Context, tx store.Txn, repo forge.RepoID) (int, error) {
+	row, err := tx.Get(ctx, store.KindRepo, string(repo))
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get repo row: %w", err)
+	}
+	ps, err := decodePolicy(row)
+	if err != nil {
+		return 0, err
+	}
+	if _, err = tx.Put(ctx, row, row.Version, row.CurrentRevision); err != nil {
+		return 0, fmt.Errorf("fence repo row: %w", err)
+	}
+	return ps.Generation, nil
+}
+
+// activePolicy is the policy read shared by [Activator.Active] and [Activator.ActivePolicy]. It also returns the
+// forge reader and the recorded policy state, so Active can go on to read CODEOWNERS at the same revision.
+func (a *Activator) activePolicy(ctx context.Context, repo forge.RepoID) (Forge, *policyState, *ActivePolicy, error) {
 	var row *store.Row
 	err := a.d.State.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
 		row = nil // a retried transaction starts over
@@ -55,23 +99,39 @@ func (a *Activator) Active(ctx context.Context, repo forge.RepoID) (*Active, err
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read active policy: %w", err)
+		return nil, nil, nil, fmt.Errorf("read active policy: %w", err)
 	}
 	if row == nil {
-		return nil, ErrNoActivePolicy
+		return nil, nil, nil, ErrNoActivePolicy
 	}
 	ps, err := decodePolicy(*row)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	rd := newReader(a.d.Forge)
 	base := row.CurrentRevision
 	_, pol, err := a.trustedPolicy(ctx, rd, repo, base, &ps)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	return rd, &ps, &ActivePolicy{Revision: base, Generation: ps.Generation, Policy: pol}, nil
+}
+
+// Active reads the repository's active policy fresh from the forge: the contract set at the active revision, which
+// must be exactly the set the activation recorded, compiled under the install baseline, and the CODEOWNERS at the same
+// revision. Nothing is cached across calls (SEC-10).
+//
+// No active policy is [ErrNoActivePolicy]. A contract set that does not load, is not the recorded one or does not
+// compile is a *[BlockedError]. A failed CODEOWNERS load or digest check that a retry cannot clear goes into
+// [Active].OwnersErr and the policy is still returned. A transient failure is a plain error.
+func (a *Activator) Active(ctx context.Context, repo forge.RepoID) (*Active, error) {
+	rd, ps, ap, err := a.activePolicy(ctx, repo)
+	if err != nil {
 		return nil, err
 	}
-	out := &Active{Revision: base, Generation: ps.Generation, Policy: pol}
-	owners, err := a.trustedOwners(ctx, rd, repo, base, &ps)
+	base := ap.Revision
+	out := &Active{Revision: base, Generation: ap.Generation, Policy: ap.Policy}
+	owners, err := a.trustedOwners(ctx, rd, repo, base, ps)
 	var be *BlockedError
 	switch {
 	case errors.As(err, &be):

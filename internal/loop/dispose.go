@@ -48,7 +48,7 @@ func (l *Loop) classify(err error) disposition {
 	case errors.As(err, &perm):
 		return disposition{kind: dispDead, reason: perm.Code}
 	case errors.As(err, &denied):
-		if transientDenial(err) {
+		if TransientDenial(err) {
 			return disposition{kind: dispRetry}
 		}
 		return disposition{kind: dispDead, reason: ReasonDenied}

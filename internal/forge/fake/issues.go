@@ -21,6 +21,36 @@ func cloneIssue(i *forge.Issue) forge.Issue {
 	return c
 }
 
+// bumpContent moves the issue's ContentVersion on: it is called by every edit of the title or the body, and by nothing
+// else, so an edit that is reverted still shows.
+func bumpContent(i *forge.Issue) {
+	n, _ := strconv.Atoi(i.ContentVersion)
+	i.ContentVersion = strconv.Itoa(n + 1)
+}
+
+// SetIssueContentVersion sets the issue's ContentVersion, as a forge that gives no edit evidence would leave it empty.
+func (f *Forge) SetIssueContentVersion(ctx context.Context, repo forge.RepoID, number int, v string) error {
+	return f.mutate(ctx, repo, number, func(_ *repoRec, i *forge.Issue) error {
+		i.ContentVersion = v
+		return nil
+	})
+}
+
+// SetIssueNodeID gives the issue another node ID (for a test of IDs of unusual length). Do it before anything refers to
+// the issue by its node ID.
+func (f *Forge) SetIssueNodeID(ctx context.Context, repo forge.RepoID, number int, node string) error {
+	return f.mutate(ctx, repo, number, func(r *repoRec, i *forge.Issue) error {
+		if _, taken := f.issues[node]; taken {
+			return fmt.Errorf("node ID %q: already in use", node)
+		}
+		delete(f.issues, i.NodeID)
+		i.NodeID = node
+		f.issues[node] = i
+		r.issues[number] = node
+		return nil
+	})
+}
+
 func (f *Forge) issue(r *repoRec, number int) (*forge.Issue, error) {
 	node, ok := r.issues[number]
 	if !ok {
@@ -73,9 +103,22 @@ func (r *repoRec) setType(i *forge.Issue, t forge.IssueType) forge.TypeMechanism
 		i.Type = t
 		return forge.TypeNative
 	}
-	i.Labels = slices.DeleteFunc(i.Labels, func(l string) bool { return strings.HasPrefix(l, typeLabelPrefix) })
+	i.Labels = slices.DeleteFunc(i.Labels, func(l string) bool {
+		if !hasPrefixFold(l, typeLabelPrefix) {
+			return false
+		}
+		switch strings.ToLower(l[len(typeLabelPrefix):]) {
+		case "feature", "task", "bug":
+			return true
+		}
+		return false
+	})
 	i.Labels = append(i.Labels, typeLabelPrefix+string(t))
 	return forge.TypeLabel
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 func (f *Forge) newIssue(r *repoRec, author forge.Actor, title, body string) *forge.Issue {
@@ -90,7 +133,7 @@ func (f *Forge) registerIssue(r *repoRec, n int, author forge.Actor, title, body
 	now := f.clock()
 	i := &forge.Issue{
 		Repo: r.id, Number: n, NodeID: fmt.Sprintf("I_%d", f.next()), Author: author, Title: title, Body: body,
-		State: forge.IssueOpen, Created: now, Updated: now, Edit: forge.EditOriginal,
+		State: forge.IssueOpen, Created: now, Updated: now, Edit: forge.EditOriginal, ContentVersion: "1",
 	}
 	f.issues[i.NodeID] = i
 	r.issues[n] = i.NodeID
@@ -132,6 +175,51 @@ func (f *Forge) CreateIssue(ctx context.Context, in forge.NewIssue, key string) 
 	return cloneIssue(i), nil
 }
 
+// FindIssueByKey returns the issue that CreateIssue made for the idempotency key in repo, wherever it lives now (a
+// transfer moves the issue and keeps the key), and false if no create used the key. The GitHub adapter's equivalent
+// is a lookup by the marker it wrote (WI-12j).
+func (f *Forge) FindIssueByKey(ctx context.Context, repo forge.RepoID, key string) (forge.Issue, bool, error) {
+	release, err := f.acquire(ctx)
+	if err != nil {
+		return forge.Issue{}, false, err
+	}
+	defer release()
+	r, err := f.repo(repo)
+	if err != nil {
+		return forge.Issue{}, false, err
+	}
+	node, ok := r.keys[key]
+	if !ok {
+		return forge.Issue{}, false, nil
+	}
+	i := f.issues[node]
+	c := cloneIssue(i)
+	if ir, ok := f.repos[i.Repo]; ok {
+		_, c.IsPullRequest = ir.prs[i.Number]
+	}
+	return c, true, nil
+}
+
+// SetIssueState closes or reopens an issue, as a person would.
+func (f *Forge) SetIssueState(ctx context.Context, repo forge.RepoID, number int, state forge.IssueState) error {
+	if state != forge.IssueOpen && state != forge.IssueClosed {
+		return fmt.Errorf("issue state %v: %w", state, forge.ErrInvalid)
+	}
+	return f.mutate(ctx, repo, number, func(_ *repoRec, i *forge.Issue) error {
+		i.State = state
+		return nil
+	})
+}
+
+// EditIssueTitle changes an issue's title as its author would. The issue then reads as edited.
+func (f *Forge) EditIssueTitle(ctx context.Context, repo forge.RepoID, number int, title string) error {
+	return f.mutate(ctx, repo, number, func(_ *repoRec, i *forge.Issue) error {
+		i.Title, i.Edit = title, forge.EditEdited
+		bumpContent(i)
+		return nil
+	})
+}
+
 // AddIssue opens an issue authored by any actor, such as a human.
 func (f *Forge) AddIssue(ctx context.Context, repo forge.RepoID, author forge.Actor, title, body string) (forge.Issue, error) {
 	release, err := f.acquire(ctx)
@@ -162,6 +250,7 @@ func (f *Forge) EditIssue(ctx context.Context, repo forge.RepoID, number int, bo
 		return err
 	}
 	i.Body, i.Edit, i.Updated = body, forge.EditEdited, f.clock()
+	bumpContent(i)
 	return nil
 }
 
@@ -190,6 +279,7 @@ func (f *Forge) mutate(ctx context.Context, repo forge.RepoID, number int, fn fu
 func (f *Forge) UpdateIssueBody(ctx context.Context, repo forge.RepoID, number int, body string) error {
 	return f.mutate(ctx, repo, number, func(_ *repoRec, i *forge.Issue) error {
 		i.Body, i.Edit = body, forge.EditEdited
+		bumpContent(i)
 		return nil
 	})
 }
@@ -343,7 +433,7 @@ func (f *Forge) addComment(r *repoRec, issue int, author forge.Actor, body strin
 	}
 	c := &forge.Comment{
 		ID: fmt.Sprintf("c%d", f.next()), Repo: r.id, Issue: issue, Author: author, Body: body,
-		Created: f.clock(), Edit: forge.EditOriginal,
+		Created: f.clock(), Edit: forge.EditOriginal, ContentVersion: "1",
 	}
 	r.comments[c.ID] = c
 	return *c, nil
@@ -412,6 +502,8 @@ func (f *Forge) EditComment(ctx context.Context, repo forge.RepoID, id, body str
 		return err
 	}
 	c.Body, c.Edit = body, forge.EditEdited
+	n, _ := strconv.Atoi(c.ContentVersion)
+	c.ContentVersion = strconv.Itoa(n + 1) // every edit moves it on, a revert included
 	return nil
 }
 
@@ -503,5 +595,25 @@ func (f *Forge) SetCommentViaApp(ctx context.Context, repo forge.RepoID, id, app
 		return err
 	}
 	c.ViaApp = appID
+	return nil
+}
+
+// SetCommentContentVersion sets the comment's ContentVersion, as a forge that gives no edit evidence would leave it
+// empty.
+func (f *Forge) SetCommentContentVersion(ctx context.Context, repo forge.RepoID, id, v string) error {
+	release, err := f.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	r, err := f.repo(repo)
+	if err != nil {
+		return err
+	}
+	c, err := f.comment(r, id)
+	if err != nil {
+		return err
+	}
+	c.ContentVersion = v
 	return nil
 }

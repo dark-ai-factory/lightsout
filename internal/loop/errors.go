@@ -71,11 +71,11 @@ func (p *PermanentError) Unwrap() error { return p.Err }
 // Permanent returns a [PermanentError] with the given code.
 func Permanent(code string, err error) error { return &PermanentError{Code: code, Err: err} }
 
-// transientDenial reports whether a denial must be retried rather than treated as final. A denial is final only
+// TransientDenial reports whether a denial must be retried rather than treated as final. A denial is final only
 // when it is a real one: a [authz.DeniedError] whose whole error tree is the denial itself. A denial wrapping or
 // joined with another error means the check could not run (a role lookup failed, [authz.ReasonRoleError]) or the
 // denial could not be audited, so nothing final was decided and the item must run again.
-func transientDenial(err error) bool {
+func TransientDenial(err error) bool {
 	var de *authz.DeniedError
 	if !errors.As(err, &de) {
 		return false

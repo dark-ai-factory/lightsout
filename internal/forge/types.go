@@ -165,6 +165,12 @@ type Issue struct {
 	// issues together, and labels, types and comments work on both. Intake of ideas reads issues only, so it must
 	// refuse an Issue with IsPullRequest set.
 	IsPullRequest bool
+	// ContentVersion is opaque evidence of edits to the issue's title and body. It differs after every edit of either,
+	// including an edit that restores the earlier text, and it never changes for anything else (labels, type, state,
+	// sub-issues, comments), so what a reader decided from the text is stale exactly when it changed. Two reads that
+	// return the same value saw the same edits. The GitHub adapter supplies it from the edit history of the issue (for
+	// example the last body edit time and the title rename events); an empty value means the forge gave none.
+	ContentVersion string
 }
 
 // NewIssue is the input to CreateIssue. The author is always the factory identity. On a repo without native issue
@@ -192,6 +198,10 @@ type Comment struct {
 	// person's behalf is not that person's word: a decision that depends on the author's intent must refuse a
 	// comment with ViaApp set (tracked as #27, WI-10h on the loop side).
 	ViaApp string
+	// ContentVersion is opaque evidence of edits to the comment's body, as [Issue].ContentVersion is for an issue: it
+	// differs after every edit, including an edit that restores the earlier text, and never changes otherwise. Two reads
+	// that return the same value saw the same edits. An empty value means the forge gave none.
+	ContentVersion string
 }
 
 // PRState is the state of a pull request.

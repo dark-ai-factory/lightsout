@@ -29,6 +29,7 @@ const (
 // Subject types. Only comments act in v1.
 const (
 	subjectComment = "comment"
+	subjectIssue   = "issue"
 	typeMembership = "membership"
 )
 
@@ -53,6 +54,9 @@ type EventsDeps struct {
 	// Commands routes a comment's command to authorization and the state change.
 	Commands *Router
 	Logger   *slog.Logger
+	// Issues re-reads issue subjects (the intake state machine, WI-19). It is optional: nil keeps the placeholder
+	// that settles an issue re-read without reading it, so an install without intake behaves as before.
+	Issues IssueRereader
 }
 
 // Events handles webhook hints and the durable per-subject re-reads they coalesce into (NFR-5).
@@ -184,13 +188,17 @@ func (e *Events) checkScope(ctx context.Context, installation string, repos ...s
 	return nil
 }
 
-// subjectKey derives the subject a hint is about. The ID is the forge's own object ID from the hint, which does
-// not change when an issue is transferred. A closed table maps events to subject types.
+// subjectKey derives the subject a hint is about. A closed table maps events to subject types.
+//
+// An issue is keyed by its number ("n<number>"), with the repository as part of the key: an issue number is immutable
+// and never reused within a repository, a transfer gives the issue a new number in the new repository (so a new
+// key), and intake re-reads by number. An issues hint that carries only an ID keeps the ID key (a legacy form, which
+// the re-read settles without acting). Every other subject's ID is the forge's own object ID from the hint.
 func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
 	typ, ok := map[string]string{
 		"issue_comment":             subjectComment,
 		"issues":                    "issue",
-		"sub_issues":                "issue",
+		"sub_issues":                "sub-issue", // a placeholder: sub-issue re-reads are WI-19d
 		"pull_request":              "pr",
 		"pull_request_review":       "review",
 		"check_run":                 "check-run",
@@ -211,6 +219,8 @@ func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
 	s := h.Subject
 	var id string
 	switch {
+	case h.Event == "issues" && issueNumber(s.Number):
+		id = "n" + s.Number
 	case s.Ref != "" && (h.Event == "push" || h.Event == "merge_group"):
 		sum := sha256.Sum256([]byte(s.Ref)) // a ref can be long and holds characters a key must not
 		id = "ref-" + hex.EncodeToString(sum[:])
@@ -231,6 +241,19 @@ func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
 		return store.SubjectKey{}, Permanent(ReasonInvalid, nil)
 	}
 	return key, nil
+}
+
+// issueNumber reports whether s is a canonical positive decimal number: digits only, no leading zero.
+func issueNumber(s string) bool {
+	if s == "" || len(s) > 18 || s[0] == '0' {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // repoless are the events that name no repository of their own: they are scope-checked by installation alone. Any
@@ -272,23 +295,7 @@ func commit(ctx context.Context, tx store.Txn, s store.Subject, w *store.WorkIte
 
 // want records one more request for the subject and makes sure a re-read is outstanding.
 func (e *Events) want(ctx context.Context, tx store.Txn, key store.SubjectKey) error {
-	s, err := tx.GetSubject(ctx, key)
-	if errors.Is(err, store.ErrNotFound) {
-		s, err = store.Subject{Key: key}, nil
-	}
-	if err != nil {
-		return fmt.Errorf("get subject: %w", err)
-	}
-	s.Wanted++
-	var w *store.WorkItem
-	if s.Outstanding == "" {
-		it, nerr := next(&s)
-		if nerr != nil {
-			return nerr
-		}
-		w = &it
-	}
-	return commit(ctx, tx, s, w)
+	return WantReread(ctx, tx, key)
 }
 
 // rereadError carries the failing run's snapshot of the subject's wanted counter to the dead-letter hook, so a
@@ -343,8 +350,26 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		if act, cerr = e.comment(ctx, key, item.Key); cerr != nil {
 			return Outcome{}, fail(cerr)
 		}
+	case subjectIssue:
+		if e.d.Issues == nil {
+			e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
+			break
+		}
+		number, ok := issueNumberOf(key.ID)
+		if !ok {
+			// A legacy key (a database ID from before intake, or a placeholder): there is nothing to read by it.
+			e.d.Logger.DebugContext(ctx, "issue_reread_legacy_key")
+			break
+		}
+		var ierr error
+		if act, ierr = e.d.Issues.RereadIssue(ctx, forge.RepoID(key.Repo), number); ierr != nil {
+			return Outcome{}, fail(ierr)
+		}
+		if act == nil {
+			act = noAction
+		}
 	default:
-		// Placeholder: issues, pull requests, reviews, checks and the rest are re-read by the intake state machine
+		// Placeholder: pull requests, reviews, checks and the rest are re-read by the intake state machine
 		// (WI-19) and the verify orchestrator (WI-18). Until they land, the re-read is recorded as handled so the
 		// subject settles instead of re-queueing forever.
 		e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)

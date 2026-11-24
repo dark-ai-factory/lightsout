@@ -7,8 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/activation"
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -144,4 +148,217 @@ func TestActive_TransientForgeFailureIsRetryable(t *testing.T) {
 			t.Fatalf("Active = %+v, %v; want a plain retryable error", act, err)
 		}
 	})
+}
+
+// ActivePolicy is the policy of Active without CODEOWNERS: it never loads or checks them, so a repository whose
+// recorded CODEOWNERS no longer matches still answers where Active reports OwnersErr. INT-8.
+func TestActivePolicy_ReadsNoCodeowners_INT8(t *testing.T) {
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r := newRig(t, mk)
+		m := r.bootstrap()
+		r.editRepoRow(func(p map[string]any) {
+			p["codeowners"] = map[string]any{"path": "CODEOWNERS", "sha256": strings.Repeat("0", 64)}
+		})
+		act, err := r.act.Active(t.Context(), r.repo)
+		if err != nil || act.OwnersErr == nil {
+			t.Fatalf("Active = %+v, %v: want the corrupted CODEOWNERS record reported as OwnersErr", act, err)
+		}
+		ap, err := r.act.ActivePolicy(t.Context(), r.repo)
+		if err != nil {
+			t.Fatalf("ActivePolicy: %v", err)
+		}
+		if ap.Revision != m.MergedCommit || ap.Generation != 1 || ap.Policy == nil {
+			t.Fatalf("ActivePolicy = %+v, want generation 1 at %s", ap, m.MergedCommit)
+		}
+	})
+}
+
+func TestActivePolicy_NoActivationIsErrNoActivePolicy_INT8(t *testing.T) {
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r := newRig(t, mk)
+		if ap, err := r.act.ActivePolicy(t.Context(), r.repo); !errors.Is(err, activation.ErrNoActivePolicy) || ap != nil {
+			t.Fatalf("ActivePolicy = %+v, %v; want ErrNoActivePolicy", ap, err)
+		}
+	})
+}
+
+// FenceGenerationTx is the generation the activation recorded, read in the caller's transaction: 0 with none, and
+// nothing written then. INT-12.
+func TestFenceGenerationTx_ReadsTheRecordedGeneration_INT12(t *testing.T) {
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r := newRig(t, mk)
+		read := func() int {
+			t.Helper()
+			var g int
+			err := r.st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+				var gerr error
+				g, gerr = r.act.FenceGenerationTx(ctx, tx, r.repo)
+				return gerr
+			})
+			if err != nil {
+				t.Fatalf("FenceGenerationTx: %v", err)
+			}
+			return g
+		}
+		if g := read(); g != 0 {
+			t.Fatalf("generation before any activation = %d, want 0", g)
+		}
+		if _, ok := r.repoRow(); ok {
+			t.Fatal("the fence wrote a repo row where there was none")
+		}
+		r.bootstrap()
+		if g := read(); g != 1 {
+			t.Fatalf("generation after the first activation = %d, want 1", g)
+		}
+	})
+}
+
+// A committed fence moved the row's version, so a write made against the version read before it conflicts: an
+// activation planned before the fence can not commit over it. INT-12, SEC-10.
+func TestFenceGenerationTx_MovesTheRowVersion_INT12(t *testing.T) {
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r := newRig(t, mk)
+		r.bootstrap()
+		old, ok := r.repoRow()
+		if !ok {
+			t.Fatal("no repo row")
+		}
+		err := r.st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+			_, ferr := r.act.FenceGenerationTx(ctx, tx, r.repo)
+			return ferr
+		})
+		if err != nil {
+			t.Fatalf("FenceGenerationTx: %v", err)
+		}
+		err = r.st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+			_, perr := tx.Put(ctx, old, old.Version, old.CurrentRevision)
+			return perr
+		})
+		if !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("Put with the version read before the fence = %v, want ErrConflict", err)
+		}
+	})
+}
+
+// putSignal closes entered when its transaction starts a Put, which is after every read the transaction made.
+type putSignal struct {
+	store.Txn
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (p *putSignal) Put(ctx context.Context, row store.Row, expect store.Version, expectRevision string) (store.Version, error) {
+	p.once.Do(func() { close(p.entered) })
+	return p.Txn.Put(ctx, row, expect, expectRevision)
+}
+
+// A fence and an activation-style compare-and-swap of the repo row can not both commit, whichever comes first.
+// PostgreSQL only: READ COMMITTED is where a plain read does not fence. INT-12, SEC-10.
+func TestFenceGenerationTx_ExcludesAConcurrentActivation_INT12(t *testing.T) {
+	t.Parallel()
+	base := os.Getenv("LIGHTSOUT_TEST_POSTGRES_URL")
+	if base == "" {
+		t.Skip("LIGHTSOUT_TEST_POSTGRES_URL is not set: skipping the PostgreSQL activation tests")
+	}
+	for _, fenceFirst := range []bool{true, false} {
+		name := "cas first"
+		if fenceFirst {
+			name = "fence first"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, func(t *testing.T, clock func() time.Time) store.Store {
+				t.Helper()
+				return openPG(t, base, clock)
+			})
+			r.bootstrap()
+			fence := func(ctx context.Context, tx store.Txn) error {
+				_, err := r.act.FenceGenerationTx(ctx, tx, r.repo)
+				return err
+			}
+			cas := func(ctx context.Context, tx store.Txn) error { return bumpGeneration(ctx, tx, r.repo) }
+			first, second := cas, fence
+			if fenceFirst {
+				first, second = fence, cas
+			}
+			errFirst, errSecond := raceTx(t, r.st, first, second)
+			committed := 0
+			for _, err := range []error{errFirst, errSecond} {
+				switch {
+				case err == nil:
+					committed++
+				case !errors.Is(err, store.ErrConflict):
+					t.Errorf("a transaction failed with %v, want it to commit or conflict", err)
+				}
+			}
+			if committed != 1 {
+				t.Errorf("%d transactions committed (first: %v, second: %v), want exactly one", committed, errFirst, errSecond)
+			}
+		})
+	}
+}
+
+// bumpGeneration rewrites the repo row with the generation one higher, with a compare-and-swap, as an activation does.
+func bumpGeneration(ctx context.Context, tx store.Txn, repo forge.RepoID) error {
+	row, err := tx.Get(ctx, store.KindRepo, string(repo))
+	if err != nil {
+		return fmt.Errorf("get repo row: %w", err)
+	}
+	var payload map[string]any
+	if err = json.Unmarshal(row.Payload, &payload); err != nil {
+		return fmt.Errorf("decode repo row: %w", err)
+	}
+	g, _ := payload["generation"].(float64)
+	payload["generation"] = g + 1
+	if row.Payload, err = json.Marshal(payload); err != nil {
+		return fmt.Errorf("encode repo row: %w", err)
+	}
+	_, err = tx.Put(ctx, row, row.Version, row.CurrentRevision)
+	return err
+}
+
+// raceTx runs first in a transaction that has written and not committed, then runs second in another and waits until
+// it has read and started its write (so it read the row before first commits), then lets first commit. It returns
+// both outcomes.
+func raceTx(t *testing.T, st store.Store, first, second func(context.Context, store.Txn) error) (errFirst, errSecond error) {
+	t.Helper()
+	held, release := make(chan struct{}), make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+			if err := first(ctx, tx); err != nil {
+				return err
+			}
+			close(held)
+			<-release // the write is made and not committed
+			return nil
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-firstDone:
+		t.Fatalf("the first transaction ended early: %v", err)
+	}
+	entered := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+			return second(ctx, &putSignal{Txn: tx, entered: entered})
+		})
+	}()
+	select {
+	case <-entered:
+	case err := <-secondDone:
+		t.Fatalf("the second transaction ended early: %v", err)
+	}
+	close(release)
+	return <-firstDone, <-secondDone
 }

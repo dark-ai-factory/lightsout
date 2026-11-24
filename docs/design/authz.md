@@ -169,7 +169,7 @@ operation if known, else the decision's if known, else `unknown`. The client's r
 
 ### Roles
 
-The ideator is bound by WI-19. Authorship nominates the ideator, who must be a verified human still eligible under the repo's intake
+The ideator binding is implemented by WI-19 (`internal/intake`, see [intake.md](intake.md)): the role source answers yes only for the principal the issue's row is bound to, a user whose live repository permission is at least the configured minimum. Authorship nominates the ideator, who must be a verified human still eligible under the repo's intake
 policy. A bot-opened issue has no ideator until someone binds one. A transferred issue needs a fresh binding. Any delegation is an
 audited, issue-scoped assignment.
 
