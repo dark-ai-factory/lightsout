@@ -383,3 +383,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Pin the workflow version a run uses, and record it (NFR-4, RUN-5).** A run's record should name the exact definition it executed, by digest. That makes "which rules governed this merge" answerable, and makes a stale definition visible before the run starts rather than after.
 - **Reject arguments the definition doesn't declare.** An option the script doesn't know about should fail at launch, not be dropped silently. This is the same fail-closed rule the factory applies to contracts (CON-11, unknown fields).
 - **Policy changes take effect at a defined point.** When the control loop's own rules change mid-run, the scheduler must decide explicitly whether in-flight runs keep the old version or move to the new one. Neither should happen by accident of process lifetime.
+
+## 30. Later review rounds could not see what earlier rounds deferred
+
+**What happened.** WI-19 ran four review rounds. Each round's reviewers started fresh, so several re-raised findings that round 1 or 2 had already made follow-ups (`protected-paths-intake`, the app-binding, locator-marker and command-window items).
+- **The failure:** the round-4 triage agent could not read the earlier follow-ups' full text. It matched three security findings to them by name only, and listed other repeats under "rejected" so they would not be filed twice.
+- **The second gap:** five follow-ups (WI-19a–e) lived only as a list in `docs/design/intake.md`, with no backlog row or issue, until the record step after the commit. Each triage round repeated a note asking that step to file them.
+- **What caught it:** the triage notes themselves. Nothing checked that a deferred finding was the same one a later reviewer raised, or that every deferral was tracked.
+
+**Product implication.**
+- **A finding is a durable record, not round output (AGT-3, NFR-4).** Each finding needs a stable key, its full text and a state (open, fixed, deferred to an item, rejected with a reason) that every later round's reviewers and triage can read. A reviewer that re-raises a deferred finding should see the deferral, and a match should be made on the record, not on a name.
+- **Deferral creates the tracked item in the same step (INT-15, PIP-1).** When the factory defers work out of a change, the follow-up item should exist, with its findings attached, at the moment of the decision. A follow-up that exists only in prose can be lost if the run stops before its record step.
