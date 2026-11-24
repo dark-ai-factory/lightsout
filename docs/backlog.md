@@ -121,11 +121,19 @@ any whose dependencies aren't done.
 | WI-12d | GitHub adapter: mid-list pagination deletions, bypass types that keep EnforceAdmins ([#28](https://github.com/elliott-davis/lightsout/issues/28)) | SEC-10, SEC-2 | WI-12a | todo |
 | WI-12e | GitHub adapter: report content-driven size limits as ErrTooLarge, truncated Commits as non-empty; label pre-planning intake refusals ([#32](https://github.com/elliott-davis/lightsout/issues/32)) | NFR-5, SEC-10 | WI-12a, WI-11 | todo |
 | WI-12f | GitHub adapter: cache trees per commit, budget tree-walk requests, over-bound walk is ErrTooLarge ([#36](https://github.com/elliott-davis/lightsout/issues/36)) | SEC-1 | WI-12a | todo |
-| WI-12b | Write interfaces, `factory serve` wiring and publishing the activation plan ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
+| WI-12b | Write interfaces, `factory serve` wiring and publishing the activation plan ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | done (edd3556; INTG-1 partial) |
 | WI-12g | GitHub adapter: MergeQueue. Acceptance from [#22](https://github.com/elliott-davis/lightsout/issues/22): a stale enqueue changes nothing ([#37](https://github.com/elliott-davis/lightsout/issues/37)) | INTG-1 | WI-12b | todo |
 | WI-12h | GitHub adapter: BranchPusher. Acceptance from [#22](https://github.com/elliott-davis/lightsout/issues/22): one winner when two pushes race, and executable mode survives a readback ([#38](https://github.com/elliott-davis/lightsout/issues/38)) | INTG-1 | WI-12b | todo |
 | WI-12i | GitHub adapter: oracle harness public key and `lightsout-oracle-report` / `.sig` artifact reads, which need a forge artifact-read interface ([#39](https://github.com/elliott-davis/lightsout/issues/39)) | INTG-1 | WI-12b, WI-16 | todo |
 | WI-12j | GitHub adapter: IssueWriter proper: keyed CreateIssue, UpdateIssueBody, SetIssueType, AddSubIssue, the idempotency marker and the `forge.IssueWriter` assertion ([#40](https://github.com/elliott-davis/lightsout/issues/40)) | INTG-1 | WI-12b | todo |
+| WI-12k | Serve: credential origin (https, exact API host and port) and a webhook secret minimum length ([#41](https://github.com/elliott-davis/lightsout/issues/41)) | SEC-1, INTG-1 | WI-12b | todo |
+| WI-12l | Serve: load the install at the pinned revision, and tie `--store memory` to a dev mode ([#42](https://github.com/elliott-davis/lightsout/issues/42)) | NFR-4, NFR-5, SEC-10 | WI-12b | todo |
+| WI-12m | Audit checkpoints: single-writer lock, missing checkpoint at seq 0, pgstore context sentinels ([#43](https://github.com/elliott-davis/lightsout/issues/43)) | NFR-4, SEC-1 | WI-12b | todo |
+| WI-12n | GitHub adapter: exact-grant token mint on user-owned repositories (check early in WI-12c) ([#44](https://github.com/elliott-davis/lightsout/issues/44)) | INTG-1, SEC-3 | WI-12b | todo |
+| WI-12o | GitHub adapter: verify GitHub's replies to check, label and comment writes ([#45](https://github.com/elliott-davis/lightsout/issues/45)) | INTG-1, SEC-11 | WI-12b | todo |
+| WI-12p | GitHub adapter: App-JWT client response cap and a GHES `/api/v3/` serve test ([#46](https://github.com/elliott-davis/lightsout/issues/46)) | INTG-1, SEC-1, NFR-2 | WI-12b | todo |
+| WI-12q | Activation plan check: distinct path rendering, no approval command for hidden paths, never a required check (before WI-18's PublishPlan call site) ([#47](https://github.com/elliott-davis/lightsout/issues/47)) | CON-2, PIP-2, SEC-11 | WI-12b | todo |
+| WI-12r | Bounded `switches.CheckOutput` rendering and unused `markdown` exports ([#48](https://github.com/elliott-davis/lightsout/issues/48)) | FLG-2, INTG-1 | WI-12b | todo |
 | WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b, WI-12g, WI-12h, WI-12j | todo |
 
 - **WI-08** `internal/forge`: issues and comments with authenticated authors and edit state; issue types and
@@ -202,6 +210,7 @@ any whose dependencies aren't done.
     - **Conclusions.** Map stale, action_required and startup_failure to a completed non-success value, never ConclusionNone. ListJobExecutions lists Actions jobs only. Set SupersededBy on every older attempt.
     - **Conformance:** an incomplete record's RunAttempt equals its run's attempt (gate's older-records skip relies on it). Fixtures: matrix names, a single-leg rerun, a reusable callee, a skipped job with started_at set, and the twin-ambiguity cases through the fake.
   From WI-12b (#22): WI-12g and WI-12h carry the acceptance items WI-12b left untested: one winner when two pushes race, executable mode surviving a readback, and a stale enqueue changing nothing.
+  From WI-12b (edd3556): WI-12b is a slice of INTG-1, not its completion; the rest is WI-12g–j, WI-12c, WI-17/18 and WI-19. Follow-ups WI-12k–r (#41–#48) cover: credential-origin and webhook-secret hardening (`credential-origin-exact-port`, `github-url-https`, `webhook-secret-min-length`); install provenance and the memory-store guard (`install-revision-provenance`, `memory-store-dev-guard`); checkpoint and pgstore startup (`checkpoint-dir-exclusive-lock`, `checkpoint-required-at-seq-zero`, `pgstore-conn-error-ctx-sentinel`); the user-account token mint (`token-org-grant-user-account`); write-reply verification (`check-output-body-equality`, `remove-label-labels-array-present`, `update-check-run-expected-head`); App-JWT cap and GHES (`appauth-response-cap`, `ghes-serve-test`); the plan check (`plan-check-path-truncation`, `neutral-check-never-required`); and hygiene (`switches-render-bounded-alloc`, `markdown-unused-exports`). WI-12c: run the live user-owned-repository check (WI-12n) first, since it may block the WI-40 sandbox; once fixtures record GitHub's echo of check output and comment bodies, do WI-12o.
   From WI-23: publish the switches.Render output as App check output, within the Checks output size limit (with an "N more" line). Add fixtures that prove escaped `@`, `::` and `#` produce no mention and no annotation.
 
 ## Phase 3: Verify
@@ -261,6 +270,7 @@ any whose dependencies aren't done.
   baseline gates (SEC-4). Every agent commit carries the contract's trailer (NFR-6). Issues and Checks show the stage
   and disposition (PIP-1).
   From WI-12b: this item owns the production call sites of `activation.PublishPlan` (publish on each protected proposal's head) and `switches.CheckOutput`. `lightsout/contract-activation` is informational and its neutral conclusion satisfies a required check, so an install check should refuse a ruleset that requires it.
+  From WI-12b: WI-12q (#47) must land before the first `activation.PublishPlan` call site: today the plan check can cut distinct paths to the same text and publish an area's approval command while hiding its paths. Decide with the first `UpdateCheckRun` caller whether update takes an expected head (WI-12o).
   From WI-08: BranchRules(default) must be Complete, require the merge queue, require the factory verdict by the factory App ID, and have no agent bypass actors. Empty rules mean a failing install. Read NFR-6 trailers from DiffReader.Commits. Add check output fields for PIP-1.
   From WI-13:
     - **Target and evidence.** Build gate.Target from the PR's own queue member (Members[i].CandidateSHA), never the group tip. Any fetch error means Evidence{Complete:false}.
@@ -303,6 +313,7 @@ any whose dependencies aren't done.
     named `lightsout-testbed-*`.
   - **Boundaries:** this is contributor tooling, not the factory harness (SEC-9), and it is not part of the offline
     install or the BOM (NFR-8). No new third-party module without a justification.
+  - **From WI-12b:** if the sandbox repo is owned by a user account, the exact-grant mint check may refuse to start (WI-12n, #44); check it first. Name the install repository and path so serve can load the install at the pinned revision (WI-12l, #42), and decide the dev flag surface for `--store memory`.
 
 ## Phase 4: Intake and holdouts
 

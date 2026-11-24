@@ -339,3 +339,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Waiting on a person is a first-class state.** A session paused on a question still owns its item. The scheduler should route the question to the person and keep the item reserved, not reassign it after a quiet period.
 - **Check the artifacts, not only the actor.** Dirty worktrees, open branches and unrecorded commits are evidence of work in flight even when the actor looks idle. A safe scheduler checks both before it starts anything.
 
+
+## 27. A reviewer that didn't run was counted as a clean review
+
+**What happened.** WI-12b ran four review rounds in the `work-item` workflow. In rounds 3 and 4 the Codex reviewer hit its usage limit ("try again at Nov 24th, 2026 1:32 AM") and returned no findings.
+- **The failure:** the reviewer agent's summary said, correctly, that the review had not run. The workflow only counted findings, so its history shows `codex: 0` for both rounds, the same as a clean pass. The round-3 fixes reached the commit stage without the Codex review the dispatcher requires in every round.
+- **The second stall:** the commit stage then failed on SSH signing (1Password: "failed to fill whole buffer"), because the signer needs the user present. The work was finished, but nothing could land until both the user and the Codex quota came back.
+- **What caught it:** the dispatcher read the journal after the commit failure. Had the commit succeeded, nobody would have noticed the missing reviews.
+
+**Product implication.**
+- **A gate result has three values, not two (PIP-2, AGT-3).** "Passed", "failed" and "didn't run" must stay distinct all the way into the decision. A reviewer or check that errored, timed out or was rate-limited is missing evidence. It must never count as zero findings, and the review policy must say whether the run may go ahead without it.
+- **Quota and credentials are run dependencies (RUN-4, COST-1).** Model quotas, signing keys and approval prompts that need a person are resources the scheduler should check before it starts a long run, and fail fast on, rather than finding out at the last stage.
+- **Waiting on a resource is a first-class state (see note 26).** "Done, waiting for a signer" should be a state the scheduler can see and resume, not a failure that someone has to reconstruct from logs.
