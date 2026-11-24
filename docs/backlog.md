@@ -19,6 +19,19 @@ lands. Design notes for larger items live in [docs/design/](design/).
 4. **Runtime, cost and operations last** among the code items, since they wrap stages that already work against
    fakes. Qualification (milestones A and B) closes v1.
 
+## Current run order
+
+Dependency order says what *can* run; this says what runs next. On 2026-11-23 the user prioritized a testable slice:
+a sandbox repo on real GitHub, where a hand-written PR gets a real factory verdict. GitHub (issues, comments, check
+runs) is the factory's only v1 UI. The dispatcher (`/drive-backlog`) takes items from this list, top first, skipping
+any whose dependencies aren't done.
+
+1. **WI-12b** `factory serve` wiring and the write interfaces, so the factory can post to GitHub.
+2. **WI-17**, then **WI-18**, the Verify stage and merge. WI-18 folds in WI-23d and needs the #25 decision.
+3. **WI-40** Dev sandbox: a hand-written PR in a disposable repo gets the Verify verdict as a check run.
+4. **WI-19** Intake on issues (refuse `forge.Issue.IsPullRequest`), then **WI-20** and **WI-22**.
+5. **WI-21a** before **WI-24**, then **WI-25**, then dependency order for the rest.
+
 ## Phase 1: domain foundations
 
 | WI | Work item | Requirement IDs | Depends on | Status |
@@ -203,6 +216,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-16b | Oracle: contract-pinned allowed nondeterminism ([#15](https://github.com/elliott-davis/lightsout/issues/15)) | PIP-13 | WI-16 | deferred: post-v1 unless WI-38 needs it |
 | WI-17 | Non-switchable changes | PIP-9 | WI-14, WI-15 | todo |
 | WI-18 | Verify orchestrator and merge | PIP-1, PIP-2, SEC-2, SEC-4, NFR-6 | WI-13–WI-17, WI-10 | todo |
+| WI-40 | Dev sandbox: drive `factory serve` from a disposable GitHub repo | — (contributor tooling; exercises PIP-1, INTG-1) | WI-12b, WI-18 | todo |
 
 - **WI-13** Every mandatory gate needs an execution record with its trusted producer, workflow identity, pinned
   revision, job identity, merge-group SHA, actual execution and explicit success. Skipped, neutral, missing, stale,
@@ -270,6 +284,19 @@ lands. Design notes for larger items live in [docs/design/](design/).
     - **Approvals.** On `needs-authorization`, authorize every `Decision.RequiredApprovals` target (`OpApprovePathException`, path-owner role) at execution time, in the merge transaction, with `authz.AuthorizeAll`. Re-check the active policy revision against `Decision.PolicyRevision` in that transaction. Never cache a grant.
     - **Routing.** A PR that touches protected paths fails `factory/protected-path` even when it touches only protected paths. Only a separately identified owner-led proposal goes to `internal/activation`, by PR identity, never by content.
     - **Config and output.** Set `review.Config.SizeGateID` to `shape.GateReviewBudget` (INT-20). Build `shape.PlanItem` only from the approved plan revision of this PR (WI-20), never from a file the PR can edit: `CrossContracts`, `BudgetJustification` and `NonSwitchable` each relax a gate. Test: a plan revision other than the approved one gets no crossing, justification or isolation credit. Escape `Result.Paths` in check output.
+
+- **WI-40** A way to test the factory by hand through GitHub, its v1 UI. It is out of numeric order because the
+  user prioritized a testable slice (2026-11-23). Build it on `testbeds/`: disposable `lightsout-testbed-*` repos,
+  the read and write Apps, and restore on exit.
+  - **Scope:** a `testbeds` command that creates or resets `lightsout-testbed-sandbox` with a seeded contract,
+    CODEOWNERS and a gate workflow; forwards webhooks to a local `factory serve` (dev only, never in the install
+    path); and a short runbook in `testbeds/README.md`.
+  - **Acceptance:** opening a hand-written PR in the sandbox produces a factory check run with the Verify verdict
+    and its reasons. A PR that touches a protected path is refused, and the check names the gate. A code-owner
+    approval of the exact head moves it on. Teardown restores the repo, and the command refuses any repo not
+    named `lightsout-testbed-*`.
+  - **Boundaries:** this is contributor tooling, not the factory harness (SEC-9), and it is not part of the offline
+    install or the BOM (NFR-8). No new third-party module without a justification.
 
 ## Phase 4: Intake and holdouts
 
