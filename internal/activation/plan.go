@@ -312,55 +312,79 @@ func (a *Activator) defaultRef(ctx context.Context, repo forge.RepoID) (string, 
 // loadTrusted loads the trusted contract set, compiles it under the current baseline and loads the trusted
 // CODEOWNERS. At generation 0 the trusted set is empty.
 func (a *Activator) loadTrusted(ctx context.Context, p *Plan) error {
-	if p.active == nil {
-		set, err := contract.NewSet(p.base)
-		if err != nil {
-			return fmt.Errorf("empty trusted set: %w", err)
-		}
-		p.trustedSet = set
-	} else {
-		set, err := a.loadSet(ctx, p.rd, p.repo, p.base, ReasonTrustedInvalid)
-		if err != nil {
-			return err
-		}
-		if !sameFiles(set.Files(), p.active.Contracts) {
-			return blocked(ReasonTrustedInvalid)
-		}
-		p.trustedSet = set
-	}
-	pol, err := contract.Compile(p.trustedSet, a.baseline, a.cfg.Defaults)
+	set, pol, err := a.trustedPolicy(ctx, p.rd, p.repo, p.base, p.active)
 	if err != nil {
-		var ve *contract.ValidationError
-		if errors.As(err, &ve) {
-			return blocked(ReasonTrustedInvalid)
-		}
-		return fmt.Errorf("compile trusted contracts: %w", err)
+		return err
 	}
-	p.trusted = pol
-	owners, err := a.loadOwners(ctx, p.rd, p.repo, p.base)
+	p.trustedSet, p.trusted = set, pol
+	owners, err := a.trustedOwners(ctx, p.rd, p.repo, p.base, p.active)
 	if err != nil {
 		return err
 	}
 	p.owners = owners
-	return a.checkOwnersDigest(ctx, p)
+	return nil
+}
+
+// trustedPolicy loads the contract set at base (the active revision, or an empty set at generation 0, when active is
+// nil), requires it to be the set the activation recorded, and compiles it under the current baseline. Every caller
+// shares it, so the digest checks exist once.
+func (a *Activator) trustedPolicy(ctx context.Context, rd Forge, repo forge.RepoID, base string, active *policyState) (*contract.Set, *contract.Policy, error) {
+	var trusted *contract.Set
+	if active == nil {
+		set, err := contract.NewSet(base)
+		if err != nil {
+			return nil, nil, fmt.Errorf("empty trusted set: %w", err)
+		}
+		trusted = set
+	} else {
+		set, err := a.loadSet(ctx, rd, repo, base, ReasonTrustedInvalid)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !sameFiles(set.Files(), active.Contracts) {
+			return nil, nil, blocked(ReasonTrustedInvalid)
+		}
+		trusted = set
+	}
+	pol, err := contract.Compile(trusted, a.baseline, a.cfg.Defaults)
+	if err != nil {
+		var ve *contract.ValidationError
+		if errors.As(err, &ve) {
+			return nil, nil, blocked(ReasonTrustedInvalid)
+		}
+		return nil, nil, fmt.Errorf("compile trusted contracts: %w", err)
+	}
+	return trusted, pol, nil
+}
+
+// trustedOwners loads the trusted CODEOWNERS at base and requires it to match the activation's record.
+func (a *Activator) trustedOwners(ctx context.Context, rd Forge, repo forge.RepoID, base string, active *policyState) (*codeowners.File, error) {
+	owners, err := a.loadOwners(ctx, rd, repo, base)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.checkOwnersDigest(ctx, rd, repo, base, active, owners); err != nil {
+		return nil, err
+	}
+	return owners, nil
 }
 
 // checkOwnersDigest requires the trusted CODEOWNERS at the active revision to be the file the activation recorded:
 // the same path and the same raw bytes, or no file at all when none was recorded. Anything else means the active
 // state no longer describes the repository at its revision. The record of the first activation is empty (no active
 // state), so there is nothing to compare.
-func (a *Activator) checkOwnersDigest(ctx context.Context, p *Plan) error {
-	if p.active == nil {
+func (a *Activator) checkOwnersDigest(ctx context.Context, rd Forge, repo forge.RepoID, base string, active *policyState, owners *codeowners.File) error {
+	if active == nil {
 		return nil
 	}
-	want := p.active.Codeowners
+	want := active.Codeowners
 	switch {
-	case want == nil && p.owners.Path() == "":
+	case want == nil && owners.Path() == "":
 		return nil
-	case want == nil || p.owners.Path() != want.Path:
+	case want == nil || owners.Path() != want.Path:
 		return blocked(ReasonTrustedInvalid)
 	}
-	sum, err := a.sumAt(ctx, p.rd, p.repo, p.base, want.Path, ReasonTrustedInvalid)
+	sum, err := a.sumAt(ctx, rd, repo, base, want.Path, ReasonTrustedInvalid)
 	if err != nil {
 		return err
 	}

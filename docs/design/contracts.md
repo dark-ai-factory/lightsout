@@ -152,7 +152,8 @@ The minimum makes loosening ineffective by construction. Validation still report
   descendant rule and the folded forms below.
 
 Verify (WI-14) reads CON-7 literally: a change is admitted when every path is writable, or when every path is
-read-only and a current path owner approves. A mixed change fails.
+read-only and a current path owner approves. A mixed change fails. `internal/shape` owns the change-level
+decisions (see [shape.md](shape.md)).
 
 ### Protected paths
 

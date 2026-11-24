@@ -107,6 +107,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | done (cf69d63) |
 | WI-12d | GitHub adapter: mid-list pagination deletions, bypass types that keep EnforceAdmins ([#28](https://github.com/elliott-davis/lightsout/issues/28)) | SEC-10, SEC-2 | WI-12a | todo |
 | WI-12e | GitHub adapter: report content-driven size limits as ErrTooLarge, truncated Commits as non-empty; label pre-planning intake refusals ([#32](https://github.com/elliott-davis/lightsout/issues/32)) | NFR-5, SEC-10 | WI-12a, WI-11 | todo |
+| WI-12f | GitHub adapter: cache trees per commit, budget tree-walk requests, over-bound walk is ErrTooLarge ([#36](https://github.com/elliott-davis/lightsout/issues/36)) | SEC-1 | WI-12a | todo |
 | WI-12b | Write interfaces, `factory serve` wiring and publishing the activation plan ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
 | WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b | todo |
 
@@ -191,7 +192,10 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | --- | --- | --- | --- | --- |
 | WI-13 | Gate-of-record evaluation | PIP-2, CON-4 (execution match), SEC-11 (foreign check) | WI-03, WI-08 | done |
 | WI-13a | Gate registration rules and caller binding for reusable workflows ([#26](https://github.com/elliott-davis/lightsout/issues/26)) | PIP-2, SEC-11 | WI-13, WI-12a | todo |
-| WI-14 | Path, protected-path and PR shape gates | CON-7, CON-6, INT-18, INT-19 | WI-11 | todo |
+| WI-14 | Path, protected-path and PR shape gates | CON-7, CON-6, INT-18, INT-19 | WI-11 | done (WI-14 commit) |
+| WI-14a | Shape: trusted generator mapping for "generated output rides with its source" ([#33](https://github.com/elliott-davis/lightsout/issues/33)) | INT-18 | WI-14 | todo |
+| WI-14b | Verify: submodules (gitlinks, .gitmodules) added by an agent change are a dependency change ([#34](https://github.com/elliott-davis/lightsout/issues/34)) | SEC-4, PIP-9 | WI-14, WI-17 | todo |
+| WI-14c | Protect `.gitattributes` by default: planted generated evidence and checkout filters ([#35](https://github.com/elliott-davis/lightsout/issues/35)) | CON-6, INT-19, SEC-1 | WI-14 | todo |
 | WI-15 | Review policy and evidence rule | AGT-3, AGT-4, AGT-5, SEC-5, AGD-3, CON-8, INT-20 | WI-03, WI-06 | done |
 | WI-15a | Review evidence: dismissals and cross-claim confirmations ([#7](https://github.com/elliott-davis/lightsout/issues/7)) | AGT-4, SEC-11 | WI-15 | todo |
 | WI-16 | Dark-merge oracle evaluation | PIP-13, PIP-4, INT-10 (comparison) | WI-13 | done |
@@ -233,6 +237,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
     - Bump `Generation` on every edit to impact, recovery, callers or rollout order, including an edit that is later restored. Never reuse a generation. ImpactRevision and RecoveryRevision are digests of the recorded effects and steps. Include the old paths of renames in OwnerAreas.
     - Still owned here: independent mandatory gate results, errant flag-off side effects (WI-16), isolation under INT-18 (WI-14), expand and contract trains, and "missing evidence requires coverage or replanning". Open decision: whether PIP-9 approvals need their own authz operation.
   From WI-16: `oracle.Evaluate` reports an errant flag-off side effect as a `difference` on the affected boundary (for example `queued-jobs`). WI-17 consumes that for non-switchable changes; it never downgrades it.
+  From WI-14: build `shape.PlanItem.NonSwitchable` from the approved declaration. `factory/shape-non-switchable` checks only that every changed path matches the declared patterns, so the declaration's patterns need owner approval (a `**` declaration isolates nothing). Isolating two logical changes inside one file is this item's evidence and WI-18's enforcement.
 - **WI-18** The control plane alone merges, through the queue (SEC-2). Secret and dependency scans are mandatory
   baseline gates (SEC-4). Every agent commit carries the contract's trailer (NFR-6). Issues and Checks show the stage
   and disposition (PIP-1).
@@ -259,6 +264,12 @@ lands. Design notes for larger items live in [docs/design/](design/).
     - **Fix.** Also require the visible reproducer from WI-22 to fail on the baseline and pass on the candidate (INT-10); Evaluate checks only the comparison.
     - **Sensitive paths.** An oracle pass never satisfies SEC-5: sensitive paths still need WI-15's security sign-off at merge.
     - **Known limit.** The forced-off run doesn't exercise a call site's code fallback when the key is absent ([#14](https://github.com/elliott-davis/lightsout/issues/14)).
+  From WI-14 (docs/design/shape.md):
+    - **Inputs.** Map `activation.(*Activator).Active` onto `shape.Trusted` (Policy, Owners, OwnersErr). `ErrNoActivePolicy` (generation 0) blocks every product change. Pass the live merge group to `shape.Collect`; `ErrNotMember` means the candidate is not this member's two-parent merge, so never judge it. A `*BlockedError` from `Active` is a failing install, not a retry.
+    - **Install check.** The merge queue must use the MERGE method (squash and rebase queues build single-parent candidates, so every PR fails `ErrNotMember`). Refuse a repo where a protected location is a symlink or a gitlink, or sits below one (`protected-location-indirect`).
+    - **Approvals.** On `needs-authorization`, authorize every `Decision.RequiredApprovals` target (`OpApprovePathException`, path-owner role) at execution time, in the merge transaction, with `authz.AuthorizeAll`. Re-check the active policy revision against `Decision.PolicyRevision` in that transaction. Never cache a grant.
+    - **Routing.** A PR that touches protected paths fails `factory/protected-path` even when it touches only protected paths. Only a separately identified owner-led proposal goes to `internal/activation`, by PR identity, never by content.
+    - **Config and output.** Set `review.Config.SizeGateID` to `shape.GateReviewBudget` (INT-20). Build `shape.PlanItem` only from the approved plan revision of this PR (WI-20), never from a file the PR can edit: `CrossContracts`, `BudgetJustification` and `NonSwitchable` each relax a gate. Test: a plan revision other than the approved one gets no crossing, justification or isolation credit. Escape `Result.Paths` in check output.
 
 ## Phase 4: Intake and holdouts
 

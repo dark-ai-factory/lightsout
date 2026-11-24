@@ -95,6 +95,11 @@ func dirKey(seg string) string {
 	return clean(cases.Fold().String(s))
 }
 
+// SegmentKey is the canonical key of one path segment: two names with the same key land in the same place on a
+// case-insensitive or normalizing checkout (case, Unicode normalization, combining marks, invisible characters and
+// trailing dots and spaces are ignored). It is for consumers that must tell a path's siblings from each other.
+func SegmentKey(seg string) string { return dirKey(seg) }
+
 // defaultIgnorable reports whether r has the Unicode property
 // Default_Ignorable_Code_Point (DerivedCoreProperties.txt): code points that
 // render as nothing and so can hide inside a name.

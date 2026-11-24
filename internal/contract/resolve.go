@@ -118,6 +118,11 @@ type PathPolicy struct {
 	// AccessSource is the shallowest contract file whose local verdict equals
 	// Access, [SourceProtected] for a protected path, or "" if the path is uncovered.
 	AccessSource string
+	// AccessFolded is true when the access verdict was decided only through a folded form of the path (a case, Unicode
+	// normalization, invisible-character or trailing-dot variant): no pattern of the deciding contract matched the path
+	// as written. A consumer that must name the path to something that does not fold, such as CODEOWNERS, must not
+	// trust it. It is false for an uncovered or protected path.
+	AccessFolded bool
 	// Protected is true for contract files and the baseline's protected paths.
 	// They are always AccessForbidden: contract changes go through their own
 	// review path (CON-2, CON-6), never through an agent's change.
@@ -227,29 +232,31 @@ func (p *Policy) forPath(path string, b *workBudget) (PathPolicy, *stackData, er
 // ReadOnly. A readOnly match in a folded form only caps the level's own
 // verdict at ReadOnly: it must never lift a path the level would call None, so
 // "API/x" is None, not read-only, when writable is ["src/**"] and readOnly is ["api/**"].
-func localAccess(l *level, path string, forms pathForms, b *workBudget) (Access, bool) {
+//
+// folded is true when the verdict rests on a folded form only: nothing matched the path as written at this level.
+func localAccess(l *level, path string, forms pathForms, b *workBudget) (a Access, ok, folded bool) {
 	if anyDenies(l.forbidden, forms, b) {
-		return AccessForbidden, true
+		return AccessForbidden, true, !exactDenies(l.forbidden, forms, b)
 	}
 	if exactDenies(l.readOnly, forms, b) {
-		return AccessReadOnly, true
+		return AccessReadOnly, true, false
 	}
 	readOnlyForm := otherDenies(l.readOnly, forms, b)
 	if !l.hasWrite {
 		if readOnlyForm {
-			return AccessReadOnly, true
+			return AccessReadOnly, true, true
 		}
-		return AccessNone, false
+		return AccessNone, false, false
 	}
 	for i := range l.writable {
 		if l.writable[i].matchExact(path, forms, b) {
 			if readOnlyForm {
-				return AccessReadOnly, true
+				return AccessReadOnly, true, true
 			}
-			return AccessWritable, true
+			return AccessWritable, true, false
 		}
 	}
-	return AccessNone, true
+	return AccessNone, true, false
 }
 
 func (p *Policy) resolveAccess(pp *PathPolicy, stack []*level, forms pathForms, b *workBudget) {
@@ -261,8 +268,8 @@ func (p *Policy) resolveAccess(pp *PathPolicy, stack []*level, forms pathForms, 
 			pp.SensitiveSources = append(pp.SensitiveSources, l.file)
 		}
 		// A strict comparison keeps the shallowest contract among equal verdicts.
-		if a, ok := localAccess(l, pp.Path, forms, b); ok && (!have || a < pp.Access) {
-			pp.Access, pp.AccessSource, have = a, l.file, true
+		if a, ok, folded := localAccess(l, pp.Path, forms, b); ok && (!have || a < pp.Access) {
+			pp.Access, pp.AccessSource, pp.AccessFolded, have = a, l.file, folded, true
 		}
 	}
 	if !have {
@@ -271,7 +278,7 @@ func (p *Policy) resolveAccess(pp *PathPolicy, stack []*level, forms pathForms, 
 	}
 	if anyDenies(p.protected, forms, b) {
 		pp.Protected = true
-		pp.Access, pp.AccessSource = AccessForbidden, SourceProtected
+		pp.Access, pp.AccessSource, pp.AccessFolded = AccessForbidden, SourceProtected, false
 	}
 }
 

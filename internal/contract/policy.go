@@ -98,6 +98,8 @@ type Policy struct {
 	compileSpent                                int64 // work Compile spent validating, for tests and tuning
 	// protected matches paths no contract may open up: contract files and Baseline.Protected.
 	protected []pat
+	// locations are the literal places the protected patterns name or sit below (see [Policy.ProtectedLocations]).
+	locations []protectedLocation
 	root      *stackData // baseline-only stack data, for paths no contract covers
 }
 
@@ -173,6 +175,7 @@ func analyze(set *Set, b Baseline, d Defaults, limits budgets, scope []string) (
 		defaults:  d,
 		known:     knownAgents(b),
 		protected: protected,
+		locations: compileLocations(b.Protected),
 		root:      baselineStack(b),
 
 		compileBudget: limits.compile, forPathBudget: limits.forPath, resolveBudget: limits.resolve,
