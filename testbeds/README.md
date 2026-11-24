@@ -177,3 +177,61 @@ Choices the owner may want to move, all visible in the code:
   The wi-23b `kdump` records the greatest of eight runs to stabilise its corpus; this testbed runs each reader once and
   shows what it got.
 - Timings and peak RSS vary by machine. The RSS watchdog polls every 15 ms.
+
+---
+
+# Decision testbed: how the install check reads ruleset bypass actors (WI-18, issue #25)
+
+Also **not product code**. GitHub returns a ruleset's `bypass_actors` only to a caller with write access to the
+ruleset, so the factory's read token (`administration: read`) never sees it, and WI-12a's `BranchRules` fails closed
+(`Complete=false`). Four options: (1) a dedicated `administration: write` token used only for the install check,
+(2) a human attestation (a digest of the ruleset without its bypass list), (3) org-level rulesets managed outside the
+repo, (4) accept partial evidence and hold every merge for lights-on (CON-8). This testbed runs all four against a
+real repository.
+
+## Setup facts
+
+| Thing | Value |
+| --- | --- |
+| Repo | `elliott-davis/lightsout-testbed-rulesets` (public, ID 1468846672, default branch `main`) |
+| Ruleset | `testbed-main`, ID 27904819, active, rules `deletion`, `non_fast_forward`, `pull_request`, bypass `RepositoryRole` 5 (admin) always |
+| Read App | ID 5897061, installation 185215965, `administration:read contents:read metadata:read`, key `~/.config/lightsout-testbed/read.pem` |
+| Write App | ID 5897067, installation 185216023, `administration:write contents:read metadata:read`, key `~/.config/lightsout-testbed/write.pem` |
+| Local state | `~/.config/lightsout-testbed/original-ruleset.json` (snapshot, saved before the first mutation) and `attestation.json` |
+
+Factory-side reads go through the product adapter (`internal/forge/github`: `ParsePrivateKey`, `NewTokenSources`,
+`BranchRules`). Because `BranchRules` collapses any bypass entry into `BypassOther=true`, the testbed also fetches the
+raw ruleset with a plain HTTP request using a token from the same source, to show who can bypass. The human-admin
+actions (drift, attest, restore) go through the `gh` CLI with your own credentials. The tool refuses to mutate any
+repository whose name does not start with `lightsout-testbed-`.
+
+## Run it
+
+```sh
+cd testbeds
+go run ./cmd/rulesets                      # show: the live state under all four options
+go run ./cmd/rulesets -confirm -merges 5   # also hold 5 simulated merges, y/n on stdin for each (option 4)
+go run ./cmd/rulesets attest               # a human export; writes attestation.json
+go run ./cmd/rulesets drift agent-bypass   # org-owned repo: add the read App; user-owned (GitHub refuses App bypass actors there): add the write role (4)
+go run ./cmd/rulesets drift rule-change    # remove the non_fast_forward rule
+go run ./cmd/rulesets drift clean          # bypass_actors = []
+go run ./cmd/rulesets restore              # put back the saved original
+go run ./cmd/rulesets tour                 # the scripted run; -yes skips the Enter pauses; always restores at the end
+go test ./... && go vet ./...              # no network
+```
+
+Flags: `-repo`, `-repo-id`, `-read-app`, `-read-inst`, `-write-app`, `-write-inst`, `-keys DIR` (keys, snapshot and
+attestation), `-ruleset NAME`, `-merges N`, `-confirm`, `-yes`. The defaults are the values above. After each
+mutation the tool polls the raw ruleset with the write token for up to 15 s until it reflects the change.
+
+## What each option shows
+
+| Option | What the factory knows | Install check | Agent bypass noticed? |
+| --- | --- | --- | --- |
+| 1 Admin token | `BranchRules` from the write token plus the raw bypass list | pass only if Complete, enforcement active, and no agent-reachable bypass actor (an App, deploy key, team, or any repository role other than 5/admin; unknown types fail closed). Admin role and org admin are an informational line | Yes, on every check, and it names the actor. Needs a WI-18 adapter change: `BranchRules` cannot say which actor bypasses |
+| 2 Attestation | The read token's visible digest (name, target, enforcement, conditions, rules) against the admin's recorded digest and the agent-bypass verdict at export | pass when the digests match and the export had no agent bypass; needs human when there is no attestation or the digest moved | No. The bypass list is not in the digest, so a bypass-list change keeps the digests matching and goes unseen. Only a visible-rule change is noticed |
+| 3 Org rulesets | The repo owner type from `GET /repos` | n/a: the repo is owned by a user. It would take an org plus org rulesets managed outside the repo | n/a |
+| 4 Partial evidence | The read token's `BranchRules` is `Complete=false` | needs human for every merge (CON-8); `-confirm` makes you answer y/n for each one and reports the time spent | n/a: the list is never examined |
+
+`tour` goes clean + attested, then adds an agent-reachable bypass (option 1 FAILs and names it, option 2 still passes: the
+drift is unseen), then removes a rule (option 2 notices), restores the original, and prints a states by options table.
