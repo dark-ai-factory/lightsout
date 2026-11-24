@@ -103,7 +103,7 @@ any whose dependencies aren't done.
 | WI-08 | Forge interface and in-memory fake | INTG-1 (interface) | WI-06 | done |
 | WI-08a | Forge fake: remaining denial tests and fidelity ([#5](https://github.com/elliott-davis/lightsout/issues/5)) | SEC-2, SEC-3, SEC-11 | WI-08 | todo |
 | WI-09 | CODEOWNERS ownership resolution | CON-2 (ownership) | WI-08 | done |
-| WI-10 | State store and event loop (lands as WI-10a–c, see design/state.md) | NFR-5 (event paths), NFR-4 (durable store) | WI-05, WI-08 | in progress |
+| WI-10 | State store and event loop (lands as WI-10a–c, see design/state.md) | NFR-5 (event paths), NFR-4 (durable store) | WI-05, WI-08 | done (WI-10a–c) |
 | WI-10a | Store: interfaces, PostgreSQL and in-memory, audit backend, checkpoints | NFR-4, NFR-5 | WI-05, WI-08 | done |
 | WI-10b | Webhook ingestion over an OpenAPI-first chi surface | NFR-5 | WI-10a | done |
 | WI-10c | Event loop (NFR-5 coverage: the comment-command path; issue, review and check events are re-read placeholders until WI-18/WI-19) | NFR-5 | WI-10b | done (6cd9fce) |

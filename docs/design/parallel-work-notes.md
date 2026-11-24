@@ -372,3 +372,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **A review fix can change the plan, so the plan must be rechecked (INT-14, INT-15).** When a fix adds an input that another item must produce, the factory should check that a scheduled item produces it before the downstream merge. If none does, it opens a replan for the spec writer, rather than leaving it to a note.
 - **Fail closed on a missing producer, but say so early.** Pending is the safe answer (P4), but a gate that cannot pass until unplanned work lands should be shown to the owner as "blocked on a missing producer", with the item that would supply it (PIP-1).
+
+## 28. A running scheduler used a stale copy of its own workflow
+
+**What happened.** After WI-12b landed, the dispatcher committed a change to the `work-item` workflow. One new option, `allowUnsigned`, let the commit step fall back to an unsigned commit while the user was away and the SSH signer was locked. It then launched WI-17 by name with that option.
+- **The failure:** the session had loaded the named workflow when it started, so WI-17 ran the old script. That script ignored the option, refused `--no-gpg-sign` (correctly, given its own rules) and failed at the commit stage, about 70 minutes into the run. The arguments were accepted without an error, even though the script couldn't honor them.
+- **How it was handled:** the dispatcher compared the persisted run script with the repo file. It patched only the commit, record and integrate stages of the persisted copy, so the cached plan, implementation and review results were replayed, and resumed the run. Later launches use the repo file by path.
+
+**Product implication.**
+- **Pin the workflow version a run uses, and record it (NFR-4, RUN-5).** A run's record should name the exact definition it executed, by digest. That makes "which rules governed this merge" answerable, and makes a stale definition visible before the run starts rather than after.
+- **Reject arguments the definition doesn't declare.** An option the script doesn't know about should fail at launch, not be dropped silently. This is the same fail-closed rule the factory applies to contracts (CON-11, unknown fields).
+- **Policy changes take effect at a defined point.** When the control loop's own rules change mid-run, the scheduler must decide explicitly whether in-flight runs keep the old version or move to the new one. Neither should happen by accident of process lifetime.
