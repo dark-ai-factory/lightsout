@@ -6,6 +6,7 @@ package github
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/elliott-davis/lightsout/internal/forge"
 )
 
 type countingTokens struct{ calls int }
@@ -151,5 +154,17 @@ func TestNoRetryForABodyThatCannotBeReplayed(t *testing.T) {
 	_ = resp.Body.Close()
 	if len(inner.bodies) != 1 || resp.StatusCode != http.StatusUnauthorized || tokens.n != 1 {
 		t.Fatalf("bodies = %q, status %d, %d tokens: a body that can't be replayed was retried", inner.bodies, resp.StatusCode, tokens.n)
+	}
+}
+
+func TestEsc_RefusesDotSegments_SEC11(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{".", ".."} {
+		if _, err := esc("a", s); !errors.Is(err, forge.ErrInvalid) {
+			t.Errorf("esc(%q): err = %v", s, err)
+		}
+	}
+	if got, err := esc("a/b c", "..x"); err != nil || got != "a%2Fb%20c/..x" {
+		t.Errorf("esc ordinary = %q, %v", got, err)
 	}
 }

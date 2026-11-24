@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/elliott-davis/lightsout/internal/yamlsafe"
+	"github.com/elliott-davis/lightsout/internal/markdown"
 )
 
 // parseError is a strict-JSON failure at a place in the document.
@@ -138,52 +138,9 @@ func (p *jsonParser) array(depth int) (any, *parseError) {
 // escapeLimit bounds one escaped repository-supplied string.
 const escapeLimit = 200
 
-// escape makes untrusted text safe for one line of a Markdown table, a GitHub check and a CI log. It escapes
-// everything yamlsafe.Escape does (control and format characters, invalid UTF-8, backslash, '#'), then
-// [markdownSafe]. Backslashes are already doubled, so an escaped form cannot be forged by input that contains it.
-func escape(s string) string { return markdownSafe(yamlsafe.Escape(s, escapeLimit)) }
-
-// markdownSafe escapes what GitHub renders specially in text that is already printable: mentions, HTML, links,
-// code spans, tables, the "::" of a workflow command, and the autolinks "://" and "www.".
-func markdownSafe(s string) string {
-	s = strings.NewReplacer(
-		"@", `\x40`, "<", `\x3c`, ">", `\x3e`, "&", `\x26`, "`", `\x60`, "[", `\x5b`, "]", `\x5d`,
-		"(", `\x28`, ")", `\x29`, "|", `\x7c`, "*", `\x2a`, "~", `\x7e`, "!", `\x21`, "::", `\x3a\x3a`,
-		"://", `:\/\/`,
-	).Replace(s)
-	return breakWWW(s)
-}
-
-// breakWWW turns every "www." (ASCII, any case) into `www\.`, so GitHub does not autolink it. It compares bytes of s
-// itself: lower-casing first would change the byte offsets of text such as "İ" or "Ⱥ", and so the slices taken.
-func breakWWW(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		if i+4 <= len(s) && asciiFoldEqual(s[i:i+4], "www.") {
-			b.WriteString(s[i : i+3])
-			b.WriteString(`\.`)
-			i += 4
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
-}
-
-// asciiFoldEqual compares two strings of ASCII letters and punctuation, ignoring ASCII case. want is lower case.
-func asciiFoldEqual(s, want string) bool {
-	for i := range len(want) {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != want[i] {
-			return false
-		}
-	}
-	return true
-}
+// escape makes untrusted text safe for one line of a Markdown table, a GitHub check and a CI log, within
+// [escapeLimit]. See [markdown.Escape].
+func escape(s string) string { return markdown.Escape(s, escapeLimit) }
 
 // pointer renders JSON pointer tokens, escaped for display. A "~" in a token is escaped as text, so "~1" can only
 // be the escape of "/".

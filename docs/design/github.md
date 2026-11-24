@@ -8,7 +8,7 @@ WI-12 lands in three parts, so each can be reviewed and tested on its own:
 | Part | Scope | Needs |
 | --- | --- | --- |
 | **12a** (this change) | Contract fixes in `internal/forge`, GitHub App auth, the client with error mapping and bounded pagination, and every read interface. | Nothing external. `httptest` and hand-written fixtures. |
-| **12b** | Writes: `IssueWriter`, `CheckWriter`, `MergeQueue`, `BranchPusher`, and the `cmd/factory serve` wiring. | 12a. |
+| **12b** | `CheckWriter`, comments and labels, the write token, Markdown-safe check output and the `cmd/factory serve` wiring. `IssueWriter` proper (WI-12j), `MergeQueue` (WI-12g), `BranchPusher` (WI-12h) and the oracle reads (WI-12i) moved out. | 12a. |
 | **12c** | `forgetest.Harness` over recorded fixtures, and a recorder under `tools/`. | A live App and network. |
 
 ## Dependencies (NFR-8)
@@ -97,9 +97,7 @@ Files: `appauth.go`.
   client sends the token only to the API origin, never follows a redirect, and so cannot leak it through a
   `Location` header.
 
-12b adds a write `TokenSpec` (contents, issues, pull_requests and checks `write`, scoped to the repos it works on, and
-**without** `workflows`, which coders must never get, SEC-3). The structure is ready: `TokenSources` is the factory
-and the client takes any `TokenProvider`.
+12b adds the write `TokenSpec` (`WritePermissions`, below) and stricter mint validation. See "Plan for 12b".
 
 ## Client, errors and pagination
 
@@ -215,23 +213,91 @@ pinned integration ID (`""` when unpinned, including classic `app_id: -1`). `Mer
 - The GHES GraphQL path and `x-ratelimit-reset` behavior on the disconnected profile.
 - A same-name foreign check run, and a real single-leg rerun (the `TODO(WI-12c)` in the suite).
 - Check-run output limits: GitHub documents 65535 characters for summary and text. Whether it counts characters or
-  bytes (and UTF-16 units) has to be confirmed with a multi-byte fixture. The contract counts runes.
+  bytes (and UTF-16 units) has to be confirmed with a multi-byte fixture. The contract counts runes, and the fitter
+  (`markdown.FitGroups`) measures bytes, which is never less than either, so what it produces fits whichever GitHub uses.
+- Whether `issues: write` alone is enough to comment on and label a pull request's conversation, or GitHub also wants
+  `pull_requests: write`. Until a live App says so, `pull_requests` stays out of `WritePermissions`.
+- Whether an installation token answer lists organization-level grants (such as `members`) beside the repository
+  ones. The mint check demands every requested permission at exactly the requested level and refuses any that was not
+  requested, so an extra grant in the answer would stop startup.
+- Whether a check run's output renders mentions (it should not), with a fixture of an escaped and an unescaped `@`.
 
 ## Plan for 12b
 
-1. **Writes** on the same `Client`, behind the existing interfaces: `IssueWriter` (create with a hidden
-   `<!-- lightsout:key=... -->` marker, lookup by listing the factory's own issues with `creator` and `since` rather
-   than search, idempotent labels and sub-issues, native issue types with the label fallback),
-   `CheckWriter` (create and update, the factory's App ID as producer, output truncation left to the caller),
-   `MergeQueue` (GraphQL enqueue and dequeue with the expected head SHA, merge groups and observed merges from
-   `merge_group` runs and the merged PRs), and `BranchPusher` (a git-data push scoped to one ref, with the
-   compare-and-swap on the parent, and the `workflows`-less token).
-2. A write `TokenSpec` per managed repo set, and a `serve` wiring in `cmd/factory` that builds `TokenSources` from
-   the App key (a file or secret mount) and starts one `Client` per installation.
-3. The control plane (loop) serializes durable create intent per (repo, key), as the `CreateIssue` contract says.
-   That is a work item of the loop, not of the adapter.
-4. The write side gets its own denial tests (a foreign check cannot be updated, a push to a protected ref is
-   refused, a stale parent conflicts), run against both the fake and the fixtures.
+12b is split. What landed first (WI-12b), and what moved to its own items:
+
+**Landed**
+
+- **`forge.CheckWriter`** on the `Client` (`checks_write.go`). `CreateCheckRun` and `UpdateCheckRun` send the output
+  exactly as given (title, summary and text only, never annotations, images or actions, never truncated or changed). An
+  over-limit field is `ErrTooLarge` with no request. A SHA that is not 40 or 64 lowercase hex is `ErrNotFound`, as in
+  the suite. Only an actual HTTP 422 (not a 400) is followed by a commit lookup, and only when `Config.CommitLookup` is set: the
+  write token has no `contents` grant, so `serve` passes the reader client, which uses its own token. A commit the
+  lookup confirms missing is `ErrNotFound`, an existing one keeps `ErrInvalid`, and a failed lookup is joined to the
+  original error, never discarded. With no lookup the 422 stays `ErrInvalid`. `completed_at`
+  comes from the injected clock. The answer must name the factory's App (`app.id` equals `Factory.AppID`), the request's
+  name and the request's head SHA, and its status and conclusion must be the ones requested, else `ErrIncomplete`. `UpdateCheckRun` reads the run first and refuses another
+  app's run with `ErrForbidden` before any PATCH (SEC-11), then checks the answer is the same run.
+- **Comments and labels** on the `Client` (`comments_write.go`), with the signatures of `forge.IssueWriter`:
+  `CreateComment`, `AddLabels`, `RemoveLabel`. Bodies and labels are validated before any request. A comment's author is
+  accepted only if its numeric account ID is the factory bot's (SEC-10): a comment by a same-login, different-ID
+  account is `ErrIncomplete`. `RemoveLabel` treats a missing label as success and a missing issue as `ErrNotFound`
+  (it reads the issue after a 404 to tell them apart).
+- **`WritePermissions()`**: `metadata: read`, `issues: write`, `checks: write`. `issues: write` covers conversation
+  comments on issues and pull requests and labels. `checks: write` covers check runs. `pull_requests` is absent until
+  an operation needs it. `contents` is absent until WI-12g and WI-12h bring their own specs. `workflows` is never
+  granted (SEC-3). Reading and writing use two token sources, so a read-only token is never one that can write.
+- **Stricter mint validation.** Besides refusing a grant that was not requested or is higher than requested, the
+  answer must hold every requested permission at exactly the requested level, else the error names the permission
+  (never the token). A downgraded or missing grant stops startup instead of failing at the first write.
+- **Bot identity by numeric actor ID.** `TokenSources.App` asks `GET /app` (with the App JWT) who the App is and
+  checks a numeric configured AppID against the answer. `Client.ResolveBot(slug)` reads `GET /users/<slug>[bot]` and
+  requires a `Bot` whose login equals `<slug>[bot]` (ASCII case only), and returns its numeric ID. `Config.Factory`
+  carries the App ID (the producer of check runs) and the bot's account ID (the author of comments); every write
+  fails before any request if either is missing or not numeric. Neither is ever compared by login.
+- **Markdown-safe output.** `internal/markdown` holds the escaping that `switches` used (moved, byte-identical),
+  `Code`, and `FitGroups`/`FitLines`. `switches.CheckOutput` and `activation.Plan.CheckRun` build the check output
+  (see `docs/design/activation.md`).
+
+**Deferred, each its own item**
+
+| Item | Goes to |
+| --- | --- |
+| Keyed `CreateIssue`, `UpdateIssueBody`, `SetIssueType`, `AddSubIssue`, the idempotency marker and the `forge.IssueWriter` compile-time assertion. Needs lookup-only recovery and durable create intent first. | WI-12j |
+| `MergeQueue` | WI-12g |
+| `BranchPusher` | WI-12h |
+| The harness public key (WI-16) and the artifact reads (`lightsout-oracle-report` and `.sig`), which need a read interface in `internal/forge` | WI-12i |
+
+The loop still has to serialize durable create intent per (repo, key), as the `CreateIssue` contract says. That is a
+work item of the loop, not of the adapter. The write side keeps its own denial tests (a foreign check cannot be
+updated, an answer for another run or app is refused).
+
+### Serve wiring
+
+`factory serve` (`cmd/factory/serve.go`) runs the control plane against GitHub. The flag surface is not stable until
+WI-40.
+
+| Flag | Meaning |
+| --- | --- |
+| `--listen` | address, default `:8080` |
+| `--install`, `--install-revision` | install config and the commit it is at (both required). Its forge must be `github`, and its installation ID must be a positive decimal number: it is the GitHub installation ID, with no flag of its own |
+| `--store postgres\|memory` | default `postgres`. `memory` logs a loud development-only warning and keeps nothing, so it refuses to start (before any GitHub call) when `--checkpoint-dir` already holds a checkpoint for either chain: it needs an empty directory every start |
+| `--postgres-url-file` | required for postgres. At most 64 KiB, trimmed. Never logged |
+| `--checkpoint-dir` | required, must exist |
+| `--bootstrap` | allow chains that have entries but no checkpoint (a deliberate first-run action). It applies only to the startup verify: the baseline checkpoint is written at startup, and later checkpoints never re-baseline |
+| `--github-api-url`, `--github-graphql-url` | default `https://api.github.com/`; GraphQL optional |
+| `--github-app-id` | required, numeric |
+| `--github-private-key-file` | required, PEM |
+| `--github-webhook-secret-file` | repeatable, at least one (rotation). Each is read once, bounded, trimmed of its trailing newline, and must not be empty |
+| `--repository` | repeatable, at least one, a numeric repository ID |
+
+Startup order: the install config, the secret files, the store and the checkpoint directory, then the GitHub
+credentials. `GET /app` must name the App ID of the flag, and both the read and the write token are minted at once, so
+a bad key, a revoked installation, a downgraded grant or a wrong App stops the start. Then the bot account is resolved
+and the clients built, then the scope, audit log, authorizer, router (no verbs yet: WI-19 adds issue verbs, WI-11b and
+WI-18 register `activation.Verb()`), event handlers, loop and HTTP handler. Only then does `server.Run` verify the audit
+chains against the checkpoints, and only after that does it listen. The write client is kept on the built app for
+WI-17 and WI-18.
 
 ## Plan for 12c
 
@@ -249,9 +315,9 @@ pinned integration ID (`""` when unpinned, including classic `app_id: -1`). `Mer
 
 | Item | Owner |
 | --- | --- |
-| WI-16 harness public key registration, and reading the `lightsout-oracle-report` and `.sig` artifacts | 12b: needs an artifact-read interface in `internal/forge` (none exists yet) |
-| The `switches.Render` size bound with an "N more" line | 12b: the publisher truncates before `CreateCheckRun`. `Render` has no bound today |
-| Fixtures proving an escaped `@`, `::` and `#` produce no mention or annotation | 12b |
+| WI-16 harness public key registration, and reading the `lightsout-oracle-report` and `.sig` artifacts | WI-12i: needs an artifact-read interface in `internal/forge` (none exists yet) |
+| The `switches.Render` size bound with an "N more" line | Done in 12b: `switches.CheckOutput` fits `Render` to the limit at a row boundary. No call site yet |
+| Fixtures proving an escaped `@`, `::` and `#` produce no mention or annotation | Done in 12b (`internal/markdown`, `switches.CheckOutput`, `activation.Plan.CheckRun` tests). Whether GitHub renders check output mentions is a 12c item |
 | Caller binding, registration rules, the `workflowId` format and twin ambiguity (WI-13 notes) | WI-13a (#26) |
 | Bypass actors for the install check | #25 (open decision) |
 | Refusing comments and reviews with `ViaApp` set | #27, WI-10h (loop side) |

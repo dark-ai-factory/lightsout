@@ -116,19 +116,31 @@ type TokenSpec struct {
 // administration is read-only here: it is what GitHub requires to read rulesets and branch protection.
 func ReadPermissions() map[string]string {
 	return map[string]string{
-		"metadata": levelRead, "contents": levelRead, "issues": levelRead, "pull_requests": levelRead, "checks": levelRead,
+		"metadata": levelRead, "contents": levelRead, permIssues: levelRead, "pull_requests": levelRead, "checks": levelRead,
 		"actions": levelRead, "administration": levelRead, "members": levelRead,
 	}
 }
 
-const levelRead = "read"
+// WritePermissions are the permissions of the write token, and nothing else. metadata is read-only and always
+// present. issues:write covers issue and pull request conversation comments and labels, and checks:write covers
+// check runs. pull_requests is absent until an operation needs it, contents is absent until the branch and merge
+// work (WI-12g, WI-12h) names its own specs, and workflows is never granted (SEC-3).
+func WritePermissions() map[string]string {
+	return map[string]string{"metadata": levelRead, permIssues: levelWrite, "checks": levelWrite}
+}
+
+const (
+	levelRead  = "read"
+	levelWrite = "write"
+	permIssues = "issues"
+)
 
 // levelRank orders the permission levels. An unknown level is 0, which is never valid.
 func levelRank(level string) int {
 	switch level {
 	case levelRead:
 		return 1
-	case "write":
+	case levelWrite:
 		return 2
 	case "admin":
 		return 3
@@ -400,6 +412,13 @@ func (s *TokenSource) request(ctx context.Context) (string, time.Time, error) {
 			return "", time.Time{}, fmt.Errorf("github installation token: answer grants %s=%s, which was not requested", name, level)
 		}
 	}
+	// Every requested permission must be granted at exactly the requested level: a downgraded or missing grant
+	// would fail later, at the first write, instead of at startup.
+	for name, asked := range s.perms {
+		if got, ok := out.Permissions[name]; !ok || got != asked {
+			return "", time.Time{}, fmt.Errorf("github installation token: answer does not grant %s at level %s", name, asked)
+		}
+	}
 	// The answer must say which repositories the token covers, and they must be exactly the requested ones.
 	got := make([]int64, 0, len(out.Repositories))
 	for _, r := range out.Repositories {
@@ -451,4 +470,38 @@ func (ts *TokenSources) tokenRateLimit(resp *http.Response) error {
 		wait = retryAfter(resp.Header, ts.cfg.Clock(), wait)
 	}
 	return fmt.Errorf("github installation token: %w", &forge.RateLimitError{RetryAfter: wait})
+}
+
+// App is the GitHub App the credentials belong to.
+type App struct {
+	ID   int64
+	Slug string
+}
+
+// App asks GitHub who the App is, authenticating with the App JWT. A numeric AppID in the configuration must equal
+// the answer's ID. The JWT never appears in an error or a log.
+func (ts *TokenSources) App(ctx context.Context) (App, error) {
+	jwt, err := signAppJWT(ts.cfg.AppID, ts.cfg.Key, ts.cfg.Clock())
+	if err != nil {
+		return App{}, err
+	}
+	req, err := ts.gh.NewRequest(ctx, http.MethodGet, "app", nil)
+	if err != nil {
+		return App{}, fmt.Errorf("github app: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	var out struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}
+	if _, err := ts.gh.Do(req, &out); err != nil {
+		return App{}, fmt.Errorf("github app: %w", ts.tokenError(err))
+	}
+	if out.ID <= 0 || out.Slug == "" {
+		return App{}, errors.New("github app: answer has no ID or slug")
+	}
+	if want, perr := strconv.ParseInt(ts.cfg.AppID, 10, 64); perr == nil && want != out.ID {
+		return App{}, fmt.Errorf("github app: the credentials belong to app %d, not the configured app %d", out.ID, want)
+	}
+	return App{ID: out.ID, Slug: out.Slug}, nil
 }

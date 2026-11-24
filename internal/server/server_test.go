@@ -328,9 +328,9 @@ func TestRun_VerifiesBeforeReadyAndCheckpointsAfterDrain_NFR4(t *testing.T) {
 	if err = <-done; err != nil {
 		t.Fatalf("Run = %v, want nil on a clean stop", err)
 	}
-	got, want := f.ev.list(), []string{"loop-start", "loop-drained", "save-decision", "save-denial"}
+	got, want := f.ev.list(), []string{"save-decision", "save-denial", "loop-start", "loop-drained", "save-decision", "save-denial"}
 	if len(got) != len(want) {
-		t.Fatalf("events = %v, want %v (the checkpoint only after the loop drained)", got, want)
+		t.Fatalf("events = %v, want %v (the baseline first, the final checkpoint only after the loop drained)", got, want)
 	}
 	for i := range want {
 		if got[i] != want[i] {
@@ -513,5 +513,125 @@ func TestRun_RealIngestHandlerReadyzFollowsVerification_NFR4(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A fresh store without --bootstrap: the baseline checkpoint written at startup lets the first audit entry be
+// checkpointed later. NFR-4.
+func TestRun_FreshStoreWritesBaselineSoFirstEntryCheckpoints_NFR4(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, server.Config{}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.srv.Run(ctx) }()
+	<-f.loop.started
+	if _, ok, err := f.files.Load(t.Context(), store.ChainDenial); err != nil || !ok {
+		t.Fatalf("baseline denial checkpoint: ok = %v, err = %v", ok, err)
+	}
+	l, err := audit.New(f.st.Denials(), f.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = l.Append(t.Context(), storetest.Record("one")); err != nil {
+		t.Fatal(err)
+	}
+	f.sl <- struct{}{} // one periodic checkpoint
+	for cp := range f.sink.saved {
+		if cp.Chain == store.ChainDenial && cp.Seq == 1 {
+			break
+		}
+	}
+	cancel()
+	if err = <-done; err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	cp, ok, err := f.files.Load(t.Context(), store.ChainDenial)
+	if err != nil || !ok || cp.Seq != 1 {
+		t.Fatalf("denial checkpoint = %+v, %v, %v, want seq 1", cp, ok, err)
+	}
+}
+
+// lossySink reports no checkpoints once lost is set, like a checkpoint file deleted after startup.
+type lossySink struct {
+	checkpoint.Sink
+	lost atomic.Bool
+}
+
+func (s *lossySink) Load(ctx context.Context, chain string) (checkpoint.Checkpoint, bool, error) {
+	if s.lost.Load() {
+		return checkpoint.Checkpoint{}, false, nil
+	}
+	return s.Sink.Load(ctx, chain)
+}
+
+// Bootstrap applies to the startup verify only: a checkpoint lost afterwards is not silently re-baselined. NFR-4.
+func TestRun_BootstrapAppliesOnlyAtStartup_NFR4(t *testing.T) {
+	t.Parallel()
+	var lossy *lossySink
+	f := newFixture(t, server.Config{Bootstrap: true}, func(f *fixture) {
+		lossy = &lossySink{Sink: f.sink.Sink}
+		f.sink.Sink = lossy
+	})
+	l, err := audit.New(f.st.Denials(), f.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = l.Append(t.Context(), storetest.Record("seed")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.srv.Run(ctx) }()
+	<-f.loop.started
+	cp, ok, err := f.files.Load(t.Context(), store.ChainDenial)
+	if err != nil || !ok || cp.Seq != 1 {
+		t.Fatalf("baseline = %+v, %v, %v, want seq 1", cp, ok, err)
+	}
+	lossy.lost.Store(true)
+	if _, err = l.Append(t.Context(), storetest.Record("later")); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err = <-done; !errors.Is(err, store.ErrNoCheckpoint) {
+		t.Fatalf("Run = %v, want ErrNoCheckpoint from the final checkpoint", err)
+	}
+	cp, ok, err = f.files.Load(t.Context(), store.ChainDenial)
+	if err != nil || !ok || cp.Seq != 1 {
+		t.Fatalf("checkpoint after the failed final write = %+v, %v, %v, want it unchanged at seq 1", cp, ok, err)
+	}
+}
+
+type failingSaveSink struct{ checkpoint.Sink }
+
+var errSaveFailed = errors.New("save failed")
+
+func (failingSaveSink) Save(context.Context, checkpoint.Checkpoint) error { return errSaveFailed }
+
+// A baseline that cannot be written stops the start: no listener use, no workers, never ready. NFR-4.
+func TestRun_BaselineWriteFailureRefusesToStart_NFR4(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, server.Config{}, func(f *fixture) { f.sink.Sink = failingSaveSink{f.sink.Sink} })
+	if err := f.srv.Run(t.Context()); !errors.Is(err, errSaveFailed) {
+		t.Fatalf("Run = %v, want the save error", err)
+	}
+	select {
+	case <-f.loop.started:
+		t.Fatal("the loop started although the baseline write failed")
+	default:
+	}
+	if err := f.rd.Ready(t.Context()); !errors.Is(err, server.ErrNotVerified) {
+		t.Fatalf("Ready = %v, want not ready", err)
+	}
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	if conn, derr := dialer.DialContext(t.Context(), "tcp", f.ln.Addr().String()); derr == nil {
+		_ = conn.SetDeadline(time.Now().Add(100 * time.Millisecond))
+		_, _ = conn.Write([]byte("GET /readyz HTTP/1.0\r\n\r\n"))
+		buf := make([]byte, 16)
+		if n, _ := conn.Read(buf); n > 0 {
+			t.Fatalf("a refused server answered: %q", buf[:n])
+		}
+		_ = conn.Close()
 	}
 }

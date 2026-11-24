@@ -1,0 +1,931 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+
+	"github.com/elliott-davis/lightsout/internal/api"
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/forge/github"
+	"github.com/elliott-davis/lightsout/internal/install"
+	"github.com/elliott-davis/lightsout/internal/store"
+)
+
+const (
+	serveAppID  = "12345"
+	serveSecret = "whsec-super-secret-value"
+)
+
+// fakeGitHub serves the three endpoints startup uses and records the token requests.
+type fakeGitHub struct {
+	srv *httptest.Server
+
+	mu       sync.Mutex
+	tokenReq []tokenBody
+	// tokenStatus, when not zero, is the status of every token answer. omitGrant drops that permission from answers.
+	tokenStatus int
+	omitGrant   string
+	appID       string
+	appHits     int
+	seen        []seenRequest
+}
+
+// seenRequest is a request to an API route that is not the token mint, with the Authorization header it carried.
+type seenRequest struct{ Method, Path, Auth string }
+
+type tokenBody struct {
+	RepositoryIDs []int64           `json:"repository_ids"`
+	Permissions   map[string]string `json:"permissions"`
+}
+
+func newFakeGitHub(t *testing.T) *fakeGitHub {
+	t.Helper()
+	f := &fakeGitHub{appID: serveAppID}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /app", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f.mu.Lock()
+		f.appHits++
+		id := f.appID
+		f.mu.Unlock()
+		fmt.Fprintf(w, `{"id":%s,"slug":"lightsout-factory"}`, id)
+	})
+	mux.HandleFunc("GET /users/{login}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("login") != "lightsout-factory[bot]" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		f.record(r)
+		_, _ = io.WriteString(w, `{"id":88,"login":"lightsout-factory[bot]","type":"Bot"}`)
+	})
+	mux.HandleFunc("POST /repositories/7/check-runs", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r)
+		var in struct {
+			Name    string `json:"name"`
+			HeadSHA string `json:"head_sha"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 9, "name": in.Name, "head_sha": in.HeadSHA, "status": "queued", "conclusion": nil,
+			"started_at": "2026-06-01T12:00:00Z", "app": map[string]any{"id": 12345},
+		})
+	})
+	mux.HandleFunc("POST /repositories/7/issues/5/comments", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r) // the reader must never get here
+		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("POST /app/installations/42/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		var req tokenBody
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		f.tokenReq = append(f.tokenReq, req)
+		status, omit := f.tokenStatus, f.omitGrant
+		f.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+			return
+		}
+		perms := map[string]string{}
+		for k, v := range req.Permissions {
+			if k != omit {
+				perms[k] = v
+			}
+		}
+		repos := make([]map[string]int64, len(req.RepositoryIDs))
+		for i, id := range req.RepositoryIDs {
+			repos[i] = map[string]int64{"id": id}
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token": installationToken(len(req.Permissions)), "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"permissions": perms, "repository_selection": "selected", "repositories": repos,
+		})
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeGitHub) record(r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seen = append(f.seen, seenRequest{r.Method, r.URL.Path, r.Header.Get("Authorization")})
+}
+
+func (f *fakeGitHub) requestsSeen() []seenRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.seen)
+}
+
+func (f *fakeGitHub) appRequests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.appHits
+}
+
+// installationToken is the token the fake hands for a set of n permissions. The write and read sets have different
+// sizes, so each gets a distinct token and a test can tell which one a request carried.
+func installationToken(n int) string { return "ghs_secret_installation_token_" + strconv.Itoa(n) }
+
+func (f *fakeGitHub) tokenRequests() []tokenBody {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.tokenReq)
+}
+
+// serveRig is a set of valid options and the secrets behind them.
+type serveRig struct {
+	t      *testing.T
+	gh     *fakeGitHub
+	opts   serveOptions
+	pem    string
+	logs   *syncBuffer
+	stderr *syncBuffer
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func newServeRig(t *testing.T) *serveRig {
+	t.Helper()
+	dir := t.TempDir()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemText := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if werr := os.WriteFile(p, []byte(content), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		return p
+	}
+	fixture, err := os.ReadFile(validInstallPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fake GitHub is on 127.0.0.1, which the install config must declare as a forge host.
+	doc := strings.Replace(string(fixture), `installation: { id: "inst-1", forge: github }`, `installation: { id: "42", forge: github, forgeHosts: ["127.0.0.1:443"] }`, 1)
+	if doc == string(fixture) {
+		t.Fatal("the install fixture has no installation ID to replace")
+	}
+	ckpt := filepath.Join(dir, "checkpoints")
+	if err := os.Mkdir(ckpt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &serveRig{t: t, gh: newFakeGitHub(t), pem: pemText, logs: &syncBuffer{}, stderr: &syncBuffer{}}
+	r.opts = serveOptions{
+		listen: "127.0.0.1:0", installFile: write("install.yaml", doc), installRevision: installRev, store: storeMemory,
+		checkpointDir: ckpt, apiURL: r.gh.srv.URL + "/", appID: serveAppID, privateKeyFile: write("key.pem", pemText),
+		webhookSecretFiles: stringList{write("secret", serveSecret+"\n")}, repositories: stringList{"7", "8"},
+	}
+	return r
+}
+
+func (r *serveRig) env(ln net.Listener) serveEnv {
+	return serveEnv{
+		Now: time.Now, Sleep: sleepCtx, Stderr: r.stderr, Listener: ln,
+		Logger: slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	}
+}
+
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln
+}
+
+func signWith(secret, body string) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(body))
+	return "sha256=" + hex.EncodeToString(m.Sum(nil))
+}
+
+// post sends a webhook signed with the rig's first secret, under its own delivery ID.
+func post(t *testing.T, base, event, delivery, body string) int {
+	t.Helper()
+	return postSigned(t, base, event, delivery, body, signWith(serveSecret, body))
+}
+
+// postSigned sends a webhook with the given X-Hub-Signature-256 value, or none when signature is empty.
+func postSigned(t *testing.T, base, event, delivery, body, signature string) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/v1/webhooks/github", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Github-Event", event)
+	req.Header.Set("X-Github-Delivery", delivery)
+	if signature != "" {
+		req.Header.Set("X-Hub-Signature-256", signature)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
+func get(t *testing.T, target string) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// running is a started server.
+type running struct {
+	app    *serveApp
+	base   string
+	cancel context.CancelFunc
+	done   chan error
+	// exited receives Run's result at once, for waitReady. done is the one the tests and the cleanup wait on.
+	exited chan error
+}
+
+func (r *serveRig) start(ln net.Listener) *running {
+	r.t.Helper()
+	ctx, cancel := context.WithCancel(r.t.Context())
+	app, err := buildServe(ctx, r.opts, r.env(ln))
+	if err != nil {
+		cancel()
+		r.t.Fatalf("buildServe: %v", err)
+	}
+	run := &running{app: app, base: "http://" + ln.Addr().String(), cancel: cancel, done: make(chan error, 1), exited: make(chan error, 1)}
+	go func() {
+		err := app.srv.Run(ctx)
+		run.exited <- err
+		run.done <- err
+	}()
+	r.t.Cleanup(func() {
+		cancel()
+		if err := <-run.done; err != nil {
+			r.t.Errorf("Run = %v", err)
+		}
+		_ = app.close()
+	})
+	r.waitReady(run)
+	return run
+}
+
+// waitReady polls /readyz until it answers 200. Each probe has its own deadline, the whole wait is bounded by a
+// context, and a Run that returns first fails the test with its error at once.
+func (r *serveRig) waitReady(run *running) {
+	r.t.Helper()
+	ctx, cancel := context.WithTimeout(r.t.Context(), 10*time.Second)
+	defer cancel()
+	client := &http.Client{Timeout: time.Second}
+	for {
+		select {
+		case err := <-run.exited:
+			r.t.Fatalf("the server stopped before it was ready: %v", err)
+		case <-ctx.Done():
+			r.t.Fatal("the server never became ready")
+		default:
+		}
+		pctx, pcancel := context.WithTimeout(ctx, time.Second)
+		req, err := http.NewRequestWithContext(pctx, http.MethodGet, run.base+"/readyz", http.NoBody)
+		if err != nil {
+			pcancel()
+			r.t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		pcancel()
+		if err == nil && resp.StatusCode == http.StatusOK {
+			return
+		}
+		select {
+		case rerr := <-run.exited:
+			r.t.Fatalf("the server stopped before it was ready: %v", rerr)
+		case <-ctx.Done():
+			r.t.Fatal("the server never became ready")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestServe_StartsServesAndStops(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	run := r.start(listen(t))
+	if got := get(t, run.base+"/healthz"); got != http.StatusOK {
+		t.Errorf("/healthz = %d", got)
+	}
+	if got := get(t, run.base+"/readyz"); got != http.StatusOK {
+		t.Errorf("/readyz = %d", got)
+	}
+	if got := post(t, run.base, "ping", "00000000-0000-0000-0000-000000000001", `{"zen":"hi"}`); got != http.StatusOK {
+		t.Errorf("signed ping = %d", got)
+	}
+	run.cancel()
+	if err := <-run.done; err != nil {
+		t.Errorf("Run after cancel = %v, want nil", err)
+	}
+	run.done <- nil // the cleanup waits on the channel too
+	if !strings.Contains(r.logs.String(), "memory_store_development_only") {
+		t.Error("the memory store did not warn")
+	}
+	if run.app.writer == nil {
+		t.Error("no writer was built")
+	}
+}
+
+func TestServe_WriteTokenRequestPermissionsExact_SEC3(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	reqs := r.gh.tokenRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("%d token requests, want a read and a write one", len(reqs))
+	}
+	var sawWrite, sawRead bool
+	for _, q := range reqs {
+		if diff := cmp.Diff([]int64{7, 8}, q.RepositoryIDs); diff != "" {
+			t.Errorf("repositories (-want +got):\n%s", diff)
+		}
+		switch {
+		case cmp.Equal(q.Permissions, github.WritePermissions()):
+			sawWrite = true
+			for _, never := range []string{"workflows", "contents", "pull_requests"} {
+				if _, ok := q.Permissions[never]; ok {
+					t.Errorf("the write token asks for %s", never)
+				}
+			}
+		case cmp.Equal(q.Permissions, github.ReadPermissions()):
+			sawRead = true
+		default:
+			t.Errorf("unexpected token request %v", q.Permissions)
+		}
+	}
+	if !sawRead || !sawWrite {
+		t.Errorf("read %v, write %v", sawRead, sawWrite)
+	}
+}
+
+// countingListener counts Accept calls, to prove that nothing ever served on it.
+type countingListener struct {
+	net.Listener
+	accepts atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	l.accepts.Add(1)
+	return l.Listener.Accept()
+}
+
+func TestServe_RefusesToStartWhenTokenMintFails(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		mutate func(*fakeGitHub)
+		check  func(*testing.T, error)
+	}{
+		"401 on the token endpoint": {
+			func(f *fakeGitHub) { f.tokenStatus = http.StatusUnauthorized },
+			func(t *testing.T, err error) {
+				t.Helper()
+				if !errors.Is(err, forge.ErrForbidden) {
+					t.Errorf("err = %v, want it to wrap forge.ErrForbidden", err)
+				}
+			},
+		},
+		"a missing grant": {
+			func(f *fakeGitHub) { f.omitGrant = "checks" },
+			func(t *testing.T, err error) {
+				t.Helper()
+				if !strings.Contains(err.Error(), "checks") {
+					t.Errorf("err = %v, want it to name the missing checks grant", err)
+				}
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newServeRig(t)
+			tc.mutate(r.gh)
+			cl := &countingListener{Listener: listen(t)}
+			app, err := buildServe(t.Context(), r.opts, r.env(cl))
+			if err == nil {
+				_ = app.close()
+				t.Fatal("buildServe succeeded")
+			}
+			if app != nil {
+				t.Error("an app was returned with the error")
+			}
+			tc.check(t, err)
+			// Nothing was accepted on the listener: buildServe never starts the server.
+			if n := cl.accepts.Load(); n != 0 {
+				t.Errorf("%d Accept calls, want 0", n)
+			}
+		})
+	}
+}
+
+func TestServe_ReaderAndWriterTokensArePinned_SEC3(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	writeTok := "Bearer " + installationToken(len(github.WritePermissions()))
+	readTok := "Bearer " + installationToken(len(github.ReadPermissions()))
+	if writeTok == readTok {
+		t.Fatal("the read and write sets give the same token: this test cannot tell them apart")
+	}
+	sha := strings.Repeat("a", 40)
+	before := len(r.gh.requestsSeen())
+
+	if _, err = app.writer.CreateCheckRun(t.Context(), "7", forge.CheckRunInput{HeadSHA: sha, Name: "lightsout/x", Status: forge.CheckQueued}); err != nil {
+		t.Fatalf("writer.CreateCheckRun: %v", err)
+	}
+	if _, err = app.reader.ResolveBot(t.Context(), "lightsout-factory"); err != nil {
+		t.Fatalf("reader.ResolveBot: %v", err)
+	}
+	got := r.gh.requestsSeen()[before:]
+	want := []seenRequest{
+		{http.MethodPost, "/repositories/7/check-runs", writeTok},
+		{http.MethodGet, "/users/lightsout-factory[bot]", readTok},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("requests (-want +got):\n%s", diff)
+	}
+
+	// The reader cannot write, whatever token it holds: its write methods fail before any request.
+	before = len(r.gh.requestsSeen())
+	if _, err = app.reader.CreateComment(t.Context(), "7", 5, "hello"); err == nil {
+		t.Error("the reader posted a comment")
+	}
+	if _, err = app.reader.CreateCheckRun(t.Context(), "7", forge.CheckRunInput{HeadSHA: sha, Name: "x", Status: forge.CheckQueued}); err == nil {
+		t.Error("the reader created a check run")
+	}
+	if n := len(r.gh.requestsSeen()) - before; n != 0 {
+		t.Errorf("the reader's refused writes sent %d requests", n)
+	}
+}
+
+func TestServe_BadCheckpointDirFailsBeforeGitHub(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	r.opts.checkpointDir = filepath.Join(t.TempDir(), "missing")
+	if _, err := buildServe(t.Context(), r.opts, r.env(listen(t))); err == nil {
+		t.Fatal("a missing checkpoint directory was accepted")
+	}
+	if n := len(r.gh.tokenRequests()); n != 0 {
+		t.Errorf("%d token requests before the checkpoint directory was checked", n)
+	}
+	if n := r.gh.appRequests(); n != 0 {
+		t.Errorf("GET /app was called %d times before the checkpoint directory was checked", n)
+	}
+}
+
+func TestServe_PostgresURLErrorNeverHasSecret_SEC1(t *testing.T) {
+	t.Parallel()
+	const dsn = "host=localhost port=abc password = SECRETONE sslpassword=SECRETTWO"
+	env := serveEnv{Now: time.Now, Logger: slog.New(slog.DiscardHandler)}
+	_, err := openStore(t.Context(), storePostgres, dsn, env)
+	if err == nil {
+		t.Fatal("a malformed URL was accepted")
+	}
+	if strings.Contains(err.Error(), "SECRETONE") || strings.Contains(err.Error(), "SECRETTWO") {
+		t.Errorf("the error carries a secret: %v", err)
+	}
+}
+
+func TestServe_AppIDMismatchRefused(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	r.gh.appID = "999"
+	if _, err := buildServe(t.Context(), r.opts, r.env(listen(t))); err == nil {
+		t.Fatal("buildServe accepted another App")
+	}
+	if n := len(r.gh.tokenRequests()); n != 0 {
+		t.Errorf("%d token requests were made for the wrong App", n)
+	}
+}
+
+func TestServe_NonNumericInstallationIDRefused(t *testing.T) {
+	t.Parallel()
+	for _, id := range []string{"inst-1", "042", "-5", "0"} {
+		r := newServeRig(t)
+		data, err := os.ReadFile(r.opts.installFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(r.opts.installFile, []byte(strings.Replace(string(data), `id: "42"`, `id: "`+id+`"`, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = buildServe(t.Context(), r.opts, r.env(listen(t))); err == nil {
+			t.Errorf("installation ID %q accepted", id)
+		}
+		if n := len(r.gh.tokenRequests()); n != 0 {
+			t.Errorf("installation ID %q: %d token requests", id, n)
+		}
+	}
+}
+
+func TestServe_UnscopedRepositoryWebhookRejected_SEC10(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	run := r.start(listen(t))
+	body := func(repo int) string {
+		return fmt.Sprintf(`{"action":"created","installation":{"id":42},"repository":{"id":%d},"issue":{"id":1001,"number":5},"comment":{"id":77}}`, repo)
+	}
+	outside := body(999)
+	if got := post(t, run.base, "issue_comment", "00000000-0000-0000-0000-0000000000a1", outside); got != http.StatusForbidden {
+		t.Errorf("a repository outside --repository = %d, want 403", got)
+	}
+	// Another installation is out of scope as well.
+	other := strings.Replace(body(7), `"id":42`, `"id":43`, 1)
+	if got := post(t, run.base, "issue_comment", "00000000-0000-0000-0000-0000000000a2", other); got != http.StatusForbidden {
+		t.Errorf("another installation = %d, want 403", got)
+	}
+	// Stop the loop first so the check below cannot race it. Then prove durably that neither delivery was recorded:
+	// recording each one again, under the receipt ID ingest derives from the body digest, must be new.
+	run.cancel()
+	if err := <-run.done; err != nil {
+		t.Fatalf("Run after cancel = %v", err)
+	}
+	run.done <- nil // the cleanup waits on the channel too
+	for name, b := range map[string]string{"repository 999": outside, "installation 43": other} {
+		digest := store.Digest(sha256.Sum256([]byte(b)))
+		receiptID := "sha256-" + hex.EncodeToString(digest[:])
+		var isNew bool
+		err := run.app.st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+			var rerr error
+			isNew, rerr = tx.RecordDelivery(ctx, githubForgeName, receiptID, digest, store.WorkItem{Key: "probe/" + receiptID, Kind: "probe"})
+			return rerr
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !isNew {
+			t.Errorf("%s: the delivery was already recorded although it was refused", name)
+		}
+	}
+}
+
+func TestServe_WebhookSignatureKeysAndDenials_SEC1(t *testing.T) {
+	t.Parallel()
+	const secretB, secretC = "whsec-second-secret-value", "whsec-third-unknown-secret"
+	r := newServeRig(t)
+	pathB := filepath.Join(t.TempDir(), "secret-b")
+	if err := os.WriteFile(pathB, []byte(secretB+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.opts.webhookSecretFiles = append(r.opts.webhookSecretFiles, pathB)
+	run := r.start(listen(t))
+	const body = `{"zen":"hi"}`
+	tests := []struct {
+		name, delivery, sig string
+		want                int
+	}{
+		{"signed with the first key", "00000000-0000-0000-0000-0000000000b1", signWith(serveSecret, body), http.StatusOK},
+		{"signed with the second key", "00000000-0000-0000-0000-0000000000b2", signWith(secretB, body), http.StatusOK},
+		{"signed with an unlisted key", "00000000-0000-0000-0000-0000000000b3", signWith(secretC, body), http.StatusUnauthorized},
+		{"no signature header", "00000000-0000-0000-0000-0000000000b4", "", http.StatusUnauthorized},
+	}
+	for _, tc := range tests {
+		if got := postSigned(t, run.base, "ping", tc.delivery, body, tc.sig); got != tc.want {
+			t.Errorf("%s = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestServe_APIHostMustBeAForgeHost(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	data, err := os.ReadFile(r.opts.installFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	undeclared := strings.Replace(string(data), `, forgeHosts: ["127.0.0.1:443"]`, "", 1)
+	if undeclared == string(data) {
+		t.Fatal("the rig's install config has no forgeHosts entry to remove")
+	}
+	if err = os.WriteFile(r.opts.installFile, []byte(undeclared), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err == nil {
+		_ = app.close()
+		t.Fatal("buildServe accepted an API host the install config does not declare")
+	}
+	if !strings.Contains(err.Error(), "forgeHosts") {
+		t.Errorf("err = %v, want it to name installation.forgeHosts", err)
+	}
+	r.gh.mu.Lock()
+	hits := r.gh.appHits
+	r.gh.mu.Unlock()
+	if hits != 0 || len(r.gh.tokenRequests()) != 0 {
+		t.Errorf("%d GET /app and %d token requests were made to an undeclared host", hits, len(r.gh.tokenRequests()))
+	}
+}
+
+func TestServe_DefaultAPIURLIsAForgeHost(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	data, err := os.ReadFile(r.opts.installFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := install.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(defaultAPIURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IsForgeHost(u.Host) {
+		t.Errorf("the default API URL %s is not accepted as a forge host", defaultAPIURL)
+	}
+}
+
+func TestServe_MissingOrBadFlagsAreUsageErrors(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	full := []string{
+		"--install", r.opts.installFile, "--install-revision", installRev, "--store", "memory", "--checkpoint-dir", r.opts.checkpointDir,
+		"--github-api-url", r.opts.apiURL, "--github-app-id", serveAppID, "--github-private-key-file", r.opts.privateKeyFile,
+		"--github-webhook-secret-file", r.opts.webhookSecretFiles[0], "--repository", "7",
+	}
+	without := func(flag string) []string {
+		out := slices.Clone(full)
+		for i, a := range out {
+			if a == flag {
+				return slices.Delete(out, i, i+2)
+			}
+		}
+		t.Fatalf("no %s in the base flags", flag)
+		return nil
+	}
+	with := func(extra ...string) []string { return append(slices.Clone(full), extra...) }
+	set := func(flag, value string) []string {
+		out := slices.Clone(full)
+		out[slices.Index(out, flag)+1] = value
+		return out
+	}
+	tests := map[string][]string{
+		"no install":             without("--install"),
+		"no install revision":    without("--install-revision"),
+		"short install revision": set("--install-revision", "abc"),
+		"no checkpoint dir":      without("--checkpoint-dir"),
+		"no app id":              without("--github-app-id"),
+		"non numeric app id":     set("--github-app-id", "my-app"),
+		"no private key":         without("--github-private-key-file"),
+		"no webhook secret":      without("--github-webhook-secret-file"),
+		"no repository":          without("--repository"),
+		"repository by name":     set("--repository", "owner/name"),
+		"unknown store":          set("--store", "sqlite"),
+		"postgres without url":   set("--store", "postgres"),
+		"url file with memory":   with("--postgres-url-file", "x"),
+		"api url without slash":  set("--github-api-url", "https://api.github.com"),
+		"api url not a URL":      set("--github-api-url", "ftp://x/"),
+		"five webhook secrets":   with(repeatFlag("--github-webhook-secret-file", r.opts.webhookSecretFiles[0], 4)...),
+		"graphql other host":     with("--github-graphql-url", "https://elsewhere.example.com/graphql"),
+		"graphql other scheme":   with("--github-graphql-url", strings.Replace(r.opts.apiURL, "http://", "https://", 1)+"graphql"),
+		"unknown flag":           with("--nope"),
+		"positional argument":    with("extra"),
+	}
+	for name, args := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var stderr bytes.Buffer
+			err := runServe(t.Context(), args, io.Discard, &stderr)
+			if !errors.Is(err, errUsage) {
+				t.Fatalf("runServe = %v, want a usage error", err)
+			}
+			if !strings.Contains(stderr.String(), "usage: factory serve") {
+				t.Errorf("no usage on stderr: %q", stderr.String())
+			}
+		})
+	}
+	if n := len(r.gh.tokenRequests()); n != 0 {
+		t.Errorf("a usage error reached GitHub (%d token requests)", n)
+	}
+}
+
+func repeatFlag(flag, value string, n int) []string {
+	var out []string
+	for range n {
+		out = append(out, flag, value)
+	}
+	return out
+}
+
+func TestServe_WebhookSecretCountAndGraphQLOriginLimits(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	secret := r.opts.webhookSecretFiles[0]
+	ok := func(o serveOptions) bool { return o.problem() == "" }
+	for n, want := range map[int]bool{api.MaxSecrets: true, api.MaxSecrets + 1: false} {
+		o := r.opts
+		o.webhookSecretFiles = nil
+		for range n {
+			o.webhookSecretFiles = append(o.webhookSecretFiles, secret)
+		}
+		if got := ok(o); got != want {
+			t.Errorf("%d secret files: accepted = %v, want %v (%s)", n, got, want, o.problem())
+		}
+	}
+	o := r.opts
+	o.webhookSecretFiles = append(slices.Clone(o.webhookSecretFiles), secret, secret, secret, secret)
+	if msg := o.problem(); !strings.Contains(msg, strconv.Itoa(api.MaxSecrets)) {
+		t.Errorf("problem = %q, want it to name the limit", msg)
+	}
+	// The GraphQL override keeps the API origin, port included.
+	for url, want := range map[string]bool{
+		r.opts.apiURL + "api/graphql":                                              true,
+		r.opts.apiURL + "graphql":                                                  true,
+		"http://elsewhere.example.com/graphql":                                     false,
+		strings.Replace(r.opts.apiURL, "http://", "https://", 1):                   false,
+		strings.Replace(r.opts.apiURL, "127.0.0.1:", "127.0.0.1:1", 1) + "graphql": false,
+	} {
+		o := r.opts
+		o.graphqlURL = url
+		if got := ok(o); got != want {
+			t.Errorf("graphql %q: accepted = %v, want %v (%s)", url, got, want, o.problem())
+		}
+	}
+}
+
+func TestServe_BadSecretFilesAreErrors(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.WriteFile(empty, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	huge := filepath.Join(t.TempDir(), "huge")
+	if err := os.WriteFile(huge, bytes.Repeat([]byte("a"), maxSecretFile+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*serveOptions){
+		"empty webhook secret":   func(o *serveOptions) { o.webhookSecretFiles = stringList{empty} },
+		"oversized secret":       func(o *serveOptions) { o.webhookSecretFiles = stringList{huge} },
+		"missing secret file":    func(o *serveOptions) { o.webhookSecretFiles = stringList{"/nonexistent/secret"} },
+		"not a private key":      func(o *serveOptions) { o.privateKeyFile = o.webhookSecretFiles[0] },
+		"checkpoint dir missing": func(o *serveOptions) { o.checkpointDir = "/nonexistent/dir" },
+	} {
+		o := r.opts
+		mutate(&o)
+		if _, err := buildServe(t.Context(), o, r.env(listen(t))); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestServe_SecretsNeverInLogsOrErrors_SEC1(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	// A postgres URL that cannot connect: its error must not carry the URL or its password.
+	const pgPassword = "pg-password-secret"
+	pgURL := "postgres://factory:" + pgPassword + "@127.0.0.1:1/lightsout?sslmode=disable"
+	pgFile := filepath.Join(t.TempDir(), "pg-url")
+	if err := os.WriteFile(pgFile, []byte(pgURL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := r.opts
+	bad.store, bad.postgresURLFile = storePostgres, pgFile
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	_, pgErr := buildServe(ctx, bad, r.env(listen(t)))
+	if pgErr == nil {
+		t.Fatal("an unreachable postgres was accepted")
+	}
+	// A failing token endpoint, and a running server.
+	failing := newServeRig(t)
+	failing.gh.tokenStatus = http.StatusUnauthorized
+	_, tokErr := buildServe(t.Context(), failing.opts, failing.env(listen(t)))
+	run := r.start(listen(t))
+	post(t, run.base, "ping", "00000000-0000-0000-0000-000000000002", `{}`)
+	post(t, run.base, "issues", "00000000-0000-0000-0000-000000000003", `{"action":"opened","installation":{"id":42},"repository":{"id":999},"issue":{"id":1,"number":1}}`)
+	run.cancel()
+
+	secrets := []string{serveSecret, "PRIVATE KEY", pgURL, pgPassword, "ghs_secret_installation_token"}
+	for _, text := range []struct{ name, s string }{
+		{"logs", r.logs.String()},
+		{"stderr", r.stderr.String()},
+		{"postgres error", pgErr.Error()},
+		{"token error", fmt.Sprint(tokErr)},
+		{"failing logs", failing.logs.String()},
+	} {
+		for _, s := range secrets {
+			if strings.Contains(text.s, s) {
+				t.Errorf("%s contain a secret %q", text.name, s[:min(len(s), 12)])
+			}
+		}
+	}
+	// The PEM body itself, not just its header.
+	body := strings.Join(strings.Split(strings.TrimSpace(r.pem), "\n")[1:3], "")
+	if strings.Contains(r.logs.String(), body) || strings.Contains(r.stderr.String(), body) {
+		t.Error("the private key leaked")
+	}
+	if r.logs.String() == "" {
+		t.Error("nothing was logged: the checks above prove nothing")
+	}
+}
+
+func TestServe_MemoryStoreRefusesReusedCheckpointDir_NFR4(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	run := r.start(listen(t))
+	const body = `{"zen":"hi"}`
+	if got := postSigned(t, run.base, "ping", "00000000-0000-0000-0000-0000000000c1", body, signWith("whsec-unlisted", body)); got != http.StatusUnauthorized {
+		t.Fatalf("badly signed webhook = %d, want 401", got)
+	}
+	run.cancel()
+	if err := <-run.done; err != nil {
+		t.Fatalf("Run after cancel = %v", err)
+	}
+	run.done <- nil // the cleanup waits on the channel too
+	tokensBefore, appBefore := len(r.gh.tokenRequests()), r.gh.appRequests()
+
+	_, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err == nil || !strings.Contains(err.Error(), "memory store needs an empty --checkpoint-dir") {
+		t.Fatalf("second start with the same directory: err = %v, want the empty --checkpoint-dir error", err)
+	}
+	if n := len(r.gh.tokenRequests()) - tokensBefore; n != 0 {
+		t.Errorf("%d token requests after the refusal", n)
+	}
+	if n := r.gh.appRequests() - appBefore; n != 0 {
+		t.Errorf("%d GET /app calls after the refusal", n)
+	}
+	if strings.Contains(r.logs.String(), "checkpoints start empty") {
+		t.Error("the memory-store warning still claims the checkpoints start empty")
+	}
+}

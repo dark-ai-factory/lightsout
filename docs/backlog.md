@@ -122,7 +122,11 @@ any whose dependencies aren't done.
 | WI-12e | GitHub adapter: report content-driven size limits as ErrTooLarge, truncated Commits as non-empty; label pre-planning intake refusals ([#32](https://github.com/elliott-davis/lightsout/issues/32)) | NFR-5, SEC-10 | WI-12a, WI-11 | todo |
 | WI-12f | GitHub adapter: cache trees per commit, budget tree-walk requests, over-bound walk is ErrTooLarge ([#36](https://github.com/elliott-davis/lightsout/issues/36)) | SEC-1 | WI-12a | todo |
 | WI-12b | Write interfaces, `factory serve` wiring and publishing the activation plan ([#22](https://github.com/elliott-davis/lightsout/issues/22)) | INTG-1 | WI-12a, WI-10c | todo |
-| WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b | todo |
+| WI-12g | GitHub adapter: MergeQueue. Acceptance from [#22](https://github.com/elliott-davis/lightsout/issues/22): a stale enqueue changes nothing ([#37](https://github.com/elliott-davis/lightsout/issues/37)) | INTG-1 | WI-12b | todo |
+| WI-12h | GitHub adapter: BranchPusher. Acceptance from [#22](https://github.com/elliott-davis/lightsout/issues/22): one winner when two pushes race, and executable mode survives a readback ([#38](https://github.com/elliott-davis/lightsout/issues/38)) | INTG-1 | WI-12b | todo |
+| WI-12i | GitHub adapter: oracle harness public key and `lightsout-oracle-report` / `.sig` artifact reads, which need a forge artifact-read interface ([#39](https://github.com/elliott-davis/lightsout/issues/39)) | INTG-1 | WI-12b, WI-16 | todo |
+| WI-12j | GitHub adapter: IssueWriter proper: keyed CreateIssue, UpdateIssueBody, SetIssueType, AddSubIssue, the idempotency marker and the `forge.IssueWriter` assertion ([#40](https://github.com/elliott-davis/lightsout/issues/40)) | INTG-1 | WI-12b | todo |
+| WI-12c | Recorded-fixture conformance harness and recorder ([#23](https://github.com/elliott-davis/lightsout/issues/23)) | INTG-1 | WI-12b, WI-12g, WI-12h, WI-12j | todo |
 
 - **WI-08** `internal/forge`: issues and comments with authenticated authors and edit state; issue types and
   `type:` labels; sub-issues; content and tree at a revision; check runs with producer and workflow identity; merge
@@ -197,6 +201,7 @@ any whose dependencies aren't done.
     - **Registration rules, at the pinned commit:** fixed, unique rendered names; no `if:` on gate-defining work; no continue-on-error. Resolve a numeric workflowId to `<repo-id>:<path>`, or reject it.
     - **Conclusions.** Map stale, action_required and startup_failure to a completed non-success value, never ConclusionNone. ListJobExecutions lists Actions jobs only. Set SupersededBy on every older attempt.
     - **Conformance:** an incomplete record's RunAttempt equals its run's attempt (gate's older-records skip relies on it). Fixtures: matrix names, a single-leg rerun, a reusable callee, a skipped job with started_at set, and the twin-ambiguity cases through the fake.
+  From WI-12b (#22): WI-12g and WI-12h carry the acceptance items WI-12b left untested: one winner when two pushes race, executable mode surviving a readback, and a stale enqueue changing nothing.
   From WI-23: publish the switches.Render output as App check output, within the Checks output size limit (with an "N more" line). Add fixtures that prove escaped `@`, `::` and `#` produce no mention and no annotation.
 
 ## Phase 3: Verify
@@ -255,6 +260,7 @@ any whose dependencies aren't done.
 - **WI-18** The control plane alone merges, through the queue (SEC-2). Secret and dependency scans are mandatory
   baseline gates (SEC-4). Every agent commit carries the contract's trailer (NFR-6). Issues and Checks show the stage
   and disposition (PIP-1).
+  From WI-12b: this item owns the production call sites of `activation.PublishPlan` (publish on each protected proposal's head) and `switches.CheckOutput`. `lightsout/contract-activation` is informational and its neutral conclusion satisfies a required check, so an install check should refuse a ruleset that requires it.
   From WI-08: BranchRules(default) must be Complete, require the merge queue, require the factory verdict by the factory App ID, and have no agent bypass actors. Empty rules mean a failing install. Read NFR-6 trailers from DiffReader.Commits. Add check output fields for PIP-1.
   From WI-13:
     - **Target and evidence.** Build gate.Target from the PR's own queue member (Members[i].CandidateSHA), never the group tip. Any fetch error means Evidence{Complete:false}.
@@ -321,6 +327,7 @@ any whose dependencies aren't done.
   issue types or `type:` labels (INT-3). No owner gate at intake (INT-8). Splits become sub-issues (INT-11). Refusal reasons
   cover no covering contract, forbidden paths needed and multi-repo work (INT-12).
   From WI-06: implement the ideator `RoleSource`. The ideator must be a verified human who is eligible under the intake policy. A bot-opened issue has no ideator until one is bound, a transfer needs a fresh binding, and any delegation is audited. Proposal revisions are 40- or 64-hex digests, unique per subject and new on every edit, including reverts. The `decide-split` Choice is the digest of the kept set. Store the rejection comment with the state change. Decide whether submitting an idea is itself an audited decision.
+  From WI-12b: this item also owns production call sites of `activation.PublishPlan` and `switches.CheckOutput` where intake publishes a plan or switch check on a head (see WI-18).
   From WI-08: SetIssueType reports native or label; define precedence when a stray type: label exists. A transfer (TransferredFrom set) needs a fresh ideator binding. Splits use AddSubIssue/ListSubIssues.
   From WI-12a: `forge.Issue.IsPullRequest` is set when the issue API returns a pull request. Intake must refuse it (a PR is not an idea), with a denial test.
   From WI-21: implement `holdout.IntentSource` for each suite: the current approved scenario (intent) revision, whether an unapproved edit is pending, and the approved public scenario IDs. A pending edit blocks every use of the previous approval.

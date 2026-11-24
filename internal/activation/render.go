@@ -24,7 +24,7 @@ func (p *Plan) Render(w io.Writer) error {
 	for _, c := range p.changed {
 		ew.printf("- %s: %s\n", c.status, contract.EscapeText(c.path))
 		for _, g := range c.gates {
-			ew.printf("    %s\n", g)
+			ew.printf("    %s\n", gateLine(g.kind, g.name, g.ref, g.mandatory))
 		}
 	}
 	ew.printf("\nValidation:\n")

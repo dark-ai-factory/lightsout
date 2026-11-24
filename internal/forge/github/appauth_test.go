@@ -704,3 +704,114 @@ func TestUnauthorizedAnswerRefreshesTheToken(t *testing.T) { // SEC-10
 		t.Fatalf("%d token requests: the retry is not bounded", n)
 	}
 }
+
+func TestWritePermissions_ExactLeastPrivilege_SEC3(t *testing.T) {
+	t.Parallel()
+	want := map[string]string{"metadata": "read", "issues": "write", "checks": "write"}
+	if diff := cmp.Diff(want, github.WritePermissions()); diff != "" {
+		t.Errorf("WritePermissions mismatch (-want +got):\n%s", diff)
+	}
+	for _, never := range []string{"workflows", "contents", "pull_requests", "administration", "actions"} {
+		if _, ok := github.WritePermissions()[never]; ok {
+			t.Errorf("the write token asks for %s", never)
+		}
+	}
+	// The read set never grows a write level.
+	for name, level := range github.ReadPermissions() {
+		if level != "read" {
+			t.Errorf("read permission %s=%s", name, level)
+		}
+	}
+}
+
+func TestToken_MissingOrDowngradedGrantRefused_SEC3(t *testing.T) {
+	t.Parallel()
+	good := func(req tokenReq) map[string]any {
+		repos := []map[string]int64{}
+		for _, id := range req.RepositoryIDs {
+			repos = append(repos, map[string]int64{"id": id})
+		}
+		return map[string]any{
+			"token": "ghs_secret_token", "expires_at": testNow.Add(time.Hour).Format(time.RFC3339), "permissions": req.Permissions,
+			"repository_selection": "selected", "repositories": repos,
+		}
+	}
+	tests := map[string]map[string]string{
+		"a missing grant":    {"metadata": "read", "issues": "write"},
+		"a downgraded grant": {"metadata": "read", "issues": "read", "checks": "write"},
+	}
+	for name, granted := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			clock := &fakeClock{t: testNow}
+			ts := newTokenServer(t, clock)
+			ts.reply = func(_ int32, req tokenReq) any {
+				a := good(req)
+				a["permissions"] = granted
+				return a
+			}
+			src, err := ts.sources(t, clock).Source(github.TokenSpec{InstallationID: 42, RepoIDs: []int64{3}, Permissions: github.WritePermissions()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tok, err := src.Token(t.Context())
+			if err == nil || tok != "" {
+				t.Fatalf("Token = %q, %v, want a refusal", tok, err)
+			}
+			if !strings.Contains(err.Error(), "checks") && !strings.Contains(err.Error(), "issues") {
+				t.Errorf("error does not name the permission: %v", err)
+			}
+			if strings.Contains(err.Error(), "ghs_secret_token") {
+				t.Errorf("error holds the token: %v", err)
+			}
+		})
+	}
+}
+
+func TestTokenSourcesApp_IDMismatchRefused(t *testing.T) {
+	t.Parallel()
+	clock := &fakeClock{t: testNow}
+	ts := newTokenServer(t, clock)
+	ts.json("/app", `{"id":12345,"slug":"lightsout-factory"}`)
+	app, err := ts.sources(t, clock).App(t.Context())
+	if err != nil || app.ID != 12345 || app.Slug != "lightsout-factory" {
+		t.Fatalf("App = %+v, %v", app, err)
+	}
+	if got := ts.auth[len(ts.auth)-1]; !strings.HasPrefix(got, "Bearer ") {
+		t.Errorf("App did not authenticate with a JWT: %q", got)
+	}
+	ts.json("/app", `{"id":999,"slug":"other"}`)
+	if _, err = ts.sources(t, clock).App(t.Context()); err == nil {
+		t.Fatal("an app with another ID was accepted")
+	}
+	// A client ID (not numeric) cannot be compared, so the answer is taken.
+	ts.json("/app", `{"id":999,"slug":"other"}`)
+	if _, err = ts.sources(t, clock, func(c *github.TokenConfig) { c.AppID = "Iv1.abcdef" }).App(t.Context()); err != nil {
+		t.Errorf("client ID: %v", err)
+	}
+	ts.json("/app", `{"id":0,"slug":""}`)
+	if _, err = ts.sources(t, clock).App(t.Context()); err == nil {
+		t.Fatal("an empty answer was accepted")
+	}
+}
+
+func TestTokenSourcesApp_JWTNeverInLogsOrErrors(t *testing.T) {
+	t.Parallel()
+	clock := &fakeClock{t: testNow}
+	ts := newTokenServer(t, clock)
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	var jwt string
+	ts.on("/app", func(w http.ResponseWriter, r *http.Request) {
+		jwt = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"message":"A JSON web token could not be decoded"}`))
+	})
+	_, err := ts.sources(t, clock, func(c *github.TokenConfig) { c.Logger = log }).App(t.Context())
+	if !errors.Is(err, forge.ErrForbidden) {
+		t.Fatalf("error = %v", err)
+	}
+	if jwt == "" || strings.Contains(err.Error(), jwt) || strings.Contains(err.Error(), "Bearer") || strings.Contains(logs.String(), jwt) {
+		t.Errorf("the JWT leaked: %v / %s", err, logs.String())
+	}
+}

@@ -15,10 +15,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
@@ -128,7 +131,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	mk := func(n int, reserved bool) (*pgxpool.Pool, error) {
 		pc, perr := pgxpool.ParseConfig(cfg.URL)
 		if perr != nil {
-			return nil, fmt.Errorf("parse database URL: %w", perr)
+			return nil, connError("parse database URL", perr)
 		}
 		n32 := int32(min(n, 1<<20)) //nolint:gosec // bounded by min
 		pc.MaxConns = n32
@@ -148,7 +151,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 		p, nerr := pgxpool.NewWithConfig(ctx, pc)
 		if nerr != nil {
-			return nil, fmt.Errorf("open pool: %w", nerr)
+			return nil, connError("open pool", nerr)
 		}
 		return p, nil
 	}
@@ -181,12 +184,46 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	return &Store{pool: pool, reserved: reserved, clock: cfg.Clock}, nil
 }
 
+// errMalformedURL is what a connection string pgx cannot parse becomes. pgx's own message can quote the connection
+// string, and with it a password, so none of its text is forwarded.
+var errMalformedURL = errors.New("the connection string is malformed")
+
+// ErrConnect is what a failed connection attempt becomes. pgconn.ConnectError's text quotes user and database from the
+// connection string, and a typo there can pull a password into those fields, so none of the driver's text is
+// forwarded.
+var ErrConnect = errors.New("cannot connect to the database")
+
+// connError wraps an error from pgx that may have been caused by the connection string. A parse failure and a
+// connect failure become fixed messages with no driver text. A connect failure keeps at most the server's SQLSTATE
+// code or the operating system's error number text (such as "connection refused"), never the dial address.
+func connError(op string, err error) error {
+	var pe *pgconn.ParseConfigError
+	if errors.As(err, &pe) {
+		return fmt.Errorf("%s: %w", op, errMalformedURL)
+	}
+	var ce *pgconn.ConnectError
+	if errors.As(err, &ce) {
+		var pg *pgconn.PgError
+		var errno syscall.Errno
+		switch {
+		case errors.As(err, &pg):
+			return fmt.Errorf("%s: %w (SQLSTATE %s)", op, ErrConnect, pg.Code)
+		case errors.As(err, &errno):
+			return fmt.Errorf("%s: %w: %s", op, ErrConnect, errno.Error())
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
+			return fmt.Errorf("%s: %w: timed out", op, ErrConnect)
+		}
+		return fmt.Errorf("%s: %w", op, ErrConnect)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
 // currentSchema asks the server which schema the URL's search_path resolves to, so every pooled connection can pin
 // exactly that one.
 func currentSchema(ctx context.Context, url string) (string, error) {
 	c, err := pgx.Connect(ctx, url)
 	if err != nil {
-		return "", fmt.Errorf("connect to the database: %w", err)
+		return "", connError("connect to the database", err)
 	}
 	defer func() { _ = c.Close(context.WithoutCancel(ctx)) }()
 	var schema *string
@@ -311,7 +348,7 @@ func holdReserved(ctx context.Context, p *pgxpool.Pool, n int) error {
 	for range n {
 		c, err := p.Acquire(ctx)
 		if err != nil {
-			return fmt.Errorf("establish reserved denial connections (%d wanted): %w", n, err)
+			return connError(fmt.Sprintf("establish reserved denial connections (%d wanted)", n), err)
 		}
 		conns = append(conns, c)
 	}

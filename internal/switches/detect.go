@@ -20,6 +20,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/elliott-davis/lightsout/internal/markdown"
 	"github.com/elliott-davis/lightsout/internal/pathglob"
 	"github.com/elliott-davis/lightsout/internal/yamlsafe"
 )
@@ -646,7 +647,7 @@ func (sc *scan) source(p string, doc any) (flagd bool, err error) {
 }
 
 func (sc *scan) yamlProblem(p string, e *yamlsafe.Error) {
-	sc.problems = append(sc.problems, Problem{Path: escape(p), Pointer: markdownSafe(e.Path), Code: yamlCode(e.Code), Message: markdownSafe(e.Message)})
+	sc.problems = append(sc.problems, Problem{Path: escape(p), Pointer: markdown.Safe(e.Path), Code: yamlCode(e.Code), Message: markdown.Safe(e.Message)})
 }
 
 func yamlCode(c yamlsafe.Code) Code {

@@ -172,8 +172,28 @@ vocabulary (never error text).
 
 `Plan.Render(w)` writes the owner-facing view: head, trusted base, generation, the changed contract files and their
 gates (the CI mappings an onboarder draft declares, CON-10), validation results, and each area's paths and the
-exact command to approve it. Escape all repo text with `contract.EscapeText`. Publishing it as a check run is a
-follow-up.
+exact command to approve it. Escape all repo text with `contract.EscapeText`.
+
+### The plan as a check run (WI-12b)
+
+`Plan.CheckRun()` builds a `forge.CheckRunInput` named `lightsout/contract-activation` on the plan's head: completed
+and **neutral**. `PublishPlan(ctx, w, p)` creates it through a `CheckWriter` (one method, `CreateCheckRun`). The check is
+informational and is never gate evidence. A neutral conclusion satisfies a required check, so **it must never be
+configured as a required check**.
+
+- **The summary** is fixed text: the digest, head, trusted base and generation in code spans, then one line per area,
+  exactly ``- Area `<key>` (N paths): approve with `/lightsout activate-contract <area revision>` ``. Every value from
+  the repository goes through `markdown.Code`, which escapes before it wraps in a code span, so a path cannot add a
+  line, a mention, a link, a heading or an approval command. A hostile key that contains the command word has it
+  broken as well, so `/lightsout` appears only inside the fixed approval spans.
+- **All or nothing.** If the complete summary does not fit `forge.MaxCheckOutputChars`, the summary is a fixed message
+  ("This plan has N owner areas, too many to list in one check run. Split the proposal."), the title says so, and no
+  approval line is published at all. A partial list of commands is never shown.
+- **The text** holds one entry per changed contract file (with its gates), one for validation and one per area with
+  its paths, fitted by whole entries with an "N more entries not shown" line. A group is never cut in half.
+- **No call site yet.** Publishing needs a fresh `Prepare` on each PR re-read, which arrives with WI-18 and WI-19.
+  `serve` registers `activation.Verb()` with WI-11b and WI-18.
+
 
 ## Intake: an approval comment
 

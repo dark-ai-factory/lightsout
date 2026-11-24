@@ -658,6 +658,11 @@ func githubHosts() []string {
 	return []string{"github.com", "api.github.com", "uploads.github.com", "codeload.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com"}
 }
 
+// IsForgeHost reports whether hostPort ("host" or "host:port") is the forge: a public GitHub host (any port) when
+// the forge is github, or a host listed in installation.forgeHosts (any port). The serve command uses it to refuse an
+// API URL that is not the forge, so a credential is never minted against some other host.
+func (cfg *Config) IsForgeHost(hostPort string) bool { return cfg.isForgeHost(hostPort) }
+
 // isForgeHost reports whether hostPort is the forge: a public GitHub host (any port) when the forge is github, or a
 // host listed in installation.forgeHosts (any port).
 func (cfg *Config) isForgeHost(hostPort string) bool {

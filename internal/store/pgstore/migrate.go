@@ -72,12 +72,12 @@ func loadMigrations() ([]migration, error) {
 func Migrate(ctx context.Context, ownerURL, runtimeRole string) error {
 	pc, err := pgxpool.ParseConfig(ownerURL)
 	if err != nil {
-		return fmt.Errorf("parse owner URL: %w", err)
+		return connError("parse owner URL", err)
 	}
 	pc.MaxConns = 1
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {
-		return fmt.Errorf("open migration pool: %w", err)
+		return connError("open migration pool", err)
 	}
 	defer pool.Close()
 	return migrate(ctx, pool, runtimeRole)
@@ -90,7 +90,7 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, runtimeRole string) error 
 	}
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		return fmt.Errorf("acquire migration connection: %w", err)
+		return connError("acquire migration connection", err)
 	}
 	defer conn.Release()
 	if _, err = conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, MigrationLockKey); err != nil {

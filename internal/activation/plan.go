@@ -36,7 +36,15 @@ type Area struct {
 type changedFile struct {
 	path   string
 	status string // added, modified or removed
-	gates  []string
+	gates  []gateInfo
+}
+
+// gateInfo is one gate a changed contract declares, kept structured so each rendering escapes it its own way.
+type gateInfo struct {
+	kind      string // verify, union or oracle
+	name      string
+	ref       contract.GateRef
+	mandatory bool
 }
 
 // Plan is the result of [Activator.Prepare]: everything one approval round is bound to. It is a snapshot and holds
@@ -801,13 +809,13 @@ func (a *Activator) describe(head *contract.Set, changed []changedFile) []change
 			continue
 		}
 		for _, g := range c.Gates.Verify {
-			out[i].gates = append(out[i].gates, gateLine("verify", g.Name, g.GateRef, g.Mandatory))
+			out[i].gates = append(out[i].gates, gateInfo{"verify", g.Name, g.GateRef, g.Mandatory})
 		}
 		for _, g := range c.Gates.Union {
-			out[i].gates = append(out[i].gates, gateLine("union", g.Name, g.GateRef, g.Mandatory))
+			out[i].gates = append(out[i].gates, gateInfo{"union", g.Name, g.GateRef, g.Mandatory})
 		}
 		if o := c.Gates.DarkMergeOracle; o != nil {
-			out[i].gates = append(out[i].gates, gateLine("oracle", o.Name, o.GateRef, true))
+			out[i].gates = append(out[i].gates, gateInfo{"oracle", o.Name, o.GateRef, true})
 		}
 	}
 	return out

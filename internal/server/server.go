@@ -150,10 +150,17 @@ func (s *Server) HTTPServer() *http.Server { return s.http }
 // started no worker, and the server never reports ready. On shutdown the HTTP server stops accepting and finishes
 // in-flight requests, the loop drains, and only then is the final checkpoint written.
 func (s *Server) Run(ctx context.Context) error {
-	opts := store.VerifyOptions{Bootstrap: s.cfg.Bootstrap}
-	if err := store.VerifyChains(ctx, s.d.Store, s.d.Sink, opts); err != nil {
+	// Bootstrap applies to the startup verify and the baseline write only. Later checkpoints never re-baseline, so a
+	// checkpoint lost after startup fails them with store.ErrNoCheckpoint instead of being silently accepted.
+	startup := store.VerifyOptions{Bootstrap: s.cfg.Bootstrap}
+	if err := store.VerifyChains(ctx, s.d.Store, s.d.Sink, startup); err != nil {
 		return fmt.Errorf("verify audit chains at startup: %w", err)
 	}
+	// Without a baseline, the first audit entry on a fresh store would make every later checkpoint fail.
+	if err := store.WriteCheckpoints(ctx, s.d.Store, s.d.Sink, startup); err != nil {
+		return fmt.Errorf("write baseline audit checkpoint: %w", err)
+	}
+	opts := store.VerifyOptions{}
 	ln := s.d.Listener
 	if ln == nil {
 		var err error

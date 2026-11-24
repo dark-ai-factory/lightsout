@@ -40,9 +40,11 @@ const (
 	userAgent           = "lightsout-factory"
 )
 
-// Compile-time checks that Client implements every read capability of this work item. The write capabilities
-// (IssueWriter, CheckWriter, MergeQueue, BranchPusher) arrive in WI-12b.
+// Compile-time checks that Client implements the read capabilities and the check writer. The IssueWriter assertion
+// arrives with WI-12j (which adds CreateIssue, UpdateIssueBody, SetIssueType and AddSubIssue), MergeQueue with WI-12g
+// and BranchPusher with WI-12h.
 var (
+	_ forge.CheckWriter      = (*Client)(nil)
 	_ forge.IdentityReader   = (*Client)(nil)
 	_ forge.PermissionReader = (*Client)(nil)
 	_ forge.IssueReader      = (*Client)(nil)
@@ -69,10 +71,18 @@ type Config struct {
 	// client never follows a redirect) and authentication is added by the client. Nil means a client with a 30
 	// second timeout.
 	HTTPClient *http.Client
-	// Tokens supplies the read-only installation token. It is sent only to the origin of BaseURL.
+	// Tokens supplies the installation token: a read-only one for a reading client, a write token (see
+	// [WritePermissions]) for a writing one. It is sent only to the origin of BaseURL.
 	Tokens TokenProvider
-	Clock  func() time.Time
-	Logger *slog.Logger
+	// Factory names the factory's own identity. The write methods check every answer against it and fail before
+	// any request when it is not set.
+	Factory Factory
+	// CommitLookup is optional. A writing client has no read grant on contents, so when GitHub answers a check run
+	// create with 422 it uses this narrow lookup, backed by another client's token, to tell a commit that does not
+	// exist from input that was refused. Nil keeps the 422 as [forge.ErrInvalid].
+	CommitLookup CommitLookup
+	Clock        func() time.Time
+	Logger       *slog.Logger
 	// MaxPages bounds every paginated list. Reaching it with more pages to come is [forge.ErrIncomplete].
 	// Zero means 50 pages of 100.
 	MaxPages int
@@ -86,6 +96,18 @@ type Config struct {
 	DefaultRetryAfter time.Duration
 }
 
+// CommitLookup answers whether a commit exists in a repository.
+type CommitLookup interface {
+	CommitExists(ctx context.Context, repo forge.RepoID, sha string) (bool, error)
+}
+
+// Factory is the factory's identity on GitHub, both as numeric strings: the App's ID (the producer of its check
+// runs) and the numeric account ID of its bot user (the author of its comments). A login is never compared.
+type Factory struct {
+	AppID string
+	BotID string
+}
+
 // Client reads from GitHub. It implements the read side of the forge interfaces, and is safe for concurrent use.
 type Client struct {
 	gh         *gh.Client
@@ -93,6 +115,31 @@ type Client struct {
 	cfg        Config
 	graphqlURL string
 	log        *slog.Logger
+}
+
+// CommitExists implements [CommitLookup] with this client's own token: 200 means the commit exists, a 404 means it
+// does not, and any other failure is returned.
+func (c *Client) CommitExists(ctx context.Context, repo forge.RepoID, sha string) (bool, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return false, err
+	}
+	if !isFullSHA(sha) {
+		return false, fmt.Errorf("commit lookup needs a full commit SHA, got %q: %w", sha, forge.ErrInvalid)
+	}
+	var commit struct {
+		SHA string `json:"sha"`
+	}
+	if _, err := c.get(ctx, "get commit", rp+"/git/commits/"+sha, nil, &commit); err != nil {
+		if isNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if commit.SHA != sha {
+		return false, fmt.Errorf("commit lookup answered sha %q for %q: %w", commit.SHA, sha, forge.ErrIncomplete)
+	}
+	return true, nil
 }
 
 // APIError is an unmapped, non-successful answer, such as a 5xx. It is retryable by the caller and never partial
@@ -299,6 +346,11 @@ func esc(segs ...string) (string, error) {
 		if s == "" {
 			return "", fmt.Errorf("empty path segment: %w", forge.ErrInvalid)
 		}
+		if s == "." || s == ".." {
+			// url.PathEscape leaves dots alone, and a dot segment is resolved away by the server or a proxy, which
+			// would address a different resource than the one asked for.
+			return "", fmt.Errorf("dot path segment %q: %w", s, forge.ErrInvalid)
+		}
 		out[i] = url.PathEscape(s)
 	}
 	return strings.Join(out, "/"), nil
@@ -345,6 +397,66 @@ func (c *Client) get(ctx context.Context, op, path string, q url.Values, out any
 	return resp, nil
 }
 
+// send performs one request with an optional JSON body and decodes the JSON answer into out (nil discards it).
+func (c *Client) send(ctx context.Context, op, method, path string, body, out any) error {
+	req, err := c.gh.NewRequest(ctx, method, path, body)
+	if err != nil {
+		return c.mapError(op, err)
+	}
+	if _, err = c.gh.Do(req, out); err != nil {
+		return c.mapError(op, err)
+	}
+	return nil
+}
+
+// requireFactory is checked by every write method before its first request: without the factory's identity an
+// answer could not be tied to the factory.
+func (c *Client) requireFactory() error {
+	if !numeric.MatchString(c.cfg.Factory.AppID) || !numeric.MatchString(c.cfg.Factory.BotID) {
+		return errors.New("github: writes need numeric Factory.AppID and Factory.BotID")
+	}
+	return nil
+}
+
+// ResolveBot returns the bot account of the GitHub App with the given slug, with its numeric account ID (the ID
+// that authors the App's comments, which is not the App's ID). The answer must be a Bot whose login is the slug
+// plus "[bot]", compared ignoring ASCII case.
+func (c *Client) ResolveBot(ctx context.Context, slug string) (forge.Actor, error) {
+	login := slug + "[bot]"
+	path, err := esc("users", login)
+	if err != nil || slug == "" {
+		return forge.Actor{}, fmt.Errorf("app slug %q: %w", slug, forge.ErrInvalid)
+	}
+	var u userDTO
+	if _, err = c.get(ctx, "resolve bot", path, nil, &u); err != nil {
+		return forge.Actor{}, err
+	}
+	if u.ID <= 0 || u.Type != "Bot" || !asciiFold(u.Login, login) {
+		return forge.Actor{}, fmt.Errorf("github: resolve bot: the answer is not the bot account of %q: %w", slug, forge.ErrIncomplete)
+	}
+	return u.actor(), nil
+}
+
+// asciiFold reports whether a and b are equal ignoring ASCII case only.
+func asciiFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		x, y := a[i], b[i]
+		if x >= 'A' && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if y >= 'A' && y <= 'Z' {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return false
+		}
+	}
+	return true
+}
+
 func isNotFound(err error) bool { return errors.Is(err, forge.ErrNotFound) }
 
 // accept overrides the Accept header, for the few routes that return their useful body only for a media type.
@@ -384,6 +496,11 @@ func (c *Client) mapError(op string, err error) error {
 	return fmt.Errorf("github: %s: %w", op, err)
 }
 
+// statusCodeError is the HTTP status behind a mapped error, for callers that must tell a 422 from a 400.
+type statusCodeError int
+
+func (s statusCodeError) Error() string { return "status " + strconv.Itoa(int(s)) }
+
 // notFoundError carries GitHub's message of a 404, for the few places where it says why.
 type notFoundError struct{ Message string }
 
@@ -406,7 +523,7 @@ func (c *Client) statusError(op string, er *gh.ErrorResponse) error {
 	case status == http.StatusConflict:
 		return fmt.Errorf("github: %s: %w", op, forge.ErrConflict)
 	case status == http.StatusUnprocessableEntity, status == http.StatusBadRequest:
-		return fmt.Errorf("github: %s: %w", op, forge.ErrInvalid)
+		return fmt.Errorf("github: %s: %w: %w", op, forge.ErrInvalid, statusCodeError(status))
 	}
 	return &APIError{Op: op, Status: status}
 }

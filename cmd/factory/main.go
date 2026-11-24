@@ -45,18 +45,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return runContract(ctx, args[1:], stdout, stderr)
 		case "install":
 			return runInstall(ctx, args[1:], stdout, stderr)
+		case "serve":
+			return runServe(ctx, args[1:], stdout, stderr)
 		}
 	}
 	fs := flag.NewFlagSet("factory", flag.ContinueOnError)
 	showVersion := fs.Bool("version", false, "print version and exit")
-	if err := parseFlags(fs, args, stderr, "usage: factory [--version] | contract <command> | install <command>\n"); err != nil {
+	if err := parseFlags(fs, args, stderr, "usage: factory [--version] | contract <command> | install <command> | serve [flags]\n"); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
 	}
 	if *showVersion {
 		_, err := fmt.Fprintln(stdout, version.String())
 		return err
 	}
-	fmt.Fprintln(stderr, "usage: factory [--version] | contract <command> | install <command>")
+	fmt.Fprintln(stderr, "usage: factory [--version] | contract <command> | install <command> | serve [flags]")
 	fs.PrintDefaults()
 	return errUsage
 }
