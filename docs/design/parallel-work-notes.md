@@ -326,3 +326,16 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Shared host resources are part of the sandbox budget (RUN-1, RUN-4).** Ports, sockets, file descriptors and connection slots are consumed by every concurrent verification run. The factory must give each run its own network namespace or connection budget, or schedule runs within a known host capacity.
 - **Infrastructure errors must be classified, not retried blindly or blamed on the change (PIP-2, REC-1).** A failure from resource exhaustion is an environment fault. It should be retried on a fresh runner and recorded as such, never counted as the change failing a gate.
 - **Connection-heavy tests need pooling.** A test suite that opens a new connection per case multiplies the cost of parallelism.
+
+## 26. An idle session is not a finished one
+
+**What happened.** A dispatcher session was built to drive the backlog one WI at a time, and told to start nothing while another session was working on the factory.
+- **The first gate:** it treated the peer session's `busy` status as "working". The peer then showed `idle` with five WI-11 worktrees still dirty and WI-11 not committed. It had paused mid-item, waiting for the user.
+- **What caught it:** the dispatcher's second check, uncommitted changes in `wi-*` worktrees it didn't own. A gate on the busy or idle flag alone would have started WI-14 on top of an unfinished WI-11.
+- **The next tick:** WI-11 landed, and the peer had already started WI-14 and a testbed, so an idle flag plus a finished item still didn't mean the backlog was free.
+
+**Product implication.**
+- **Work ownership needs an explicit lease, not inferred liveness (RUN-5, NFR-5).** The factory's sessions should hold a lease on a work item with a state the scheduler can read: working, waiting on a person, done or abandoned. Activity flags and "no recent output" are not ownership.
+- **Waiting on a person is a first-class state.** A session paused on a question still owns its item. The scheduler should route the question to the person and keep the item reserved, not reassign it after a quiet period.
+- **Check the artifacts, not only the actor.** Dirty worktrees, open branches and unrecorded commits are evidence of work in flight even when the actor looks idle. A safe scheduler checks both before it starts anything.
+
