@@ -777,3 +777,49 @@ func cloneEff(e *contract.Effective) contract.Effective {
 	c.Oracles = append([]contract.OracleObligation(nil), e.Oracles...)
 	return c
 }
+
+func TestEvaluate_Gaps(t *testing.T) { // PIP-9
+	t.Parallel()
+	all := []contract.Observable{
+		contract.ObservableEvents, contract.ObservableQueuedJobs, contract.ObservableReads,
+		contract.ObservableResponses, contract.ObservableWrites,
+	}
+	tests := map[string]struct {
+		mod  func(e *env)
+		want []oracle.Gap
+	}{
+		"no oracles": {
+			mod:  func(e *env) { e.eff.Oracles, e.eff.Stacks[0].Oracles = nil, nil },
+			want: []oracle.Gap{{Path: srcPath, Missing: all}},
+		},
+		"a path the contract does not cover": {
+			mod: func(e *env) {
+				e.eff.Paths = append(e.eff.Paths, contract.PathPolicy{Path: "docs/x.md", StackIndex: 0})
+				e.eff.Uncovered = []string{"docs/x.md"}
+			},
+			want: []oracle.Gap{{Path: "docs/x.md", Missing: all}},
+		},
+		"a manifest missing queued-jobs": {
+			mod: func(e *env) {
+				m := manifestYAML([]string{"src/**"}, 0, 1, 2, 3)
+				ob := obligationFor(checkID, m, []int{0, 1, 2, 3})
+				e.manifest = m
+				e.eff.Oracles, e.eff.Stacks[0].Oracles = []contract.OracleObligation{ob}, []contract.OracleObligation{ob}
+				e.report = e.goodReport(nil)
+			},
+			want: []oracle.Gap{{Path: srcPath, Missing: []contract.Observable{contract.ObservableQueuedJobs}}},
+		},
+		"full coverage": {mod: func(*env) {}, want: nil},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			tc.mod(e)
+			d := e.eval()
+			if diff := cmp.Diff(tc.want, d.Gaps); diff != "" {
+				t.Errorf("Gaps mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

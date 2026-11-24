@@ -116,7 +116,9 @@ func Evaluate(eff *contract.Effective, in Input) Decision {
 	}
 
 	// Rule 2.
-	for _, r := range pathCoverage(eff, byID) {
+	reasons, gaps := pathCoverage(eff, byID)
+	d.Gaps = gaps
+	for _, r := range reasons {
 		d.addReason(r)
 		d.raise(Blocked)
 	}
@@ -216,10 +218,14 @@ func sha256Hex(b []byte) string {
 
 // pathCoverage is rule 2: each changed path needs at least one oracle of its stack whose manifest covers it, and the
 // covering oracles together must observe all five categories. A protected path blocks. It returns every reason that
-// applies, sorted.
-func pathCoverage(eff *contract.Effective, byID map[oracleID]*prepared) []Reason {
+// applies, sorted, and the gap of every changed path that is not fully observed (PIP-9), sorted by path.
+func pathCoverage(eff *contract.Effective, byID map[oracleID]*prepared) ([]Reason, []Gap) {
 	missing := len(eff.Uncovered) > 0 || len(eff.Paths) == 0 || len(eff.Oracles) == 0
 	incomplete, protected := false, false
+	lacking := lackingSet{}
+	for _, path := range eff.Uncovered {
+		lacking.all(path)
+	}
 	for i := range eff.Paths {
 		p := &eff.Paths[i]
 		if p.Protected {
@@ -227,6 +233,7 @@ func pathCoverage(eff *contract.Effective, byID map[oracleID]*prepared) []Reason
 		}
 		if !p.Covered {
 			missing = true
+			lacking.all(p.Path)
 			continue
 		}
 		var have []contract.Observable
@@ -242,11 +249,13 @@ func pathCoverage(eff *contract.Effective, byID map[oracleID]*prepared) []Reason
 		}
 		if !covered {
 			missing = true
+			lacking.all(p.Path)
 			continue
 		}
 		for _, o := range allObservables() {
 			if !slices.Contains(have, o) {
 				incomplete = true
+				lacking.add(p.Path, o)
 			}
 		}
 	}
@@ -260,7 +269,43 @@ func pathCoverage(eff *contract.Effective, byID map[oracleID]*prepared) []Reason
 	if protected {
 		out = append(out, ReasonProtectedPath)
 	}
-	return out
+	return out, lacking.gaps()
+}
+
+// lackingSet is the observables each path lacks.
+type lackingSet map[string]map[contract.Observable]bool
+
+func (l lackingSet) add(path string, o contract.Observable) {
+	if l[path] == nil {
+		l[path] = map[contract.Observable]bool{}
+	}
+	l[path][o] = true
+}
+
+// all marks every category as lacking for path.
+func (l lackingSet) all(path string) {
+	for _, o := range allObservables() {
+		l.add(path, o)
+	}
+}
+
+// gaps returns one Gap per path, sorted by path with the missing observables sorted, or nil when nothing is lacking.
+func (l lackingSet) gaps() []Gap {
+	if len(l) == 0 {
+		return nil
+	}
+	gaps := make([]Gap, 0, len(l))
+	for path, set := range l {
+		g := Gap{Path: path}
+		for _, o := range allObservables() { // sorted
+			if set[o] {
+				g.Missing = append(g.Missing, o)
+			}
+		}
+		gaps = append(gaps, g)
+	}
+	slices.SortFunc(gaps, func(a, b Gap) int { return strings.Compare(a.Path, b.Path) })
+	return gaps
 }
 
 // gateDecision is rule 3's input: the gate decision for the change's oracle refs, all mandatory. Conflicts are

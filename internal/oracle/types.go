@@ -238,6 +238,12 @@ type Result struct {
 	SwitchOverrides                       []Override
 }
 
+// Gap is one changed path the oracle cannot fully observe (PIP-9 discloses it to the owner).
+type Gap struct {
+	Path    string
+	Missing []contract.Observable
+}
+
 // Decision is the result of [Evaluate]. It binds to the repo, PR and head, both SHAs, the config digests, the
 // policy and install revisions, the work kind, the issue, the authorization and the manifest digests.
 //
@@ -263,4 +269,8 @@ type Decision struct {
 	Reasons []Reason
 	// Oracles are the oracle obligations in the contract's order.
 	Oracles []Result
+	// Gaps are the changed paths the oracles do not fully observe, sorted by path, each with its missing
+	// observables sorted, at most one entry per path (PIP-9). Nil when every path is fully covered, and when the
+	// input is invalid.
+	Gaps []Gap
 }
