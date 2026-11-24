@@ -351,3 +351,24 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **A gate result has three values, not two (PIP-2, AGT-3).** "Passed", "failed" and "didn't run" must stay distinct all the way into the decision. A reviewer or check that errored, timed out or was rate-limited is missing evidence. It must never count as zero findings, and the review policy must say whether the run may go ahead without it.
 - **Quota and credentials are run dependencies (RUN-4, COST-1).** Model quotas, signing keys and approval prompts that need a person are resources the scheduler should check before it starts a long run, and fail fast on, rather than finding out at the last stage.
 - **Waiting on a resource is a first-class state (see note 26).** "Done, waiting for a signer" should be a state the scheduler can see and resume, not a failure that someone has to reconstruct from logs.
+
+## 28. A fix tested against a fixture its own author built
+
+**What happened.** In WI-17's round 3 the reviewers found that a real expand-phase record could never qualify the later contract phase (`expand-record-not-passing`). The implementor fixed the check and added a test that passed.
+- **The failure:** the new check recomputed the approval revision in the wrong digest format. The test's expand record was built by hand with the same wrong assumption, so code and fixture agreed with each other and not with the producer (`review.ApprovalManifest`).
+- **What caught it:** a reviewer's probe in a scratch copy fed the evaluator a record made by the real producer path, and it went to `error/invalid-input`. Round 4 added `TestEvaluate_RealExpandRecordQualifiesContract`, which runs expand to contract end to end.
+- **The cost:** one more review round in a three-round cap. That round ended with four fixes still open, which became follow-ups (WI-17a).
+
+**Product implication.**
+- **A consumer's test needs the producer's real output (PIP-2, P4).** When a coding session writes both a check and its fixture, they share one assumption, and the test proves only that they agree. A fixture for data another component produces should come from that component, or from a recorded output of it. The factory's reviewers should flag hand-built fixtures for producer-owned formats.
+- **Reviewers need a probe surface outside the change (AGT-3).** The probe ran in a scratch copy or through `go test -overlay`, so it left the change untouched. The factory should give reviewer sessions a way to run throwaway tests against the candidate without writing to the coder's tree (note 11).
+
+## 29. A fail-closed fix in review moved the critical path
+
+**What happened.** WI-17's round-1 review made two fail-closed fixes: a missing `Detection` is pending rather than a pass, and a declared change needs within-file isolation evidence. Both are right on their own.
+- **The consequence:** every change, declared or not, now stays Pending in nonswitch until something supplies `Detection`, and declared changes also need an attestation that nothing produces yet. The only planned detector, WI-14b, was not a dependency of WI-18, so the user's testable slice (WI-18, then WI-40) would show a Pending verdict on every sandbox PR.
+- **What caught it:** the triage agent spelled out the scheduling consequence in its round report. Neither the plan nor the reviewers looked past the item, and the backlog's dependency column still said WI-18 needs only WI-13 to WI-17.
+
+**Product implication.**
+- **A review fix can change the plan, so the plan must be rechecked (INT-14, INT-15).** When a fix adds an input that another item must produce, the factory should check that a scheduled item produces it before the downstream merge. If none does, it opens a replan for the spec writer, rather than leaving it to a note.
+- **Fail closed on a missing producer, but say so early.** Pending is the safe answer (P4), but a gate that cannot pass until unplanned work lands should be shown to the owner as "blocked on a missing producer", with the item that would supply it (PIP-1).

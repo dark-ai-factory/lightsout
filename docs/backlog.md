@@ -228,7 +228,12 @@ any whose dependencies aren't done.
 | WI-16 | Dark-merge oracle evaluation | PIP-13, PIP-4, INT-10 (comparison) | WI-13 | done |
 | WI-16a | Oracle: exercise the call-site fallback on first introduction ([#14](https://github.com/elliott-davis/lightsout/issues/14)) | PIP-13 | WI-16 | todo |
 | WI-16b | Oracle: contract-pinned allowed nondeterminism ([#15](https://github.com/elliott-davis/lightsout/issues/15)) | PIP-13 | WI-16 | deferred: post-v1 unless WI-38 needs it |
-| WI-17 | Non-switchable changes | PIP-9 | WI-14, WI-15 | todo |
+| WI-17 | Non-switchable changes | PIP-9 | WI-14, WI-15 | done (6770192) |
+| WI-17a | Nonswitch input checks: expand record revisions, foreign oracle results, contract train scope, gate pass shape, canonical UTF-8 ([#49](https://github.com/elliott-davis/lightsout/issues/49)) | PIP-9, NFR-4, SEC-11 | WI-17 | todo |
+| WI-17b | Isolation attestation: a producing review procedure, authentication and merge-base binding (before WI-18 relies on declared changes) ([#50](https://github.com/elliott-davis/lightsout/issues/50)) | PIP-9, INT-18, SEC-11 | WI-17 | todo |
+| WI-17c | Detection for schema, data, proto, api and configuration, the migration phase and changed-path membership ([#51](https://github.com/elliott-davis/lightsout/issues/51)) | PIP-9, SEC-4 | WI-17, WI-14b | todo |
+| WI-17d | Bind gate, oracle and nonswitch decisions to one path set and the current release defaults ([#52](https://github.com/elliott-davis/lightsout/issues/52)) | PIP-9, PIP-13, PIP-2 | WI-17 | todo |
+| WI-17e | Declaration semantics: user decisions on oracle differences and empty callers; pattern breadth and undeclared coverage ([#53](https://github.com/elliott-davis/lightsout/issues/53)) | PIP-9, PIP-13, INT-18 | WI-17 | todo |
 | WI-18 | Verify orchestrator and merge | PIP-1, PIP-2, SEC-2, SEC-4, NFR-6 | WI-13–WI-17, WI-10 | todo |
 | WI-40 | Dev sandbox: drive `factory serve` from a disposable GitHub repo | — (contributor tooling; exercises PIP-1, INTG-1) | WI-12b, WI-18 | todo |
 
@@ -246,6 +251,7 @@ any whose dependencies aren't done.
   From WI-03: `Effective` has no change-level verdict. Build "all writable, or all read-only plus owner approval; mixed fails" from `Paths[i].Access`. Uncovered, Protected, `ErrInvalidPath` and `ErrTooComplex` all fail. Use the smallest `ReviewBudgetLines` across paths. `Generated` is an override, so never trust it alone. Escape raw path text in any output.
   From WI-09: CON-7 path exceptions pass Paths = exactly the read-only paths touched, with CODEOWNERS at the trusted base. A CODEOWNERS Load error is a failed gate with its own ID. A product PR that adds, modifies, deletes or symlinks any codeowners.Locations() path, or a case or normalization variant of one, fails as protected (CON-6).
   From WI-11: read contracts and CODEOWNERS at the active policy revision (the `repo` row's CurrentRevision; none means generation 0, so use the install baseline only) and classify every Path and PreviousPath in one `Policy.Resolve`. A factory product change that touches any protected path fails. `contract.Load` now refuses `.factory.yml` and every folded variant of the contract name (`contract.IsContractFileName`), so a product PR adding one must fail here, or every later load in that repo fails closed.
+- **WI-14b** From WI-17: fill `nonswitch` `Detection`, including dependency findings for gitlinks and `.gitmodules`, bound to the candidate SHA. Define whether a finding must be on a changed path (WI-17c).
 - **WI-15** Reviewer context excludes coder reasoning and holdouts (AGT-3). Provisional blocks carry location,
   invariant, consequence and verification plan, with confirmation or dismissal on evidence (AGT-4, P4). A round cap
   escalates to an owner (AGT-5). Sensitive paths need security signoff (SEC-5). Lights-on needs current owner
@@ -266,6 +272,7 @@ any whose dependencies aren't done.
     - Still owned here: independent mandatory gate results, errant flag-off side effects (WI-16), isolation under INT-18 (WI-14), expand and contract trains, and "missing evidence requires coverage or replanning". Open decision: whether PIP-9 approvals need their own authz operation.
   From WI-16: `oracle.Evaluate` reports an errant flag-off side effect as a `difference` on the affected boundary (for example `queued-jobs`). WI-17 consumes that for non-switchable changes; it never downgrades it.
   From WI-14: build `shape.PlanItem.NonSwitchable` from the approved declaration. `factory/shape-non-switchable` checks only that every changed path matches the declared patterns, so the declaration's patterns need owner approval (a `**` declaration isolates nothing). Isolating two logical changes inside one file is this item's evidence and WI-18's enforcement.
+  From WI-17 (6770192; docs/design/nonswitch.md): follow-ups WI-17a–e (#49–#53) cover: evaluator input checks (`expand-record-revisions-unchecked`, `oracle-zero-contract-foreign-results`, `contract-train-outside-contract-phase`, `gate-pass-invariants`, `gate-ref-match-quadratic`, `canonical-utf8-collision`, `round-named-test-file`); the isolation attestation (`isolation-attestation-producer`, `isolation-attestation-auth`, `isolation-merge-base-binding`); detection (`category-detector-missing`, `migration-phase-detection`, `detection-finding-changed-path`); WI-18 binding (`gate-oracle-path-set-binding`, `oracle-config-binding`); and declaration semantics, two of them user decisions (`errant-difference-semantics`, `empty-callers-allowed`, `declaration-pattern-breadth`, `undeclared-result-coverage`).
 - **WI-18** The control plane alone merges, through the queue (SEC-2). Secret and dependency scans are mandatory
   baseline gates (SEC-4). Every agent commit carries the contract's trailer (NFR-6). Issues and Checks show the stage
   and disposition (PIP-1).
@@ -294,6 +301,10 @@ any whose dependencies aren't done.
     - **Fix.** Also require the visible reproducer from WI-22 to fail on the baseline and pass on the candidate (INT-10); Evaluate checks only the comparison.
     - **Sensitive paths.** An oracle pass never satisfies SEC-5: sensitive paths still need WI-15's security sign-off at merge.
     - **Known limit.** The forced-off run doesn't exercise a call site's code fallback when the key is absent ([#14](https://github.com/elliott-davis/lightsout/issues/14)).
+  From WI-17 (docs/design/nonswitch.md "For later items"):
+    - **Order and preconditions.** Call oracle, then nonswitch, then review. For a declared change a nonswitch pass replaces the `oracle.Decision` pass precondition; for an undeclared change require both. Add a merge-boundary negative test: an undeclared change with `protected-path` or an unauthorized difference does not merge despite a nonswitch `Pass`.
+    - **Inputs.** Supply `Detection` (WI-14b, WI-17c) and `IsolationEvidence` from an independent reviewer (WI-17b), authenticated before it is built, and pass `ContractTrain`. Without them nonswitch stays Pending, so for the WI-40 slice either schedule WI-14b (or a minimal detector) and WI-17b first, or accept a Pending verdict in the sandbox. Compute gate, oracle and nonswitch from one `Resolve` over one path set, and run `oracle.Evaluate` with the current release defaults in the same snapshot (WI-17d).
+    - **Approval and output.** Put `Decision.Approval` in `review.Snapshot.NonSwitchable` only, never `LightsOn`, and pass `Declaration.Isolation()` to shape as `PlanItem.NonSwitchable`. Show the escaped declaration, rationale and per-path gaps to the owner (PIP-1) before the approval. Persist and audit `Decision.Record` in the merge transaction with its `Digest()` in the audit `Attrs`. Include rename old paths in `OwnerAreas`, and reconcile shape's subject ID (the change node) with review's (the PR number).
   From WI-14 (docs/design/shape.md):
     - **Inputs.** Map `activation.(*Activator).Active` onto `shape.Trusted` (Policy, Owners, OwnersErr). `ErrNoActivePolicy` (generation 0) blocks every product change. Pass the live merge group to `shape.Collect`; `ErrNotMember` means the candidate is not this member's two-parent merge, so never judge it. A `*BlockedError` from `Active` is a failing install, not a retry.
     - **Install check.** The merge queue must use the MERGE method (squash and rebase queues build single-parent candidates, so every PR fails `ErrNotMember`). Refuse a repo where a protected location is a symlink or a gitlink, or sits below one (`protected-location-indirect`).
@@ -348,6 +359,7 @@ any whose dependencies aren't done.
   Each scenario records its bound test layer (INT-21). Switch IDs are minted here (FLG-1). The cost estimate is recorded (COST-1).
   From WI-23: a minted switch ID must be a valid flagd and manifest key, unique per repo ignoring case. The plan's first PR (INT-14) must give exactly Compare.New == [{ID, default-off}], and every later PR references the ID.
   From WI-21: hand-off waits on `holdout.Store.Status` for the suite: an active revision bound to the current approved intent, or the public scenario IDs that block it (INT-9). QE chooses each binding's test layer (`Binding.Layer`, INT-21).
+  From WI-17: call `History.Observe` in the spec writer's plan-change transaction, and persist it, on every plan revision, including removals and malformed edits (INT-15). Parse non-switchable declarations strictly.
 - **WI-21** Only QE and the scenario reviewer can read a suite. The Acceptance runner gets read-only access scoped to
   one run and suite revision. Coder, PR reviewer and customer CI identities are denied (INT-6, AGT-2). Suite revisions
   are versioned separately from intent, and a public regression PR leaks nothing (INT-7). Scenario review against the exact
@@ -387,6 +399,7 @@ any whose dependencies aren't done.
   configurations (PIP-5). Daily cadence, root-contract override, a floor of twice the last run time, and skipping empty
   trains (PIP-11). Serialize overlapping hand-written files and shared non-switchable artifacts, both at plan time and per diff (PIP-10).
   From WI-07: add a train cadence field to the install schema (PIP-11).
+  From WI-17: the authoritative qualification lookup ties the expand record and its merge SHA to a qualified manifest, then fills `ExpandEvidence.Qualification` and `Qualified`. Assign the contract phase to a later, distinct train, pass it as `Input.ContractTrain`, and refuse a train that holds both phases.
 - **WI-27** Qualify the replacement manifest before ejecting (REC-1). Unflagged work recovers through a verified
   inverse or an eligible source revision (REC-2). Inverse repairs are capped (REC-3). Stop the train and page the owner when
   recovery can't produce a passing candidate (REC-4).
