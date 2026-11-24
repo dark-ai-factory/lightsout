@@ -192,7 +192,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | --- | --- | --- | --- | --- |
 | WI-13 | Gate-of-record evaluation | PIP-2, CON-4 (execution match), SEC-11 (foreign check) | WI-03, WI-08 | done |
 | WI-13a | Gate registration rules and caller binding for reusable workflows ([#26](https://github.com/elliott-davis/lightsout/issues/26)) | PIP-2, SEC-11 | WI-13, WI-12a | todo |
-| WI-14 | Path, protected-path and PR shape gates | CON-7, CON-6, INT-18, INT-19 | WI-11 | done (WI-14 commit) |
+| WI-14 | Path, protected-path and PR shape gates | CON-7, CON-6, INT-18, INT-19 | WI-11 | done (eb966e7) |
 | WI-14a | Shape: trusted generator mapping for "generated output rides with its source" ([#33](https://github.com/elliott-davis/lightsout/issues/33)) | INT-18 | WI-14 | todo |
 | WI-14b | Verify: submodules (gitlinks, .gitmodules) added by an agent change are a dependency change ([#34](https://github.com/elliott-davis/lightsout/issues/34)) | SEC-4, PIP-9 | WI-14, WI-17 | todo |
 | WI-14c | Protect `.gitattributes` by default: planted generated evidence and checkout filters ([#35](https://github.com/elliott-davis/lightsout/issues/35)) | CON-6, INT-19, SEC-1 | WI-14 | todo |
@@ -247,7 +247,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
     - **Before publishing:** check PolicyRevision and InstallRevision against the current trusted revisions, recheck gate registration, re-evaluate right before publishing, and publish on the CandidateSHA.
     - **Dispositions.** pending means retry; blocked means repair or rerun; error means retry, then audit. Unvouched running records hold a change at pending indefinitely, so add a pending-timeout policy with escalation and an audit entry.
     - **Merge** requires the gate plus WI-14 (CON-6 also stops caller-workflow tampering for reusable gates), WI-15 and WI-16. Audit the Decision; escape gate names and reasons in check output. SEC-4 scans are registered factory-owned baseline gates.
-  Open decision ([#25](https://github.com/elliott-davis/lightsout/issues/25)): how the install check reads ruleset bypass actors, which GitHub shows only to a token with write access to the ruleset. Until it is decided, BranchRules is incomplete on real GitHub and the install check cannot pass.
+  Open decision ([#25](https://github.com/elliott-davis/lightsout/issues/25)): how the install check reads ruleset bypass actors, which GitHub shows only to a token with write access to the ruleset. Until it is decided, BranchRules is incomplete on real GitHub and the install check cannot pass. Testbed (6f22e35): `cd testbeds && go run ./cmd/rulesets tour` against the disposable repo elliott-davis/lightsout-testbed-rulesets shows each option live.
   From WI-23d ([#11](https://github.com/elliott-davis/lightsout/issues/11)): a `needs-authorization` switch outcome merges only like lights-on (CON-8): every mandatory gate plus a current code owner of the switch definition file approving the exact head revision, checked at merge time (SEC-10).
   From WI-15:
     - **Dispatch.** Assignments use unguessable IDs. Each role gets its own session, never a coder session. Rounds have a monotonic Seq and a RoundID is never reused; a one-role follow-up is a new round. A round is superseded when the head changes. On Escalated, assign a contract owner exactly once.
@@ -283,7 +283,7 @@ lands. Design notes for larger items live in [docs/design/](design/).
 | WI-22 | Unflagged Fix authorization | INT-17, INT-10 | WI-03, WI-20 | todo |
 | WI-23 | Switch convention detection and records | FLG-2, FLG-3 | WI-08 | done |
 | WI-23a | Switch detection residual limits ([#9](https://github.com/elliott-davis/lightsout/issues/9)) | FLG-2 | WI-23 | todo |
-| WI-23b | Switch detection: Kubernetes delivery path and evaluator DoS ([#8](https://github.com/elliott-davis/lightsout/issues/8)) | FLG-2 | WI-23 | parked after round 5 (uncommitted; design decision needed, see #8) |
+| WI-23b | Switch detection: Kubernetes delivery path and evaluator DoS ([#8](https://github.com/elliott-davis/lightsout/issues/8)) | FLG-2 | WI-23 | parked after round 5 (branch wi-23b, uncommitted to main; design decision needed, see #8; testbed e2ba426: `cd testbeds && go run ./cmd/switches-k8s`) |
 | WI-23c | Switch detection: kyaml node-budget noise on large CRDs, slow tests ([#20](https://github.com/elliott-davis/lightsout/issues/20)) | FLG-2 | WI-23b | todo |
 | WI-23d | Switch comparison: route changes to existing switches to code-owner approval ([#11](https://github.com/elliott-davis/lightsout/issues/11)) | FLG-2 (P2) | WI-23b | todo |
 | WI-23e | CI: rebuild the differential recorders and check their corpora ([#10](https://github.com/elliott-davis/lightsout/issues/10)) | FLG-2, NFR-8 | WI-23b | todo |
