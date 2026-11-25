@@ -114,6 +114,15 @@ allow=("${read_cmds[@]}")
 [ "$sub" = delegate ] && allow+=("${write_cmds[@]}")
 rules=""
 for c in "${allow[@]}"; do rules+="${rules:+,}\"command($c)\""; done
+# Reads outside the workspace also need a rule. Allow read-only access to dependency sources (module cache, GOROOT)
+# and, from a worktree, the main checkout, so a review of adapter code can read the libraries it wraps.
+read_dirs=()
+if command -v go >/dev/null 2>&1; then
+  for d in "$(go env GOMODCACHE 2>/dev/null)" "$(go env GOROOT 2>/dev/null)"; do [ -n "$d" ] && read_dirs+=("$d"); done
+fi
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+[ -n "$common" ] && [ "$(dirname "$common")" != "$root" ] && read_dirs+=("$(dirname "$common")")
+for d in ${read_dirs[@]+"${read_dirs[@]}"}; do rules+=",\"read_file($d)\""; done
 settings="{\"permissions\":{\"allow\":[$rules]}}"
 
 args=(--print "$prompt" --output-format text --sandbox --settings "$settings" --print-timeout "${AGY_TIMEOUT:-20m}")

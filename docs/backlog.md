@@ -346,6 +346,7 @@ any whose dependencies aren't done.
 | WI-19i | Intake refusals: protected paths (user decision), Verify parity, hidden count, test gaps ([#62](https://github.com/elliott-davis/lightsout/issues/62)) | INT-12, INT-1, INT-3, INT-8 | WI-19 | todo |
 | WI-19j | Bind an intake proposal to its lifecycle and install baseline ([#63](https://github.com/elliott-davis/lightsout/issues/63)) | INT-1, INT-2, SEC-10 | WI-19 | todo |
 | WI-19k | Release and join the first transaction in the activation fence-race test ([#64](https://github.com/elliott-davis/lightsout/issues/64)) | NFR-5 | WI-19 | todo |
+| WI-19l | A split draft typed fix is checked against fix classes its children never use ([#94](https://github.com/elliott-davis/lightsout/issues/94)) | INT-11, INT-17 | WI-19, WI-22 | todo |
 | WI-20 | Scenarios, spec and PR plan | INT-4, INT-5, INT-14, INT-15, INT-16, INT-21, FLG-1, COST-1 (estimate) | WI-19 | done (26fbdfe) |
 | WI-20a | Production `SpecCommitter` for the spec hand-off ([#65](https://github.com/elliott-davis/lightsout/issues/65)) | INT-5 | WI-20, WI-12j | todo |
 | WI-20b | Escalation owner assignment, paging and resume; reset by edit (user decision) ([#66](https://github.com/elliott-davis/lightsout/issues/66)) | INT-15 | WI-20 | todo |
@@ -360,6 +361,7 @@ any whose dependencies aren't done.
 | WI-20k | A late concurrent hand-off reclaims a committed revision ([#75](https://github.com/elliott-davis/lightsout/issues/75)) | INT-5, NFR-4 | WI-20 | todo |
 | WI-20l | featureTx wakes the subject it was given, not the feature row's ([#76](https://github.com/elliott-davis/lightsout/issues/76)) | INT-15, INT-5 | WI-20 | todo |
 | WI-20m | BindPullRequest change token and repeated PR numbers ([#77](https://github.com/elliott-davis/lightsout/issues/77)) | FLG-1, PIP-9 | WI-20 | todo |
+| WI-20n | Edit or reopen after a feature's switch PR merged resets it into an unmergeable plan (user decision) ([#96](https://github.com/elliott-davis/lightsout/issues/96)) | INT-14, INT-15, FLG-1 | WI-20 | todo |
 | WI-21 | Holdout store | INT-6, INT-7, INT-9, AGT-2 | WI-06, WI-05 | done |
 | WI-21a | Holdout store: durable PostgreSQL backend ([#18](https://github.com/elliott-davis/lightsout/issues/18)) | INT-6, INT-9, NFR-4 | WI-21, WI-10d | done (66e203d) |
 | WI-21c | Holdout DB integrity: status-transition trigger, forged inserts and blob-set file count ([#83](https://github.com/elliott-davis/lightsout/issues/83)) | INT-6, INT-9, SEC-1, SEC-11 | WI-21a | todo |
@@ -367,18 +369,23 @@ any whose dependencies aren't done.
 | WI-21e | Holdout durability wiring, read-path audit and connection budget docs ([#85](https://github.com/elliott-davis/lightsout/issues/85)) | INT-6, NFR-4, NFR-5 | WI-21a | todo |
 | WI-21f | Run the holdout Store scenario suite on PostgreSQL ([#86](https://github.com/elliott-davis/lightsout/issues/86)) | INT-6, INT-9, SEC-11 | WI-21a | todo |
 | WI-21g | A SuiteID repo that isn't valid UTF-8 makes its holdout denial unauditable ([#87](https://github.com/elliott-davis/lightsout/issues/87)) | NFR-4, SEC-11 | WI-21a | todo |
+| WI-21h | Holdout audit records issue subjects by number, intake and loop by node ID ([#92](https://github.com/elliott-davis/lightsout/issues/92)) | NFR-4, AGT-6 | WI-21a | todo |
+| WI-21i | Holdout Status hides intent-source failures as not-eligible ([#93](https://github.com/elliott-davis/lightsout/issues/93)) | INT-9, INT-5 | WI-21a, WI-20 | todo |
+| WI-21j | holdouts.md: a stale revision does not revive on re-approval (docs) ([#95](https://github.com/elliott-davis/lightsout/issues/95)) | INT-9 | WI-21a | todo |
 | WI-21b | Holdout store: scheduler starvation, pass finality, public-path rules ([#19](https://github.com/elliott-davis/lightsout/issues/19)) | PIP-15, INT-7, INT-9 | WI-21 | todo |
 | WI-22 | Unflagged Fix authorization | INT-17, INT-10 | WI-03, WI-20 | done (a4a1878) |
 | WI-22a | Enforce INT-10 at merge and model the Fix Acceptance skip ([#78](https://github.com/elliott-davis/lightsout/issues/78)) | INT-10, INT-17 | WI-22, WI-18, WI-12i | todo |
 | WI-22b | Reproducer name and path grammar, and reproducer independence ([#79](https://github.com/elliott-davis/lightsout/issues/79)) | INT-10, SEC-1 | WI-22 | todo |
 | WI-22c | Offer the PIP-9 owner-controlled route to broader fixes ([#80](https://github.com/elliott-davis/lightsout/issues/80)) | PIP-9, INT-10 | WI-22, WI-17 | todo |
 | WI-22d | Fix token formats, stale FixReturn, recordFix retry and a stale comment ([#81](https://github.com/elliott-davis/lightsout/issues/81)) | INT-17, INT-10 | WI-22 | todo |
+| WI-22e | Multi-PR fix plans and fix splits can never merge under the reproducer check (design decision) ([#98](https://github.com/elliott-davis/lightsout/issues/98)) | INT-10, INT-17, INT-20 | WI-22 | todo |
 | WI-23 | Switch convention detection and records | FLG-2, FLG-3 | WI-08 | done |
 | WI-23a | Switch detection residual limits ([#9](https://github.com/elliott-davis/lightsout/issues/9)) | FLG-2 | WI-23 | todo |
 | WI-23b | Switch detection: Kubernetes delivery path and evaluator DoS ([#8](https://github.com/elliott-davis/lightsout/issues/8)) | FLG-2 | WI-23 | parked after round 5 (branch wi-23b, uncommitted to main; design decision needed, see #8; testbed e2ba426: `cd testbeds && go run ./cmd/switches-k8s`) |
 | WI-23c | Switch detection: kyaml node-budget noise on large CRDs, slow tests ([#20](https://github.com/elliott-davis/lightsout/issues/20)) | FLG-2 | WI-23b | todo |
 | WI-23d | Switch comparison: route changes to existing switches to code-owner approval ([#11](https://github.com/elliott-davis/lightsout/issues/11)) | FLG-2 (P2) | WI-23b | todo |
 | WI-23e | CI: rebuild the differential recorders and check their corpora ([#10](https://github.com/elliott-davis/lightsout/issues/10)) | FLG-2, NFR-8 | WI-23b | todo |
+| WI-23f | switches.Record persistence (FLG-3) has no owning work item ([#97](https://github.com/elliott-davis/lightsout/issues/97)) | FLG-3 | WI-23 | todo |
 
   From WI-11 ([#30](https://github.com/elliott-davis/lightsout/issues/30)): call `activation.Approve` right before enqueueing a protected proposal (alone in its merge group), with a production `GateEvidence` proving the previous policy's gates passed on that exact member. Call `activation.Observe` for its observed merge, and report a `*BlockedError` from it as a policy breach. The review-evidence path must refuse a review with `Review.ViaApp` set, with an audited denial ([#27](https://github.com/elliott-davis/lightsout/issues/27), WI-10h's second half).
 - **WI-19** Intake state, versioned proposals and authenticated decisions recorded on the issue (INT-1). The refined idea's
