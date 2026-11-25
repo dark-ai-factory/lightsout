@@ -421,3 +421,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Record what landed, not what was built (NFR-4).** Evidence and status records should name the commit that is on the target branch after integration. If a rebase changes the SHA, the records must be rewritten in the same step, or keyed by something that survives a rebase, such as a patch ID or tree digest.
 - **Concurrency tests assert convergence, not a step count.** Under a store that retries with backoff, "settles in one pass" isn't a property of the system. It depends on how the frozen test clock interacts with the backoff. Tests that drive a loop under contention should advance the clock and assert that the state is reached within a bound.
 - **Reviewer capacity is a resource with a calendar (AGT-5, COST-1).** A provider's weekly limit removed one of four reviewers for days. The factory should treat a missing reviewer as a degraded gate: record it, schedule the catch-up, and make the operator decide whether hard-to-reverse designs may proceed without it. It shouldn't silently continue, or silently stall.
+
+## 33. The stand-in second opinion could not read the code, and the record named the wrong reviewer
+
+**What happened.** Codex was at its usage limit for all of WI-22, so the triage agents consulted Gemini through `scripts/agy.sh ask` instead.
+- **The failure:** the first Gemini call failed because headless mode auto-denied `read_file`. Every later consultation had to be re-asked with the relevant code pasted into the prompt, so the stand-in saw only what the asker chose to inline, not the repo the primary reviewer would have read.
+- **The record:** each round reported `codex_consulted=true` to mean "Gemini was consulted". The field names a provider that did not run, and only the free-text notes said otherwise.
+- **What caught it:** the triage notes. Nothing checked that the substitute reviewer had the same read access as the one it replaced, or recorded which provider actually answered.
+
+**Product implication.**
+- **A substitute reviewer is a different gate until proven equivalent (AGT-3, AGT-5).** When the factory falls back to another provider, it should check the fallback's capabilities (repo read access, tool permissions, context size) before relying on it, and record the run as degraded if they differ. A reviewer that sees only an excerpt chosen by the asker is not an independent review of the change.
+- **Evidence names what actually ran (NFR-4).** Review and consultation records should carry the provider, model and access mode that produced each verdict, not a boolean keyed to the expected provider. Audit and status views should be able to tell "Codex reviewed" from "Gemini stood in with inlined code".
