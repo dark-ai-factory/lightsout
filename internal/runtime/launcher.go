@@ -1,0 +1,352 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+
+	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/install"
+	"github.com/elliott-davis/lightsout/internal/yamlsafe"
+)
+
+// defaultDetachTimeout bounds an append or a stop that must outlive a cancelled caller.
+const defaultDetachTimeout = 5 * time.Second
+
+// Attribute keys and reasons shared by the entries of the Launcher and the Session.
+const (
+	attrRole            = "role"
+	attrReason          = "reason"
+	attrInstallRevision = "install_revision"
+	attrRequestID       = "request_id"
+	attrSession         = "session"
+	attrWorkloadID      = "workload_identity"
+	attrImage           = "image"
+	attrIsolation       = "isolation"
+
+	reasonInvalidIdentity = "invalid-identity"
+	reasonNotSandboxed    = "not-sandboxed"
+	reasonImageMismatch   = "image-mismatch"
+	reasonStartError      = "error"
+)
+
+// maxAttrValue bounds a value taken from the runtime before it goes into an audit entry.
+const maxAttrValue = 256
+
+// The patterns bound the identifiers the runtime layer puts in an audit entry or hands to a runtime. The 128-byte
+// caps match the intake identity cap, so an identity that fits here fits downstream. The role pattern is the install
+// schema's agentName. Subject repos and IDs are forge IDs, checked by [validForgeKey].
+var (
+	requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	rolePattern      = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+	sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	principalPattern = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,128}$`)
+	revisionPattern  = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	callIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+)
+
+// Config configures a [Launcher]. Every field except DetachTimeout is required.
+type Config struct {
+	Runtime Runtime
+	Install InstallSource
+	// Qualifications holds the signed qualification records Admit checks (NFR-2).
+	Qualifications install.QualificationStore
+	Audit          Auditor
+	// Identity is the factory's own workload identity, the actor of the factory's entries (RUN-5).
+	Identity string
+	// BuildVersion is the factory build version, the template version of the factory's entries (RUN-5).
+	BuildVersion string
+	// DetachTimeout bounds the stops and denial appends that must complete after the caller's context is gone.
+	// The default is 5 seconds.
+	DetachTimeout time.Duration
+}
+
+// Launcher starts sessions. It is safe for concurrent use.
+type Launcher struct {
+	cfg Config
+}
+
+// NewLauncher returns a Launcher for cfg.
+func NewLauncher(cfg Config) (*Launcher, error) {
+	switch {
+	case cfg.Runtime == nil:
+		return nil, errors.New("new launcher: nil runtime")
+	case cfg.Install == nil:
+		return nil, errors.New("new launcher: nil install source")
+	case cfg.Qualifications == nil:
+		return nil, errors.New("new launcher: nil qualification store")
+	case cfg.Audit == nil:
+		return nil, errors.New("new launcher: nil auditor")
+	case cfg.Identity == "":
+		return nil, errors.New("new launcher: empty factory identity")
+	case cfg.BuildVersion == "":
+		return nil, errors.New("new launcher: empty build version")
+	case cfg.DetachTimeout < 0:
+		return nil, errors.New("new launcher: negative detach timeout")
+	}
+	if cfg.DetachTimeout == 0 {
+		cfg.DetachTimeout = defaultDetachTimeout
+	}
+	return &Launcher{cfg: cfg}, nil
+}
+
+// StartRequest asks for one session.
+type StartRequest struct {
+	// RequestID identifies the request and makes a retry idempotent in the runtime.
+	RequestID string
+	// Role is the install role to run, such as "coder".
+	Role string
+	// Subject is the change or issue the session works on (AGT-6).
+	Subject audit.Subject
+}
+
+// validForgeKey is the bound intake puts on a forge ID (internal/intake validKey): 1 to 256 bytes, each a printable
+// ASCII byte other than space. The repo of a subject is the forge's RepoID (numeric for GitHub) and the ID a node ID,
+// so neither has a fixed shape.
+func validForgeKey(s string) bool {
+	if s == "" || len(s) > 256 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSubject(s audit.Subject, kinds ...audit.SubjectKind) error {
+	ok := false
+	for _, k := range kinds {
+		ok = ok || s.Kind == k
+	}
+	switch {
+	case !ok:
+		return fmt.Errorf("%w: subject kind %s", ErrInvalidRequest, yamlsafe.Quote(string(s.Kind)))
+	case !validForgeKey(s.Repo):
+		return fmt.Errorf("%w: subject repo %s", ErrInvalidRequest, yamlsafe.Quote(s.Repo))
+	case !validForgeKey(s.ID):
+		return fmt.Errorf("%w: subject id %s", ErrInvalidRequest, yamlsafe.Quote(s.ID))
+	}
+	return nil
+}
+
+// Start admits the role, starts a session and audits both. The order is fixed:
+//
+//  1. validate the request
+//  2. take the current install config, which must have a revision
+//  3. [install.Config.Admit] the role against the qualification store (audit a denial and stop)
+//  4. audit the admission (a failed append stops the launch)
+//  5. start the session through the Runtime
+//  6. validate what the runtime reports: identity, sandbox class, image (stop the session and audit a refusal)
+//  7. audit the start (a failed append stops the session)
+//
+// It returns a session only when the whole sequence succeeded.
+func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error) {
+	if err := validateStartRequest(req); err != nil {
+		return nil, fmt.Errorf("start session: %w", err)
+	}
+	cfg, err := l.cfg.Install.Current(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("start session: current install config: %w", err)
+	}
+	if cfg == nil {
+		return nil, errors.New("start session: install source returned no config")
+	}
+	revision := cfg.Revision()
+	if revision == "" {
+		return nil, fmt.Errorf("start session: %w", install.ErrNoRevision)
+	}
+
+	if err = cfg.Admit(ctx, req.Role, l.cfg.Qualifications); err != nil {
+		return nil, l.denyAdmission(ctx, req, cfg, err)
+	}
+	profile, ok := cfg.Role(req.Role)
+	if !ok {
+		return nil, fmt.Errorf("start session: role %s vanished after admission", yamlsafe.Quote(req.Role))
+	}
+	admitted := l.factoryRecord(req.Subject, "session-admission", "admitted", map[string]string{
+		attrRole:              req.Role,
+		"tuple_digest":        profile.TupleDigest(),
+		"qualification":       profile.Qualification,
+		attrInstallRevision:   revision,
+		"deployment_manifest": cfg.DeploymentManifest(),
+		attrRequestID:         req.RequestID,
+	})
+	if _, err = l.cfg.Audit.Append(ctx, admitted); err != nil {
+		return nil, fmt.Errorf("start session: audit admission: %w", err)
+	}
+
+	started, err := l.cfg.Runtime.Start(ctx, Spec{RequestID: req.RequestID, Role: req.Role, Profile: profile})
+	if err != nil {
+		target, outcome, reason := "session-start", OutcomeError, reasonStartError
+		if r := startRefusalReason(err); r != "" {
+			target, outcome, reason = "session-refused", string(audit.VerdictDenied), r
+		}
+		aerr := l.appendDetached(ctx, l.factoryRecord(req.Subject, target, outcome, map[string]string{
+			attrRole:            req.Role,
+			attrReason:          reason,
+			attrInstallRevision: revision,
+			attrRequestID:       req.RequestID,
+		}))
+		return nil, errors.Join(fmt.Errorf("start session: %w", err), aerr)
+	}
+
+	if reason, sentinel := checkStarted(started, profile); sentinel != nil {
+		serr := l.stopDetached(ctx, started.ID)
+		aerr := l.appendDetached(ctx, l.factoryRecord(req.Subject, "session-refused", string(audit.VerdictDenied), map[string]string{
+			attrReason:          reason,
+			attrRole:            req.Role,
+			attrRequestID:       req.RequestID,
+			attrInstallRevision: revision,
+			attrSession:         yamlsafe.Escape(string(started.ID), maxAttrValue),
+			attrWorkloadID:      yamlsafe.Escape(started.Principal, maxAttrValue),
+			attrImage:           yamlsafe.Escape(started.Image, maxAttrValue),
+			attrIsolation:       yamlsafe.Escape(string(started.Isolation), maxAttrValue),
+		}))
+		return nil, errors.Join(fmt.Errorf("start session: %w", sentinel), serr, aerr)
+	}
+
+	attrs := map[string]string{
+		attrRole:            req.Role,
+		attrSession:         string(started.ID),
+		attrWorkloadID:      started.Principal,
+		attrImage:           started.Image,
+		attrIsolation:       string(started.Isolation),
+		attrInstallRevision: revision,
+	}
+	if started.RuntimeRevision != "" {
+		attrs["runtime_revision"] = started.RuntimeRevision
+	}
+	if _, err := l.cfg.Audit.Append(ctx, l.factoryRecord(req.Subject, "session-started", "ok", attrs)); err != nil {
+		serr := l.stopDetached(ctx, started.ID)
+		// Record that a runtime session with this ID existed and was stopped, so the log is not silent about it (NFR-4).
+		aerr := l.appendDetached(ctx, l.factoryRecord(req.Subject, "session-refused", string(audit.VerdictDenied), map[string]string{
+			attrReason:          reasonAuditFailure,
+			attrRole:            req.Role,
+			attrRequestID:       req.RequestID,
+			attrInstallRevision: revision,
+			attrSession:         string(started.ID),
+			attrWorkloadID:      started.Principal,
+			attrImage:           started.Image,
+			attrIsolation:       string(started.Isolation),
+		}))
+		return nil, errors.Join(fmt.Errorf("start session: audit start: %w", err), serr, aerr)
+	}
+	return &Session{
+		l:        l,
+		started:  started,
+		role:     req.Role,
+		template: profile.Profile.Template.Digest,
+		subject:  req.Subject,
+	}, nil
+}
+
+// denyAdmission audits an admission denial and returns the error Start returns: the denial, which still satisfies
+// errors.Is [install.ErrNotAdmitted], joined with any audit error.
+func (l *Launcher) denyAdmission(ctx context.Context, req StartRequest, cfg *install.Config, denial error) error {
+	attrs := map[string]string{
+		attrRole:            req.Role,
+		attrReason:          admissionReason(denial),
+		attrInstallRevision: cfg.Revision(),
+		attrRequestID:       req.RequestID,
+	}
+	if profile, ok := cfg.Role(req.Role); ok {
+		attrs["tuple_digest"] = profile.TupleDigest()
+		attrs["qualification"] = profile.Qualification
+	}
+	aerr := l.appendDetached(ctx, l.factoryRecord(req.Subject, "session-admission", string(audit.VerdictDenied), attrs))
+	return errors.Join(fmt.Errorf("start session: %w", denial), aerr)
+}
+
+func validateStartRequest(req StartRequest) error {
+	if !requestIDPattern.MatchString(req.RequestID) {
+		return fmt.Errorf("%w: request id %s", ErrInvalidRequest, yamlsafe.Quote(req.RequestID))
+	}
+	if !rolePattern.MatchString(req.Role) {
+		return fmt.Errorf("%w: role %s", ErrInvalidRequest, yamlsafe.Quote(req.Role))
+	}
+	return validateSubject(req.Subject, audit.SubjectChange, audit.SubjectIssue)
+}
+
+// checkStarted validates what the runtime reported. It returns the audit reason and the sentinel of the first
+// failure, or a nil error.
+func checkStarted(s Started, profile install.RoleProfile) (string, error) {
+	switch {
+	case !sessionIDPattern.MatchString(string(s.ID)):
+		return reasonInvalidIdentity, ErrInvalidIdentity
+	case !principalPattern.MatchString(s.Principal):
+		return reasonInvalidIdentity, ErrInvalidIdentity
+	case s.RuntimeRevision != "" && !revisionPattern.MatchString(s.RuntimeRevision):
+		return reasonInvalidIdentity, ErrInvalidIdentity
+	case !s.Isolation.Sandboxed():
+		return reasonNotSandboxed, ErrNotSandboxed
+	case s.Image != profile.Profile.Runtime.Image:
+		return reasonImageMismatch, ErrImageMismatch
+	}
+	return "", nil
+}
+
+// startRefusalReason returns the audit reason when a Runtime.Start error is one of the runtime's own refusals, and ""
+// otherwise.
+func startRefusalReason(err error) string {
+	switch {
+	case errors.Is(err, ErrNotSandboxed):
+		return reasonNotSandboxed
+	case errors.Is(err, ErrImageMismatch):
+		return reasonImageMismatch
+	case errors.Is(err, ErrInvalidIdentity):
+		return reasonInvalidIdentity
+	}
+	return ""
+}
+
+func admissionReason(err error) string {
+	var ae *install.AdmissionError
+	if errors.As(err, &ae) {
+		return string(ae.Reason)
+	}
+	return "error"
+}
+
+// factoryRecord builds an entry the factory itself makes about a session.
+func (l *Launcher) factoryRecord(subject audit.Subject, target, outcome string, attrs map[string]string) audit.Record {
+	return audit.Record{
+		Actor:           audit.Actor{Kind: audit.ActorFactory, ID: l.cfg.Identity},
+		TemplateVersion: l.cfg.BuildVersion,
+		Subject:         subject,
+		Action:          audit.ActionStateTransition,
+		Target:          target,
+		Outcome:         outcome,
+		Attrs:           attrs,
+	}
+}
+
+// detached returns a context that outlives ctx's cancellation but not DetachTimeout, so a client that went away
+// cannot erase an entry or leave a session running (NFR-4, RUN-2).
+func (l *Launcher) detached(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), l.cfg.DetachTimeout)
+}
+
+func (l *Launcher) appendDetached(ctx context.Context, rec audit.Record) error {
+	actx, cancel := l.detached(ctx)
+	defer cancel()
+	if _, err := l.cfg.Audit.Append(actx, rec); err != nil {
+		return fmt.Errorf("audit %s: %w", rec.Target, err)
+	}
+	return nil
+}
+
+func (l *Launcher) stopDetached(ctx context.Context, id SessionID) error {
+	sctx, cancel := l.detached(ctx)
+	defer cancel()
+	if err := l.cfg.Runtime.Stop(sctx, id); err != nil {
+		return fmt.Errorf("stop session: %w", err)
+	}
+	return nil
+}
