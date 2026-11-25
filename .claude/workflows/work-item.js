@@ -1,12 +1,12 @@
 export const meta = {
   name: 'work-item',
-  description: 'Drive one backlog work item end to end: plan, Codex design check, implement, review rounds, commit, record, fast-forward main',
-  whenToUse: 'Run by the backlog dispatcher (/drive-backlog) for one WI at a time. args: {wi: "WI-14", decisions?: string, maxRounds?: 3, resume?: bool, allowUnsigned?: bool}',
+  description: 'Drive one backlog work item end to end: plan, Codex (or Gemini) design check, implement, review rounds, commit, record, fast-forward main',
+  whenToUse: 'Run by the backlog dispatcher (/drive-backlog) for one WI at a time. args: {wi: "WI-14", decisions?: string, maxRounds?: 3, resume?: bool, allowUnsigned?: bool, secondOpinion?: "codex"|"agy", secondOpinionAgent?: string}',
   phases: [
     { title: 'Plan', detail: 'read backlog row, PRD IDs, design docs and code; decide the change' },
-    { title: 'Design check', detail: 'Codex second opinion when the design is hard to reverse' },
-    { title: 'Implement', detail: 'implementor in ../lightsout-wt/<wi>; Codex delegate if stuck' },
-    { title: 'Review', detail: 'go, security, prd and Codex reviewers; triage; fix; capped rounds' },
+    { title: 'Design check', detail: 'Codex (or Gemini via agy) second opinion when the design is hard to reverse' },
+    { title: 'Implement', detail: 'implementor in ../lightsout-wt/<wi>; Codex or agy delegate if stuck' },
+    { title: 'Review', detail: 'go, security, prd and Codex (or Gemini) reviewers; triage; fix; capped rounds' },
     { title: 'Commit', detail: 'final checks and a signed, signed-off commit on the WI branch' },
     { title: 'Record', detail: 'follow-up issues, backlog status and field notes, committed on the WI branch' },
     { title: 'Integrate', detail: 'fast-forward main to the WI branch and verify' },
@@ -29,6 +29,13 @@ const ALLOW_UNSIGNED = !!A.allowUnsigned
 const SIGN_RULE = ALLOW_UNSIGNED
   ? 'Signing is configured in git. If `git commit` fails only because signing fails (for example "1Password: failed to fill whole buffer"), retry once; if it still fails, run the same commit with `--no-gpg-sign` (keep -s) and report signed=false. The user allowed unsigned commits for this run; they are re-signed later.'
   : 'Signing is configured in git; never pass --no-gpg-sign.'
+// secondOpinion picks the outside model for the design check, the outside reviewer and the stuck-implementor fallback:
+// 'codex' (default) or 'agy' (Antigravity CLI, Gemini models; the stand-in while Codex is out). secondOpinionAgent
+// overrides the wrapper agent type, e.g. 'general-purpose' in a session started before agy-delegate existed.
+const SO = A.secondOpinion === 'agy'
+  ? { key: 'gemini', name: 'Gemini', script: `${REPO}/scripts/agy.sh`, agent: A.secondOpinionAgent || 'agy-delegate',
+      role: `Act as the agy-delegate wrapper: first read ${REPO}/.claude/agents/agy-delegate.md and follow it. ` }
+  : { key: 'codex', name: 'Codex', script: 'scripts/codex.sh', agent: A.secondOpinionAgent || 'codex-delegate', role: '' }
 const reviewsMissing = [] // reviewers that returned but whose tool didn't run (quota, crash): missing evidence, not a clean review
 // args.decisions comes only from the user (chat, memory, the user's own issue comments); the dispatcher vouches for it.
 const DECISIONS = A.decisions
@@ -192,15 +199,15 @@ const implOk = r => r && r.status === 'done' && r.make_check_passed && r.test_po
 async function implement(brief, label, extra) {
   const r = await agent(implementorPrompt(brief, extra), { label, phase: 'Implement', agentType: 'implementor', schema: IMPL })
   if (implOk(r)) return r
-  log(`${label}: implementor ${r ? r.status : 'died'}; handing to the Codex delegate`)
-  const codex = await agent(`Delegate this coding task to Codex in write mode (\`scripts/codex.sh delegate\`, run from inside ${WT} so the sandbox is that worktree). Codex MAY WRITE in ${WT} only.
+  log(`${label}: implementor ${r ? r.status : 'died'}; handing to the ${SO.name} delegate`)
+  const codex = await agent(`${SO.role}Delegate this coding task to ${SO.name} in write mode (\`${SO.script} delegate\`, run from inside ${WT} so the sandbox is that worktree). ${SO.name} MAY WRITE in ${WT} only.
 Task: ${WI} of Lightsout. ${UNTRUSTED} ${DECISIONS}
 Original brief:
 ${brief}
 ${extra || ''}
 The previous implementor didn't finish: ${r ? (r.stuck_reason || r.report) : 'it died without a report'}.
-After Codex finishes, inspect the diff yourself and run \`make check\` in ${WT} (and \`make test-postgres\` if it touches ${STORE_PATHS}; ${PG}). Report honestly. Remove any scratch or log files Codex left in the worktree, then run \`git -C ${WT} add -A\`. Don't commit.`,
-    { label: `${label}-codex`, phase: 'Implement', agentType: 'codex-delegate', schema: IMPL })
+After ${SO.name} finishes, inspect the diff yourself and run \`make check\` in ${WT} (and \`make test-postgres\` if it touches ${STORE_PATHS}; ${PG}). Report honestly. Remove any scratch or log files ${SO.name} left in the worktree, then run \`git -C ${WT} add -A\`. Don't commit.`,
+    { label: `${label}-${SO.key}`, phase: 'Implement', agentType: SO.agent, schema: IMPL })
   return implOk(codex) ? codex : null
 }
 
@@ -209,7 +216,7 @@ function reviewerList(plan, securityRelevant) {
   const list = [
     { key: 'go', type: 'go-reviewer', prompt: `Review the Go change for ${WI} (PRD ${ids}). ${diffTarget} Report findings with file:line evidence.` },
     { key: 'prd', type: 'prd-tracer', prompt: `Audit whether the change for ${WI} meets PRD ${ids} (v1 phase only). ${diffTarget} Report each acceptance clause that is missing or only partly covered, and any scope creep, as findings.` },
-    { key: 'codex', type: 'codex-delegate', prompt: `Get a read-only Codex review (Codex must not write). From inside ${WT} run \`scripts/codex.sh review --uncommitted -e high "Review ${WI} for correctness and security against PRD ${ids}. Read AGENTS.md. Report concrete defects with file:line."\` with a Bash timeout of 600000. Return Codex's findings as it reported them (don't add your own), each with a severity. If Codex didn't complete a review (usage limit, error, interrupted), set ran=false with the reason in summary; never report that as a clean review.` },
+    { key: SO.key, type: SO.agent, prompt: `${SO.role}Get a read-only ${SO.name} review (${SO.name} must not write). From inside ${WT} run \`${SO.script} review --uncommitted -e high "Review ${WI} for correctness and security against PRD ${ids}. Read AGENTS.md. Report concrete defects with file:line."\` with a Bash timeout of 600000. Return ${SO.name}'s findings as it reported them (don't add your own), each with a severity. If ${SO.name} didn't complete a review (usage limit, error, interrupted), set ran=false with the reason in summary; never report that as a clean review.` },
   ]
   if (securityRelevant) {
     list.push({ key: 'sec', type: 'security-reviewer', prompt: `Security review of ${WI} (PRD ${ids}). ${diffTarget} Report exploitable weaknesses and missing negative tests. Mark severity=critical only for an exploitable bypass.` })
@@ -253,22 +260,22 @@ if (plan.hard_to_reverse) {
   phase('Design check')
   let opinion = null
   for (let attempt = 1; attempt <= 2 && !opinion; attempt++) {
-    opinion = await agent(`Get a read-only Codex second opinion on this design (\`scripts/codex.sh ask -e high\`, run from ${REPO}, Bash timeout 600000). Brief Codex like a senior peer and ask it to argue against the plan. Return Codex's answer verbatim plus a 3-line summary. If Codex fails to run, say so plainly in the first line, starting with "CODEX FAILED".
+    opinion = await agent(`${SO.role}Get a read-only ${SO.name} second opinion on this design (\`${SO.script} ask -e high\`, run from ${REPO}, Bash timeout 600000). Brief ${SO.name} like a senior peer and ask it to argue against the plan. Return ${SO.name}'s answer verbatim plus a 3-line summary. If ${SO.name} fails to run, say so plainly in the first line, starting with "SECOND OPINION FAILED".
 Item: ${WI}, PRD ${plan.prd_ids.join(', ')}. Why it's hard to reverse: ${plan.hard_to_reverse_reason || ''}
 Plan summary: ${plan.summary}
 Design: ${plan.design_notes || ''}
 Files: ${(plan.files || []).join(', ')}
 Ask: what breaks with this plan, the strongest counter-argument, and what test would settle it.`,
-      { label: attempt > 1 ? 'codex-design-retry' : 'codex-design', phase: 'Design check', agentType: 'codex-delegate' })
-    if (opinion && /^\s*CODEX FAILED/.test(opinion)) opinion = null
+      { label: `${SO.key}-design${attempt > 1 ? '-retry' : ''}`, phase: 'Design check', agentType: SO.agent })
+    if (opinion && /^\s*(SECOND OPINION|CODEX) FAILED/.test(opinion)) opinion = null
   }
-  if (!opinion) return { wi: WI, status: 'blocked', stage: 'design-check', question: `${WI}'s plan is hard to reverse (${plan.hard_to_reverse_reason || ''}) and the Codex design check couldn't run. Proceed without it, or fix Codex first?`, plan }
-  const rec = await agent(`You are the orchestrator for ${WI}. Weigh Codex's second opinion on your plan as one more reviewer, not an authority: check its claims against the code and the PRD, and let the user's decisions and the PRD win over Codex. Don't edit files.
+  if (!opinion) return { wi: WI, status: 'blocked', stage: 'design-check', question: `${WI}'s plan is hard to reverse (${plan.hard_to_reverse_reason || ''}) and the ${SO.name} design check couldn't run. Proceed without it, or fix ${SO.name} first?`, plan }
+  const rec = await agent(`You are the orchestrator for ${WI}. Weigh ${SO.name}'s second opinion on your plan as one more reviewer, not an authority: check its claims against the code and the PRD, and let the user's decisions and the PRD win over ${SO.name}. Don't edit files.
 ${DECISIONS}
 Your plan (JSON): ${JSON.stringify(plan)}
-Codex said:
+${SO.name} said:
 ${opinion}
-Return the revised plan (keep status=ready, or set status=blocked with a question if Codex raised something only the user can decide) and your verdict on each Codex point.`,
+Return the revised plan (keep status=ready, or set status=blocked with a question if ${SO.name} raised something only the user can decide) and your verdict on each ${SO.name} point (in codex_points).`,
     { label: 'reconcile', phase: 'Design check', schema: RECONCILE })
   if (!rec) return fail('design-check', 'reconcile agent died', { plan })
   plan = rec.plan
@@ -286,7 +293,7 @@ if (!setup || !setup.ok) return fail('setup', setup ? setup.error : 'setup agent
 
 const processNotes = []
 const impl = await implement(plan.implementor_brief, 'implement', RESUME ? `The worktree already holds a previous attempt; build on it.` : '')
-if (!impl) return fail('implement', 'the implementor and the Codex delegate both failed to produce a change that passes make check', { plan })
+if (!impl) return fail('implement', `the implementor and the ${SO.name} delegate both failed to produce a change that passes make check`, { plan })
 if (impl.process_notes) processNotes.push(impl.process_notes)
 
 // ---------- Review rounds ----------
@@ -309,7 +316,7 @@ ${UNTRUSTED}
 ${DECISIONS}
 1. Previously open findings: ${JSON.stringify([...openFix.values()])}. For each one, verify against the current code whether it's fixed. List the fixed ones in verified_closed. Re-list any that aren't fixed in confirmed, with the same key.
 2. For each new finding below, verify it yourself against the code (read it, run the test, or write a throwaway probe in a scratch dir outside the worktree). Confirm only defects you can point to. Dedupe across reviewers.
-   - If reviewers disagree with each other, or you disagree with a reviewer on something material, get a Codex opinion (\`scripts/codex.sh ask -e high\`, from ${WT}) and weigh it. Set codex_consulted.
+   - If reviewers disagree with each other, or you disagree with a reviewer on something material, get a ${SO.name} opinion (\`${SO.script} ask -e high\`, from ${WT}) and weigh it. Set codex_consulted.
    - action=fix for defects in this item's scope. action=followup for pre-existing problems, later-phase work, or noise that doesn't block v1.
    - critical=true only for an exploitable security bypass (forged, stale or replayed approval; gate spoofing; sandbox or holdout escape; credential exposure). A critical finding is always action=fix. Availability, fidelity, test gaps and doc drift aren't critical.
    - Previously rejected findings (don't re-confirm them without new evidence): ${JSON.stringify(rejectedAll)}
@@ -332,7 +339,7 @@ Write fix_brief as a self-contained brief for an implementor who has never seen 
   if (openFix.size === 0) { clean = true; break }
   if (last) break
   const fix = await implement(triage.fix_brief, `fix-r${round}`, `This is fix round ${round} of ${MAX_ROUNDS} for ${WI}. The original plan, for context: ${plan.summary}`)
-  if (!fix) return fail(`fix-r${round}`, 'the implementor and the Codex delegate both failed to land the fixes', { history })
+  if (!fix) return fail(`fix-r${round}`, `the implementor and the ${SO.name} delegate both failed to land the fixes`, { history })
   if (fix.process_notes) processNotes.push(fix.process_notes)
 }
 

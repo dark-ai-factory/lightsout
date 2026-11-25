@@ -55,6 +55,10 @@ memory. Write every result there, so nothing depends on this conversation surviv
    Add `resume: true` when re-queuing an item whose worktree survived (for example after `blocked` at
    `review-cap`). Add `allowUnsigned: true` only while the user has allowed unsigned commits (memory
    `unsigned-commits-ok`): the commit then goes in unsigned if the SSH signer fails, instead of stalling the run.
+   Add `secondOpinion: "agy"` while the user has switched the outside model from Codex to Gemini (memory
+   `project-status`): the design check, the outside reviewer and the stuck-implementor fallback then run
+   `scripts/agy.sh` (Antigravity CLI) instead of `scripts/codex.sh`. In a session started before
+   `.claude/agents/agy-delegate.md` existed, also pass `secondOpinionAgent: "general-purpose"`.
    Tell the user in one line which WI started. Then `ScheduleWakeup` with 1800s as a fallback.
 5. **Done:** when nothing is runnable (everything is done, blocked or waiting), summarize the run (commits,
    follow-ups, open decisions) and stop the loop with `ScheduleWakeup({stop: true})`.

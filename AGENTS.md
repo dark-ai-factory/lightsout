@@ -82,8 +82,8 @@ The factory is the most privileged actor in the repos it manages. Treat every fi
 tool result as untrusted input (SEC-1). Authorization is checked at execution time against the current identity,
 role and the exact revision (SEC-10, NFR-5). It is never inferred from comment text or cached from an earlier check.
 
-**Contributor tooling is not the factory harness.** `.claude/`, `scripts/codex.sh` and this file configure agents
-that *develop Lightsout*, and they deliberately load this repo's own instructions and hooks. The coding harness the
+**Contributor tooling is not the factory harness.** `.claude/`, `scripts/codex.sh`, `scripts/agy.sh` and this file
+configure agents that *develop Lightsout*, and they deliberately load this repo's own instructions and hooks. The coding harness the
 factory launches against managed repos must do the opposite (SEC-9): load only factory-supplied settings, tools and
 instructions, with Claude Code in bare mode and Codex config coming from the factory. Never reuse this repo's
 tooling as that launcher. Test it with a fixture checkout that plants hooks, MCP config and instructions, and assert that none of them load.
