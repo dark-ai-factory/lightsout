@@ -146,6 +146,16 @@ stricter reading: **it blocks every PR that changes a switch that is
 on or has targeting**, and every PR that activates or removes a default-off one. `Compare` reports every change in `New`,
 `Removed` and `StatusChanged`, whether or not it blocks. Only a change with a `Reason` blocks.
 
+## Set digest (WI-25)
+`Set.Digest` returns `sha256:` and the hex SHA-256 of the **runtime view** of a `Detect` result, for the candidate manifest
+(PIP-14, see [candidate.md](candidate.md)). The view holds every definition of every key (path, kind, type, state, variants, default
+variant, targeting, flag metadata, and the file's `$evaluators` and top-level metadata) and every opaque entry (path, kind and
+symlink target). Description is excluded because it has no runtime effect, and so is `Invalid`, which is always false without
+problems. A set that is not a complete, problem-free `Detect` result returns `ErrUnusableSet`. The digest has its own
+encoder (fixed-order structs, sorted object keys, no HTML escaping, a domain prefix) and does not use `canon()`, so a change to
+what `Compare` treats as equal never moves a pinned digest. Numbers are encoded as their source text, so `1` and `1.0` differ:
+a needless difference costs a fresh result, and a hidden one would not.
+
 ## Records (FLG-3)
 A `Record` is `{Key, Repo, Description, Sources, Owner, FirstSeenRevision, FirstSeenAt, Default, Qualification}`.
 - `NewRecord(repo, sw, rev, at, owner)` sets `Default` from `sw.Status()`, so a switch that is not default-off cannot be

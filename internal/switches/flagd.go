@@ -139,6 +139,8 @@ func (sc *scan) flagd(p string, doc map[string]any) error {
 		sc.addf(p, []string{keyMetadata}, CodeSchema, "metadata must be an object of string, number or boolean values")
 	}
 	fs := fileState{sig: canon([]any{doc[keyEvaluators], doc[keyMetadata]}), evaluators: evaluators}
+	fs.rawEvaluators, fs.hasRawEvaluators = doc[keyEvaluators]
+	fs.rawMeta, fs.hasRawMeta = doc[keyMetadata]
 	for _, k := range slices.Sorted(maps.Keys(doc)) {
 		if k != keyFlags {
 			sc.refs(p, []string{k}, doc[k], false, evaluators)
@@ -161,8 +163,12 @@ func (sc *scan) flagd(p string, doc map[string]any) error {
 
 // fileState is what a flagd file says outside its flags, which changes what its flags mean at runtime.
 type fileState struct {
-	sig        string // canonical $evaluators and top-level metadata
-	evaluators map[string]bool
+	sig              string // canonical $evaluators and top-level metadata
+	rawEvaluators    any    // the decoded $evaluators, kept for [Set.Digest]
+	hasRawEvaluators bool
+	rawMeta          any // the decoded top-level metadata, kept for [Set.Digest]
+	hasRawMeta       bool
+	evaluators       map[string]bool
 }
 
 // refs checks every "$ref" under v. flagd splices an evaluator in for {"$ref": name}, so a $ref is allowed only
@@ -199,7 +205,11 @@ func (sc *scan) unknownKeys(p string, ptr []string, obj map[string]any, allowed 
 
 func (sc *scan) flagdFlag(p, key string, raw any, fs fileState) (err error) {
 	ptr := []string{keyFlags, key}
-	def := Definition{Path: p, Kind: KindFlagd, fileSig: fs.sig}
+	def := Definition{
+		Path: p, Kind: KindFlagd, fileSig: fs.sig,
+		evaluators: fs.rawEvaluators, hasEvaluators: fs.hasRawEvaluators,
+		fileMeta: fs.rawMeta, hasFileMeta: fs.hasRawMeta,
+	}
 	bad := func(sub, format string, args ...any) {
 		def.Invalid = true
 		sc.addf(p, append(slices.Clone(ptr), sub), CodeSchema, format, args...)
@@ -243,10 +253,12 @@ func (sc *scan) flagdFlag(p, key string, raw any, fs fileState) (err error) {
 			bad(keyMetadata, "metadata must be an object of string, number or boolean values")
 		}
 		def.metaSig = canon(v)
+		def.meta, def.hasMeta = v, true
 	}
 	if v, has := obj["targeting"]; has {
 		def.HasTargeting = true
 		def.targetingSig = canon(v)
+		def.targeting = v
 	}
 	variants, ok := obj["variants"].(map[string]any)
 	switch {

@@ -119,6 +119,15 @@ type Definition struct {
 	// Invalid is set when the definition had a problem (also reported in [Set.Problems]).
 	Invalid bool
 
+	// Raw decoded values behind the signatures, kept for [Set.Digest]. They are never exposed.
+	targeting     any
+	meta          any
+	hasMeta       bool
+	evaluators    any // the file's $evaluators
+	hasEvaluators bool
+	fileMeta      any // the file's top-level metadata
+	hasFileMeta   bool
+
 	targetingSig string // canonical JSON of targeting, to tell two flagd files apart
 	metaSig      string // canonical JSON of metadata
 	fileSig      string // canonical JSON of the file's $evaluators and top-level metadata, which change what a flag means
