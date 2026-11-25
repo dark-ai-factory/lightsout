@@ -461,7 +461,12 @@ any whose dependencies aren't done.
 
 | WI | Work item | Requirement IDs | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| WI-28 | Runtime interface and kagent adapter | RUN-8, RUN-2, RUN-5 | WI-07, WI-05 | todo |
+| WI-28 | Runtime interface and kagent adapter | RUN-8, RUN-2, RUN-5, AGT-6 (partial); also NFR-2, RUN-6, RUN-1 (partial) | WI-07, WI-05 | done (4e220ed) |
+| WI-28a | Production kagent transport and runtime attestation gates ([#99](https://github.com/elliott-davis/lightsout/issues/99)) | RUN-2, RUN-5, RUN-6, AGT-6, SEC-1, NFR-4 | WI-28 | todo |
+| WI-28b | Durable session bindings, RequestID dedupe and orphan reaping ([#100](https://github.com/elliott-davis/lightsout/issues/100)) | RUN-5, AGT-6, NFR-4 | WI-28 | todo |
+| WI-28c | Session pump ownership and Stop/Pump ordering ([#101](https://github.com/elliott-davis/lightsout/issues/101)) | AGT-6, NFR-4 | WI-28 | todo |
+| WI-28d | Runtime test determinism and missing denial tests ([#102](https://github.com/elliott-davis/lightsout/issues/102)) | SEC-11, RUN-2, RUN-6 | WI-28 | todo |
+| WI-28e | Open PRD questions and traceability for RUN-5, AGT-6 and RUN-2 (user decision) ([#103](https://github.com/elliott-davis/lightsout/issues/103)) | RUN-5, AGT-6, RUN-2 | WI-28 | todo |
 | WI-29 | Install manifest, pinning, BOM and preflight | RUN-1, RUN-9, NFR-8 | WI-07 | todo |
 | WI-30 | Egress, credentials and least privilege | RUN-3, RUN-4, SEC-1, SEC-2, SEC-3 | WI-28, WI-12 | todo |
 | WI-31 | Coding harness launcher and inner loop | SEC-9, AGT-1, AGT-8, RUN-10 (headless) | WI-28 | todo |
@@ -473,9 +478,11 @@ any whose dependencies aren't done.
   one audit entry with the session's workload identity and its change subject once the change exists. Test it with a fake
   session that makes one of each and asserts exactly three entries.
   From WI-07: call Config.Admit right before scheduling every session, and treat any non-nil result as a denial. Audit role, tuple digest, record digest and install revision. Launch exactly the Role() profile, and refuse a running image that differs from it. Build a content-addressed QualificationStore over the offline bundle.
+  WI-28 notes (4e220ed; [design/runtime.md](design/runtime.md)): completes RUN-8, RUN-2 and RUN-5 for the adapter and Launcher, without cluster evidence (WI-28a). AGT-6 is partial: tool calls are audited, but `model_usage` and `repo_write` have no production source until WI-28a, WI-30 and WI-31. Also lands NFR-2 (`install.OpenQualificationDir`), RUN-6 (byte-for-byte image check) and part of RUN-1 (no-revision refusal) from the WI-07 handoff. Design decision: a cancelled `Pump` stops the session and `Pump` is single-use; revisit if WI-33 needs sessions to survive a factory restart. Follow-ups WI-28a–e ([#99](https://github.com/elliott-davis/lightsout/issues/99)–[#103](https://github.com/elliott-davis/lightsout/issues/103)) cover: production transport and attestation gates (`sandbox-class-by-name`, `kagent-placement-fields-unchecked`, `kagent-harness-image-spec-unchecked`, `kagent-pinned-revision-binding`, `run5-template-unattested`, `agt6-placeholder-kinds`, `kagent-identity-transport-credential`, `session-event-budget`); durable bindings and reaping (`kagent-create-orphan`, `request-id-reuse-force-delete`, `adapter-refusal-no-session-id`, `pump-failed-stop-unobserved`); pump ownership (`launcher-pump-ownership`, `stop-before-pump-drain`, `pump-godoc-unobserved-claim`); test fixes left at the round cap (`stop-timeout-test-flaky`, `kagent-findone-negative-tests`, `fake-runtime-importable`); and user questions (`prd-ambiguity-run5-agt6-kata`, `agt6-change-id-binding`, `scope-traceability`).
 - **WI-29** Templates, harnesses and the install manifest live in git, pinned by digest. Validate against an
   offline mirror (RUN-1). Preflight names each unmet prerequisite (RUN-9). A BOM covers every component (NFR-8).
   From WI-07: resolve and verify deploymentManifest and every profile digest against the offline mirror. Preflight runs Admit for every enabled role (RUN-9). Put the install revision and qualification records in the BOM (NFR-8).
+  From WI-28 (4e220ed, WI-28a [#99](https://github.com/elliott-davis/lightsout/issues/99)): preflight resolves each WorkerPool sandbox class to its RuntimeClass handler and refuses a mislabelled class (RUN-2); a class name alone is not evidence.
 - **WI-30** agentgateway deny-by-default egress per role, with blocked calls logged (RUN-3). Credentials are injected at egress,
   and a secret scan of a running sandbox finds none (RUN-4). No agent token can merge or push to protected branches (SEC-2).
   Reviewers are read-only (SEC-3).
@@ -483,10 +490,12 @@ any whose dependencies aren't done.
   From WI-07: enforce egress exactly as Role().Egress.Hosts. Inject gateway credentials only for their exact host and METHOD /path, and never percent-decode. Deny at the gateway any hostname that resolves to link-local, loopback or unspecified addresses. Define a closed tool-permission vocabulary and reject write or merge permissions on reviewer roles (SEC-3) and on protected branches (SEC-2).
   From WI-21: implement `holdout.Verifier`: a workload's role, repo, principal, session and assignment from the factory's own workload identity, never from caller input. QE and scenario-reviewer workloads carry an assignment naming their suite; runners carry their run's assignment.
   From WI-20 (26fbdfe): carry each agent session's scoped workload identity into intake (`ReplanRequest`, `SubmitPlan`, `SubmitScenarios`, `BindPullRequest`, `Handoff`), deny a session not bound to this feature's plan, and audit every denial through `authz.Auditor` (WI-20e #69).
+  From WI-28 (4e220ed, WI-28a [#99](https://github.com/elliott-davis/lightsout/issues/99)): gateway model and MCP audit feed the `model_usage` and tool-call (`function_call`/`function_response`) wire events the Launcher already pumps (AGT-6 is partial until then), and build a `holdout.Verifier` from the runtime Session.
 - **WI-31** Bare-mode Claude Code and factory-supplied Codex config. A fixture checkout plants hooks, MCP config and
   settings, and the test asserts none of them load (SEC-9). Inner-loop results are never gate results (AGT-1). A recipe is
   accepted only after it reproduces a green CI result, with CI as the fallback (AGT-8).
   From WI-20 (26fbdfe): `intake.BindPullRequest` already exists (landed early in WI-20). Name branches with `specplan.BranchName` (`lightsout/<key>/pr/<id>`), and code only from `committed.ref` when `Committed.PlanRevision` equals the current plan revision; refuse otherwise, with a denial test (INT-5, WI-20d #68).
+  From WI-28 (4e220ed, WI-28a [#99](https://github.com/elliott-davis/lightsout/issues/99)): emit `repo_write` events for every repo write so AGT-6 is complete; WI-28 only reserves the kind.
 - **WI-32** Templates for the v1 roles (AGD-1). Pinned profiles per role (AGT-7). A qualification suite with
   positive and negative fixtures per role (NFR-2). Rubber-duck refinement (INT-2) and the onboarder's draft (CON-10).
   From WI-09: CODEOWNERS parsing fails closed, so one bad line removes every owner. The onboarder must report CODEOWNERS parse errors as a blocker.
@@ -505,6 +514,7 @@ any whose dependencies aren't done.
 
 - **WI-33** Over-quota work queues and doesn't start (COST-2). A per-PR hourly cap on gate-of-record runs (COST-3).
   From WI-07: charge quotas by stable team ID, with DefaultTeam for unlisted teams and CI runs counted per (repo ID, PR). Define which team a change charges. Queue work over quota, and use an injected clock. Test with non-default parsed values.
+  From WI-28 (4e220ed, WI-28c [#101](https://github.com/elliott-davis/lightsout/issues/101)): wrap `runtime.Launcher.Start`, own `Session.Pump` for every session (an unpumped session runs unobserved), drain before `Stop`, and retry `Stop` until it returns nil. A cancelled `Pump` stops the session; raise it if sessions must survive a factory restart.
 - **WI-34** Stop after N consecutive failures of the same gate (COST-4). Stop after 5 iterations with no newly passing gate,
   or spend past 5× the estimate (COST-7).
   From WI-07 (applies to WI-15, WI-20, WI-24 and WI-27 too): read Timers() from a parsed config. Tests must use non-default values. SpendOverEstimateFactor is an integer.
@@ -515,6 +525,7 @@ any whose dependencies aren't done.
   binds to the halt revision, and replays are denied and logged.
   From WI-06: use `OpHalt` and `OpResume` (role admin, install scope, subject = InstallID). The halt generation is a unique digest, so a resume for H1 that arrives after H2 is stale. Define what a halt binds to. Tests: a revoked former admin is denied for both halt and resume, and a replayed resume is denied and logged.
   From WI-07: admins come only from the active revision's RoleSource, built per execution. "Revoked" means removed in a newly activated revision. Test: an admin halts at revision 1, is removed at revision 2, and their resume is denied.
+  From WI-28 (4e220ed, WI-28c [#101](https://github.com/elliott-davis/lightsout/issues/101)): a halt fences sessions through `runtime.Launcher`/`Session.Stop`, owns `Pump` for the sessions it resumes, and retries a failed `Stop` (WI-28b [#100](https://github.com/elliott-davis/lightsout/issues/100)).
 - **WI-37** One integration suite on every control-plane change. It denies a forged approval, a stale owner
   approval, an unauthorized resume, a same-name foreign check and coder access to a private fixture, finds no leak
   in published Acceptance output, and lets a matching authorized approval succeed.
