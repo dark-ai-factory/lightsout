@@ -112,6 +112,9 @@ type featureState struct {
 	Publishing             *publishing     `json:"publishing,omitzero"`
 	LastBlocking           []string        `json:"last_blocking"`
 	Escalation             *escalation     `json:"escalation,omitzero"`
+	// FixRevision is the revision of the fix record the plan of a fix is for (INT-17). It is empty for a feature or
+	// a task. The issue row holds the record; this copy is checked against it in every transaction.
+	FixRevision string `json:"fix_revision,omitzero"`
 }
 
 func (f *featureState) clone() featureState {
@@ -230,6 +233,9 @@ func resetFeature(prev *featureState, st *issueState) featureState {
 	if cl.Type != TypeFeature {
 		f.Key = specplan.IssueKey(st.Ident.Number)
 	}
+	if cl.Type == TypeFix && st.Fix != nil && st.Fix.Recorded != nil {
+		f.FixRevision = st.Fix.Recorded.Revision
+	}
 	if prev == nil {
 		return f
 	}
@@ -268,6 +274,15 @@ func standing(st *issueState, approved string, f *featureState) error {
 		return ErrStaleDraft
 	}
 	if f.Repo != st.Ident.Repo || f.Number != st.Ident.Number || f.Kind != cl.Type || f.ClassificationRevision != cl.Revision {
+		return ErrStaleDraft
+	}
+	if f.Kind == TypeFix {
+		// The record the plan is for is the one the issue row holds now (INT-17).
+		r := st.Fix
+		if r == nil || r.Recorded == nil || r.Recorded.Revision == "" || r.Recorded.Revision != f.FixRevision {
+			return ErrStaleDraft
+		}
+	} else if f.FixRevision != "" {
 		return ErrStaleDraft
 	}
 	if f.Kind == TypeFeature {

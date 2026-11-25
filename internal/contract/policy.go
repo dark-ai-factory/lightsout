@@ -38,6 +38,11 @@ const (
 	defaultResolveBudget int64 = 1_600_000_000
 )
 
+// fixSetUnitsPerItem is the work charged for putting one item of a fix class into a lookup set. Inserting into a map
+// costs about ten rune comparisons (hashing, allocation, growth), so charging one unit per item undercharged a deep
+// chain of class-declaring contracts by an order of magnitude (CON-3, INT-17).
+const fixSetUnitsPerItem int64 = 10
+
 // budgets are the work limits of a Policy. Tests lower them.
 type budgets struct {
 	compile, forPath, resolve int64
@@ -96,6 +101,7 @@ type Policy struct {
 	// Work limits (see budgets). They are fields so tests can lower them.
 	compileBudget, forPathBudget, resolveBudget int64
 	compileSpent                                int64 // work Compile spent validating, for tests and tuning
+	fixSetBuilds                                int   // fix class lookup sets built by the last validation, for tests
 	// protected matches paths no contract may open up: contract files and Baseline.Protected.
 	protected []pat
 	// locations are the literal places the protected patterns name or sit below (see [Policy.ProtectedLocations]).
@@ -313,10 +319,15 @@ type level struct {
 	hasGen    bool // generated declared, possibly empty
 	lightsOn  *bool
 	overrides Overrides
-	verify    []Gate
-	union     []Gate
-	oracle    *Oracle
-	agents    []string
+
+	hasFixes         bool // fixes.unflagged declared, possibly empty
+	unflagged        []FixClass
+	requireSwitch    bool // fixes.requireSwitch true
+	hasRequireSwitch bool // fixes.requireSwitch declared
+	verify           []Gate
+	union            []Gate
+	oracle           *Oracle
+	agents           []string
 
 	data *stackData // merged obligations of this stack; set by buildStacks
 	up   *stackData // the parent's data, for the gate checks

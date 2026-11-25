@@ -256,8 +256,11 @@ Rules, in order. The first failure per oracle is its reason. All block unless no
    none, is `report-inconsistent`.
 10. **Differences.** For `feature-dark` and `task`, any difference → `difference`. For `fix`, each difference must
     consume a distinct delta that matches it on every field, with `Fix.Oracle` equal to this oracle's key;
-    otherwise `unauthorized-difference`. Unused deltas are fine (the comparison is no broader than authorized).
-    WI-18 separately requires the reproducer to fail on the baseline and pass on the candidate.
+    otherwise `unauthorized-difference`. Unused deltas are fine for the oracle's own disposition (the comparison is no
+    broader than authorized), but the result counts them in `Result.UnusedDeltas` for a fix that targets this oracle
+    (key, revision and manifest), also when nothing differed. The fix merge check (`fix.EvaluateReproducer`) requires
+    none unused and at least one difference. WI-18 separately requires the reproducer to fail on the baseline and pass
+    on the candidate.
 
 `Decision` binding fields are **raw** (authorization ID, override keys and values, config digests): callers compare and
 store them, and a renderer escapes them. Evidence lines are escaped for control, bidi and ANSI characters but not for

@@ -38,6 +38,11 @@ func (s *Service) Current(ctx context.Context, suite holdout.SuiteID) (holdout.I
 	if !found || cur.st.Ident != identOf(issue) || cur.st.Scenarios == nil {
 		return holdout.IntentState{}, nil
 	}
+	if cl := cur.st.Classification; cl != nil && cl.Type != TypeFeature {
+		// A fix or a task has no scenario intent, and no holdout suite waits on it (INT-17). An issue that is being
+		// refined has no classification, and an earlier approval of its scenarios still holds the suite pending.
+		return holdout.IntentState{}, nil
+	}
 	if !liveMatches(issue, &cur.st) {
 		// An edit or a close the factory has not processed yet takes the approval away (INT-9, SEC-10).
 		return holdout.IntentState{Pending: true}, nil

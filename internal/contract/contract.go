@@ -34,6 +34,7 @@ type Contract struct {
 	Agents     Agents    `json:"agents"`
 	LightsOn   *bool     `json:"lightsOn,omitempty"` // nil = not declared
 	Overrides  Overrides `json:"overrides"`
+	Fixes      Fixes     `json:"fixes,omitzero"`
 
 	// digest is the SHA-256 of the contract's canonical JSON, set by the Parser
 	// after the contract passed the schema. Compile skips its own schema pass
@@ -41,6 +42,29 @@ type Contract struct {
 	// changes the JSON, so a mutated or hand-built contract is validated again.
 	digest   [sha256.Size]byte
 	digested bool
+}
+
+// Fixes is the owner's authority over unflagged fixes (INT-10, INT-17).
+type Fixes struct {
+	// RequireSwitch forbids unflagged fixes here and below: a fix must be a switched Feature.
+	RequireSwitch *bool `json:"requireSwitch,omitempty"`
+	// Unflagged lists the classes of unflagged fixes the owner authorizes. nil = absent; non-nil empty = declared empty.
+	Unflagged *[]FixClass `json:"unflagged,omitempty"`
+}
+
+// FixClass is one class of unflagged fix: the oracle boundaries, operations and fields it may change. A delta
+// matches the class when its boundary, operation and field are each listed, byte for byte.
+type FixClass struct {
+	Name       string   `json:"name"`
+	Boundaries []string `json:"boundaries"`
+	Operations []string `json:"operations"`
+	Fields     []string `json:"fields"`
+}
+
+// FixLevel is the fix classes one contract declares, and the file that declares them.
+type FixLevel struct {
+	Source  string
+	Classes []FixClass
 }
 
 // Paths holds path patterns, anchored at the contract's directory.

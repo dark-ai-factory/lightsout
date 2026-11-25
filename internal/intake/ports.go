@@ -6,6 +6,7 @@ package intake
 import (
 	"context"
 
+	"github.com/elliott-davis/lightsout/internal/fix"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/specplan"
@@ -44,6 +45,16 @@ type PlanRequest struct {
 	PreviousPlanRevision string
 	// Requests are the pending requests to replan, with the reasons their requesters gave.
 	Requests []ReplanNote
+	// Fix is the recorded fix a fix is planned for (INT-17), nil for a feature or a task. It is a copy.
+	Fix *FixPlanInput
+}
+
+// FixPlanInput is what the spec writer plans a fix from: the record QE made, authorized against the owner's policy,
+// and its one visible scenario. The text in it is untrusted (SEC-1).
+type FixPlanInput struct {
+	Revision string
+	Scenario specplan.Scenario
+	Record   fix.Record
 }
 
 // SpecWriter starts the writing of a plan. The writer answers by calling [Service.SubmitPlan]. It must be idempotent on

@@ -64,7 +64,8 @@ Issue row (in addition to `intake.md`):
 | --- | --- |
 | `scenarios` | A classified feature. QE is asked for scenarios (`ScenarioRequest`). |
 | `scenarios-proposed` | The scenarios are posted. `Row.CurrentRevision` holds the scenario revision, and only in this state besides `proposed`. |
-| `planning` | The scenarios are approved (a task or fix skips them). The feature row holds the plan. |
+| `fix-recording` | A classified fix: QE is asked for the fix record and its scenario (`fixes.md`). |
+| `planning` | The scenarios are approved (a task skips them) or the fix record is authorized. The feature row holds the plan. |
 
 Feature row: `planning` (a plan is asked for), `planned`, `escalated` (the cap was reached), `superseded` (the issue left
 the classified phase: an edit, a transfer) and `withdrawn` (the issue was closed).
@@ -72,8 +73,10 @@ the classified phase: an edit, a transfer) and `withdrawn` (the issue was closed
 Transitions of the issue row:
 
 - `classified -> scenarios` (basis `scenarios-requested`) when a feature's `Classification.Revision` equals
-  `ApprovedRevision`; a mismatch moves nothing (INT-3). A task or fix goes `classified -> planning` (basis
-  `plan-requested`), and the same transaction creates or resets its feature row.
+  `ApprovedRevision`; a mismatch moves nothing (INT-3). A task goes `classified -> planning` (basis
+  `plan-requested`), and the same transaction creates or resets its feature row. A fix goes `classified -> fix-recording`
+  (basis `fix-requested`) and then, by `SubmitFix` with a record the owner's contracts authorize, `fix-recording ->
+  planning` (basis `fix-recorded`), which creates or resets its feature row with `fix_revision` (`fixes.md`).
 - `scenarios -> scenarios-proposed` by `SubmitScenarios` (basis `scenarios-proposed`).
 - `scenarios-proposed -> scenarios` when the receipt was edited, replaced or deleted (basis `scenarios-tampered`, the
   scenario round grows so the next request has a new key).
@@ -221,7 +224,9 @@ rows are not rolled back. Run the new version on every worker before the first i
   that adds the switch adds exactly the plan's key, default off; every other PR adds none; the verdict must pass),
   `PlanView` and the histories (`nonswitch.History` per pull request, observed on every plan revision and binding). No pull
   request inherits another's dark-merge evidence (INT-14). Agent pull requests that edit `.lightsout/specs/**` are refused.
-- **WI-22**: fixes (a fix is keyed `issue-<n>` like a task and skips scenarios).
+- **WI-22** (landed): fixes (`fixes.md`). A fix is keyed `issue-<n>` like a task and has no scenarios in its plan, so
+  `Plan`, `PlanRevision` and the key rules are unchanged. QE's one visible scenario and the reproducer ride in
+  `RenderFixSpec` (`.lightsout/specs/issue-<n>/fix.md`), and `PlanView.Fix` holds the recorded fix.
 - **WI-24**: `PlanView.AcceptanceReady` (INT-16).
 - **WI-31**: `BindPullRequest` and `specplan.BranchName`, and coding only from `committed.ref` at the current plan revision.
 - **WI-34 and WI-35**: the estimate (COST-1), on the issue in the plan receipt and in the audit record of every plan.

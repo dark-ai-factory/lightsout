@@ -27,6 +27,8 @@ const (
 	fieldGates    = "gates"
 	stageVerify   = "verify"
 	stageUnion    = "union"
+	fieldFixes    = "fixes"
+	fieldUnflag   = "unflagged"
 )
 
 // tree is the compiled contracts of a Set. A contract is identified by the
@@ -141,6 +143,14 @@ func buildLevel(dir string, c *Contract) (*level, []Problem) {
 		SwitchAbandonedDays: copyPtr(c.Overrides.SwitchAbandonedDays),
 		ReviewBudgetLines:   copyPtr(c.Overrides.ReviewBudgetLines),
 	}
+	if c.Fixes.RequireSwitch != nil {
+		l.hasRequireSwitch = true
+		l.requireSwitch = *c.Fixes.RequireSwitch
+	}
+	if c.Fixes.Unflagged != nil {
+		l.hasFixes = true
+		l.unflagged = cloneFixClasses(*c.Fixes.Unflagged)
+	}
 	if c.Gates.DarkMergeOracle != nil {
 		o := *c.Gates.DarkMergeOracle
 		o.Observables = slices.Clone(o.Observables)
@@ -204,6 +214,9 @@ func canonicalJSON(c *Contract) ([]byte, error) {
 	if norm.Paths.Generated != nil && *norm.Paths.Generated == nil {
 		norm.Paths.Generated = &[]string{}
 	}
+	if norm.Fixes.Unflagged != nil && *norm.Fixes.Unflagged == nil {
+		norm.Fixes.Unflagged = &[]FixClass{}
+	}
 	return json.Marshal(&norm)
 }
 
@@ -250,6 +263,11 @@ type collector struct {
 	budget    int64
 	exhausted bool
 	where     string // contract file being checked when the budget ran out
+
+	// fixSets caches each ancestor level's class lookup sets, so they are built (and charged) once per validation run
+	// however many descendants check against the level. fixSetBuilds counts the builds, for tests.
+	fixSets      map[*level][]fixClassSet
+	fixSetBuilds int
 }
 
 // full reports whether more work is pointless: the problem cap is reached
@@ -353,6 +371,7 @@ func (p *Policy) validate(dirs []string) ([]Problem, int64) {
 
 // finish turns an exhausted budget into its problem and returns the result.
 func (p *Policy) finish(c *collector) ([]Problem, int64) {
+	p.fixSetBuilds = c.fixSetBuilds
 	if c.exhausted {
 		c.problems = append(c.problems, Problem{
 			File: c.where, Code: CodeTooMany,
@@ -396,7 +415,10 @@ func (p *Policy) validateLevel(c *collector, l *level, anc []*level) {
 		v.checkReadOnly(a)
 		v.checkGrantsInsideDeny(a)
 		v.checkLightsOn(a)
+		v.checkFixes(a)
 	}
+	v.checkFixShape()
+	v.checkTopmostFixes(anc)
 	v.checkOracles(anc)
 	v.checkGates(0, stageVerify, l.verify)
 	v.checkGates(1, stageUnion, l.union)
@@ -593,6 +615,132 @@ func (v *validation) checkLightsOn(a *level) {
 	if v.l.lightsOn != nil && !*v.l.lightsOn && a.lightsOn != nil && *a.lightsOn {
 		v.addf(CodeLoosening, []string{"lightsOn"}, "lightsOn false under %s, which sets it true", quote(a.file))
 	}
+}
+
+// checkFixShape: the checks that need only this contract. A duplicate class name is ambiguous, and a switch
+// requirement beside classes can never be satisfied (INT-10, INT-17).
+func (v *validation) checkFixShape() {
+	seen := map[string]bool{}
+	for i := range v.l.unflagged {
+		name := v.l.unflagged[i].Name
+		if seen[name] {
+			v.addf(CodeConflict, []string{fieldFixes, fieldUnflag, strconv.Itoa(i)}, "fix class %s is declared more than once in this contract", quote(name))
+		}
+		seen[name] = true
+	}
+	if v.l.requireSwitch && len(v.l.unflagged) > 0 {
+		v.addf(CodeConflict, []string{fieldFixes, fieldUnflag}, "unflagged fix classes under requireSwitch")
+	}
+}
+
+// checkTopmostFixes: only the topmost contract on a path can open unflagged fix classes, so a silent root can never
+// have them opened below it (INT-17, CON-12).
+func (v *validation) checkTopmostFixes(anc []*level) {
+	if len(v.l.unflagged) == 0 || len(anc) == 0 || anc[0].hasFixes {
+		return
+	}
+	v.addf(CodeLoosening, []string{fieldFixes, fieldUnflag},
+		"unflagged fix classes need the topmost contract on the path to declare fixes.unflagged")
+}
+
+// checkFixes: requireSwitch can only turn on down the tree (INT-10), and every class a contract declares must fit
+// inside one class of every ancestor that declares any (INT-17). An ancestor with an empty list rejects every class.
+func (v *validation) checkFixes(a *level) {
+	if !v.l.requireSwitch && v.l.hasRequireSwitch && a.requireSwitch {
+		v.addf(CodeLoosening, []string{fieldFixes, "requireSwitch"}, "fixes.requireSwitch false under %s, which sets it true", quote(a.file))
+	}
+	if len(v.l.unflagged) > 0 && a.requireSwitch {
+		v.addf(CodeLoosening, []string{fieldFixes, fieldUnflag}, "unflagged fix classes under %s, which sets fixes.requireSwitch", quote(a.file))
+	}
+	// A contract without classes has nothing to check against its ancestors, so it must not pay for their lookup sets.
+	if len(v.l.unflagged) == 0 || !a.hasFixes {
+		return
+	}
+	outers, ok := v.fixClassSets(a)
+	if !ok {
+		return
+	}
+	for i := range v.l.unflagged {
+		if v.c.full() {
+			return
+		}
+		cl := &v.l.unflagged[i]
+		items := int64(len(cl.Boundaries) + len(cl.Operations) + len(cl.Fields))
+		// Each class is looked up in every outer class: charge that product, not just the class's own size.
+		if !v.c.spend(1+items*int64(len(outers)+1), v.l.file) {
+			return
+		}
+		if !fixClassWithin(cl, outers) {
+			v.addf(CodeLoosening, []string{fieldFixes, fieldUnflag, strconv.Itoa(i)},
+				"fix class %s is not within any class of %s", quote(cl.Name), quote(a.file))
+		}
+	}
+}
+
+// fixClassSet is one ancestor class as lookup sets.
+type fixClassSet struct{ boundaries, operations, fields map[string]struct{} }
+
+// fixClassSets returns the lookup sets of a's classes. They are built at most once per validation run and charged to
+// a's file, at [fixSetUnitsPerItem] units per inserted item. It reports false when the budget ran out.
+func (v *validation) fixClassSets(a *level) ([]fixClassSet, bool) {
+	if out, ok := v.c.fixSets[a]; ok {
+		return out, true
+	}
+	var items int64
+	for i := range a.unflagged {
+		k := &a.unflagged[i]
+		items += int64(1 + len(k.Boundaries) + len(k.Operations) + len(k.Fields))
+	}
+	if !v.c.spend(items*fixSetUnitsPerItem, a.file) {
+		return nil, false
+	}
+	out := make([]fixClassSet, len(a.unflagged))
+	for i := range a.unflagged {
+		k := &a.unflagged[i]
+		out[i] = fixClassSet{toSet(k.Boundaries), toSet(k.Operations), toSet(k.Fields)}
+	}
+	if v.c.fixSets == nil {
+		v.c.fixSets = map[*level][]fixClassSet{}
+	}
+	v.c.fixSets[a] = out
+	v.c.fixSetBuilds++
+	return out, true
+}
+
+func toSet(in []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		m[s] = struct{}{}
+	}
+	return m
+}
+
+// fixClassWithin reports whether one class of outers contains every boundary, operation and field of c.
+func fixClassWithin(c *FixClass, outers []fixClassSet) bool {
+	for i := range outers {
+		k := &outers[i]
+		if subsetOf(c.Boundaries, k.boundaries) && subsetOf(c.Operations, k.operations) && subsetOf(c.Fields, k.fields) {
+			return true
+		}
+	}
+	return false
+}
+
+func subsetOf(in []string, of map[string]struct{}) bool {
+	for _, s := range in {
+		if _, ok := of[s]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneFixClasses(in []FixClass) []FixClass {
+	out := make([]FixClass, len(in))
+	for i, c := range in {
+		out[i] = FixClass{Name: c.Name, Boundaries: slices.Clone(c.Boundaries), Operations: slices.Clone(c.Operations), Fields: slices.Clone(c.Fields)}
+	}
+	return out
 }
 
 // checkOracles: an oracle with the same identity as an ancestor's must keep the revision and case manifest.

@@ -5,6 +5,7 @@ package specplan_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"os"
@@ -517,5 +518,94 @@ func TestSpecFiles_SpecMDHoldsEveryPlanField(t *testing.T) { // INT-5, SEC-1
 	}
 	if strings.Contains(md, "…") {
 		t.Error("spec.md carries a cut marker")
+	}
+}
+
+func fixScenario() specplan.Scenario {
+	return specplan.Scenario{
+		ID: "rounds-half-up", Title: "The total rounds half up",
+		Given: []string{"a cart whose total is 10.005"}, When: []string{"the shopper opens the cart"}, Then: []string{"the total shows 10.01"},
+	}
+}
+
+func TestRenderFixSpec_Golden(t *testing.T) { // INT-17
+	t.Parallel()
+	got, err := specplan.RenderFixSpec(42, strings.Repeat("ab", 32), fixScenario(), "src/cart/total_test.go", "TestTotalRoundsHalfUp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "fix-spec.golden", got)
+	if specplan.FixSpecFile(42) != ".lightsout/specs/issue-42/fix.md" {
+		t.Errorf("FixSpecFile = %q", specplan.FixSpecFile(42))
+	}
+}
+
+func TestRenderFixSpec_RejectsAndEscapes(t *testing.T) { // INT-17, SEC-1
+	t.Parallel()
+	rev := strings.Repeat("ab", 32)
+	good := fixScenario()
+	hostile := fixScenario()
+	hostile.Title = "## [x](http://evil) @user"
+	tests := map[string]func() (string, error){
+		"zero issue":     func() (string, error) { return specplan.RenderFixSpec(0, rev, good, "a_test.go", "T") },
+		"short revision": func() (string, error) { return specplan.RenderFixSpec(1, "abc", good, "a_test.go", "T") },
+		"bad scenario": func() (string, error) {
+			s := good
+			s.ID = "Bad ID"
+			return specplan.RenderFixSpec(1, rev, s, "a_test.go", "T")
+		},
+		"traversing path": func() (string, error) { return specplan.RenderFixSpec(1, rev, good, "../a_test.go", "T") },
+		"non-ASCII path":  func() (string, error) { return specplan.RenderFixSpec(1, rev, good, "caf\u00e9_test.go", "T") },
+		"empty name":      func() (string, error) { return specplan.RenderFixSpec(1, rev, good, "a_test.go", "") },
+		"newline in name": func() (string, error) { return specplan.RenderFixSpec(1, rev, good, "a_test.go", "T\n```") },
+		"non-ASCII name":  func() (string, error) { return specplan.RenderFixSpec(1, rev, good, "a_test.go", "T\u202e") },
+		"name over 256": func() (string, error) {
+			return specplan.RenderFixSpec(1, rev, good, "a_test.go", strings.Repeat("T", 257))
+		},
+	}
+	for name, f := range tests {
+		if _, err := f(); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+	got, err := specplan.RenderFixSpec(1, rev, hostile, "a/#b_test.go", "Test`x`#1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"](http", "@user"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("rendering holds unescaped %q:\n%s", bad, got)
+		}
+	}
+	if strings.Count(got, "```") != 2 {
+		t.Errorf("a value closed or opened a fence:\n%s", got)
+	}
+	fence := strings.Index(got, "```json")
+	if fence < 0 || strings.Contains(got[fence:], "#") {
+		t.Errorf("the machine block holds a raw #:\n%s", got)
+	}
+}
+
+func TestRenderFixSpec_BacktickCannotCloseFence(t *testing.T) { // INT-17, SEC-1
+	t.Parallel()
+	name, path := "Test```x", "a/```_test.go"
+	got, err := specplan.RenderFixSpec(1, strings.Repeat("ab", 32), fixScenario(), path, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(got, "```"); n != 2 {
+		t.Fatalf("fence count = %d, want 2:\n%s", n, got)
+	}
+	_, rest, _ := strings.Cut(got, "```json\n")
+	block, _, _ := strings.Cut(rest, "\n```")
+	var back struct {
+		ReproducerPath string `json:"reproducer_path"`
+		ReproducerName string `json:"reproducer_name"`
+	}
+	if err := json.Unmarshal([]byte(block), &back); err != nil {
+		t.Fatalf("machine block: %v\n%s", err, block)
+	}
+	if back.ReproducerName != name || back.ReproducerPath != path {
+		t.Errorf("block = %+v, want the original name and path", back)
 	}
 }

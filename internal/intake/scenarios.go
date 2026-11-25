@@ -140,7 +140,18 @@ type ScenarioRequest struct {
 	ClassificationRevision string
 	// Previous is the ideator's reasons for the last rejection, when there is one.
 	Previous *RejectionNote
+	// Kind is ScenarioKindFeature, or ScenarioKindFix when QE is asked for the fix record and the one visible scenario
+	// of a fix (INT-17), which it answers with [Service.SubmitFix]. Paths are the paths the classification names,
+	// for a fix.
+	Kind  string
+	Paths []string
 }
+
+// Kinds of a [ScenarioRequest].
+const (
+	ScenarioKindFeature = "feature"
+	ScenarioKindFix     = "fix"
+)
 
 // ScenarioWriter starts the writing of scenarios. The writer answers by calling [Service.SubmitScenarios]. It must be
 // idempotent on ScenarioRequest.Key.

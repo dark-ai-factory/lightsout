@@ -224,7 +224,7 @@ func (s *Service) prepareIdea(ctx context.Context, d Draft, st issueState, seq i
 		prop.Children = append(prop.Children, childDraft{Title: c.Title, Summary: c.Summary, Paths: sortedUnique(c.AffectedPaths)})
 		all = append(all, c.AffectedPaths...)
 	}
-	a, err := s.assess(ctx, repo, all, changeUnits(prop), d.OtherRepos)
+	a, err := s.assess(ctx, repo, all, changeUnits(prop), d.OtherRepos, d.Type)
 	if err != nil {
 		return err
 	}

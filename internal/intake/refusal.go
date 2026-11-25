@@ -11,6 +11,7 @@ import (
 
 	"github.com/elliott-davis/lightsout/internal/activation"
 	"github.com/elliott-davis/lightsout/internal/contract"
+	"github.com/elliott-davis/lightsout/internal/fix"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/pathglob"
 )
@@ -44,6 +45,10 @@ func unblockText(code string) string {
 		return "Open one issue per repository."
 	case codeUnresolvable:
 		return "Narrow the paths: they are too many or too complex to check."
+	case codeFixNeedsSwitch:
+		return "The owner of these paths requires a switch for every change here, so this can not ship as an unflagged fix: propose it as a Feature."
+	case codeNoFixClass:
+		return "The owner of these paths has not opened unflagged fixes here: propose it as a Feature."
 	case codeInfeasible:
 		return "The refinement found the idea cannot be built as described. Change the idea and reply."
 	}
@@ -73,7 +78,10 @@ type assessment struct {
 // Verify resolves the whole change at once, under a budget for all its paths together, so once the paths pass one by
 // one each unit (an idea's paths, or one child's) is resolved as Verify will see it, and one that is too complex is
 // unresolvable (INT-12).
-func (s *Service) assess(ctx context.Context, repo forge.RepoID, paths []string, units [][]string, otherRepos []string) (assessment, error) {
+//
+// typ is the idea's type. A fix is also checked against the owner's fix policy (INT-10, INT-17), so a fix that can never
+// be authorized is refused here, where the ideator can still propose it as a Feature, and not after QE has recorded it.
+func (s *Service) assess(ctx context.Context, repo forge.RepoID, paths []string, units [][]string, otherRepos []string, typ string) (assessment, error) {
 	ap, err := s.d.Policies.ActivePolicy(ctx, repo)
 	var be *activation.BlockedError
 	noPolicy := errors.Is(err, activation.ErrNoActivePolicy) || errors.As(err, &be)
@@ -113,12 +121,19 @@ func (s *Service) assess(ctx context.Context, repo forge.RepoID, paths []string,
 			}
 		}
 	}
+	var needsSwitch, noClass []string
 	if !noPolicy {
 		extra, rerr := s.unresolvableUnits(ap.Policy, units, uncovered, forbidden, none, unresolvable)
 		if rerr != nil {
 			return assessment{}, rerr
 		}
 		unresolvable = sortedUnique(append(unresolvable, extra...))
+		if typ == TypeFix {
+			needsSwitch, noClass, rerr = s.fixEligibility(ap.Policy, units, uncovered, forbidden, none, unresolvable)
+			if rerr != nil {
+				return assessment{}, rerr
+			}
+		}
 	}
 	add := func(code string, list []string) {
 		if len(list) > 0 {
@@ -129,6 +144,8 @@ func (s *Service) assess(ctx context.Context, repo forge.RepoID, paths []string,
 	add(codeForbidden, forbidden)
 	add(codeNotWritable, none)
 	add(codeUnresolvable, unresolvable)
+	add(codeFixNeedsSwitch, needsSwitch)
+	add(codeNoFixClass, noClass)
 	if len(otherRepos) > 0 {
 		add(codeMultiRepo, sortedUnique(otherRepos))
 	}
@@ -191,4 +208,38 @@ func (s *Service) unresolvableUnits(pol *contract.Policy, units [][]string, bloc
 		}
 	}
 	return out, nil
+}
+
+// fixEligibility returns the paths of the units that a fix can never be authorized for: where a contract requires a
+// switch, and where the stack is not [fix.StackOpen]: the topmost contract opens no unflagged fixes, pins no oracle, or some level declares no class (INT-10, INT-17). A unit that has a
+// path with another reason, or is too complex to resolve, is left out: it is refused for that.
+func (s *Service) fixEligibility(pol *contract.Policy, units [][]string, blocked ...[]string) (needsSwitch, noClass []string, err error) {
+	has := map[string]bool{}
+	for _, list := range blocked {
+		for _, p := range list {
+			has[p] = true
+		}
+	}
+	for _, unit := range units {
+		if len(unit) == 0 || slices.ContainsFunc(unit, func(p string) bool { return has[p] }) {
+			continue
+		}
+		eff, rerr := s.resolve(pol, unit)
+		switch {
+		case errors.Is(rerr, contract.ErrTooComplex):
+			continue
+		case rerr != nil:
+			return nil, nil, fmt.Errorf("resolve change: %w", rerr)
+		}
+		for i := range eff.Paths {
+			pp := &eff.Paths[i]
+			switch {
+			case pp.FixSwitchRequired:
+				needsSwitch = append(needsSwitch, pp.Path)
+			case pp.StackIndex < 0 || pp.StackIndex >= len(eff.Stacks) || !fix.StackOpen(&eff.Stacks[pp.StackIndex]):
+				noClass = append(noClass, pp.Path)
+			}
+		}
+	}
+	return sortedUnique(needsSwitch), sortedUnique(noClass), nil
 }

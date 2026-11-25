@@ -8,6 +8,7 @@ protected: false
 sensitive: false (sources: none)
 generated: false (source: "install default")
 lightsOn: false (sources: none)
+fixSwitchRequired: false (sources: none)
 switchStaleDays: 45 (source: "install default")
 switchAbandonedDays: 90 (source: "install default")
 reviewBudgetLines: 400 (source: "install default")

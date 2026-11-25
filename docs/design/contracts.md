@@ -107,6 +107,8 @@ no rule or a rule names a property that doesn't exist.
 | `gates.darkMergeOracle` (also) | safety, accumulate | A redeclared oracle identity must also keep the same `caseManifest` digest and the same `observables`, which must equal the manifest's boundary categories; they don't accumulate (PIP-13). A level that wants more coverage tightens by declaring another oracle, which accumulates. |
 | `agents.verify` | safety, accumulate | Union, always including the factory's core reviewers (`pr-reviewer`, `security-reviewer`). |
 | `lightsOn` | safety, only on | OR down the tree. An explicit `false` under an ancestor's `true` is an error. |
+| `fixes.requireSwitch` | safety, only on | OR down the tree: no unflagged fix under this directory (INT-10). An explicit `false` under an ancestor's `true` is an error, and so is a non-empty `fixes.unflagged` under it or in the same contract. `Effective.FixSwitchRequired` is the OR over the touched stacks. |
+| `fixes.unflagged` | safety, narrow | Classes of unflagged fixes the owner authorizes (INT-17), each a name with lists of oracle boundaries, operations and fields. **The topmost contract on the path must declare it**: a non-empty list below a topmost contract that does not is an error, so a child can never open unflagged fixes under a silent root. Every class of a contract must fit inside one single class of every ancestor that declares the field (each list a subset, exact bytes); an ancestor's empty list rejects every child class. Resolution gives `FixLevels` root to leaf and keeps them empty when the topmost contract does not declare, so consumers fail closed. Classes are charged to the resolve work budget by class and list length. |
 | `overrides.*`, `paths.generated` | override | The lowest level that sets it wins, else the install default (CON-9). |
 
 `paths.generated` is an override because it only tunes the soft review budget (INT-19), which is itself an override.
@@ -339,9 +341,9 @@ tests and callers can assert exactly what ran.
 the contract that set it. `ErrInvalidPath` and `ErrTooComplex` from `ForPath` pass through.
 
 `WriteExplanation(w, e)` prints one line per value: access and its source, covered, the stack, protected, sensitive
-and its sources, generated and its source, lightsOn and its sources, each override and its source, then every verify
-and union gate (name, producer, workflow, check, revision, mandatory, owner, sources), each oracle and each reviewer
-with its sources. Every string that came from the repository is escaped with the same helper as `Problem` text
+and its sources, generated and its source, lightsOn and its sources, fixSwitchRequired and its sources, each override and its source, then every verify
+and union gate (name, producer, workflow, check, revision, mandatory, owner, sources), each oracle, each fix level
+(`fixLevel`) with its classes (`fixClass`) and each reviewer with its sources. Every string that came from the repository is escaped with the same helper as `Problem` text
 (`display`). The escaped set is C0 and C1 controls, format characters (Cf: bidi overrides, tag characters), other
 non-printable runes, invalid UTF-8, `\`, and `#` (as `\x23`, so a `##[command` cannot reach a CI log, where GitHub's
 legacy runner parser finds it anywhere in a line). `quote` escapes `#` the same way, and so does the path-glob error text in `internal/pathglob`. `contract.EscapeText`
@@ -353,8 +355,8 @@ the same reason. An escaped string is cut at about
 `"` is escaped as `\"`, so a hostile path or gate name cannot forge a line or close its quotes.
 
 `Explanation.MarshalJSON` is the stable shape for `--json`: top-level keys `revision`, `path`, `covered`, `stack`,
-`access`, `protected`, `sensitive`, `generated`, `lightsOn`, `switchStaleDays`, `switchAbandonedDays`,
-`reviewBudgetLines`, `verifyGates`, `unionGates`, `oracles` and `reviewers`. Values that have a source are
+`access`, `protected`, `sensitive`, `generated`, `lightsOn`, `fixSwitchRequired`, `switchStaleDays`, `switchAbandonedDays`,
+`reviewBudgetLines`, `verifyGates`, `unionGates`, `oracles`, `fixLevels` and `reviewers`. Values that have a source are
 `{"value", "source"}` (or `"sources"` for lists); empty lists are `[]`. Add fields, never rename one.
 `encoding/json` escapes only the C0 controls (and `<`, `>`, `&`, U+2028, U+2029), so `MarshalJSON` also rewrites every
 rune that `display` would escape (`#`, C1 controls such as U+0085 and U+009B, DEL, format characters such as U+202E

@@ -1,0 +1,19 @@
+# Lightsout fix spec
+
+- Issue: #42
+- Fix revision: `abababababababababababababababababababababababababababababababab`
+- Reproducer: `TestTotalRoundsHalfUp` in `src/cart/total_test.go`
+
+## Scenarios
+
+### `rounds-half-up`: The total rounds half up
+
+- **Given** a cart whose total is 10.005
+- **When** the shopper opens the cart
+- **Then** the total shows 10.01
+
+## Machine-readable
+
+```json
+{"fix_revision":"abababababababababababababababababababababababababababababababab","reproducer_path":"src/cart/total_test.go","reproducer_name":"TestTotalRoundsHalfUp"}
+```

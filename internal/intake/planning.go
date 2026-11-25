@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/fix"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/markdown"
 	"github.com/elliott-davis/lightsout/internal/nonswitch"
@@ -392,6 +393,11 @@ func (s *Service) planEffectsOnce(ctx context.Context, issue forge.Issue, p *pla
 	if a := p.st.Scenarios; f.Kind == TypeFeature && a != nil && a.Approved != nil {
 		req.Scenarios = slices.Clone(a.Approved.Scenarios)
 	}
+	if f.Kind == TypeFix {
+		// The standing check above made the issue row's record the one the feature row names.
+		r := p.st.Fix.Recorded
+		req.Fix = &FixPlanInput{Revision: r.Revision, Scenario: cloneScenario(r.Scenario), Record: r.Record.Clone()}
+	}
 	for i := range f.Requests {
 		r := &f.Requests[i]
 		req.Requests = append(req.Requests, ReplanNote{Role: r.Role, Principal: r.Principal, Kind: r.Kind, PR: r.PR, GateID: r.GateID, Reason: r.Reason})
@@ -428,8 +434,21 @@ type PlanView struct {
 	Bindings  []Binding
 	Committed *CommittedSpec
 	Estimate  specplan.Estimate
-	// Standing says the issue row still stands behind the feature row (the authority rule).
+	// Standing says the issue row still stands behind the feature row (the authority rule). For a fix it requires that
+	// the record the feature row names is the one the issue row holds.
 	Standing bool
+	// Fix is the recorded fix of a fix (INT-17): the record QE made and its scenario, read from the issue row and set
+	// only when it is the one the feature row names. WI-18 re-derives the authorization from it at merge, against the
+	// contract then in force, and never from anything cached.
+	Fix *FixView
+}
+
+// FixView is a copy of the recorded fix of a fix.
+type FixView struct {
+	Revision         string
+	Scenario         specplan.Scenario
+	Record           fix.Record
+	PolicyGeneration int
 }
 
 // Binding binds a pull request of the plan to the change that carries it.
@@ -483,6 +502,12 @@ func (s *Service) Plan(ctx context.Context, featureNode string) (PlanView, error
 		if f.Plan != nil {
 			out.Plan = f.Plan.Clone()
 			out.Estimate = f.Plan.Estimate
+		}
+		if r := st.Fix; f.Kind == TypeFix && r != nil && r.Recorded != nil && r.Recorded.Revision != "" && r.Recorded.Revision == f.FixRevision {
+			out.Fix = &FixView{
+				Revision: r.Recorded.Revision, Scenario: cloneScenario(r.Recorded.Scenario), Record: r.Recorded.Record.Clone(),
+				PolicyGeneration: r.Recorded.PolicyGeneration,
+			}
 		}
 		for _, h := range f.Histories {
 			out.Histories[h.PR] = nonswitch.History{Generation: h.Generation, Digest: h.Digest}

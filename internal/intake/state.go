@@ -33,12 +33,17 @@ const (
 	stateScenarios         = "scenarios"          // the QE scenarios are being written
 	stateScenariosProposed = "scenarios-proposed" // the ideator is asked to approve or reject them
 	statePlanning          = "planning"           // the scenarios are approved (or there are none): the spec writer plans
+
+	// stateFixRecording is a classified fix waiting for QE's fix record and its scenario (INT-17). There is no
+	// ideator approval after it: an authorized record goes straight to planning, and an ambiguous or refused one
+	// returns the issue to refining.
+	stateFixRecording = "fix-recording"
 )
 
 func validState(s string) bool {
 	switch s {
 	case stateAwaiting, stateRefining, stateProposed, stateRefused, stateClassified, stateSplitting, stateSplit, stateWithdrawn,
-		stateScenarios, stateScenariosProposed, statePlanning:
+		stateScenarios, stateScenariosProposed, statePlanning, stateFixRecording:
 		return true
 	}
 	return false
@@ -48,7 +53,7 @@ func validState(s string) bool {
 // states in which a change of the title or body takes the issue back to refinement and the approved revision is kept.
 func classifiedPhase(state string) bool {
 	switch state {
-	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning:
+	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning, stateFixRecording:
 		return true
 	}
 	return false
@@ -92,6 +97,8 @@ const (
 	receiptEscalate  = "escalation"
 	receiptWaiting   = "handoff-waiting"
 	receiptSpec      = "spec-committed"
+	receiptFixRecord = "fix-record"
+	receiptFixReturn = "fix-return"
 )
 
 // ident is where an issue lives. The number is immutable within a repository, so a change of either part is a
@@ -224,7 +231,11 @@ type issueState struct {
 	// (INT-5); the feature row is authoritative for the plan and this row for everything it was derived from.
 	Scenarios *scenarioState `json:"scenarios,omitzero"`
 	Feature   *featureLink   `json:"feature,omitzero"`
-	Receipts  []receipt      `json:"receipts"`
+	// Fix is the QE fix record of a fix (INT-17) and FixReturn why the last fix round came back to refinement. Both
+	// are omitted for a feature or a task, so their rows encode as they did before.
+	Fix       *fixState  `json:"fix,omitzero"`
+	FixReturn *fixReturn `json:"fix_return,omitzero"`
+	Receipts  []receipt  `json:"receipts"`
 }
 
 // stored is a decoded row: the state, and the row columns that are not in the payload.
@@ -301,6 +312,11 @@ func (st *issueState) clone() issueState {
 		c.Parent = &p
 	}
 	c.Scenarios = st.Scenarios.clone()
+	c.Fix = st.Fix.clone()
+	if st.FixReturn != nil {
+		r := *st.FixReturn
+		c.FixReturn = &r
+	}
 	if st.Feature != nil {
 		f := *st.Feature
 		c.Feature = &f

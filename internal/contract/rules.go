@@ -44,6 +44,8 @@ func fieldRules() map[string]RuleClass {
 		"/gates/darkMergeOracle":         RuleSafetyAccumulate,
 		"/agents/verify":                 RuleSafetyAccumulate,
 		"/lightsOn":                      RuleSafetyOnlyOn,
+		"/fixes/requireSwitch":           RuleSafetyOnlyOn,
+		"/fixes/unflagged":               RuleSafetyNarrow,
 		"/overrides/switchStaleDays":     RuleOverride,
 		"/overrides/switchAbandonedDays": RuleOverride,
 		"/overrides/reviewBudgetLines":   RuleOverride,

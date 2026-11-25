@@ -8,6 +8,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,12 +48,26 @@ func (s *Service) effects(ctx context.Context, issue forge.Issue, comments []for
 		if key != st.Scenarios.Requested {
 			err := s.d.Scenarios.RequestScenarios(ctx, ScenarioRequest{
 				Key: key, Repo: issue.Repo, Number: issue.Number, NodeID: p.node, Round: st.Scenarios.Round,
-				ClassificationRevision: st.Classification.Revision, Previous: rejectionNote(st),
+				ClassificationRevision: st.Classification.Revision, Previous: rejectionNote(st), Kind: ScenarioKindFeature,
 			})
 			if err != nil {
 				return fmt.Errorf("request scenarios: %w", err)
 			}
 			st.Scenarios.Requested = key
+			p.changed = true
+		}
+	}
+	if st.State == stateFixRecording && st.Fix != nil && st.Classification != nil {
+		key := s.fixKey(p.node, st.BindingGen, st.Fix.Round, st.Classification.Revision)
+		if key != st.Fix.Requested {
+			err := s.d.Scenarios.RequestScenarios(ctx, ScenarioRequest{
+				Key: key, Repo: issue.Repo, Number: issue.Number, NodeID: p.node, Round: st.Fix.Round,
+				ClassificationRevision: st.Classification.Revision, Kind: ScenarioKindFix, Paths: slices.Clone(st.Classification.Paths),
+			})
+			if err != nil {
+				return fmt.Errorf("request fix record: %w", err)
+			}
+			st.Fix.Requested = key
 			p.changed = true
 		}
 	}
@@ -66,7 +81,7 @@ func (s *Service) effects(ctx context.Context, issue forge.Issue, comments []for
 		if key != st.RefineRequested {
 			err := s.d.Refiner.RequestRefinement(ctx, RefineRequest{
 				Key: key, Repo: issue.Repo, Number: issue.Number, NodeID: p.node, BindingGen: st.BindingGen, Round: st.RefineRound,
-				InputDigest: st.InputDigest, ScenarioRejection: rejectionNote(st),
+				InputDigest: st.InputDigest, ScenarioRejection: rejectionNote(st), FixReturn: fixReturnNote(st),
 			})
 			if err != nil {
 				return fmt.Errorf("request refinement: %w", err)

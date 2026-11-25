@@ -35,7 +35,8 @@ Code: `internal/intake`; `internal/loop` (`issues.go`, `events.go`, `command.go`
 | `classified` | The ideator confirmed an idea. `Row.ApprovedRevision` holds the revision. The type is set on the issue. Only briefly: the next re-read moves it on (below). |
 | `scenarios` | A classified feature: QE is asked for scenarios (WI-20, `specplan.md`). |
 | `scenarios-proposed` | The scenarios are posted. `Row.CurrentRevision` holds their revision. |
-| `planning` | The scenarios are approved (a task or fix skips them) and the spec writer plans. The feature row holds the plan. |
+| `fix-recording` | A classified fix: QE is asked for the fix record and its one visible scenario (WI-22, `fixes.md`). There is no ideator approval after it. |
+| `planning` | The scenarios are approved (a task skips them) or the fix record is authorized, and the spec writer plans. The feature row holds the plan. |
 | `splitting` | The ideator chose children. The factory is creating and linking them. |
 | `split` | Every kept child is linked or reported as a link conflict. |
 | `withdrawn` | The issue was closed. |
@@ -47,12 +48,14 @@ Transitions, each audited (below):
 - `proposed | refused -> refining` when the input changed, or when the policy generation moved and no reasons remain;
 - `proposed -> refused` when the policy generation moved and the paths now have reasons;
 - `proposed -> classified` (`confirm-classification`) and `proposed -> splitting` (`decide-split`);
-- `classified -> scenarios` for a feature and `classified -> planning` for a task or fix, when `Classification.Revision`
-  equals `ApprovedRevision` (a mismatch moves nothing);
+- `classified -> scenarios` for a feature, `classified -> fix-recording` for a fix and `classified -> planning` for a
+  task, when `Classification.Revision` equals `ApprovedRevision` (a mismatch moves nothing);
+- `fix-recording -> planning` by `SubmitFix` with an authorized record, and `fix-recording -> refining` for an ambiguity
+  or a refusal (`fixes.md`; no ideator approval and no command);
 - `scenarios -> scenarios-proposed` (`SubmitScenarios`), `scenarios-proposed -> planning` (`approve-scenarios`) and
   `scenarios-proposed -> refining` (`reject-scenarios`, with the ideator's reasons), `scenarios-proposed -> scenarios`
   when the receipt was tampered with;
-- `classified | scenarios | scenarios-proposed | planning -> refining` when the title or body changed (a comment alone does not);
+- `classified | scenarios | scenarios-proposed | fix-recording | planning -> refining` when the title or body changed (a comment alone does not);
 - `splitting -> split` when every kept child is linked or a link conflict;
 - any state `-> withdrawn` when the issue is closed, and `withdrawn -> refining` (or `awaiting-ideator` with no ideator)
   when it is reopened.
@@ -340,6 +343,18 @@ issue subject, target = the new state, outcome `ok`, and the attributes `from`, 
   before the first `PublishPlan` call); the INT-1 clause that GitHub Checks link gate results. These criteria are still
   open, and INT-1's Checks clause stays open until a production-path test follows the link from the issue to a gate
   result.
+
+## WI-22: fixes
+
+A classified fix goes to `fix-recording`, not straight to planning (`fixes.md`). The new members of the issue row are
+`fix` (the round, the request key, the answered key and the recorded fix) and `fix_return` (why the last round came back
+to refining); the feature row gains `fix_revision`. **The payload version stays 1 and the change is forward-only**: every
+new member is `omitzero`, so the rows of a feature and a task encode byte for byte as they did
+(`TestRowEncoding_FeatureAndTaskUnchanged` decodes them strictly under the earlier shapes). A fix row holds the new
+members, and a worker of the earlier version fails closed on it (`ErrBadRow`): run the new version on every worker before
+the first fix is classified. Proposal-time eligibility: a refiner's draft of type fix is refused with `fix-needs-switch`
+or `no-fix-class` when the owner's contracts can never authorize it (INT-10, INT-17), with the advice to propose it as a
+Feature, on submit and when the policy moves.
 
 ## Follow-ups
 

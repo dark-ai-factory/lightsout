@@ -202,7 +202,7 @@ func (s *Service) plan(ctx context.Context, issue forge.Issue, comments []forge.
 			s.toRefining(&p, basisInputChanged)
 			p.st.InputDigest, p.st.TitleBodyDigest = fresh, tb
 		}
-	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning:
+	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning, stateFixRecording:
 		if tb != p.st.TitleBodyDigest {
 			s.toRefining(&p, basisInputChanged)
 			p.st.InputDigest, p.st.TitleBodyDigest = fresh, tb
@@ -216,7 +216,7 @@ func (s *Service) plan(ctx context.Context, issue forge.Issue, comments []forge.
 		return plan{}, err
 	}
 	switch p.st.State {
-	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning, stateSplitting, stateSplit:
+	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning, stateFixRecording, stateSplitting, stateSplit:
 	default:
 		// The approval belongs to the classification or the split it granted. Once that authority is dropped (an edit,
 		// a reopening, a transfer) the row keeps no approved revision (NFR-5).
@@ -272,6 +272,7 @@ func (s *Service) followUp(ctx context.Context, issue forge.Issue, p *plan, from
 func clearOpen(st *issueState) {
 	st.Proposal, st.Refusal, st.Classification = nil, nil, nil
 	dropScenarioRound(st)
+	dropFixRound(st)
 	dropUndone(st, receiptProposal, receiptQuestions, receiptRefusal)
 	st.RefineRequested = ""
 	st.RefineRound++
@@ -297,8 +298,8 @@ func (s *Service) toRefining(p *plan, basis string) {
 }
 
 // advanceClassified moves an issue whose classification the ideator confirmed (and whose approved revision is the
-// classification's) on: a feature to the scenarios, a task or fix straight to the plan, creating or resetting its
-// feature row in the transaction that records this. A classification that does not match the approved revision moves
+// classification's) on: a feature to the scenarios, a fix to QE's fix record (INT-17) and a task straight to the plan, creating or resetting
+// its feature row in the transaction that records this. A classification that does not match the approved revision moves
 // nothing (INT-3).
 func (s *Service) advanceClassified(ctx context.Context, p *plan) error {
 	cl := p.st.Classification
@@ -308,7 +309,9 @@ func (s *Service) advanceClassified(ctx context.Context, p *plan) error {
 	switch cl.Type {
 	case TypeFeature:
 		startScenarios(p)
-	case TypeTask, TypeFix:
+	case TypeFix:
+		startFixRecording(p)
+	case TypeTask:
 		prev, err := s.readFeatureRow(ctx, p.node)
 		if err != nil {
 			return err
@@ -469,7 +472,11 @@ func (s *Service) refeasibility(ctx context.Context, issue forge.Issue, p *plan)
 	}
 	var a assessment
 	if len(paths) > 0 {
-		if a, err = s.assess(ctx, issue.Repo, paths, units, nil); err != nil {
+		typ := ""
+		if st.Proposal != nil {
+			typ = st.Proposal.Type
+		}
+		if a, err = s.assess(ctx, issue.Repo, paths, units, nil, typ); err != nil {
 			return err
 		}
 	} else {

@@ -484,7 +484,7 @@ func TestScenarios_TaskAndFixSkipScenarios(t *testing.T) { // INT-4
 	for _, typ := range []string{intake.TypeTask, intake.TypeFix} {
 		r := newRig(t)
 		i := r.unflaggedPlanning(typ)
-		if r.sw.calls() != 0 {
+		if n := r.sw.callsOfKind(intake.ScenarioKindFeature); n != 0 {
 			t.Errorf("%s: scenarios were requested", typ)
 		}
 		f := r.feat(i)
@@ -495,7 +495,11 @@ func TestScenarios_TaskAndFixSkipScenarios(t *testing.T) { // INT-4
 			t.Errorf("%s: %d plan requests", typ, r.pw.calls())
 		}
 		ts := r.transitions(i.NodeID)
-		if got := ts[len(ts)-1]; got.Target != "planning" || got.Attrs["basis"] != "plan-requested" {
+		wantBasis := "plan-requested"
+		if typ == intake.TypeFix {
+			wantBasis = "fix-recorded"
+		}
+		if got := ts[len(ts)-1]; got.Target != "planning" || got.Attrs["basis"] != wantBasis {
 			t.Errorf("%s: last transition %s %v", typ, got.Target, got.Attrs)
 		}
 	}

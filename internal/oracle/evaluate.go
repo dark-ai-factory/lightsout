@@ -6,9 +6,7 @@ package oracle
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -489,74 +487,28 @@ func findOne(r *Result, arts []Artifact, name string) (Artifact, bool) {
 // verifySignature checks the harness signature artifact over the report bytes. The key registry is Input.HarnessKeys:
 // any step of the oracle job can upload an artifact with the report's name, but only the harness holds a key.
 func verifySignature(r *Result, sig Artifact, report []byte, in *Input, oracleKey contract.GateKey) bool {
-	if len(sig.Bytes) > maxSignatureSize {
-		failf(r, Error, ReasonReportMalformed, "signature is %d bytes, the limit is %d", len(sig.Bytes), maxSignatureSize)
-		return false
+	keyID, err := VerifyHarnessSignature(sig, report, signatureDomain, in.HarnessKeys, in.Target.Repo, oracleKey)
+	switch {
+	case err == nil:
+		r.KeyID = keyID
+		return true
+	case errors.Is(err, ErrSignatureUnbound):
+		failf(r, Blocked, ReasonReportUnbound, "%s", err.Error())
+	case errors.Is(err, ErrSignatureMalformed):
+		failf(r, Error, ReasonReportMalformed, "%s", err.Error())
+	default:
+		failf(r, Blocked, ReasonReportUnsigned, "%s", err.Error())
 	}
-	if got := sha256Hex(sig.Bytes); !hexSHA256.MatchString(sig.SHA256) || got != sig.SHA256 {
-		failf(r, Blocked, ReasonReportUnbound, "signature bytes do not match the artifact digest")
-		return false
-	}
-	tree, err := parseJSON(sig.Bytes, 2)
-	var obj map[string]any
-	if err == nil {
-		obj, err = exactObject(tree, "schema", "keyId", "signature")
-	}
-	var keyID string
-	var raw []byte
-	if err == nil {
-		if sch, _ := obj["schema"].(string); sch != SignatureSchema {
-			err = errors.New("unsupported signature schema")
-		} else if keyID, err = str(obj, "keyId"); err == nil {
-			var enc string
-			if enc, err = str(obj, "signature"); err == nil {
-				raw, err = base64.StdEncoding.DecodeString(enc)
-			}
-		}
-	}
-	if err != nil {
-		failf(r, Error, ReasonReportMalformed, "signature artifact: %v", err)
-		return false
-	}
-	hk, ok := in.HarnessKeys[keyID]
-	key := hk.Public
-	if !ok || len(key) != ed25519.PublicKeySize || len(raw) != ed25519.SignatureSize {
-		failf(r, Blocked, ReasonReportUnsigned, "signature key %s is not registered or the signature is malformed", keyID)
-		return false
-	}
-	// A key signs for the one repo and oracle it was registered for.
-	if hk.Repo != in.Target.Repo || hk.Oracle != oracleKey {
-		failf(r, Blocked, ReasonReportUnsigned, "key %s is not registered for this repo and oracle", keyID)
-		return false
-	}
-	digest := sha256.Sum256(report)
-	if !ed25519.Verify(key, append([]byte(signatureDomain), digest[:]...), raw) {
-		failf(r, Blocked, ReasonReportUnsigned, "signature by key %s does not verify", keyID)
-		return false
-	}
-	r.KeyID = keyID
-	return true
+	return false
 }
 
 // SignReport returns the signature artifact content for report: the bytes the harness uploads as
 // [SignatureArtifactName]. The message is the domain "lightsout.oracle-report/v1\x00" followed by the SHA-256 of the
 // report bytes.
 func SignReport(keyID string, key ed25519.PrivateKey, report []byte) ([]byte, error) {
-	if len(key) != ed25519.PrivateKeySize {
-		return nil, errors.New("sign report: private key has the wrong size")
-	}
-	if keyID == "" || len(keyID) > MaxScalar {
-		return nil, fmt.Errorf("sign report: key ID must be 1 to %d bytes", MaxScalar)
-	}
-	digest := sha256.Sum256(report)
-	sig := ed25519.Sign(key, append([]byte(signatureDomain), digest[:]...))
-	out, err := json.Marshal(struct {
-		Schema    string `json:"schema"`
-		KeyID     string `json:"keyId"`
-		Signature string `json:"signature"`
-	}{SignatureSchema, keyID, base64.StdEncoding.EncodeToString(sig)})
+	out, err := SignHarnessArtifact(signatureDomain, keyID, key, report)
 	if err != nil {
-		return nil, fmt.Errorf("encode signature: %w", err)
+		return nil, fmt.Errorf("sign report: %w", err)
 	}
 	return out, nil
 }
@@ -678,7 +630,7 @@ func keyOfDifference(c, b string, d *difference) (deltaKey, bool) {
 
 // checkDifferences is rule 10.
 func checkDifferences(r *Result, rep *parsedReport, in *Input, o *contract.Oracle) {
-	if r.Differences == 0 {
+	if r.Differences == 0 && in.Kind != KindFix {
 		return
 	}
 	if in.Kind != KindFix {
@@ -694,7 +646,8 @@ func checkDifferences(r *Result, rep *parsedReport, in *Input, o *contract.Oracl
 		return
 	}
 	pool := map[deltaKey]int{}
-	if in.Fix.Oracle == o.Key() && in.Fix.OracleRevision == o.WorkflowRevision && in.Fix.CaseManifest == o.CaseManifest.SHA256 {
+	targeted := in.Fix.Oracle == o.Key() && in.Fix.OracleRevision == o.WorkflowRevision && in.Fix.CaseManifest == o.CaseManifest.SHA256
+	if targeted {
 		for i := range in.Fix.Deltas {
 			pool[keyOfDelta(&in.Fix.Deltas[i])]++
 		}
@@ -712,6 +665,11 @@ func checkDifferences(r *Result, rep *parsedReport, in *Input, o *contract.Oracl
 			if len(r.Evidence) < maxEvidence {
 				r.Evidence = append(r.Evidence, esc(fmt.Sprintf("unauthorized: case %s boundary %s record %s field %s", ob.Case, ob.Boundary, ob.Diffs[j].Record, ob.Diffs[j].Field)))
 			}
+		}
+	}
+	if targeted {
+		for _, n := range pool {
+			r.UnusedDeltas += n
 		}
 	}
 	if unauthorized > 0 {

@@ -98,11 +98,14 @@ type StackPolicy struct {
 	UnionGates  []Obligation
 	Oracles     []OracleObligation
 	Reviewers   []Requirement
+	// FixLevels are the unflagged fix classes declared on the stack, root to leaf (INT-17). It is empty when the
+	// topmost contract on the stack does not declare fixes.unflagged: nothing is authorized then, whatever a child says.
+	FixLevels []FixLevel
 }
 
 // PathPolicy is the effective contract for one path.
 //
-// ForPath fills VerifyGates, UnionGates, Oracles and Reviewers. In the paths of
+// ForPath fills VerifyGates, UnionGates, Oracles, Reviewers and FixLevels. In the paths of
 // an Effective they are nil: those lists are the same for every path on a
 // stack, so Resolve returns them once per stack in Effective.Stacks, and
 // StackIndex says which. StackIndex is meaningful only in an Effective.
@@ -126,12 +129,19 @@ type PathPolicy struct {
 	// Protected is true for contract files and the baseline's protected paths.
 	// They are always AccessForbidden: contract changes go through their own
 	// review path (CON-2, CON-6), never through an agent's change.
-	Protected           bool
-	Sensitive           bool
-	SensitiveSources    []string
-	Generated           Valued[bool]
-	LightsOn            bool
-	LightsOnSources     []string
+	Protected        bool
+	Sensitive        bool
+	SensitiveSources []string
+	Generated        Valued[bool]
+	LightsOn         bool
+	LightsOnSources  []string
+	// FixSwitchRequired is true when a contract on the stack sets fixes.requireSwitch (INT-10).
+	FixSwitchRequired bool
+	FixSwitchSources  []string
+	// FixLevels are the unflagged fix classes declared on the stack, root to leaf (INT-17); empty when the topmost
+	// contract does not declare fixes.unflagged. ForPath fills it, but in the paths of an Effective it is nil: read
+	// Effective.Stacks[StackIndex].FixLevels instead.
+	FixLevels           []FixLevel
 	SwitchStaleDays     Valued[int]
 	SwitchAbandonedDays Valued[int]
 	ReviewBudgetLines   Valued[int]
@@ -165,7 +175,10 @@ type Effective struct {
 	SensitivePaths          []string
 	LightsOn                bool // OR over every touched stack (CON-8 data)
 	LightsOnSources         []string
-	Conflicts               []Conflict
+	// FixSwitchRequired is true when any touched stack sets fixes.requireSwitch (INT-10): OR over the stacks.
+	FixSwitchRequired bool
+	FixSwitchSources  []string
+	Conflicts         []Conflict
 }
 
 // MaxResolvePaths is the most paths one Resolve accepts. Work is also bounded
@@ -196,6 +209,7 @@ func (p *Policy) ForPath(path string) (PathPolicy, error) {
 	}
 	sp := data.stackPolicy()
 	pp.VerifyGates, pp.UnionGates, pp.Oracles, pp.Reviewers = sp.VerifyGates, sp.UnionGates, sp.Oracles, sp.Reviewers
+	pp.FixLevels = sp.FixLevels
 	return pp, nil
 }
 
@@ -220,6 +234,8 @@ func (p *Policy) forPath(path string, b *workBudget) (PathPolicy, *stackData, er
 	p.resolveOverrides(&pp, stack, b, forms)
 	pp.LightsOnSources = slices.Clone(data.lightsOn)
 	pp.LightsOn = len(data.lightsOn) > 0
+	pp.FixSwitchSources = slices.Clone(data.fixSwitch)
+	pp.FixSwitchRequired = len(data.fixSwitch) > 0
 	if b.over() {
 		return PathPolicy{}, nil, fmt.Errorf("resolve path %s: %w", quote(path), ErrTooComplex)
 	}
@@ -362,7 +378,7 @@ func (p *Policy) Resolve(paths []string) (*Effective, error) {
 	var verify, union []Obligation
 	var oracles []OracleObligation
 	var reviewers []Requirement
-	var lightsOn []string
+	var lightsOn, fixSwitch []string
 	for i, d := range stacks {
 		index[d] = i
 		if total.spent += d.size(); total.over() {
@@ -375,6 +391,7 @@ func (p *Policy) Resolve(paths []string) (*Effective, error) {
 		oracles = append(oracles, sp.Oracles...)
 		reviewers = append(reviewers, sp.Reviewers...)
 		lightsOn = append(lightsOn, d.lightsOn...)
+		fixSwitch = append(fixSwitch, d.fixSwitch...)
 	}
 	for i := range eff.Paths {
 		eff.Paths[i].StackIndex = index[datas[i]]
@@ -389,6 +406,8 @@ func (p *Policy) Resolve(paths []string) (*Effective, error) {
 	eff.SecuritySignoffRequired = len(eff.SensitivePaths) > 0
 	eff.LightsOnSources = sortSources(lightsOn)
 	eff.LightsOn = len(eff.LightsOnSources) > 0
+	eff.FixSwitchSources = sortSources(fixSwitch)
+	eff.FixSwitchRequired = len(eff.FixSwitchSources) > 0
 	eff.Conflicts = conflicts(eff)
 	return eff, nil
 }

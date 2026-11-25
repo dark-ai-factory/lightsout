@@ -511,9 +511,9 @@ func cloneEffective(e *contract.Effective) *contract.Effective {
 	c.Conflicts = slices.Clone(e.Conflicts)
 	c.Oracles = cloneOracles(e.Oracles)
 	c.Stacks = make([]contract.StackPolicy, len(e.Stacks))
-	for i, s := range e.Stacks {
-		s.Oracles = cloneOracles(s.Oracles)
-		c.Stacks[i] = s
+	for i := range e.Stacks {
+		c.Stacks[i] = e.Stacks[i]
+		c.Stacks[i].Oracles = cloneOracles(e.Stacks[i].Oracles)
 	}
 	return &c
 }

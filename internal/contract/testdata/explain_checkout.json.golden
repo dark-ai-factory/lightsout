@@ -29,6 +29,10 @@
       "src/.factory.yaml"
     ]
   },
+  "fixSwitchRequired": {
+    "value": false,
+    "sources": []
+  },
   "switchStaleDays": {
     "value": 20,
     "source": ".factory.yaml"
@@ -125,6 +129,7 @@
       ]
     }
   ],
+  "fixLevels": [],
   "reviewers": [
     {
       "role": "payments-specialist",

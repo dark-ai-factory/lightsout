@@ -257,8 +257,10 @@ func testBaseline() contract.Baseline {
 }
 
 // svcContract covers svc/ : src and docs writable, api read-only, locked forbidden, anything else under svc/ not
-// writable. Paths outside svc/ are not covered by any contract.
-var svcContract = contractAt{dir: "svc", yaml: "paths:\n  writable: ['src/**', 'docs/**', 'api/**', 'locked/**']\n  readOnly: ['api/**']\n  forbidden: ['locked/**']\n"}
+// writable. Paths outside svc/ are not covered by any contract. It is the topmost contract of its paths: it pins an
+// oracle and opens one class of unflagged fixes (INT-17), which the fix tests use.
+var svcContract = contractAt{dir: "svc", yaml: "paths:\n  writable: ['src/**', 'docs/**', 'api/**', 'locked/**']\n  readOnly: ['api/**']\n  forbidden: ['locked/**']\n" +
+	fixOracleYAML + "fixes:\n  unflagged:\n    - name: rounding\n      boundaries: [http-api, db-write]\n      operations: [update]\n      fields: [total, tax]\n"}
 
 // ---- the rig ----
 
@@ -946,6 +948,19 @@ func (w *scenarioWriter) calls() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return len(w.reqs)
+}
+
+// callsOfKind counts the requests of the kind.
+func (w *scenarioWriter) callsOfKind(kind string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for k := range w.reqs {
+		if w.reqs[k].Kind == kind {
+			n++
+		}
+	}
+	return n
 }
 
 func (w *scenarioWriter) last(node string) (intake.ScenarioRequest, bool) {

@@ -118,6 +118,10 @@ func (r *rig) approveAs(i forge.Issue, who forge.Actor, rev string) forge.Issue 
 func (r *rig) unflaggedPlanning(typ string) forge.Issue {
 	r.t.Helper()
 	i := r.typedIssue(typ)
+	if typ == intake.TypeFix {
+		// A fix waits for QE's record, which the owner's contracts authorize; there is no ideator approval (INT-17).
+		r.submitFix(i, r.fixDraft(i))
+	}
 	if got := r.stateOf(i); got != "planning" {
 		r.t.Fatalf("state = %s, want planning", got)
 	}

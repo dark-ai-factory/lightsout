@@ -28,6 +28,12 @@ type stackData struct {
 	oracles   []OracleObligation
 	reviewers []Requirement
 	lightsOn  []string // files that turn lights-on on
+	fixSwitch []string // files that set fixes.requireSwitch, inherited
+	// fixLevels are the unflagged fix classes declared on the stack, root to leaf. It is empty unless the topmost
+	// contract on the stack declares fixes.unflagged: a silent root closes the stack to unflagged fixes (INT-17).
+	// Compiled FixLevel and FixClass data is immutable after Compile: descendants share their ancestors' classes
+	// instead of copying them, so nothing may write through these slices. Resolve and ForPath hand out deep copies.
+	fixLevels []FixLevel
 
 	// idx indexes verify and union by gate identity, for the relational checks
 	// of the children. It is built only for a stack that has children.
@@ -138,7 +144,7 @@ func (p *Policy) buildStacks(c *collector, scope map[string]bool) bool {
 		if parent == nil {
 			continue // an ancestor crossed the limit and was reported
 		}
-		if !c.spend(workUnits(len(parent.verify)+len(l.verify))+workUnits(len(parent.union)+len(l.union)), l.file) {
+		if !c.spend(workUnits(len(parent.verify)+len(l.verify))+workUnits(len(parent.union)+len(l.union))+int64(len(parent.fixLevels)+len(parent.fixSwitch)), l.file) {
 			return false
 		}
 		d := &stackData{
@@ -156,6 +162,7 @@ func (p *Policy) buildStacks(c *collector, scope map[string]bool) bool {
 		if l.lightsOn != nil && *l.lightsOn {
 			d.lightsOn = append(d.lightsOn, l.file)
 		}
+		d.fixSwitch, d.fixLevels = extendFixes(parent, l)
 		if len(d.verify) > MaxStackGates || len(d.union) > MaxStackGates {
 			if scope[dir] {
 				c.problems = append(c.problems, Problem{
@@ -237,9 +244,49 @@ func cloneRequirements(rs []Requirement) []Requirement {
 	return out
 }
 
-// size is the work of copying the stack's lists.
+// extendFixes adds a contract's fix declarations to its parent's. Classes are kept only when the topmost contract on
+// the stack declares fixes.unflagged: below a silent topmost contract a declaration is ignored, so a stack that could
+// not be validated never opens unflagged fixes (INT-17).
+func extendFixes(parent *stackData, l *level) (fixSwitch []string, fixLevels []FixLevel) {
+	fixSwitch = parent.fixSwitch
+	if l.requireSwitch {
+		// A fresh outer slice: sibling stacks must not share a backing array.
+		fixSwitch = make([]string, len(parent.fixSwitch), len(parent.fixSwitch)+1)
+		copy(fixSwitch, parent.fixSwitch)
+		fixSwitch = append(fixSwitch, l.file)
+	}
+	fixLevels = parent.fixLevels
+	if l.hasFixes && (len(parent.files) == 0 || len(parent.fixLevels) > 0) {
+		fixLevels = make([]FixLevel, len(parent.fixLevels), len(parent.fixLevels)+1)
+		copy(fixLevels, parent.fixLevels)
+		// l.unflagged is per declaring contract, so it is bounded; the compiled data is never mutated.
+		fixLevels = append(fixLevels, FixLevel{Source: l.file, Classes: l.unflagged})
+	}
+	return fixSwitch, fixLevels
+}
+
+func cloneFixLevels(in []FixLevel) []FixLevel {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]FixLevel, len(in))
+	for i, lv := range in {
+		out[i] = FixLevel{Source: lv.Source, Classes: cloneFixClasses(lv.Classes)}
+	}
+	return out
+}
+
+// size is the work of copying the stack's lists. Fix classes are charged by their classes and the length of
+// their boundary, operation and field lists.
 func (d *stackData) size() int64 {
-	return int64(len(d.verify) + len(d.union) + len(d.oracles) + len(d.reviewers) + len(d.files) + 1)
+	n := int64(len(d.verify) + len(d.union) + len(d.oracles) + len(d.reviewers) + len(d.files) + len(d.fixSwitch) + 1)
+	for _, lv := range d.fixLevels {
+		n += int64(len(lv.Classes))
+		for _, c := range lv.Classes {
+			n += int64(len(c.Boundaries) + len(c.Operations) + len(c.Fields))
+		}
+	}
+	return n
 }
 
 // stackPolicy returns a deep copy of the stack's data as a StackPolicy.
@@ -250,5 +297,6 @@ func (d *stackData) stackPolicy() StackPolicy {
 		UnionGates:  cloneObligations(d.union),
 		Oracles:     cloneOracles(d.oracles),
 		Reviewers:   cloneRequirements(d.reviewers),
+		FixLevels:   cloneFixLevels(d.fixLevels),
 	}
 }

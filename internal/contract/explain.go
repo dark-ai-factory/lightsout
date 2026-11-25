@@ -70,6 +70,7 @@ func WriteExplanation(w io.Writer, e Explanation) error {
 	line("sensitive: %t (sources: %s)", pp.Sensitive, quotedList(pp.SensitiveSources))
 	line("generated: %t (source: %s)", pp.Generated.Value, quoted(pp.Generated.Source))
 	line("lightsOn: %t (sources: %s)", pp.LightsOn, quotedList(pp.LightsOnSources))
+	line("fixSwitchRequired: %t (sources: %s)", pp.FixSwitchRequired, quotedList(pp.FixSwitchSources))
 	line("switchStaleDays: %d (source: %s)", pp.SwitchStaleDays.Value, quoted(pp.SwitchStaleDays.Source))
 	line("switchAbandonedDays: %d (source: %s)", pp.SwitchAbandonedDays.Value, quoted(pp.SwitchAbandonedDays.Source))
 	line("reviewBudgetLines: %d (source: %s)", pp.ReviewBudgetLines.Value, quoted(pp.ReviewBudgetLines.Source))
@@ -95,6 +96,13 @@ func WriteExplanation(w io.Writer, e Explanation) error {
 			quoted(o.Oracle.Name), quoted(o.Oracle.ProducerID), quoted(string(o.Oracle.WorkflowID)),
 			quoted(o.Oracle.CheckID), quoted(o.Oracle.WorkflowRevision), quoted(o.Oracle.CaseManifest.Path),
 			quoted(o.Oracle.CaseManifest.SHA256), quotedList(obs), quotedList(o.Sources))
+	}
+	for _, lv := range pp.FixLevels {
+		line("fixLevel: source=%s classes=%d", quoted(lv.Source), len(lv.Classes))
+		for _, c := range lv.Classes {
+			line("fixClass: source=%s name=%s boundaries=%s operations=%s fields=%s", quoted(lv.Source), quoted(c.Name),
+				quotedList(c.Boundaries), quotedList(c.Operations), quotedList(c.Fields))
+		}
 	}
 	for _, r := range pp.Reviewers {
 		line("reviewer: %s sources: %s", quoted(r.Role), quotedList(r.Sources))
@@ -139,6 +147,16 @@ type (
 		Path   string `json:"path"`
 		SHA256 string `json:"sha256"`
 	}
+	jsonFixClass struct {
+		Name       string   `json:"name"`
+		Boundaries []string `json:"boundaries"`
+		Operations []string `json:"operations"`
+		Fields     []string `json:"fields"`
+	}
+	jsonFixLevel struct {
+		Source  string         `json:"source"`
+		Classes []jsonFixClass `json:"classes"`
+	}
 	jsonReviewer struct {
 		Role    string   `json:"role"`
 		Sources []string `json:"sources"`
@@ -154,12 +172,14 @@ type (
 		Sensitive           jsonSources[bool]  `json:"sensitive"`
 		Generated           jsonValued[bool]   `json:"generated"`
 		LightsOn            jsonSources[bool]  `json:"lightsOn"`
+		FixSwitchRequired   jsonSources[bool]  `json:"fixSwitchRequired"`
 		SwitchStaleDays     jsonValued[int]    `json:"switchStaleDays"`
 		SwitchAbandonedDays jsonValued[int]    `json:"switchAbandonedDays"`
 		ReviewBudgetLines   jsonValued[int]    `json:"reviewBudgetLines"`
 		VerifyGates         []jsonGate         `json:"verifyGates"`
 		UnionGates          []jsonGate         `json:"unionGates"`
 		Oracles             []jsonOracle       `json:"oracles"`
+		FixLevels           []jsonFixLevel     `json:"fixLevels"`
 		Reviewers           []jsonReviewer     `json:"reviewers"`
 	}
 	jsonSources[T any] struct {
@@ -194,10 +214,11 @@ func (e Explanation) MarshalJSON() ([]byte, error) {
 		Sensitive:           jsonSources[bool]{Value: pp.Sensitive, Sources: nonNil(pp.SensitiveSources)},
 		Generated:           jsonValued[bool](pp.Generated),
 		LightsOn:            jsonSources[bool]{Value: pp.LightsOn, Sources: nonNil(pp.LightsOnSources)},
+		FixSwitchRequired:   jsonSources[bool]{Value: pp.FixSwitchRequired, Sources: nonNil(pp.FixSwitchSources)},
 		SwitchStaleDays:     jsonValued[int](pp.SwitchStaleDays),
 		SwitchAbandonedDays: jsonValued[int](pp.SwitchAbandonedDays),
 		ReviewBudgetLines:   jsonValued[int](pp.ReviewBudgetLines),
-		VerifyGates:         []jsonGate{}, UnionGates: []jsonGate{}, Oracles: []jsonOracle{}, Reviewers: []jsonReviewer{},
+		VerifyGates:         []jsonGate{}, UnionGates: []jsonGate{}, Oracles: []jsonOracle{}, FixLevels: []jsonFixLevel{}, Reviewers: []jsonReviewer{},
 	}
 	for i := range pp.VerifyGates {
 		out.VerifyGates = append(out.VerifyGates, jsonGateOf(&pp.VerifyGates[i]))
@@ -217,6 +238,13 @@ func (e Explanation) MarshalJSON() ([]byte, error) {
 			CaseManifest: jsonManifest{Path: o.Oracle.CaseManifest.Path, SHA256: o.Oracle.CaseManifest.SHA256},
 			Observables:  obs, Sources: nonNil(o.Sources),
 		})
+	}
+	for _, lv := range pp.FixLevels {
+		jl := jsonFixLevel{Source: lv.Source, Classes: []jsonFixClass{}}
+		for _, c := range lv.Classes {
+			jl.Classes = append(jl.Classes, jsonFixClass{Name: c.Name, Boundaries: nonNil(c.Boundaries), Operations: nonNil(c.Operations), Fields: nonNil(c.Fields)})
+		}
+		out.FixLevels = append(out.FixLevels, jl)
 	}
 	for _, r := range pp.Reviewers {
 		out.Reviewers = append(out.Reviewers, jsonReviewer{Role: r.Role, Sources: nonNil(r.Sources)})

@@ -28,6 +28,7 @@ const (
 	domainNever       = "lightsout.intake.never.v1"
 	domainRefine      = "lightsout.intake.refine-key.v1"
 	domainScenarioKey = "lightsout.intake.scenario-key.v1"
+	domainFixKey      = "lightsout.intake.fix-key.v1"
 	domainPlanKey     = "lightsout.intake.plan-key.v1"
 	domainReplan      = "lightsout.intake.replan-request.v1"
 )

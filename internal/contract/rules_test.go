@@ -83,18 +83,22 @@ func TestFieldRules_EveryRuleFieldParses(t *testing.T) { // CON-12
 		yaml string
 		set  func(*Contract) bool
 	}{
-		"/apiVersion":                {"", func(c *Contract) bool { return c.APIVersion != "" }},
-		"/kind":                      {"", func(c *Contract) bool { return c.Kind != "" }},
-		"/paths/writable":            {"paths:\n  writable: ['**']\n", func(c *Contract) bool { return c.Paths.Writable != nil && len(*c.Paths.Writable) > 0 }},
-		"/paths/readOnly":            {"paths:\n  readOnly: ['a']\n", func(c *Contract) bool { return len(c.Paths.ReadOnly) > 0 }},
-		"/paths/forbidden":           {"paths:\n  forbidden: ['a']\n", func(c *Contract) bool { return len(c.Paths.Forbidden) > 0 }},
-		"/paths/sensitive":           {"paths:\n  sensitive: ['a']\n", func(c *Contract) bool { return len(c.Paths.Sensitive) > 0 }},
-		"/paths/generated":           {"paths:\n  generated: ['a']\n", func(c *Contract) bool { return c.Paths.Generated != nil && len(*c.Paths.Generated) > 0 }},
-		"/gates/verify":              {gate, func(c *Contract) bool { return len(c.Gates.Verify) > 0 }},
-		"/gates/union":               {strings.Replace(gate, "verify", "union", 1), func(c *Contract) bool { return len(c.Gates.Union) > 0 }},
-		"/gates/darkMergeOracle":     {"gates:\n  darkMergeOracle:\n    producerId: github-app:1\n    workflowId: 7\n    workflowRevision: " + rev40 + "\n    checkId: o\n    observables: [reads]\n" + manifestLine, func(c *Contract) bool { return c.Gates.DarkMergeOracle != nil }},
-		"/agents/verify":             {"agents:\n  verify: [payments-specialist]\n", func(c *Contract) bool { return len(c.Agents.Verify) > 0 }},
-		"/lightsOn":                  {"lightsOn: true\n", func(c *Contract) bool { return c.LightsOn != nil }},
+		"/apiVersion":            {"", func(c *Contract) bool { return c.APIVersion != "" }},
+		"/kind":                  {"", func(c *Contract) bool { return c.Kind != "" }},
+		"/paths/writable":        {"paths:\n  writable: ['**']\n", func(c *Contract) bool { return c.Paths.Writable != nil && len(*c.Paths.Writable) > 0 }},
+		"/paths/readOnly":        {"paths:\n  readOnly: ['a']\n", func(c *Contract) bool { return len(c.Paths.ReadOnly) > 0 }},
+		"/paths/forbidden":       {"paths:\n  forbidden: ['a']\n", func(c *Contract) bool { return len(c.Paths.Forbidden) > 0 }},
+		"/paths/sensitive":       {"paths:\n  sensitive: ['a']\n", func(c *Contract) bool { return len(c.Paths.Sensitive) > 0 }},
+		"/paths/generated":       {"paths:\n  generated: ['a']\n", func(c *Contract) bool { return c.Paths.Generated != nil && len(*c.Paths.Generated) > 0 }},
+		"/gates/verify":          {gate, func(c *Contract) bool { return len(c.Gates.Verify) > 0 }},
+		"/gates/union":           {strings.Replace(gate, "verify", "union", 1), func(c *Contract) bool { return len(c.Gates.Union) > 0 }},
+		"/gates/darkMergeOracle": {"gates:\n  darkMergeOracle:\n    producerId: github-app:1\n    workflowId: 7\n    workflowRevision: " + rev40 + "\n    checkId: o\n    observables: [reads]\n" + manifestLine, func(c *Contract) bool { return c.Gates.DarkMergeOracle != nil }},
+		"/agents/verify":         {"agents:\n  verify: [payments-specialist]\n", func(c *Contract) bool { return len(c.Agents.Verify) > 0 }},
+		"/lightsOn":              {"lightsOn: true\n", func(c *Contract) bool { return c.LightsOn != nil }},
+		"/fixes/requireSwitch":   {"fixes:\n  requireSwitch: true\n", func(c *Contract) bool { return c.Fixes.RequireSwitch != nil && *c.Fixes.RequireSwitch }},
+		"/fixes/unflagged": {"fixes:\n  unflagged:\n    - name: a\n      boundaries: [b]\n      operations: [o]\n      fields: [f]\n", func(c *Contract) bool {
+			return c.Fixes.Unflagged != nil && len(*c.Fixes.Unflagged) == 1
+		}},
 		"/overrides/switchStaleDays": {"overrides:\n  switchStaleDays: 3\n", func(c *Contract) bool { return c.Overrides.SwitchStaleDays != nil && *c.Overrides.SwitchStaleDays == 3 }},
 		"/overrides/switchAbandonedDays": {"overrides:\n  switchAbandonedDays: 3\n", func(c *Contract) bool {
 			return c.Overrides.SwitchAbandonedDays != nil && *c.Overrides.SwitchAbandonedDays == 3

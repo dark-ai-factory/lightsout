@@ -8,6 +8,7 @@ protected: false
 sensitive: false (sources: none)
 generated: true (source: ".factory.yaml")
 lightsOn: false (sources: none)
+fixSwitchRequired: false (sources: none)
 switchStaleDays: 20 (source: ".factory.yaml")
 switchAbandonedDays: 90 (source: "install default")
 reviewBudgetLines: 400 (source: "install default")

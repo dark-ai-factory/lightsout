@@ -144,8 +144,11 @@ func TestIntake_ConfirmClassificationSetsType(t *testing.T) { //nolint:gocognit 
 				r.settleAll(i)
 				row, st := r.mustRow(i)
 				wantState := "planning"
-				if k.idea == "feature" {
+				switch k.idea {
+				case "feature":
 					wantState = "scenarios"
+				case "fix":
+					wantState = "fix-recording" // QE records the fix, and there is no approval after it (INT-17)
 				}
 				if st.State != wantState || row.ApprovedRevision != rev || row.CurrentRevision != "" || st.Classification == nil ||
 					st.Classification.Type != k.idea {

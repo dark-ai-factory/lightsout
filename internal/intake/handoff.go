@@ -215,6 +215,18 @@ func (s *Service) commitSpec(ctx context.Context, claimed *featureState, issue *
 	if err != nil {
 		return SpecRef{}, fmt.Errorf("render spec: %w", err)
 	}
+	if claimed.Kind == TypeFix {
+		// The visible scenario and the reproducer ride in the spec: the oracle harness reads the reproducer from it (INT-17).
+		r := issue.Fix
+		if r == nil || r.Recorded == nil || r.Recorded.Revision == "" || r.Recorded.Revision != claimed.FixRevision {
+			return SpecRef{}, ErrStaleDraft
+		}
+		text, ferr := specplan.RenderFixSpec(claimed.Number, r.Recorded.Revision, r.Recorded.Scenario, r.Recorded.Record.Reproducer.Path, r.Recorded.Record.Reproducer.Name)
+		if ferr != nil {
+			return SpecRef{}, fmt.Errorf("render fix spec: %w", ferr)
+		}
+		files = append(files, forge.FileWrite{Path: specplan.FixSpecFile(claimed.Number), Data: []byte(text)})
+	}
 	ref, err := s.d.Committer.CommitSpec(ctx, SpecCommit{
 		Key: "spec/" + node + "/" + rev, Repo: forge.RepoID(claimed.Repo), FeatureNode: node, Number: claimed.Number, SwitchKey: claimed.Key,
 		PlanRevision: rev, ScenarioRevision: claimed.ScenarioRevision, SuiteHead: string(head), Files: files,

@@ -87,6 +87,9 @@ type RefineRequest struct {
 	// ScenarioRejection is the ideator's reasons for rejecting scenarios, when this refinement follows a rejection
 	// (INT-4). It is untrusted text.
 	ScenarioRejection *RejectionNote
+	// FixReturn is why QE sent a fix back to refinement (INT-17): its question about an ambiguous fix, or the fixed
+	// text of a refusal. Text is untrusted when QE wrote it.
+	FixReturn *FixReturnNote
 }
 
 // Refiner starts a refinement of an issue's input. The refiner answers by calling [Service.Submit]. It must be

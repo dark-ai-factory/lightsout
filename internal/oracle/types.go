@@ -231,6 +231,10 @@ type Result struct {
 	KeyID string
 	// Observations is the number of observations in the report, and Differences the number of differences.
 	Observations, Differences int
+	// UnusedDeltas is, for a fix that targets this oracle (key, revision and manifest), the number of authorized
+	// deltas no difference matched. It is counted even when nothing differed. The oracle's own disposition ignores
+	// it (rule 10); the fix merge check requires zero.
+	UnusedDeltas int
 	// RequestedBaseline, RequestedCandidate, LoadedBaseline and LoadedCandidate are the config digests the report
 	// states. SwitchOverrides are the report's overrides, sorted by key.
 	RequestedBaseline, RequestedCandidate string

@@ -338,7 +338,7 @@ func TestChangedDirs(t *testing.T) { // CON-13
 
 // goldenTrustDigest pins the canonical encoding of testBaseline and
 // testDefaults. A change to it is a change to every stored trusted digest.
-const goldenTrustDigest = "61b280e65fa1c36fd895c3b7aea6f4d26432b2c4b9f23826e98ee54380457e30"
+const goldenTrustDigest = "a383837cb7de4029735d1250d8f04176b79a592791464115a0f787099728d984"
 
 func TestTrustDigest(t *testing.T) { // CON-13
 	t.Parallel()

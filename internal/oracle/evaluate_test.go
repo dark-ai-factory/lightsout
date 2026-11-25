@@ -123,8 +123,8 @@ func TestEvaluate_FixDeltas(t *testing.T) { // INT-10
 			diff("cart/1", "GET /cart", "/status", num("404"), num("200")),
 			diff("cart/2", "GET /cart", "/status", num("404.0"), num("200"))) // 404.0 is the number 404
 		r := want(t, e.eval(), oracle.Pass, oracle.ReasonNone)
-		if r.Differences != 2 {
-			t.Errorf("Differences = %d", r.Differences)
+		if r.Differences != 2 || r.UnusedDeltas != 1 {
+			t.Errorf("Differences = %d, UnusedDeltas = %d, want 2 and 1", r.Differences, r.UnusedDeltas)
 		}
 	})
 	t.Run("a second matching difference on another record with one delta blocks", func(t *testing.T) {

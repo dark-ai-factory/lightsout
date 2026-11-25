@@ -155,7 +155,7 @@ func TestExplain_JSONIsStable(t *testing.T) { // CON-13
 	}
 	for _, k := range []string{
 		"revision", "path", "covered", "stack", "access", "protected", "sensitive", "generated",
-		"lightsOn", "switchStaleDays", "switchAbandonedDays", "reviewBudgetLines", "verifyGates", "unionGates", "oracles", "reviewers",
+		"lightsOn", "fixSwitchRequired", "switchStaleDays", "switchAbandonedDays", "reviewBudgetLines", "verifyGates", "unionGates", "oracles", "fixLevels", "reviewers",
 	} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("JSON lacks %q: %s", k, data)

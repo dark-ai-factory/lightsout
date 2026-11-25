@@ -84,3 +84,12 @@ func KeyedRefineKey(secret []byte, node string, bindingGen, round int, inputDige
 	s := &Service{cfg: Config{RefineKeySecret: secret}}
 	return s.refineKey(node, bindingGen, round, inputDigest)
 }
+
+// RenderFixRecord, RenderFixRefusal and FixRefusalBudget let a test check the receipts of a fix.
+var (
+	RenderFixRecord  = renderFixRecord
+	RenderFixRefusal = renderFixRefusal
+)
+
+// MaxCommentBytes is the largest comment body the service writes.
+const MaxCommentBytes = maxCommentBytes
