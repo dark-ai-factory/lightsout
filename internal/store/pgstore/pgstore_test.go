@@ -1001,10 +1001,14 @@ func TestOpenRefusesEffectivePrivileges_PG(t *testing.T) { // SEC-10, NFR-4: wha
 		"REFERENCES on the audit entries": {`GRANT REFERENCES ON audit_entries TO $ROLE`},
 		"through a group that can write":  {`CREATE ROLE lo_grp_$ROLE NOLOGIN`, `GRANT INSERT, UPDATE ON audit_entries, audit_chain_heads TO lo_grp_$ROLE`, `GRANT lo_grp_$ROLE TO $ROLE`},
 	} {
-		cfg := privilegedRole(t, stmts...)
-		if _, err := pgstore.Open(t.Context(), cfg); !errors.Is(err, pgstore.ErrPrivilege) {
-			t.Errorf("%s: err = %v, want ErrPrivilege", name, err)
-		}
+		// A subtest per case, so the case's schema, role and admin connections are released before the next case
+		// opens its own. Held together they come close to the server's connection limit.
+		t.Run(name, func(t *testing.T) {
+			cfg := privilegedRole(t, stmts...)
+			if _, err := pgstore.Open(t.Context(), cfg); !errors.Is(err, pgstore.ErrPrivilege) {
+				t.Errorf("err = %v, want ErrPrivilege", err)
+			}
+		})
 	}
 	// The unmodified runtime role is accepted.
 	cfg := privilegedRole(t)
@@ -1046,16 +1050,18 @@ func TestOpenRefusesReplacedProtections_PG(t *testing.T) { // NFR-4, SEC-10: the
 			`CREATE TRIGGER deliveries_append_only_stmt BEFORE TRUNCATE ON deliveries FOR EACH STATEMENT EXECUTE FUNCTION head_advance_only()`,
 		},
 	} {
-		owner := newSchema(t)
-		migrate(t, owner, "")
-		adm := admin(t, owner)
-		for _, q := range stmts {
-			mustExec(t, adm, q)
-		}
-		_, err := pgstore.Open(t.Context(), pgstore.Config{URL: owner, Clock: time.Now, AllowOwnerRuntime: true, Logger: discardLogger()})
-		if !errors.Is(err, pgstore.ErrSchema) {
-			t.Errorf("%s: err = %v, want ErrSchema", name, err)
-		}
+		t.Run(name, func(t *testing.T) { // a subtest per case, so each case's connections are released before the next
+			owner := newSchema(t)
+			migrate(t, owner, "")
+			adm := admin(t, owner)
+			for _, q := range stmts {
+				mustExec(t, adm, q)
+			}
+			_, err := pgstore.Open(t.Context(), pgstore.Config{URL: owner, Clock: time.Now, AllowOwnerRuntime: true, Logger: discardLogger()})
+			if !errors.Is(err, pgstore.ErrSchema) {
+				t.Errorf("err = %v, want ErrSchema", err)
+			}
+		})
 	}
 }
 
