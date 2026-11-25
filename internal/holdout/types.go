@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -265,7 +266,11 @@ func (b Bundle) ScenarioIDs() []string {
 	return ids
 }
 
-func (id SuiteID) valid() bool { return id.Repo != "" && id.Issue > 0 && len(id.Repo) <= maxFieldBytes }
+// valid reports whether id names a suite. Issue numbers are stored as 32-bit integers (int4), so one past
+// math.MaxInt32 is invalid, not a database error.
+func (id SuiteID) valid() bool {
+	return id.Repo != "" && id.Issue > 0 && id.Issue <= math.MaxInt32 && len(id.Repo) <= maxFieldBytes
+}
 
 // Assignment is the canonical assignment string WI-30 issues to the QE and scenario reviewer sessions that work on
 // this suite. Repo scope alone is not enough for them (INT-6).

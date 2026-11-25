@@ -96,7 +96,7 @@ func openPG(t *testing.T, base string, clock func() time.Time) store.Store {
 	if err = pgstore.Migrate(t.Context(), u.String(), ""); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	st, err := pgstore.Open(t.Context(), pgstore.Config{URL: u.String(), Clock: clock, AllowOwnerRuntime: true, Logger: slog.New(slog.DiscardHandler)})
+	st, err := pgstore.Open(t.Context(), pgstore.Config{URL: u.String(), Clock: clock, AllowOwnerRuntime: true, Logger: slog.New(slog.DiscardHandler), MaxConns: 4, ReservedConns: 1, HoldoutConns: 1})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

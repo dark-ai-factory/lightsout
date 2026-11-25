@@ -69,7 +69,7 @@ func withSearchPath(t *testing.T, dbURL, path string) string {
 // runtimeOpen opens as the runtime role with no owner opt-out and returns the error, closing a store that opened.
 func runtimeOpen(t *testing.T, u string) error {
 	t.Helper()
-	st, err := pgstore.Open(t.Context(), pgstore.Config{URL: u, Clock: time.Now})
+	st, err := pgstore.Open(t.Context(), pgstore.Config{URL: u, Clock: time.Now, MaxConns: 2, ReservedConns: 1, HoldoutConns: 1})
 	if err == nil {
 		_ = st.Close()
 	}
@@ -583,6 +583,9 @@ func TestUpgradeFromFirstMigration_PG(t *testing.T) { // NFR-4
 	f := newFixture(t)
 	f.exec(t, `DELETE FROM schema_migrations WHERE version >= 2`)
 	f.exec(t, `DROP TABLE subject_sched`) // migration 3 created it
+	f.exec(t, `DROP TABLE holdout_outcomes, holdout_abandonments, holdout_redemptions, holdout_attempts, holdout_runs,
+		holdout_disclosures, holdout_attestations, holdout_reviews, holdout_revision_status, holdout_revisions,
+		holdout_blob_files, holdout_blob_sets, holdout_suites`) // migration 6 created them
 	for _, tbl := range []string{"audit_chain_heads", "audit_entries", "consumed_decisions", "deliveries"} {
 		f.exec(t, `ALTER TABLE `+tbl+` ENABLE TRIGGER USER`) // what 0001 left: enabled for origin only
 	}

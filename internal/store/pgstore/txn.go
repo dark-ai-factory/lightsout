@@ -381,7 +381,7 @@ func mapErr(what string, err error) error {
 		switch pe.Code {
 		case "22P05", "22P02", "22021", "22003":
 			return fmt.Errorf("%w: %s: %s", store.ErrInvalid, what, pe.Message)
-		case "40P01", "40001", "55P03":
+		case sqlDeadlock, sqlSerialization, sqlLockTimeout:
 			return fmt.Errorf("%w: %s: %w", store.ErrRetry, what, err)
 		}
 	}

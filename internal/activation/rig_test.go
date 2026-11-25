@@ -109,8 +109,8 @@ func openPG(t *testing.T, base string, clock func() time.Time) store.Store {
 	st, err := pgstore.Open(t.Context(), pgstore.Config{
 		URL: u.String(), Clock: clock, AllowOwnerRuntime: true, Logger: slog.New(slog.DiscardHandler),
 		// Small pools: these subtests run in parallel with the store and loop suites against one server, and every
-		// connection of both pools is held open for the life of the store.
-		MaxConns: 4, ReservedConns: 1,
+		// connection of the pinned pools is held open for the life of the store.
+		MaxConns: 4, ReservedConns: 1, HoldoutConns: 1,
 	})
 	if err != nil {
 		t.Fatalf("open store: %v", err)

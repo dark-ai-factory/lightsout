@@ -38,6 +38,151 @@ constraint deliveries.deliveries_digest_check type=c validated=t def=CHECK ((len
 constraint deliveries.deliveries_forge_check type=c validated=t def=CHECK (((length(forge) >= 1) AND (length(forge) <= 256)))
 constraint deliveries.deliveries_pkey type=p validated=t def=PRIMARY KEY (forge, delivery_id)
 index deliveries.deliveries_pkey valid=t def=CREATE UNIQUE INDEX deliveries_pkey ON deliveries USING btree (forge, delivery_id)
+table holdout_abandonments relkind=r persistence=p am=heap
+column holdout_abandonments.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_abandonments.number type=integer notnull=t default= generated= identity= collation=
+constraint holdout_abandonments.holdout_abandonments_pkey type=p validated=t def=PRIMARY KEY (run_id, number)
+constraint holdout_abandonments.holdout_abandonments_run_id_number_fkey type=f validated=t def=FOREIGN KEY (run_id, number) REFERENCES holdout_redemptions(run_id, number)
+index holdout_abandonments.holdout_abandonments_pkey valid=t def=CREATE UNIQUE INDEX holdout_abandonments_pkey ON holdout_abandonments USING btree (run_id, number)
+table holdout_attempts relkind=r persistence=p am=heap
+column holdout_attempts.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_attempts.number type=integer notnull=t default= generated= identity= collation=
+column holdout_attempts.assignment type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_attempts.expires_at type=timestamp with time zone notnull=t default= generated= identity= collation=
+constraint holdout_attempts.holdout_attempts_assignment_key type=u validated=t def=UNIQUE (assignment)
+constraint holdout_attempts.holdout_attempts_number_check type=c validated=t def=CHECK ((number > 0))
+constraint holdout_attempts.holdout_attempts_pkey type=p validated=t def=PRIMARY KEY (run_id, number)
+constraint holdout_attempts.holdout_attempts_run_id_fkey type=f validated=t def=FOREIGN KEY (run_id) REFERENCES holdout_runs(run_id)
+index holdout_attempts.holdout_attempts_assignment_key valid=t def=CREATE UNIQUE INDEX holdout_attempts_assignment_key ON holdout_attempts USING btree (assignment)
+index holdout_attempts.holdout_attempts_pkey valid=t def=CREATE UNIQUE INDEX holdout_attempts_pkey ON holdout_attempts USING btree (run_id, number)
+table holdout_attestations relkind=r persistence=p am=heap
+column holdout_attestations.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_attestations.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_attestations.revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_attestations.seq type=integer notnull=t default= generated= identity= collation=
+column holdout_attestations.reviewer_principal type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_attestations.reviewer_session type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_attestations.disclosed type=text[] notnull=t default='{}'::text[] generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_attestations.at type=timestamp with time zone notnull=t default= generated= identity= collation=
+constraint holdout_attestations.holdout_attestations_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_attestations.holdout_attestations_pkey type=p validated=t def=PRIMARY KEY (repo, issue, revision, seq)
+constraint holdout_attestations.holdout_attestations_repo_issue_revision_fkey type=f validated=t def=FOREIGN KEY (repo, issue, revision) REFERENCES holdout_revisions(repo, issue, revision)
+constraint holdout_attestations.holdout_attestations_seq_check type=c validated=t def=CHECK ((seq > 0))
+index holdout_attestations.holdout_attestations_pkey valid=t def=CREATE UNIQUE INDEX holdout_attestations_pkey ON holdout_attestations USING btree (repo, issue, revision, seq)
+table holdout_blob_files relkind=r persistence=p am=heap
+column holdout_blob_files.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_blob_files.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_blob_files.revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_blob_files.ord type=integer notnull=t default= generated= identity= collation=
+column holdout_blob_files.path type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_blob_files.mode type=bigint notnull=t default= generated= identity= collation=
+column holdout_blob_files.kind type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_blob_files.bytes type=bytea notnull=t default= generated= identity= collation=
+constraint holdout_blob_files.holdout_blob_files_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_blob_files.holdout_blob_files_ord_check type=c validated=t def=CHECK ((ord >= 0))
+constraint holdout_blob_files.holdout_blob_files_pkey type=p validated=t def=PRIMARY KEY (repo, issue, revision, ord)
+constraint holdout_blob_files.holdout_blob_files_repo_issue_revision_fkey type=f validated=t def=FOREIGN KEY (repo, issue, revision) REFERENCES holdout_blob_sets(repo, issue, revision)
+index holdout_blob_files.holdout_blob_files_pkey valid=t def=CREATE UNIQUE INDEX holdout_blob_files_pkey ON holdout_blob_files USING btree (repo, issue, revision, ord)
+table holdout_blob_sets relkind=r persistence=p am=heap
+column holdout_blob_sets.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_blob_sets.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_blob_sets.revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_blob_sets.file_count type=integer notnull=t default= generated= identity= collation=
+constraint holdout_blob_sets.holdout_blob_sets_file_count_check type=c validated=t def=CHECK ((file_count >= 0))
+constraint holdout_blob_sets.holdout_blob_sets_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_blob_sets.holdout_blob_sets_pkey type=p validated=t def=PRIMARY KEY (repo, issue, revision)
+constraint holdout_blob_sets.holdout_blob_sets_repo_issue_fkey type=f validated=t def=FOREIGN KEY (repo, issue) REFERENCES holdout_suites(repo, issue)
+index holdout_blob_sets.holdout_blob_sets_pkey valid=t def=CREATE UNIQUE INDEX holdout_blob_sets_pkey ON holdout_blob_sets USING btree (repo, issue, revision)
+table holdout_disclosures relkind=r persistence=p am=heap
+column holdout_disclosures.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_disclosures.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_disclosures.case_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+constraint holdout_disclosures.holdout_disclosures_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_disclosures.holdout_disclosures_pkey type=p validated=t def=PRIMARY KEY (repo, issue, case_id)
+constraint holdout_disclosures.holdout_disclosures_repo_issue_fkey type=f validated=t def=FOREIGN KEY (repo, issue) REFERENCES holdout_suites(repo, issue)
+index holdout_disclosures.holdout_disclosures_pkey valid=t def=CREATE UNIQUE INDEX holdout_disclosures_pkey ON holdout_disclosures USING btree (repo, issue, case_id)
+table holdout_outcomes relkind=r persistence=p am=heap
+column holdout_outcomes.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_outcomes.number type=integer notnull=t default= generated= identity= collation=
+column holdout_outcomes.passed type=boolean notnull=t default= generated= identity= collation=
+column holdout_outcomes.failed_scenarios type=text[] notnull=t default='{}'::text[] generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+constraint holdout_outcomes.holdout_outcomes_pkey type=p validated=t def=PRIMARY KEY (run_id, number)
+constraint holdout_outcomes.holdout_outcomes_run_id_number_fkey type=f validated=t def=FOREIGN KEY (run_id, number) REFERENCES holdout_redemptions(run_id, number)
+index holdout_outcomes.holdout_outcomes_pkey valid=t def=CREATE UNIQUE INDEX holdout_outcomes_pkey ON holdout_outcomes USING btree (run_id, number)
+table holdout_redemptions relkind=r persistence=p am=heap
+column holdout_redemptions.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_redemptions.number type=integer notnull=t default= generated= identity= collation=
+column holdout_redemptions.session type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_redemptions.report_by type=timestamp with time zone notnull=f default= generated= identity= collation=
+constraint holdout_redemptions.holdout_redemptions_pkey type=p validated=t def=PRIMARY KEY (run_id, number)
+constraint holdout_redemptions.holdout_redemptions_run_id_number_fkey type=f validated=t def=FOREIGN KEY (run_id, number) REFERENCES holdout_attempts(run_id, number)
+index holdout_redemptions.holdout_redemptions_pkey valid=t def=CREATE UNIQUE INDEX holdout_redemptions_pkey ON holdout_redemptions USING btree (run_id, number)
+table holdout_reviews relkind=r persistence=p am=heap
+column holdout_reviews.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_reviews.revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.reviewer_principal type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.reviewer_session type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.verdict type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.intent_revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.mismatched type=text[] notnull=t default='{}'::text[] generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.reason type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_reviews.at type=timestamp with time zone notnull=t default= generated= identity= collation=
+constraint holdout_reviews.holdout_reviews_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_reviews.holdout_reviews_pkey type=p validated=t def=PRIMARY KEY (repo, issue, revision)
+constraint holdout_reviews.holdout_reviews_repo_issue_revision_fkey type=f validated=t def=FOREIGN KEY (repo, issue, revision) REFERENCES holdout_revisions(repo, issue, revision)
+constraint holdout_reviews.holdout_reviews_verdict_check type=c validated=t def=CHECK ((verdict = ANY (ARRAY['approve'::text, 'reject'::text])))
+index holdout_reviews.holdout_reviews_pkey valid=t def=CREATE UNIQUE INDEX holdout_reviews_pkey ON holdout_reviews USING btree (repo, issue, revision)
+table holdout_revision_status relkind=r persistence=p am=heap
+column holdout_revision_status.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_revision_status.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_revision_status.revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_revision_status.status type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+constraint holdout_revision_status.holdout_revision_status_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_revision_status.holdout_revision_status_pkey type=p validated=t def=PRIMARY KEY (repo, issue, revision)
+constraint holdout_revision_status.holdout_revision_status_repo_issue_revision_fkey type=f validated=t def=FOREIGN KEY (repo, issue, revision) REFERENCES holdout_revisions(repo, issue, revision)
+constraint holdout_revision_status.holdout_revision_status_status_check type=c validated=t def=CHECK ((status = ANY (ARRAY['proposed'::text, 'active'::text, 'rejected'::text, 'stale'::text, 'frozen-after-failure'::text, 'superseded'::text])))
+index holdout_revision_status.holdout_revision_status_pkey valid=t def=CREATE UNIQUE INDEX holdout_revision_status_pkey ON holdout_revision_status USING btree (repo, issue, revision)
+table holdout_revisions relkind=r persistence=p am=heap
+column holdout_revisions.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_revisions.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_revisions.revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_revisions.bundle type=jsonb notnull=t default= generated= identity= collation=
+column holdout_revisions.files type=jsonb notnull=t default= generated= identity= collation=
+column holdout_revisions.author_principal type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_revisions.author_session type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_revisions.proposed_at type=timestamp with time zone notnull=t default= generated= identity= collation=
+constraint holdout_revisions.holdout_revisions_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_revisions.holdout_revisions_pkey type=p validated=t def=PRIMARY KEY (repo, issue, revision)
+constraint holdout_revisions.holdout_revisions_repo_issue_fkey type=f validated=t def=FOREIGN KEY (repo, issue) REFERENCES holdout_suites(repo, issue)
+index holdout_revisions.holdout_revisions_pkey valid=t def=CREATE UNIQUE INDEX holdout_revisions_pkey ON holdout_revisions USING btree (repo, issue, revision)
+table holdout_runs relkind=r persistence=p am=heap
+column holdout_runs.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_runs.rec_run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.rec_repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.rec_issue type=integer notnull=t default= generated= identity= collation=
+column holdout_runs.suite_revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.intent_revision type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.candidate_sha type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.artifact_digest type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.switch_config_digest type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.assignment type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+constraint holdout_runs.holdout_runs_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_runs.holdout_runs_pkey type=p validated=t def=PRIMARY KEY (run_id)
+constraint holdout_runs.holdout_runs_repo_issue_fkey type=f validated=t def=FOREIGN KEY (repo, issue) REFERENCES holdout_suites(repo, issue)
+index holdout_runs.holdout_runs_pkey valid=t def=CREATE UNIQUE INDEX holdout_runs_pkey ON holdout_runs USING btree (run_id)
+index holdout_runs.holdout_runs_suite valid=t def=CREATE INDEX holdout_runs_suite ON holdout_runs USING btree (repo, issue)
+table holdout_suites relkind=r persistence=p am=heap
+column holdout_suites.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_suites.issue type=integer notnull=t default= generated= identity= collation=
+column holdout_suites.head type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_suites.last_reject type=text[] notnull=t default='{}'::text[] generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+constraint holdout_suites.holdout_suites_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_suites.holdout_suites_pkey type=p validated=t def=PRIMARY KEY (repo, issue)
+constraint holdout_suites.holdout_suites_repo_check type=c validated=t def=CHECK (((length(repo) >= 1) AND (length(repo) <= 256)))
+index holdout_suites.holdout_suites_pkey valid=t def=CREATE UNIQUE INDEX holdout_suites_pkey ON holdout_suites USING btree (repo, issue)
 table schema_migrations relkind=r persistence=p am=heap
 column schema_migrations.version type=integer notnull=t default= generated= identity= collation=
 column schema_migrations.name type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=

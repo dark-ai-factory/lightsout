@@ -23,7 +23,7 @@ type tableGrant struct {
 // compares the role's effective privileges to it, so the three cannot drift. Appends to the audit tables go
 // through the owner's audit_append function, which is why those are SELECT only.
 func runtimeTableGrants() []tableGrant {
-	return []tableGrant{
+	out := []tableGrant{
 		{"audit_entries", []string{privSelect}},
 		{tblHeads, []string{privSelect}},
 		{"schema_migrations", []string{privSelect}},
@@ -32,7 +32,17 @@ func runtimeTableGrants() []tableGrant {
 		{"state_rows", []string{privSelect, privInsert, privUpdate}},
 		{"work_items", []string{privSelect, privInsert, privUpdate}},
 		{"subject_sched", []string{privSelect, privInsert, privUpdate}},
+		// The holdout store: two mutable tables, the rest insert-only (the blobs without triggers, so the owner may
+		// purge a spilled secret). See migration 0006.
+		{"holdout_suites", []string{privSelect, privInsert, privUpdate}},
+		{"holdout_revision_status", []string{privSelect, privInsert, privUpdate}},
+		{"holdout_blob_sets", []string{privSelect, privInsert}},
+		{"holdout_blob_files", []string{privSelect, privInsert}},
 	}
+	for _, t := range holdoutInsertOnlyTables() {
+		out = append(out, tableGrant{t, []string{privSelect, privInsert}})
+	}
+	return out
 }
 
 // runtimeFunctionGrants are the signatures the runtime role may EXECUTE. No sequence is granted: the identity
@@ -292,4 +302,13 @@ FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace ORDER BY 1`
 		d.missing = append(d.missing, "the store's append functions are absent:EXECUTE")
 	}
 	return nil
+}
+
+// holdoutInsertOnlyTables are the holdout tables that carry the append-only triggers (migration 0006). The blob
+// tables are not among them.
+func holdoutInsertOnlyTables() []string {
+	return []string{
+		"holdout_revisions", "holdout_reviews", "holdout_attestations", "holdout_disclosures", "holdout_runs",
+		"holdout_attempts", "holdout_redemptions", "holdout_abandonments", "holdout_outcomes",
+	}
 }

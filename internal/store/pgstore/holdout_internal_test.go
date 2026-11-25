@@ -1,0 +1,298 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package pgstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/store"
+)
+
+func TestHoldoutErrContextKeepsOnlySentinel(t *testing.T) { // AGT-2, INT-6
+	t.Parallel()
+	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded} {
+		pe := &pgconn.PgError{Code: "57014", Message: "secret"}
+		err := holdoutErr("holdout write", fmt.Errorf("x: %w", errors.Join(sentinel, pe)))
+		if !errors.Is(err, sentinel) {
+			t.Errorf("%v lost: %v", sentinel, err)
+		}
+		var got *pgconn.PgError
+		if errors.As(err, &got) {
+			t.Errorf("%v: the PgError is reachable", sentinel)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("%v: the error carries driver text: %v", sentinel, err)
+		}
+	}
+}
+
+func TestHoldoutErrNoPrivateBytes(t *testing.T) { // AGT-2, INT-6
+	t.Parallel()
+	const marker = "PRIVATE-MARKER-7f3a"
+	cases := []struct {
+		code string
+		want error
+	}{
+		{"23505", holdout.ErrConflict},
+		{"23514", holdout.ErrInvalid},
+		{"22021", holdout.ErrInvalid},
+		{"55P03", store.ErrRetry},
+		{"XX000", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.code, func(t *testing.T) {
+			t.Parallel()
+			pe := &pgconn.PgError{Code: c.code, Message: marker, Detail: "Key (x)=(" + marker + ") " + marker, Where: marker, ConstraintName: "holdout_runs_pkey"}
+			err := holdoutErr("holdout write", fmt.Errorf("exec: %w", pe))
+			if err == nil {
+				t.Fatal("nil error")
+			}
+			if strings.Contains(err.Error(), marker) {
+				t.Errorf("the error carries private bytes: %v", err)
+			}
+			var got *pgconn.PgError
+			if errors.As(err, &got) {
+				t.Error("the PgError is reachable from the result")
+			}
+			if c.want != nil && !errors.Is(err, c.want) {
+				t.Errorf("got %v, want %v", err, c.want)
+			}
+			if !strings.Contains(err.Error(), "holdout write") {
+				t.Errorf("the operation is not named: %v", err)
+			}
+		})
+	}
+	// Sentinels and context errors pass through unchanged.
+	for _, e := range []error{holdout.ErrConflict, holdout.ErrInvalid, store.ErrRetry} {
+		if got := holdoutErr("op", e); !errors.Is(got, e) {
+			t.Errorf("sentinel %v lost: %v", e, got)
+		}
+	}
+	// An error that is not a PgError may carry anything the driver echoes: no text is forwarded.
+	if got := holdoutErr("op", errors.New(marker)); strings.Contains(got.Error(), marker) {
+		t.Errorf("a driver error was forwarded: %v", got)
+	}
+}
+
+func TestHoldoutWriteVerify(t *testing.T) { // NFR-4
+	t.Parallel()
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	rev := holdout.Revision("sha256:" + strings.Repeat("1", 64))
+	mk := func() holdout.State {
+		return holdout.State{
+			Head: rev, LastReject: []string{"SC-1"}, Disclosed: map[string]bool{"c": true},
+			Revisions: map[holdout.Revision]*holdout.RevisionRecord{rev: {
+				Revision: rev, Status: holdout.StatusActive, ProposedAt: at,
+				Bundle: holdout.Bundle{Suite: holdout.SuiteID{Repo: "r", Issue: 1}, Scenarios: []holdout.Binding{{ScenarioID: "SC-1", Entry: "e"}}},
+				Review: &holdout.ReviewRecord{Verdict: holdout.VerdictApprove, At: at},
+			}},
+			Runs: map[string]*holdout.RunState{"run": {Attempts: []holdout.AttemptState{{Number: 1, Assignment: "a", Opened: true, ReportBy: at}}}},
+		}
+	}
+	want, got := mk(), mk()
+	got.Revisions[rev].Bundle.Files = []holdout.File{} // empty and nil are the same
+	if err := holdoutVerify(&want, &got); err != nil {
+		t.Fatalf("equal states: %v", err)
+	}
+	for name, mut := range map[string]func(*holdout.State){
+		"head":         func(s *holdout.State) { s.Head = "x" },
+		"last reject":  func(s *holdout.State) { s.LastReject = []string{"SC-2"} },
+		"disclosed":    func(s *holdout.State) { s.Disclosed["d"] = true },
+		"status":       func(s *holdout.State) { s.Revisions[rev].Status = holdout.StatusStale },
+		"proposed at":  func(s *holdout.State) { s.Revisions[rev].ProposedAt = at.Add(time.Microsecond) },
+		"bundle":       func(s *holdout.State) { s.Revisions[rev].Bundle.Scenarios[0].Entry = "PRIVATE" },
+		"review":       func(s *holdout.State) { s.Revisions[rev].Review.Reason = "PRIVATE" },
+		"attestation":  func(s *holdout.State) { s.Revisions[rev].Attestation = &holdout.Attestation{} },
+		"run":          func(s *holdout.State) { s.Runs["run"].Record.Assignment = "PRIVATE" },
+		"attempt":      func(s *holdout.State) { s.Runs["run"].Attempts[0].Session = "PRIVATE" },
+		"report by":    func(s *holdout.State) { s.Runs["run"].Attempts[0].ReportBy = time.Time{} },
+		"outcome":      func(s *holdout.State) { s.Runs["run"].Attempts[0].Outcome = &holdout.Outcome{Passed: true} },
+		"revision set": func(s *holdout.State) { delete(s.Revisions, rev) },
+	} {
+		g := mk()
+		mut(&g)
+		err := holdoutVerify(&want, &g)
+		if !errors.Is(err, holdout.ErrInvalid) {
+			t.Errorf("%s: a one-field difference was accepted: %v", name, err)
+		} else if strings.Contains(err.Error(), "PRIVATE") {
+			t.Errorf("%s: the error names a value: %v", name, err)
+		}
+	}
+}
+
+func TestHoldoutEncodingRefusesWhatDoesNotRoundTrip(t *testing.T) { // NFR-4
+	t.Parallel()
+	b := holdout.Bundle{
+		Suite: holdout.SuiteID{Repo: "r", Issue: 1}, IntentRevision: "i",
+		Scenarios: []holdout.Binding{{ScenarioID: "SC-1", Layer: "go", Entry: "e"}},
+	}
+	if _, err := encodeBundle(b); err != nil {
+		t.Fatalf("a valid bundle: %v", err)
+	}
+	b.Correction = &holdout.Correction{Replaces: "r", FailedRun: "x", Reason: "bad \xff reason"}
+	if _, err := encodeBundle(b); !errors.Is(err, holdout.ErrInvalid) {
+		t.Errorf("invalid UTF-8 in a correction reason: %v", err)
+	}
+	if _, err := encodeFiles([]holdout.FileMeta{{Path: "a\xff"}}); !errors.Is(err, holdout.ErrInvalid) {
+		t.Errorf("invalid UTF-8 in a file path: %v", err)
+	}
+	if _, err := decodeBundle([]byte(`{"v":2}`)); err == nil {
+		t.Error("an unknown version was accepted")
+	}
+	if _, err := decodeBundle([]byte(`{"v":1,"extra":true}`)); err == nil {
+		t.Error("an unknown field was accepted")
+	}
+}
+
+// fakeTimers hands out timers the test fires by hand.
+type fakeTimers struct {
+	mu sync.Mutex
+	ch []chan time.Time
+}
+
+func (f *fakeTimers) after(time.Duration) (<-chan time.Time, func() bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := make(chan time.Time, 1)
+	f.ch = append(f.ch, c)
+	return c, func() bool { return true }
+}
+
+func (f *fakeTimers) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.ch)
+}
+
+func (f *fakeTimers) fire(i int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ch[i] <- time.Time{}
+}
+
+func gateRefs(g *suiteGates) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.m)
+}
+
+// waitFor polls cond until it holds. It watches state the code under test changes from another goroutine.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for range 10000 {
+		if cond() {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatal("condition never held")
+}
+
+func TestSuiteGate(t *testing.T) { // INT-6
+	t.Parallel()
+	a := holdout.SuiteID{Repo: "github:1", Issue: 1}
+	b := holdout.SuiteID{Repo: "github:1", Issue: 2}
+	type result struct {
+		rel func()
+		err error
+	}
+	// start acquires on a goroutine and returns its result channel once the waiter holds a timer.
+	start := func(g *suiteGates, ft *fakeTimers, ctx context.Context, s holdout.SuiteID, wantTimers int) <-chan result {
+		out := make(chan result, 1)
+		go func() {
+			rel, err := g.acquire(ctx, s, time.Hour)
+			out <- result{rel, err}
+		}()
+		waitFor(t, func() bool { return ft.count() >= wantTimers })
+		return out
+	}
+
+	t.Run("timeout is ErrRetry and cleans up", func(t *testing.T) {
+		t.Parallel()
+		ft := &fakeTimers{}
+		g := &suiteGates{after: ft.after}
+		rel, err := g.acquire(t.Context(), a, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := start(g, ft, t.Context(), a, 2)
+		ft.fire(1)
+		if r := <-w; !errors.Is(r.err, store.ErrRetry) {
+			t.Fatalf("waiter err = %v, want ErrRetry", r.err)
+		}
+		if n := gateRefs(g); n != 1 {
+			t.Fatalf("entries after timeout = %d, want 1 (holder)", n)
+		}
+		rel()
+		if n := gateRefs(g); n != 0 {
+			t.Fatalf("entries after release = %d, want 0", n)
+		}
+	})
+	t.Run("cancelled ctx", func(t *testing.T) {
+		t.Parallel()
+		ft := &fakeTimers{}
+		g := &suiteGates{after: ft.after}
+		rel, err := g.acquire(t.Context(), a, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		w := start(g, ft, ctx, a, 2)
+		cancel()
+		if r := <-w; !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("waiter err = %v, want context.Canceled", r.err)
+		}
+		rel()
+		if n := gateRefs(g); n != 0 {
+			t.Fatalf("entries = %d, want 0", n)
+		}
+	})
+	t.Run("other suite is not blocked", func(t *testing.T) {
+		t.Parallel()
+		ft := &fakeTimers{}
+		g := &suiteGates{after: ft.after}
+		rel, err := g.acquire(t.Context(), a, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		relB, err := g.acquire(t.Context(), b, time.Hour)
+		if err != nil {
+			t.Fatalf("other suite: %v", err)
+		}
+		relB()
+		rel()
+		if n := gateRefs(g); n != 0 {
+			t.Fatalf("entries = %d, want 0", n)
+		}
+	})
+	t.Run("release admits a queued waiter", func(t *testing.T) {
+		t.Parallel()
+		ft := &fakeTimers{}
+		g := &suiteGates{after: ft.after}
+		rel, err := g.acquire(t.Context(), a, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := start(g, ft, t.Context(), a, 2)
+		rel()
+		r := <-w
+		if r.err != nil {
+			t.Fatalf("waiter err = %v", r.err)
+		}
+		r.rel()
+		if n := gateRefs(g); n != 0 {
+			t.Fatalf("entries = %d, want 0", n)
+		}
+	})
+}

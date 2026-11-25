@@ -42,8 +42,10 @@ type Auditor interface {
 }
 
 // ReadTx is what a backend exposes inside a [Backend.View] or [Backend.Update] call besides the suite state. The
-// indexes are global (across suites) and are read in the same serialized step as the state, so a check made in the
-// function cannot be invalidated before the function's changes commit.
+// indexes are global (across suites). A lookup is a check made in the function, not a reservation: another suite's
+// commit can take the same run ID or assignment before this function's changes commit, which the backend refuses at
+// commit time with [ErrConflict] (see [Backend]). A lookup of text no record could hold (invalid UTF-8 or NUL) is
+// not-found. A durable backend that fails to read answers "taken" and fails the whole call.
 type ReadTx interface {
 	// RunSuite returns the suite that owns a run ID anywhere in the store.
 	RunSuite(runID string) (SuiteID, bool)
@@ -57,8 +59,9 @@ type ReadTx interface {
 // WriteTx adds blob writes to [ReadTx].
 type WriteTx interface {
 	ReadTx
-	// PutFiles stores a revision's file blobs. Blobs are written once: a second write for the same revision is an
-	// error. They commit or roll back with the state.
+	// PutFiles stores a revision's file blobs. Blobs are written once: a second write for the same revision is
+	// [ErrConflict]. Text a backend cannot store (see [CheckStorableFiles]) is [ErrInvalid]. They commit or roll back
+	// with the state.
 	PutFiles(rev Revision, files []File) error
 }
 
@@ -66,11 +69,21 @@ type WriteTx interface {
 // durable one must pass the conformance suite in package backendtest.
 //
 // Contract:
-//   - [Backend.Update] is atomic and serialized per suite, and serialized against every other writer for the
-//     global indexes: if fn returns an error nothing it changed (state or blobs) is stored.
-//   - Run IDs are globally unique: a run ID belongs to the first suite that stored it. Assignments are globally
-//     unique: each is bound to exactly one attempt. A commit that would break either returns [ErrConflict] and
-//     stores nothing. Callers still check through [ReadTx] first so the refusal happens before the audit append.
+//   - [Backend.Update] is atomic and serialized per suite: if fn returns an error nothing it changed (state or
+//     blobs) is stored.
+//   - Run IDs and assignments are globally unique, enforced at commit: a run ID belongs to the first suite that
+//     stored it, and each assignment is bound to exactly one attempt. A commit that would break either returns
+//     [ErrConflict] and stores nothing. Callers still check through [ReadTx] first so the refusal is the common
+//     path and not a commit failure.
+//   - A [WriteTx] that also implements [Auditor] appends audit records in the same transaction as the state, so a
+//     commit failure leaves no success entry. The store buffers its success entries and flushes them through it
+//     after fn's own I/O is done. A backend whose WriteTx does not must serialize every writer, because the entries
+//     then go to the configured auditor before the commit.
+//   - Records are append-only per [CheckAppendOnly] ([ErrConflict]), and state a backend cannot store faithfully is
+//     [ErrInvalid] per [CheckStorable] ([CheckStorableFiles] for blobs).
+//   - [ReadTx] lookups for text no record could hold return not-found.
+//   - A durable backend fails the whole call when a read inside fn fails, and its index lookups then report
+//     "taken" (fail closed).
 //   - fn may call the audit log and the intent source but must not call back into the backend.
 type Backend interface {
 	// View calls fn with the suite's state, or an empty state if the suite has none. fn must not modify or retain it.
@@ -80,6 +93,14 @@ type Backend interface {
 	// SuiteOfRun returns the suite that owns a run ID. A missing run is ok=false with a nil error, at the same cost
 	// as a present one; any other failure is an error.
 	SuiteOfRun(ctx context.Context, runID string) (suite SuiteID, ok bool, err error)
+}
+
+// DurableBackend marks a [Backend] that keeps suites, reviews, redemptions, outcomes and blobs across restarts.
+// [Config.RequireDurable] refuses any other.
+type DurableBackend interface {
+	Backend
+	// Durable is a marker; it does nothing.
+	Durable()
 }
 
 // Author identifies who proposed a revision. It comes from the verified workload.

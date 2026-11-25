@@ -34,18 +34,16 @@ func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revisio
 		return "", ierr
 	}
 	rev := n.Revision()
-	err = s.run(ctx, w, op, n.Suite, func(st *State, tx WriteTx) error {
+	err = s.run(ctx, w, op, n.Suite, func(st *State, tx WriteTx, buf *auditBuf) error {
 		if refusal := proposeChecks(st, n, rev); refusal != nil {
 			return refusal
 		}
-		// The blobs go first, so a refused write leaves no "ok" audit entry for a revision that was not stored.
+		// The blobs go first; the "ok" entry is buffered and flushed only when the transaction is about to commit.
 		if ierr := tx.PutFiles(rev, n.Files); ierr != nil {
 			return abort(ierr)
 		}
 		attrs := map[string]string{attrRevision: string(rev), "parent": string(n.Parent)}
-		if ierr := s.commitAudit(ctx, w, op, n.Suite, attrs); ierr != nil {
-			return abort(ierr)
-		}
+		s.commitTx(buf, w, op, n.Suite, attrs)
 		meta := fileMetas(n.Files)
 		n.Files = nil // the bytes live in the blob store
 		st.Revisions[rev] = &RevisionRecord{

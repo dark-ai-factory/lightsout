@@ -38,6 +38,8 @@ var (
 	ErrIntentPending = errors.New("holdout: an unapproved intent edit is pending")
 	// ErrIntentUnavailable means the intent source failed; the store fails closed.
 	ErrIntentUnavailable = errors.New("holdout: intent source unavailable")
+	// ErrNotDurable means [Config.RequireDurable] is set and the backend does not store state durably.
+	ErrNotDurable = errors.New("holdout: backend is not durable")
 	// ErrAudit means the audit append failed, so nothing was released or changed.
 	ErrAudit = errors.New("holdout: audit append failed")
 )

@@ -62,6 +62,9 @@ func (s *Store) LeakCheck(ctx context.Context, cred Credential, req LeakRequest)
 	if err != nil {
 		return LeakReport{}, err
 	}
+	if cerr := s.checkSuite(ctx, w, op, req.Suite); cerr != nil {
+		return LeakReport{}, cerr
+	}
 	if ierr := req.validate(); ierr != nil {
 		s.refused(ctx, w, op, req.Suite, ierr)
 		return LeakReport{}, ierr
@@ -174,7 +177,7 @@ func (s *Store) AttestCoverage(ctx context.Context, cred Credential, req Coverag
 		s.refused(ctx, w, op, req.Suite, err)
 		return err
 	}
-	return s.run(ctx, w, op, req.Suite, func(st *State, _ WriteTx) error {
+	return s.run(ctx, w, op, req.Suite, func(st *State, _ WriteTx, buf *auditBuf) error {
 		rec := st.Revisions[req.Revision]
 		switch {
 		case rec == nil:
@@ -191,9 +194,7 @@ func (s *Store) AttestCoverage(ctx context.Context, cred Credential, req Coverag
 			return cerr
 		}
 		attrs := map[string]string{attrRevision: string(req.Revision), "disclosed": strconv.Itoa(len(disclosed))}
-		if ierr := s.commitAudit(ctx, w, op, req.Suite, attrs); ierr != nil {
-			return abort(ierr)
-		}
+		s.commitTx(buf, w, op, req.Suite, attrs)
 		for id := range disclosed {
 			st.Disclosed[id] = true
 		}

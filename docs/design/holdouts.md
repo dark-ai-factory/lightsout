@@ -221,3 +221,99 @@ result doesn't echo the private text.
   published the cases.
 - **The QE session that writes the public regression test must get no suite assignment from WI-30**, or it could read
   the private suite. The store trusts the assignment as issued.
+
+## Revisions for WI-21a (2026-11-25; they replace the conflicting parts above, including round 1 item 6's global serialization)
+WI-21a adds the durable PostgreSQL backend (`pgstore.Store.Holdouts()`, INT-6, INT-9, NFR-4). No module dependencies
+were added. It changes the backend contract as follows.
+
+### Contract changes
+1. **Per-suite serialization.** `Backend.Update` is atomic and serialized per suite, not globally. The PostgreSQL
+   backend first takes an in-process per-suite gate, before it takes a connection, so writers queued on one suite wait
+   without holding a holdout-pool connection and give up as `store.ErrRetry` after `LockTimeout`. It then takes a row
+   lock on the suite (`INSERT ... ON CONFLICT DO NOTHING`, then `SELECT ... FOR UPDATE`), which serializes across
+   processes. Within one process each suite's writers use at most one holdout connection, so suites do not block each
+   other. Isolation across suites is still bounded by `HoldoutConns` concurrent busy suites per process, and by the
+   decision-chain head lock at the end of each write.
+2. **Uniqueness is enforced at commit.** A run ID belongs to one suite and an assignment to one attempt, enforced by the
+   primary key of `holdout_runs` and the unique `holdout_attempts.assignment`. A commit that breaks either is
+   `ErrConflict` and stores nothing. The `ReadTx` lookups remain, so the refusal is the common path, but they are
+   advisory. A lookup that fails reads as "taken" (fail closed) and fails the call.
+3. **The success audit entry commits with the state.** A `WriteTx` that also implements `Auditor` appends in the same
+   transaction, so a commit failure leaves no success entry. The store buffers its success entries (and the
+   `abandoned` entries) during the function and flushes them just before the function returns, after every intent
+   lookup and other I/O, through the transaction's auditor when there is one and through `Config.Audit` otherwise.
+   A flush error aborts the transaction (`ErrAudit`). A refusal still commits stale and abandoned marking together
+   with its buffered `abandoned` entries. `Read`, `Status` and `LeakCheck` keep appending directly before they release
+   anything. A backend without a transaction auditor must serialize every writer.
+4. **`CheckAppendOnly` and `CheckStorable`.** Every backend runs both before it commits. `CheckAppendOnly` (`ErrConflict`)
+   refuses removing a revision, run or attempt, changing a bundle, file list, author, proposal time, review, run
+   record, attempt identity, redemption, abandonment or outcome, clearing an attestation, or removing a disclosure;
+   a new revision that is not proposed with no review or attestation, a new attempt that is not unopened, unabandoned
+   and without an outcome, session or report deadline;
+   a revision status change that is not a legal transition (proposed to active only with an approving review,
+   proposed to rejected only with a rejecting review, active to stale, frozen-after-failure or superseded, stale or
+   frozen-after-failure to superseded; rejected and superseded are terminal); head and last reject are free.
+   `CheckStorable` (`ErrInvalid`) refuses what a faithful read-back cannot
+   return: nil records, a key that differs from the record, file bytes inside a revision record, undefined statuses or
+   verdicts, false members of a disclosed set, attempt numbers that are not positive and increasing, a session,
+   deadline, abandonment or outcome on an unopened attempt, any string with invalid UTF-8 or NUL (file bytes exempt)
+   and any time outside years 1..9999 or finer than a microsecond, and an issue or attempt number past `math.MaxInt32`. Neither error names a value. `CheckStorableFiles`
+   covers blob paths and kinds, and `PutFiles` runs it before any statement.
+5. **The store's clock is UTC at microsecond precision** so a stored time round-trips unchanged.
+6. **`Config.RequireDurable`** makes `New` return `ErrNotDurable` unless the backend implements `DurableBackend`.
+   `memholdout` does not, and production wiring must set the flag (WI-24).
+7. **Lookups of unrepresentable text are not-found.** `RunSuite`, `AssignmentBound`, `SuiteOfRun` and `Files` answer
+   not-found, with no error and no query, for text that no record could hold. A runner sending `"a\x00b"` gets the
+   uniform denial.
+
+### Tables, triggers and grants (migration 0006)
+- **Mutable:** `holdout_suites` (head, last_reject) and `holdout_revision_status`. The runtime role has SELECT, INSERT
+  and UPDATE on them and nothing else.
+- **Insert-only:** `holdout_revisions`, `holdout_reviews`, `holdout_attestations` (replaced by inserting the next
+  `seq`; the highest wins), `holdout_disclosures`, `holdout_runs`, `holdout_attempts`, `holdout_redemptions`,
+  `holdout_abandonments`, `holdout_outcomes`. Each has the `forbid_change` row and statement triggers of 0001, ENABLE
+  ALWAYS as in 0002, and SELECT and INSERT only for the runtime role. `Open` refuses a schema in which one is missing,
+  disabled or different (`protectedTriggers`), and the grants are part of the runtime allowlist.
+- **Blobs:** `holdout_blob_sets` and `holdout_blob_files` have SELECT and INSERT for the runtime role and **no
+  triggers**: the revision is a content address over the bytes, so a changed blob is caught when read, and the owner
+  must be able to purge a secret that was spilled into a bundle by mistake. A purged blob fails closed: `Open` and
+  `Read` release nothing and the attempt stays unredeemed.
+- A run's own `RunRecord` fields are stored as `rec_*` columns apart from the key columns, and the bundle and file
+  list are jsonb through private DTOs (`"v":1`, unknown fields refused), compared after encoding so nothing is stored
+  that does not read back identically. The domain types carry no JSON tags. Times are UTC; a zero `ReportBy` is NULL.
+- After the diff is written the suite is read back in the same transaction and compared with the state the function
+  asked for, so a column that is dropped fails the update instead of the next read.
+
+### Pools and the connection budget
+The backend runs on its own pool (`Config.HoldoutConns`, default 4, application name `lightsout-holdout`). A holdout
+function calls the intent source, which reads through the worker pool, so sharing one pool could starve the lookup a
+holding transaction waits on. Open establishes and keeps every holdout connection (never recycled) and fails if it
+cannot. The server's `max_connections` and the role's `CONNECTION LIMIT` must cover `MaxConns + ReservedConns +
+HoldoutConns` per process. The pool sets `log_parameter_max_length_on_error=0` (PostgreSQL lets any role set it) so a
+failed statement does not log bound private bytes.
+
+### Reads, errors and wiring
+- `View` is one REPEATABLE READ READ ONLY snapshot. A read that fails inside a function sets a sticky error that fails
+  the whole call and makes index lookups answer "taken".
+- `holdoutErr` never wraps the driver's error and never logs. A unique violation is `ErrConflict` naming only the
+  constraint; deadlock, serialization failure and lock timeout are `store.ErrRetry`; unrepresentable values and check
+  violations are `ErrInvalid`; anything else is the SQLSTATE alone.
+- **Production auditor wiring.** `Config.Audit` is `audit.New(st.Denials())`: denials, refusals and read entries go to
+  the denial chain over the reserved pool. Write `ok` and `abandoned` entries go to the decision chain through the
+  backend's transaction, so they commit with the state.
+
+### Residuals accepted for v1
+- **Same-suite serialization spans the intent lookup.** The suite gate and row lock are held while the function calls
+  the intent source, so a second writer of that suite waits (holding no connection) and gives up as `store.ErrRetry`
+  after `LockTimeout`. Other suites are affected only through the `HoldoutConns` bound on concurrent busy suites per
+  process and the decision-chain head lock at the end of each write.
+- **A View snapshot is held during the intent lookup**, at most `IdleInTxTimeout` (60s by default).
+- **Holdout bytes are readable by the runtime role and present in backups (v1).** Operators should set
+  `log_parameter_max_length` (and `log_statement` off) on the server so private bytes stay out of its log.
+- **Status, head and last_reject are mutable for the runtime role.** The code-level transition rules of
+  `CheckAppendOnly` apply to every backend, but there is no database-level transition trigger, so a compromised runtime
+  role could still write any status. A trigger is a residual tracked as a follow-up.
+- **A holdout write must not run inside a `store.Tx` that has appended a decision.** It takes the decision chain's head
+  lock in its own transaction, so it would wait on the caller's lock until `lock_timeout` and return `store.ErrRetry`.
+- **Read entries use the reserved pool**, the same as denials.
+- **`memholdout` flushes success entries before its own checks** (test-only), because its transaction is not an auditor.

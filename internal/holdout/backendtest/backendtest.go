@@ -3,7 +3,8 @@
 
 // Package backendtest is the conformance suite for [holdout.Backend]. Every backend, the in-memory one and the
 // durable one that follows it (WI-21a), must pass [Run]. It checks the contract documented on the interface:
-// atomic updates, blobs written once, global run and assignment uniqueness and serialized writers.
+// atomic updates, blobs written once, global run and assignment uniqueness, append-only records, storable state
+// and fail-closed lookups.
 package backendtest
 
 import (
@@ -22,12 +23,13 @@ import (
 )
 
 const (
-	repoID  = "github:1"
-	intent1 = "intent-1"
-	sc1     = "SC-1"
-	caseA2  = "case-a2"
-	run1    = "run-1"
-	mutated = "mutated"
+	repoID        = "github:1"
+	intent1       = "intent-1"
+	sc1           = "SC-1"
+	caseA2        = "case-a2"
+	run1          = "run-1"
+	mutated       = "mutated"
+	reviewerAgent = "rev-agent"
 )
 
 var (
@@ -44,13 +46,13 @@ func file(content string) []holdout.File {
 }
 
 // withRun adds a run with one attempt bound to assignment.
-func withRun(st *holdout.State, id string, attempt int, assignment string) {
+func withRun(st *holdout.State, suite holdout.SuiteID, id string, attempt int, assignment string) {
 	if st.Runs == nil {
 		st.Runs = map[string]*holdout.RunState{}
 	}
 	r := st.Runs[id]
 	if r == nil {
-		r = &holdout.RunState{}
+		r = &holdout.RunState{Record: holdout.RunRecord{RunID: id, Suite: suite}}
 		st.Runs[id] = r
 	}
 	r.Attempts = append(r.Attempts, holdout.AttemptState{Number: attempt, Assignment: assignment})
@@ -83,6 +85,13 @@ func Run(t *testing.T, newBackend func(t *testing.T) holdout.Backend, reopen fun
 		"SuiteOfRunUnknownIsNotAnError":  suiteOfRunUnknown,
 		"ConcurrentUpdatesAreSerialized": concurrentUpdates,
 		"BlobsAreScopedToTheirSuite":     blobsScoped,
+
+		"AppendOnlyRecordsCannotChange":     withReopen(appendOnlyRecords),
+		"AllowedChangesCommit":              withReopen(allowedChanges),
+		"UnstorableStateRefused":            withReopen(unstorableState),
+		"UnrepresentableLookupsAreNotFound": unrepresentableLookups,
+		"StatusTransitionsAreEnforced":      withReopen(statusTransitions),
+		"IntegerRangeIsInvalidNotDBError":   integerRange,
 	}
 	for name, fn := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -97,7 +106,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) holdout.Backend, reopen fun
 func fullState() holdout.State {
 	at := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
 	author := holdout.Author{Principal: "qe-agent", Session: "s-qe"}
-	reviewer := holdout.Author{Principal: "rev-agent", Session: "s-rev"}
+	reviewer := holdout.Author{Principal: reviewerAgent, Session: "s-rev"}
 	bundle := holdout.Bundle{
 		Suite: suiteA, Parent: rev("0"), IntentRevision: intent1,
 		Scenarios:  []holdout.Binding{{ScenarioID: sc1, Layer: "go", Entry: "case-a", Private: []string{caseA2}}},
@@ -112,6 +121,7 @@ func fullState() holdout.State {
 					Scenarios: []holdout.Binding{{ScenarioID: sc1, Layer: "go", Entry: "case-a"}},
 				},
 				Status: holdout.StatusSuperseded, Author: author, ProposedAt: at,
+				Review: &holdout.ReviewRecord{Reviewer: reviewer, Verdict: holdout.VerdictApprove, IntentRevision: intent1, At: at},
 			},
 			rev("1"): {
 				Revision: rev("1"), Bundle: bundle, Status: holdout.StatusFrozen, Author: author, ProposedAt: at.Add(time.Minute),
@@ -145,14 +155,68 @@ func fullState() holdout.State {
 	}
 }
 
+// commitFull stores fullState() through the legal steps (INT-6, INT-9, NFR-4): records are born proposed and
+// unopened, then reviewed, attested, granted, opened and given outcomes in later updates.
 func commitFull(t *testing.T, b holdout.Backend) {
 	t.Helper()
-	err := b.Update(t.Context(), suiteA, func(st *holdout.State, tx holdout.WriteTx) error {
-		*st = fullState()
-		return tx.PutFiles(rev("1"), file("hello"))
-	})
-	if err != nil {
-		t.Fatal(err)
+	commitFullWith(t, b, nil)
+}
+
+// commitFullWith is commitFull that also calls pre inside the first update, before the state is proposed.
+func commitFullWith(t *testing.T, b holdout.Backend, pre func(holdout.WriteTx)) {
+	t.Helper()
+	steps := []func(st *holdout.State, tx holdout.WriteTx) error{
+		func(st *holdout.State, tx holdout.WriteTx) error { // propose
+			if pre != nil {
+				pre(tx)
+			}
+			f := fullState()
+			st.Head, st.LastReject, st.Disclosed = f.Head, f.LastReject, f.Disclosed
+			st.Revisions = map[holdout.Revision]*holdout.RevisionRecord{}
+			for id, rec := range f.Revisions {
+				rec.Status, rec.Review, rec.Attestation = holdout.StatusProposed, nil, nil
+				st.Revisions[id] = rec
+			}
+			return tx.PutFiles(rev("1"), file("hello"))
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error { // review and activate
+			for id, rec := range fullState().Revisions {
+				st.Revisions[id].Review, st.Revisions[id].Status = rec.Review, holdout.StatusActive
+			}
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error { // attest
+			st.Revisions[rev("1")].Attestation = fullState().Revisions[rev("1")].Attestation
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error { // supersede and freeze
+			for id, rec := range fullState().Revisions {
+				st.Revisions[id].Status = rec.Status
+			}
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error { // grant
+			st.Runs = map[string]*holdout.RunState{}
+			for id, run := range fullState().Runs {
+				for i := range run.Attempts {
+					a := &run.Attempts[i]
+					*a = holdout.AttemptState{Number: a.Number, Assignment: a.Assignment, ExpiresAt: a.ExpiresAt}
+				}
+				st.Runs[id] = run
+			}
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error { // open, abandon and report
+			for id, run := range fullState().Runs {
+				st.Runs[id].Attempts = run.Attempts
+			}
+			return nil
+		},
+	}
+	for i, step := range steps {
+		if err := b.Update(t.Context(), suiteA, step); err != nil {
+			t.Fatalf("commitFull step %d: %v", i, err)
+		}
 	}
 }
 
@@ -285,14 +349,17 @@ func putFilesCopies(t *testing.T, b holdout.Backend, reopen func() holdout.Backe
 	}
 }
 
+// raceSuite is the suite of writer i of a race.
+func raceSuite(i int) holdout.SuiteID { return holdout.SuiteID{Repo: repoID, Issue: 100 + i} }
+
 func crossSuiteRunIDRace(t *testing.T, b holdout.Backend) {
 	t.Helper()
-	race(t, b, func(st *holdout.State, i int) { withRun(st, "run-same", 1, fmt.Sprintf("asg-%d", i)) })
+	race(t, b, func(st *holdout.State, i int) { withRun(st, raceSuite(i), "run-same", 1, fmt.Sprintf("asg-%d", i)) })
 }
 
 func crossSuiteAssignmentRace(t *testing.T, b holdout.Backend) {
 	t.Helper()
-	race(t, b, func(st *holdout.State, i int) { withRun(st, fmt.Sprintf("run-%d", i), 1, "asg-same") })
+	race(t, b, func(st *holdout.State, i int) { withRun(st, raceSuite(i), fmt.Sprintf("run-%d", i), 1, "asg-same") })
 }
 
 // race has one writer per suite claim the same global key at once. Exactly one commits and the rest get ErrConflict.
@@ -305,7 +372,7 @@ func race(t *testing.T, b holdout.Backend, claim func(*holdout.State, int)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs <- b.Update(t.Context(), holdout.SuiteID{Repo: repoID, Issue: 100 + i}, func(st *holdout.State, _ holdout.WriteTx) error {
+			errs <- b.Update(t.Context(), raceSuite(i), func(st *holdout.State, _ holdout.WriteTx) error {
 				claim(st, i)
 				return nil
 			})
@@ -332,7 +399,7 @@ func updateErrorStoresNothing(t *testing.T, b holdout.Backend) {
 	boom := errors.New("boom")
 	err := b.Update(t.Context(), suiteA, func(st *holdout.State, tx holdout.WriteTx) error {
 		st.Head = rev("1")
-		withRun(st, run1, 1, "asg-1")
+		withRun(st, suiteA, run1, 1, "asg-1")
 		if err := tx.PutFiles(rev("1"), file("x")); err != nil {
 			return err
 		}
@@ -364,7 +431,7 @@ func commitIsVisible(t *testing.T, b holdout.Backend) {
 	t.Helper()
 	err := b.Update(t.Context(), suiteA, func(st *holdout.State, tx holdout.WriteTx) error {
 		st.Head = rev("1")
-		withRun(st, run1, 1, "asg-1")
+		withRun(st, suiteA, run1, 1, "asg-1")
 		return tx.PutFiles(rev("1"), file("hello"))
 	})
 	if err != nil {
@@ -436,7 +503,7 @@ func blobsScoped(t *testing.T, b holdout.Backend) {
 func runIDsUnique(t *testing.T, b holdout.Backend) {
 	t.Helper()
 	if err := b.Update(t.Context(), suiteA, func(st *holdout.State, _ holdout.WriteTx) error {
-		withRun(st, run1, 1, "asg-1")
+		withRun(st, suiteA, run1, 1, "asg-1")
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -445,7 +512,7 @@ func runIDsUnique(t *testing.T, b holdout.Backend) {
 		if _, taken := tx.RunSuite(run1); !taken {
 			t.Error("the function cannot see the run ID owner")
 		}
-		withRun(st, run1, 1, "asg-2")
+		withRun(st, suiteB, run1, 1, "asg-2")
 		return nil
 	})
 	if !errors.Is(err, holdout.ErrConflict) {
@@ -464,7 +531,7 @@ func runIDsUnique(t *testing.T, b holdout.Backend) {
 	}
 	// The owner suite can keep updating its own run.
 	if err := b.Update(t.Context(), suiteA, func(st *holdout.State, _ holdout.WriteTx) error {
-		withRun(st, run1, 2, "asg-3")
+		withRun(st, suiteA, run1, 2, "asg-3")
 		return nil
 	}); err != nil {
 		t.Fatalf("owner update: %v", err)
@@ -474,13 +541,13 @@ func runIDsUnique(t *testing.T, b holdout.Backend) {
 func assignmentsUnique(t *testing.T, b holdout.Backend) {
 	t.Helper()
 	if err := b.Update(t.Context(), suiteA, func(st *holdout.State, _ holdout.WriteTx) error {
-		withRun(st, run1, 1, "asg-1")
+		withRun(st, suiteA, run1, 1, "asg-1")
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	for name, fn := range map[string]func(*holdout.State){
-		"another run, another suite": func(st *holdout.State) { withRun(st, "run-9", 1, "asg-1") },
+		"another run, another suite": func(st *holdout.State) { withRun(st, suiteB, "run-9", 1, "asg-1") },
 	} {
 		if err := b.Update(t.Context(), suiteB, func(st *holdout.State, _ holdout.WriteTx) error {
 			fn(st)
@@ -491,14 +558,14 @@ func assignmentsUnique(t *testing.T, b holdout.Backend) {
 	}
 	// The same assignment on a second attempt of the same suite's run, and twice in one update, conflict too.
 	if err := b.Update(t.Context(), suiteA, func(st *holdout.State, _ holdout.WriteTx) error {
-		withRun(st, run1, 2, "asg-1")
+		withRun(st, suiteA, run1, 2, "asg-1")
 		return nil
 	}); !errors.Is(err, holdout.ErrConflict) {
 		t.Errorf("reused by a later attempt: got %v", err)
 	}
 	if err := b.Update(t.Context(), suiteA, func(st *holdout.State, _ holdout.WriteTx) error {
-		withRun(st, "run-2", 1, "asg-5")
-		withRun(st, "run-3", 1, "asg-5")
+		withRun(st, suiteA, "run-2", 1, "asg-5")
+		withRun(st, suiteA, "run-3", 1, "asg-5")
 		return nil
 	}); !errors.Is(err, holdout.ErrConflict) {
 		t.Errorf("bound twice in one update: got %v", err)
@@ -533,7 +600,7 @@ func concurrentUpdates(t *testing.T, b holdout.Backend) {
 					st.Disclosed = map[string]bool{}
 				}
 				st.Disclosed[fmt.Sprintf("case-%d", i)] = true
-				withRun(st, fmt.Sprintf("run-%d", i), 1, fmt.Sprintf("asg-%d", i))
+				withRun(st, suiteA, fmt.Sprintf("run-%d", i), 1, fmt.Sprintf("asg-%d", i))
 				return nil
 			})
 		}()

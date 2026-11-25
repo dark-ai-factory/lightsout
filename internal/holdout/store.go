@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/store"
 )
 
 // DefaultGrantTTL is how long a grant can be opened after it is issued.
@@ -31,9 +32,16 @@ type Config struct {
 	// An opened attempt blocks the approval of a successor revision until it records an outcome or this deadline
 	// passes, so a dead runner cannot wedge a suite forever, and cannot report a pass after the deadline.
 	MaxRunDuration time.Duration
+	// RequireDurable makes [New] refuse a backend that is not a [DurableBackend] with [ErrNotDurable]. Production
+	// wiring sets it, so the in-memory backend cannot be configured by mistake (INT-6, NFR-4).
+	RequireDurable bool
 }
 
 // Store is the holdout store. It is safe for concurrent use if its backend is.
+//
+// A write with a transactional backend takes the audit decision chain's head lock in its own transaction, so a
+// caller must never call it while holding a store transaction that has appended a decision: it would wait on
+// itself until lock_timeout and fail with a retry error.
 type Store struct {
 	cfg Config
 }
@@ -55,10 +63,23 @@ func New(cfg Config) (*Store, error) {
 		return nil, errors.New("holdout: negative grant ttl")
 	case cfg.MaxRunDuration <= 0:
 		return nil, errors.New("holdout: max run duration must be positive")
+	case cfg.GrantTTL%time.Microsecond != 0:
+		return nil, errors.New("holdout: grant ttl must be a whole number of microseconds")
+	case cfg.MaxRunDuration%time.Microsecond != 0:
+		return nil, errors.New("holdout: max run duration must be a whole number of microseconds")
+	}
+	if cfg.RequireDurable {
+		if _, ok := cfg.Backend.(DurableBackend); !ok {
+			return nil, ErrNotDurable
+		}
 	}
 	if cfg.GrantTTL == 0 {
 		cfg.GrantTTL = DefaultGrantTTL
 	}
+	// Every stored time is UTC at the microsecond precision PostgreSQL keeps, so a value round-trips unchanged
+	// through any backend (CheckStorable refuses anything else).
+	clock := cfg.Clock
+	cfg.Clock = func() time.Time { return clock().UTC().Truncate(time.Microsecond) }
 	return &Store{cfg: cfg}, nil
 }
 
@@ -151,6 +172,10 @@ func subjectOf(suite *SuiteID) audit.Subject {
 	return audit.Subject{Kind: audit.SubjectIssue, Repo: string(suite.Repo), ID: strconv.Itoa(suite.Issue)}
 }
 
+// auditDetachTimeout bounds a denial or refusal append. The append is detached from the caller's cancellation so a
+// client that disconnects, or a call that timed out waiting on a gate, cannot erase its entry (NFR-4).
+const auditDetachTimeout = 5 * time.Second
+
 // deny appends a denial entry. It is best effort: the caller is denied whether or not the append works, and the
 // denial itself must not depend on the log.
 func (s *Store) deny(ctx context.Context, w *Workload, op string, suite *SuiteID, reason string) {
@@ -172,7 +197,9 @@ func (s *Store) deny(ctx context.Context, w *Workload, op string, suite *SuiteID
 		rec.Decision.Role = string(w.Role)
 		rec.Attrs = map[string]string{attrSession: clean(w.Session)}
 	}
-	_, _ = s.cfg.Audit.Append(ctx, rec)
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditDetachTimeout)
+	defer cancel()
+	_, _ = s.cfg.Audit.Append(actx, rec)
 }
 
 // refused appends an entry for an authorized call that was refused. Best effort, like [Store.deny]. An entry that
@@ -194,7 +221,9 @@ func (s *Store) refused(ctx context.Context, w Workload, op string, suite SuiteI
 			Operation: "holdout." + op, Role: string(w.Role), Verdict: audit.VerdictDenied, Reason: refusalCode(err),
 		}
 	}
-	_, _ = s.cfg.Audit.Append(ctx, rec)
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditDetachTimeout)
+	defer cancel()
+	_, _ = s.cfg.Audit.Append(actx, rec)
 }
 
 func refusalCode(err error) string {
@@ -214,6 +243,8 @@ func refusalCode(err error) string {
 		{ErrIntentPending, "intent-pending"},
 		{ErrIntentUnavailable, "intent-unavailable"},
 		{ErrDenied, "denied"},
+		{store.ErrRetry, "retry"},
+		{ErrAudit, "audit"},
 	} {
 		if errors.Is(err, c.err) {
 			return c.code
@@ -230,23 +261,37 @@ func refusalCode(err error) string {
 	return "error"
 }
 
-// commitAudit appends the success entry. Callers do it before returning private bytes or committing state, and
-// release nothing when it fails.
+// auditBuf holds the success entries of one backend transaction. They are appended only after the function's own
+// I/O (the intent lookups) is done and in the same transaction as the state when the backend supports it, so a
+// commit that fails leaves no success entry behind (NFR-4).
+type auditBuf struct{ recs []audit.Record }
+
+// commitAudit appends the success entry of a read path directly. Callers do it before returning private bytes, and
+// release nothing when it fails. Update paths use [Store.commitTx].
 func (s *Store) commitAudit(ctx context.Context, w Workload, op string, suite SuiteID, attrs map[string]string) error {
-	return s.appendOutcome(ctx, w, op, "ok", suite, attrs)
+	_, err := s.cfg.Audit.Append(ctx, s.outcomeRecord(w, op, "ok", suite, attrs))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	return nil
 }
 
-// appendOK appends an "abandoned"-style state entry; see [Store.appendOutcome].
-func (s *Store) appendOK(ctx context.Context, w Workload, op string, suite SuiteID, attrs map[string]string) error {
-	return s.appendOutcome(ctx, w, op, op, suite, attrs)
+// commitTx buffers the success entry of an update path; see [auditBuf].
+func (s *Store) commitTx(buf *auditBuf, w Workload, op string, suite SuiteID, attrs map[string]string) {
+	buf.recs = append(buf.recs, s.outcomeRecord(w, op, "ok", suite, attrs))
 }
 
-func (s *Store) appendOutcome(ctx context.Context, w Workload, op, outcome string, suite SuiteID, attrs map[string]string) error {
+// appendOK buffers an "abandoned"-style state entry.
+func (s *Store) appendOK(buf *auditBuf, w Workload, op string, suite SuiteID, attrs map[string]string) {
+	buf.recs = append(buf.recs, s.outcomeRecord(w, op, op, suite, attrs))
+}
+
+func (s *Store) outcomeRecord(w Workload, op, outcome string, suite SuiteID, attrs map[string]string) audit.Record {
 	a := map[string]string{attrRole: string(w.Role), attrSession: clean(w.Session)}
 	for k, v := range attrs {
 		a[k] = v
 	}
-	_, err := s.cfg.Audit.Append(ctx, audit.Record{
+	return audit.Record{
 		Actor:           w.actor(),
 		TemplateVersion: w.templateVersion(),
 		Subject:         subjectOf(&suite),
@@ -254,10 +299,23 @@ func (s *Store) appendOutcome(ctx context.Context, w Workload, op, outcome strin
 		Target:          "holdout." + op,
 		Outcome:         outcome,
 		Attrs:           a,
-	})
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrAudit, err)
 	}
+}
+
+// flush appends the buffered entries, through the transaction's own auditor when the backend provides one (so they
+// commit or roll back with the state) and through the configured auditor otherwise. The caller returns a flush
+// error from the backend function, which aborts the transaction.
+func (s *Store) flush(ctx context.Context, tx WriteTx, buf *auditBuf) error {
+	a := s.cfg.Audit
+	if ta, ok := tx.(Auditor); ok {
+		a = ta
+	}
+	for i := range buf.recs {
+		if _, err := a.Append(ctx, buf.recs[i]); err != nil {
+			return fmt.Errorf("%w: %w", ErrAudit, err)
+		}
+	}
+	buf.recs = nil
 	return nil
 }
 
@@ -299,19 +357,27 @@ func abort(err error) error { return &abortError{err: err} }
 
 // run executes a transactional step. A plain error returned by fn is a refusal: it commits whatever fn changed so
 // far (only stale marking) and is returned after the refusal is audited. An [abort] error aborts the transaction.
-func (s *Store) run(ctx context.Context, w Workload, op string, suite SuiteID, fn func(*State, WriteTx) error) error {
+func (s *Store) run(ctx context.Context, w Workload, op string, suite SuiteID, fn func(*State, WriteTx, *auditBuf) error) error {
 	var refusal error
 	err := s.cfg.Backend.Update(ctx, suite, func(st *State, tx WriteTx) error {
 		initState(st)
-		r := fn(st, tx)
+		buf := &auditBuf{}
+		r := fn(st, tx, buf)
 		var a *abortError
 		if errors.As(r, &a) {
 			return a.err
+		}
+		if ferr := s.flush(ctx, tx, buf); ferr != nil {
+			return ferr
 		}
 		refusal = r
 		return nil
 	})
 	if err != nil {
+		// Whatever failed (a conflict only the commit can see, a busy suite, a database error), the success entry
+		// rolled back with the transaction, so the denial chain must still record the call (NFR-4). Best effort:
+		// it goes to the reserved pool, so it is attempted even when the decision chain's append was what failed.
+		s.refused(ctx, w, op, suite, err)
 		return wrapOp(op, err)
 	}
 	if refusal != nil {

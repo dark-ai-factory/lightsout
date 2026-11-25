@@ -44,16 +44,17 @@ type triggerSpec struct {
 	fn    string
 }
 
-// protectedTriggers are the triggers that make the audit tables, the consumed set and the delivery receipts
-// append-only and keep chain heads advancing by one, with the table, timing, level, events and function each must
-// have. Open refuses a schema in which any is missing, disabled or different.
+// protectedTriggers are the triggers that make the audit tables, the consumed set, the delivery receipts and the
+// insert-only holdout tables append-only and keep chain heads advancing by one, with the table, timing, level,
+// events and function each must have. The holdout blob tables and the two mutable holdout tables have none, by
+// design (see migration 0006). Open refuses a schema in which any is missing, disabled or different.
 func protectedTriggers() map[string]triggerSpec {
 	out := map[string]triggerSpec{
 		"audit_chain_heads_advance":     {tblHeads, tgRow | tgBefore | tgUpdate, "head_advance_only"},
 		"audit_chain_heads_no_delete":   {tblHeads, tgRow | tgBefore | tgDelete, fnForbid},
 		"audit_chain_heads_no_truncate": {tblHeads, tgBefore | tgTruncate, fnForbid},
 	}
-	for _, t := range []string{"audit_entries", "consumed_decisions", "deliveries"} {
+	for _, t := range append([]string{"audit_entries", "consumed_decisions", "deliveries"}, holdoutInsertOnlyTables()...) {
 		out[t+"_append_only_row"] = triggerSpec{t, tgRow | tgBefore | tgUpdate | tgDelete, fnForbid}
 		out[t+"_append_only_stmt"] = triggerSpec{t, tgBefore | tgTruncate, fnForbid}
 	}

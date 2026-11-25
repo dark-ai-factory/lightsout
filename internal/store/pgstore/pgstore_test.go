@@ -30,7 +30,7 @@ import (
 )
 
 // embeddedMigrations is how many migrations the package embeds (migrations/NNNN_*.sql).
-const embeddedMigrations = 5
+const embeddedMigrations = 6
 
 const envURL = "LIGHTSOUT_TEST_POSTGRES_URL"
 
@@ -102,7 +102,9 @@ func open(t *testing.T, schemaURL string, clock func() time.Time, mod func(*pgst
 
 func openOnly(t *testing.T, schemaURL string, clock func() time.Time, mod func(*pgstore.Config)) *pgstore.Store {
 	t.Helper()
-	cfg := pgstore.Config{URL: schemaURL, Clock: clock, AllowOwnerRuntime: true, Logger: discardLogger()}
+	// Small pools: every store pins its reserved and holdout connections for its whole life, and the tests (and the
+	// loop, activation and intake suites) run in parallel against one server. Tests that need more say so in mod.
+	cfg := pgstore.Config{URL: schemaURL, Clock: clock, AllowOwnerRuntime: true, Logger: discardLogger(), MaxConns: 4, ReservedConns: 1, HoldoutConns: 1}
 	if mod != nil {
 		mod(&cfg)
 	}
@@ -434,7 +436,17 @@ func TestAppendOnlyTables_PG(t *testing.T) { // NFR-4 negative: an accidental UP
 	}); err != nil {
 		t.Fatal(err)
 	}
+	pg, ok := e.Store.(*pgstore.Store)
+	if !ok {
+		t.Fatalf("store is a %T", e.Store)
+	}
+	seedHoldout(t, pg)
 	adm := admin(t, u)
+	for _, q := range holdoutRewriteQueries() {
+		if _, err := adm.Exec(t.Context(), q); err == nil {
+			t.Errorf("%s succeeded", q)
+		}
+	}
 	for _, q := range []string{
 		`DELETE FROM consumed_decisions`,
 		`UPDATE consumed_decisions SET decision_id = 'other'`,
@@ -629,7 +641,13 @@ func TestRuntimeRoleCannotAlterAppendOnlyTables_PG(t *testing.T) { // NFR-4 nega
 	}); err != nil {
 		t.Fatal(err)
 	}
+	seedHoldout(t, st)
 	rc := admin(t, roleURL(t, owner, role))
+	for _, q := range append(holdoutRewriteQueries(), holdoutTamperQueries()...) {
+		if _, err := rc.Exec(t.Context(), q); err == nil {
+			t.Errorf("runtime role could run: %s", q)
+		}
+	}
 	for _, q := range []string{
 		`ALTER TABLE audit_entries DISABLE TRIGGER USER`,
 		`ALTER TABLE audit_chain_heads DISABLE TRIGGER USER`,
@@ -659,10 +677,12 @@ func TestRuntimeRoleCannotAlterAppendOnlyTables_PG(t *testing.T) { // NFR-4 nega
 
 func TestReservedPoolReallyReserved_PG(t *testing.T) { // NFR-4: a denial persists even when the role has no connection to spare
 	owner := newSchema(t)
-	const workers, reserved = 1, 2
-	role := newRole(t, workers+reserved)
+	const workers, reserved, holdoutConns = 1, 2, 1
+	role := newRole(t, workers+reserved+holdoutConns)
 	clock := storetest.NewClock()
-	st := openAsRole(t, owner, role, clock.Now, func(c *pgstore.Config) { c.MaxConns, c.ReservedConns = workers, reserved })
+	st := openAsRole(t, owner, role, clock.Now, func(c *pgstore.Config) {
+		c.MaxConns, c.ReservedConns, c.HoldoutConns = workers, reserved, holdoutConns
+	})
 	e := &storetest.Env{T: t, Store: st, Clock: clock}
 	den := e.Denials()
 	err := e.Tx(func(tx store.Txn) error {
@@ -835,6 +855,16 @@ func TestOpenRefusals_PG(t *testing.T) { // NFR-4, SEC-10: Open checks the datab
 	}
 	if _, err := pgstore.Open(t.Context(), cfg(roleURL(t, u, role))); !errors.Is(err, pgstore.ErrSchema) {
 		t.Errorf("Open as the runtime role with a disabled trigger: err = %v, want ErrSchema", err)
+	}
+
+	// The same for a trigger of the holdout tables (INT-6, NFR-4).
+	mustExec(t, admin(t, u), `ALTER TABLE audit_entries ENABLE ALWAYS TRIGGER audit_entries_append_only_row`)
+	mustExec(t, admin(t, u), `ALTER TABLE holdout_outcomes DISABLE TRIGGER holdout_outcomes_append_only_row`)
+	if _, err := pgstore.Open(t.Context(), allowed); !errors.Is(err, pgstore.ErrSchema) {
+		t.Errorf("Open with a disabled holdout trigger: err = %v, want ErrSchema", err)
+	}
+	if _, err := pgstore.Open(t.Context(), cfg(roleURL(t, u, role))); !errors.Is(err, pgstore.ErrSchema) {
+		t.Errorf("Open as the runtime role with a disabled holdout trigger: err = %v, want ErrSchema", err)
 	}
 }
 

@@ -1,0 +1,370 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package pgstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/store"
+)
+
+// HoldoutBackend is the durable [holdout.Backend] over PostgreSQL (INT-6, INT-9, NFR-4). Get it from
+// [Store.Holdouts]. It keeps suites, reviews, grant redemptions, outcomes, blobs and, through the transaction's
+// [holdout.Auditor], the success entries of the audit log across restarts.
+//
+// Its transactions run on a dedicated pool (Config.HoldoutConns): a holdout function calls the intent source, which
+// reads through the worker pool, so sharing one pool could starve the lookup a transaction is waiting on.
+//
+// Update serializes per suite: first an in-process gate taken before any connection (so writers queued on one suite
+// hold no holdout-pool connection and give up as [store.ErrRetry] after the lock timeout), then a row lock on the
+// suite, which serializes across processes. Within one process each suite's writers use at most one holdout
+// connection; suites are still bounded by HoldoutConns concurrent busy suites and by the decision chain's head
+// lock at the end of each write. The
+// global rules (a run ID or an assignment belongs to one suite and one attempt) are enforced at commit by the
+// primary key of holdout_runs and the unique assignment of holdout_attempts, so a conflict between two suites is
+// [holdout.ErrConflict] at the later commit and the lookups in the function are advisory. That is safe because the
+// store appends its success entries through the transaction: the entry commits only with the state, so a refused
+// commit leaves no entry behind. The append takes the decision chain's head lock, which serializes the final step of
+// every audited writer. For that reason a holdout write must never be called while the caller holds a [store.Tx]
+// that has appended a decision: the write waits on that transaction's head lock, which the caller will not release
+// until it returns, so it fails with [store.ErrRetry] at lock_timeout.
+type HoldoutBackend struct{ s *Store }
+
+var _ holdout.DurableBackend = (*HoldoutBackend)(nil)
+
+// Holdouts returns the holdout backend over the store's dedicated pool. The Store owns the pool: Close the Store,
+// not the backend.
+func (s *Store) Holdouts() *HoldoutBackend { return &HoldoutBackend{s: s} }
+
+// Durable implements [holdout.DurableBackend].
+func (*HoldoutBackend) Durable() {}
+
+// representable reports whether PostgreSQL text can hold s: valid UTF-8 and no NUL. No record can hold any other
+// text, so a lookup of it is simply not found.
+func representable(s string) bool { return utf8.ValidString(s) && !strings.ContainsRune(s, 0) }
+
+// holdoutReadTx is the [holdout.ReadTx] of one transaction. It keeps the transaction's context because the interface's
+// methods take none. A failed read sets a sticky error that fails the whole call, and answers so as to fail closed:
+// an index lookup says "taken". It is for one goroutine at a time, like the function it is handed to.
+type holdoutReadTx struct {
+	ctx    context.Context //nolint:containedctx // ReadTx methods have no ctx parameter; this is the Update or View call's own
+	tx     pgx.Tx
+	suite  holdout.SuiteID
+	sticky error
+}
+
+func (t *holdoutReadTx) fail(op string, err error) {
+	if t.sticky == nil {
+		t.sticky = holdoutErr(op, err)
+	}
+}
+
+// RunSuite implements [holdout.ReadTx].
+func (t *holdoutReadTx) RunSuite(runID string) (holdout.SuiteID, bool) {
+	if !representable(runID) {
+		return holdout.SuiteID{}, false
+	}
+	var repo string
+	var issue int
+	err := t.tx.QueryRow(t.ctx, `SELECT repo, issue FROM holdout_runs WHERE run_id = $1`, runID).Scan(&repo, &issue)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return holdout.SuiteID{}, false
+	case err != nil:
+		t.fail("holdout run lookup", err)
+		return holdout.SuiteID{}, true
+	}
+	return holdout.SuiteID{Repo: forge.RepoID(repo), Issue: issue}, true
+}
+
+// AssignmentBound implements [holdout.ReadTx].
+func (t *holdoutReadTx) AssignmentBound(assignment string) bool {
+	if !representable(assignment) {
+		return false
+	}
+	var bound bool
+	if err := t.tx.QueryRow(t.ctx, `SELECT EXISTS (SELECT 1 FROM holdout_attempts WHERE assignment = $1)`, assignment).Scan(&bound); err != nil {
+		t.fail("holdout assignment lookup", err)
+		return true
+	}
+	return bound
+}
+
+// errBlobSet is a stored blob set that does not hold the files it counts.
+var errBlobSet = errors.New("holdout: stored file blobs are incomplete")
+
+// Files implements [holdout.ReadTx]. A missing set is not found; a set that is incomplete or unreadable fails the
+// call.
+func (t *holdoutReadTx) Files(rev holdout.Revision) ([]holdout.File, bool) {
+	if !representable(string(rev)) {
+		return nil, false
+	}
+	repo, issue := string(t.suite.Repo), t.suite.Issue
+	var count int
+	err := t.tx.QueryRow(t.ctx, `SELECT file_count FROM holdout_blob_sets WHERE repo = $1 AND issue = $2 AND revision = $3`,
+		repo, issue, string(rev)).Scan(&count)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, false
+	case err != nil:
+		t.fail("holdout files", err)
+		return nil, false
+	}
+	rows, err := t.tx.Query(t.ctx, `SELECT path, mode, kind, bytes FROM holdout_blob_files
+WHERE repo = $1 AND issue = $2 AND revision = $3 ORDER BY ord`, repo, issue, string(rev))
+	if err != nil {
+		t.fail("holdout files", err)
+		return nil, false
+	}
+	defer rows.Close()
+	files := make([]holdout.File, 0, count)
+	for rows.Next() {
+		var f holdout.File
+		var mode int64
+		var kind string
+		if err = rows.Scan(&f.Path, &mode, &kind, &f.Bytes); err != nil {
+			t.fail("holdout files", err)
+			return nil, false
+		}
+		if mode < 0 || mode > 1<<32-1 {
+			t.fail("holdout files", errBlobSet)
+			return nil, false
+		}
+		f.Mode, f.Kind = uint32(mode), holdout.FileKind(kind)
+		files = append(files, f)
+	}
+	if err = rows.Err(); err != nil {
+		t.fail("holdout files", err)
+		return nil, false
+	}
+	if len(files) != count {
+		t.fail("holdout files", errBlobSet)
+		return nil, false
+	}
+	return files, true
+}
+
+// holdoutWriteTx adds blob writes and the transaction's audit log to the read side.
+type holdoutWriteTx struct {
+	*holdoutReadTx
+	b   *HoldoutBackend
+	log *audit.Log
+}
+
+var (
+	_ holdout.WriteTx = (*holdoutWriteTx)(nil)
+	_ holdout.Auditor = (*holdoutWriteTx)(nil)
+)
+
+// PutFiles implements [holdout.WriteTx]. Unstorable text is refused before any statement runs, and an existing set
+// is a conflict found by a read, so neither aborts the transaction and the function may go on to commit.
+func (t *holdoutWriteTx) PutFiles(rev holdout.Revision, files []holdout.File) error {
+	if err := holdout.CheckStorableFiles(files); err != nil {
+		return err
+	}
+	if !representable(string(rev)) {
+		return fmt.Errorf("%w: unstorable revision", holdout.ErrInvalid)
+	}
+	repo, issue := string(t.suite.Repo), t.suite.Issue
+	var exists bool
+	if err := t.tx.QueryRow(t.ctx, `SELECT EXISTS (SELECT 1 FROM holdout_blob_sets WHERE repo = $1 AND issue = $2 AND revision = $3)`,
+		repo, issue, string(rev)).Scan(&exists); err != nil {
+		t.fail("holdout put files", err)
+		return t.sticky
+	}
+	if exists {
+		return fmt.Errorf("files of the revision are already stored: %w", holdout.ErrConflict)
+	}
+	batch := &pgx.Batch{}
+	batch.Queue(`INSERT INTO holdout_blob_sets (repo, issue, revision, file_count) VALUES ($1, $2, $3, $4)`, repo, issue, string(rev), len(files))
+	for i, f := range files {
+		data := f.Bytes
+		if data == nil {
+			data = []byte{}
+		}
+		batch.Queue(`INSERT INTO holdout_blob_files (repo, issue, revision, ord, path, mode, kind, bytes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			repo, issue, string(rev), i, f.Path, int64(f.Mode), string(f.Kind), data)
+	}
+	br := t.tx.SendBatch(t.ctx, batch)
+	for range batch.Len() {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			t.fail("holdout put files", err)
+			return t.sticky
+		}
+	}
+	if err := br.Close(); err != nil {
+		t.fail("holdout put files", err)
+		return t.sticky
+	}
+	return nil
+}
+
+// Append implements [holdout.Auditor]: it appends to the decision chain inside this transaction, so the entry
+// commits or rolls back with the state. It mirrors the state transactions' append (txn.Append).
+func (t *holdoutWriteTx) Append(ctx context.Context, r audit.Record) (audit.Entry, error) {
+	if t.log == nil {
+		l, err := audit.New(txChain{id: store.ChainDecision, tx: t.tx}, t.b.s.now)
+		if err != nil {
+			return audit.Entry{}, auditAppendErr(err)
+		}
+		t.log = l
+	}
+	e, err := t.log.Append(ctx, r)
+	if err != nil {
+		return audit.Entry{}, auditAppendErr(err)
+	}
+	return e, nil
+}
+
+// auditAppendErr sanitizes a failure of the in-transaction audit append: the driver's error can quote statement
+// parameters, so it is never wrapped (AGT-2, INT-6). Lock waits, deadlocks and serialization failures stay
+// [store.ErrRetry].
+func auditAppendErr(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("holdout audit append: %w", context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("holdout audit append: %w", context.DeadlineExceeded)
+	}
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) {
+		return errors.New("holdout audit append failed")
+	}
+	switch pe.Code {
+	case sqlDeadlock, sqlSerialization, sqlLockTimeout:
+		return fmt.Errorf("holdout audit append: %w (SQLSTATE %s)", store.ErrRetry, pe.Code)
+	}
+	return fmt.Errorf("holdout audit append failed (SQLSTATE %s)", pe.Code)
+}
+
+// Update implements [holdout.Backend].
+func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn func(*holdout.State, holdout.WriteTx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := holdout.CheckStorable(suite, &holdout.State{}); err != nil {
+		return err
+	}
+	release, err := b.s.gates.acquire(ctx, suite, b.s.lockWait)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := b.s.holdout.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return holdoutErr("holdout begin", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollback(ctx, tx)
+		}
+	}()
+	repo, issue := string(suite.Repo), suite.Issue
+	if _, err = tx.Exec(ctx, `INSERT INTO holdout_suites (repo, issue) VALUES ($1, $2) ON CONFLICT DO NOTHING`, repo, issue); err != nil {
+		return holdoutErr("holdout create suite", err)
+	}
+	var one int
+	if err = tx.QueryRow(ctx, `SELECT 1 FROM holdout_suites WHERE repo = $1 AND issue = $2 FOR UPDATE`, repo, issue).Scan(&one); err != nil {
+		return holdoutErr("holdout lock suite", err)
+	}
+	loaded, err := loadHoldout(ctx, tx, suite)
+	if err != nil {
+		return err
+	}
+	before, st := loaded.Clone(), loaded.Clone()
+	wtx := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{ctx: ctx, tx: tx, suite: suite}, b: b}
+	ferr := fn(&st, wtx)
+	if wtx.sticky != nil {
+		return wtx.sticky
+	}
+	if ferr != nil {
+		return ferr
+	}
+	err = storeHoldoutState(ctx, tx, suite, &before, &st)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return holdoutErr("holdout commit", err)
+	}
+	committed = true
+	return nil
+}
+
+// storeHoldoutState checks the state a function produced and writes what changed. The checks come first, so a state
+// that cannot be stored faithfully or that rewrites history reaches no statement. After the writes the suite is read
+// back and must equal the state asked for.
+func storeHoldoutState(ctx context.Context, tx pgx.Tx, suite holdout.SuiteID, before, st *holdout.State) error {
+	if err := holdout.CheckStorable(suite, st); err != nil {
+		return err
+	}
+	if err := holdout.CheckAppendOnly(before, st); err != nil {
+		return err
+	}
+	if err := writeHoldoutDiff(ctx, tx, suite, before, st); err != nil {
+		return err
+	}
+	reload, err := loadHoldout(ctx, tx, suite)
+	if err != nil {
+		return err
+	}
+	return holdoutVerify(st, &reload)
+}
+
+// View implements [holdout.Backend]. It reads one REPEATABLE READ snapshot, so the state and every lookup in fn agree.
+func (b *HoldoutBackend) View(ctx context.Context, suite holdout.SuiteID, fn func(*holdout.State, holdout.ReadTx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := holdout.CheckStorable(suite, &holdout.State{}); err != nil {
+		return err
+	}
+	tx, err := b.s.holdout.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return holdoutErr("holdout begin", err)
+	}
+	defer rollback(ctx, tx)
+	st, err := loadHoldout(ctx, tx, suite)
+	if err != nil {
+		return err
+	}
+	rtx := &holdoutReadTx{ctx: ctx, tx: tx, suite: suite}
+	ferr := fn(&st, rtx)
+	if rtx.sticky != nil {
+		return rtx.sticky
+	}
+	return ferr
+}
+
+// SuiteOfRun implements [holdout.Backend].
+func (b *HoldoutBackend) SuiteOfRun(ctx context.Context, runID string) (holdout.SuiteID, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return holdout.SuiteID{}, false, err
+	}
+	if !representable(runID) {
+		return holdout.SuiteID{}, false, nil
+	}
+	var repo string
+	var issue int
+	err := b.s.holdout.QueryRow(ctx, `SELECT repo, issue FROM holdout_runs WHERE run_id = $1`, runID).Scan(&repo, &issue)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return holdout.SuiteID{}, false, nil
+	case err != nil:
+		return holdout.SuiteID{}, false, holdoutErr("holdout run lookup", err)
+	}
+	return holdout.SuiteID{Repo: forge.RepoID(repo), Issue: issue}, true, nil
+}

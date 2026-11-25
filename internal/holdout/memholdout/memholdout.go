@@ -3,11 +3,14 @@
 
 // Package memholdout is the in-memory [holdout.Backend] for tests and development only.
 //
-// It loses everything on restart, so a production configuration must not use it: a durable backend that keeps
-// suites, reviews, grant redemptions, outcomes and audit across restarts is a prerequisite for the first real
-// Acceptance run. All calls are serialized by one mutex, so the global run and assignment indexes are always
-// consistent with the state a function sees. An update works on a copy of the suite's state, so one that returns an
-// error stores nothing. File bytes live in separate immutable blobs, so an update does not copy them.
+// It loses everything on restart and is not a [holdout.DurableBackend], so a production configuration (which sets
+// [holdout.Config.RequireDurable]) cannot use it; the PostgreSQL backend in pgstore keeps suites, reviews, grant
+// redemptions, outcomes and audit across restarts. All calls are serialized by one mutex, so the global run and
+// assignment indexes are always consistent with the state a function sees. An update works on a copy of the suite's
+// state, so one that returns an error stores nothing, and it runs the same append-only and storable checks as the
+// durable backend. Its WriteTx is not an [holdout.Auditor], so the store flushes success entries to the configured
+// auditor before these checks run (test-only). File bytes live in separate immutable blobs, so an update does not
+// copy them.
 package memholdout
 
 import (
@@ -81,6 +84,9 @@ func (t *writeTx) Files(rev holdout.Revision) ([]holdout.File, bool) {
 }
 
 func (t *writeTx) PutFiles(rev holdout.Revision, files []holdout.File) error {
+	if err := holdout.CheckStorableFiles(files); err != nil {
+		return err
+	}
 	if _, ok := t.Files(rev); ok {
 		return fmt.Errorf("files of %s already stored: %w", rev, holdout.ErrConflict)
 	}
@@ -111,9 +117,16 @@ func (b *Backend) Update(ctx context.Context, suite holdout.SuiteID, fn func(*ho
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	st := b.suites[suite].Clone()
+	old := b.suites[suite]
+	st := old.Clone()
 	tx := &writeTx{readTx: readTx{b, suite}, pending: map[holdout.Revision][]holdout.File{}}
 	if err := fn(&st, tx); err != nil {
+		return err
+	}
+	if err := holdout.CheckStorable(suite, &st); err != nil {
+		return err
+	}
+	if err := holdout.CheckAppendOnly(&old, &st); err != nil {
 		return err
 	}
 	runs, assignments, err := b.indexes(suite, &st)

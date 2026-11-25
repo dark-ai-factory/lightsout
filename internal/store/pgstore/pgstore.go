@@ -32,7 +32,12 @@ import (
 const (
 	DefaultMaxConns      = 10
 	DefaultReservedConns = 2
+	DefaultHoldoutConns  = 4
 )
+
+// holdoutApplicationName names the holdout pool's sessions on the server, so an operator (and a test) can tell them
+// from the worker sessions.
+const holdoutApplicationName = "lightsout-holdout"
 
 // Config configures [Open].
 type Config struct {
@@ -63,9 +68,14 @@ type Config struct {
 	MaxConns int
 	// ReservedConns is the size of the separate pool used only to append to the denial chain. Default
 	// [DefaultReservedConns]. Open establishes and keeps all of them (never recycled), and fails if it cannot. The
-	// server's max_connections and the role's CONNECTION LIMIT must cover MaxConns + ReservedConns for every
-	// process, or the reserved connections can be taken by others before they are made.
+	// server's max_connections and the role's CONNECTION LIMIT must cover MaxConns + ReservedConns + HoldoutConns
+	// for every process, or the reserved connections can be taken by others before they are made.
 	ReservedConns int
+	// HoldoutConns is the size of the dedicated pool of the holdout backend ([Store.Holdouts]). Default
+	// [DefaultHoldoutConns]. A holdout transaction holds its connection while its function calls the intent source,
+	// which reads through the worker pool, so the holdout transactions must not share that pool or they could starve
+	// the lookups they wait on. Open establishes and keeps all of them (never recycled), and fails if it cannot.
+	HoldoutConns int
 	// LockTimeout bounds how long a statement waits for a lock on every runtime session. Zero means 5s, negative
 	// means no limit. A statement that times out fails with [store.ErrRetry].
 	LockTimeout time.Duration
@@ -83,7 +93,12 @@ type Config struct {
 type Store struct {
 	pool     *pgxpool.Pool // worker pool: state, leases, and every read
 	reserved *pgxpool.Pool // denial appends only
+	holdout  *pgxpool.Pool // the holdout backend's transactions only
 	clock    func() time.Time
+	// gates serializes the holdout writers of one suite in this process before they take a connection, and
+	// lockWait bounds that wait: the effective LockTimeout (negative means ctx only).
+	gates    suiteGates
+	lockWait time.Duration
 }
 
 var _ store.Store = (*Store)(nil)
@@ -98,7 +113,7 @@ func timeoutParam(d, def time.Duration) string {
 	return strconv.FormatInt(d.Milliseconds(), 10)
 }
 
-// Open connects both pools and checks, read-only, that the database is ready: every embedded migration applied
+// Open connects the worker, reserved and holdout pools and checks, read-only, that the database is ready: every embedded migration applied
 // with a matching checksum, none newer, the schema exactly what the migrations create (relations, columns,
 // constraints, indexes, functions, and every protective trigger present and enabled always), no audit entry past
 // its chain's head, and the runtime role's effective privileges exactly the allowlist and nothing it should not be
@@ -117,8 +132,12 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.ReservedConns == 0 {
 		cfg.ReservedConns = DefaultReservedConns
 	}
-	if cfg.MaxConns < 1 || cfg.ReservedConns < 1 {
-		return nil, fmt.Errorf("pgstore: pool sizes must be at least 1 (max %d, reserved %d)", cfg.MaxConns, cfg.ReservedConns)
+	if cfg.HoldoutConns == 0 {
+		cfg.HoldoutConns = DefaultHoldoutConns
+	}
+	if cfg.MaxConns < 1 || cfg.ReservedConns < 1 || cfg.HoldoutConns < 1 {
+		return nil, fmt.Errorf("pgstore: pool sizes must be at least 1 (max %d, reserved %d, holdout %d)",
+			cfg.MaxConns, cfg.ReservedConns, cfg.HoldoutConns)
 	}
 	if cfg.ApplicationName == "" {
 		cfg.ApplicationName = "lightsout"
@@ -128,16 +147,16 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, err
 	}
 	setPath := "SET search_path TO " + pgx.Identifier{schema}.Sanitize()
-	mk := func(n int, reserved bool) (*pgxpool.Pool, error) {
+	mk := func(n int, pinned bool, extra map[string]string) (*pgxpool.Pool, error) {
 		pc, perr := pgxpool.ParseConfig(cfg.URL)
 		if perr != nil {
 			return nil, connError("parse database URL", perr)
 		}
 		n32 := int32(min(n, 1<<20)) //nolint:gosec // bounded by min
 		pc.MaxConns = n32
-		if reserved {
+		if pinned {
 			// Keep every reserved connection open for the life of the store, so none is ever missing when a
-			// denial needs it.
+			// denial (or a holdout transaction) needs it.
 			pc.MinConns, pc.MinIdleConns = n32, n32
 			pc.MaxConnLifetime, pc.MaxConnIdleTime = 0, 0
 		}
@@ -145,6 +164,9 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		rp["application_name"] = cfg.ApplicationName
 		rp["lock_timeout"] = timeoutParam(cfg.LockTimeout, 5*time.Second)
 		rp["idle_in_transaction_session_timeout"] = timeoutParam(cfg.IdleInTxTimeout, 60*time.Second)
+		for k, v := range extra {
+			rp[k] = v
+		}
 		pc.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
 			_, aerr := c.Exec(ctx, setPath)
 			return aerr
@@ -155,24 +177,39 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 		return p, nil
 	}
-	pool, err := mk(cfg.MaxConns, false)
+	pool, err := mk(cfg.MaxConns, false, nil)
 	if err != nil {
 		return nil, err
 	}
-	reserved, err := mk(cfg.ReservedConns, true)
+	reserved, err := mk(cfg.ReservedConns, true, nil)
 	if err != nil {
 		pool.Close()
+		return nil, err
+	}
+	// log_parameter_max_length_on_error=0 keeps bound parameters (private test bytes among them) out of the server
+	// log when a holdout statement fails. PostgreSQL lets any role set it.
+	holdout, err := mk(cfg.HoldoutConns, true, map[string]string{
+		"application_name":                  holdoutApplicationName,
+		"log_parameter_max_length_on_error": "0",
+	})
+	if err != nil {
+		pool.Close()
+		reserved.Close()
 		return nil, err
 	}
 	fail := func(err error) (*Store, error) {
 		pool.Close()
 		reserved.Close()
+		holdout.Close()
 		return nil, err
 	}
-	if err := holdReserved(ctx, reserved, cfg.ReservedConns); err != nil {
+	if err := holdConns(ctx, reserved, cfg.ReservedConns, "reserved denial"); err != nil {
 		return fail(err)
 	}
-	for _, p := range []*pgxpool.Pool{pool, reserved} {
+	if err := holdConns(ctx, holdout, cfg.HoldoutConns, "holdout"); err != nil {
+		return fail(err)
+	}
+	for _, p := range []*pgxpool.Pool{pool, reserved, holdout} {
 		why, err := checkSchema(ctx, p, cfg.AllowOwnerRuntime)
 		if err != nil {
 			return fail(err)
@@ -181,7 +218,11 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 			cfg.Logger.WarnContext(ctx, "pgstore_owner_runtime_credential", "detail", why+": the audit protections can be bypassed; for tests and development only")
 		}
 	}
-	return &Store{pool: pool, reserved: reserved, clock: cfg.Clock}, nil
+	lockWait := cfg.LockTimeout
+	if lockWait == 0 {
+		lockWait = defaultLockTimeout
+	}
+	return &Store{pool: pool, reserved: reserved, holdout: holdout, clock: cfg.Clock, lockWait: lockWait}, nil
 }
 
 // errMalformedURL is what a connection string pgx cannot parse becomes. pgx's own message can quote the connection
@@ -240,6 +281,7 @@ func currentSchema(ctx context.Context, url string) (string, error) {
 func (s *Store) Close() error {
 	s.pool.Close()
 	s.reserved.Close()
+	s.holdout.Close()
 	return nil
 }
 
@@ -336,9 +378,9 @@ RETURNING w.seq, w.key, w.kind, w.payload, w.generation, w.leased_until, w.attem
 	return out, nil
 }
 
-// holdReserved proves the reserved pool can really open all its connections at once, which also makes the pool
-// create them now rather than when the first denial needs one.
-func holdReserved(ctx context.Context, p *pgxpool.Pool, n int) error {
+// holdConns proves a pinned pool can really open all its connections at once, which also makes the pool create them
+// now rather than when the first caller needs one. what names the pool in the error.
+func holdConns(ctx context.Context, p *pgxpool.Pool, n int, what string) error {
 	conns := make([]*pgxpool.Conn, 0, n)
 	defer func() {
 		for _, c := range conns {
@@ -348,7 +390,7 @@ func holdReserved(ctx context.Context, p *pgxpool.Pool, n int) error {
 	for range n {
 		c, err := p.Acquire(ctx)
 		if err != nil {
-			return connError(fmt.Sprintf("establish reserved denial connections (%d wanted)", n), err)
+			return connError(fmt.Sprintf("establish %s connections (%d wanted)", what, n), err)
 		}
 		conns = append(conns, c)
 	}
