@@ -355,6 +355,10 @@ any whose dependencies aren't done.
 | WI-20g | INT-14, INT-21 and COST-1 clauses owned by later items ([#71](https://github.com/elliott-davis/lightsout/issues/71)) | INT-14, INT-21, COST-1, COST-2 | WI-20 | todo |
 | WI-20h | PRD readings to confirm: INT-14 first PR (user decision), INT-15 cap, INT-5 committer ([#72](https://github.com/elliott-davis/lightsout/issues/72)) | INT-14, INT-15, INT-5, PIP-9 | WI-20 | todo |
 | WI-20i | Plan validation, copied-approval denial test and hygiene ([#73](https://github.com/elliott-davis/lightsout/issues/73)) | INT-14, INT-4, SEC-1, SEC-11 | WI-20 | todo |
+| WI-20j | A NUL in an ideator comment dead-letters reject-scenarios ([#74](https://github.com/elliott-davis/lightsout/issues/74)) | INT-4, SEC-1 | WI-20 | todo |
+| WI-20k | A late concurrent hand-off reclaims a committed revision ([#75](https://github.com/elliott-davis/lightsout/issues/75)) | INT-5, NFR-4 | WI-20 | todo |
+| WI-20l | featureTx wakes the subject it was given, not the feature row's ([#76](https://github.com/elliott-davis/lightsout/issues/76)) | INT-15, INT-5 | WI-20 | todo |
+| WI-20m | BindPullRequest change token and repeated PR numbers ([#77](https://github.com/elliott-davis/lightsout/issues/77)) | FLG-1, PIP-9 | WI-20 | todo |
 | WI-21 | Holdout store | INT-6, INT-7, INT-9, AGT-2 | WI-06, WI-05 | done |
 | WI-21a | Holdout store: durable PostgreSQL backend ([#18](https://github.com/elliott-davis/lightsout/issues/18)) | INT-6, INT-9, NFR-4 | WI-21, WI-10d | todo |
 | WI-21b | Holdout store: scheduler starvation, pass finality, public-path rules ([#19](https://github.com/elliott-davis/lightsout/issues/19)) | PIP-15, INT-7, INT-9 | WI-21 | todo |
