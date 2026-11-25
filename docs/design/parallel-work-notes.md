@@ -432,3 +432,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **A substitute reviewer is a different gate until proven equivalent (AGT-3, AGT-5).** When the factory falls back to another provider, it should check the fallback's capabilities (repo read access, tool permissions, context size) before relying on it, and record the run as degraded if they differ. A reviewer that sees only an excerpt chosen by the asker is not an independent review of the change.
 - **Evidence names what actually ran (NFR-4).** Review and consultation records should carry the provider, model and access mode that produced each verdict, not a boolean keyed to the expected provider. Audit and status views should be able to tell "Codex reviewed" from "Gemini stood in with inlined code".
+
+## 34. A finding was upgraded to a blocker in the last round, and the round cap turned it into a follow-up
+
+**What happened.** In WI-21a's third and final review round, the security reviewer rated `chain-lock-held-across-readback` a medium blocker and the go reviewer rated it low. Rounds 1 and 2 had tracked it as a follow-up.
+- **The tie-break:** Gemini's review lane had not run that round (429 quota). After the quota reset, triage asked Gemini directly. It sided with the security reviewer and pointed out that the design doc's "the head lock is taken only at the end of each write" did not match the code. Triage confirmed the mismatch and upgraded the finding from follow-up to fix.
+- **The outcome:** that was the last round the cap allowed, so the unattended-run policy turned a fix that two of three opinions called a blocker into a follow-up issue (WI-21d, #84). Only the triage notes asked the orchestrator to surface it to the user.
+- **A second gap:** triage closed earlier findings on the strength of the reviewers' reports that the PostgreSQL suite passed. Triage did not run it, and the commit stage had to run `make test-postgres` itself.
+
+**Product implication.**
+- **A severity change at the round cap is an escalation, not a deferral (AGT-5, PIP-1).** When the last allowed round upgrades a finding to blocking, or reviewers disagree on whether it blocks, the factory should stop and ask the owner, with the evidence and each reviewer's rating. Deferring it as an ordinary follow-up hides the disagreement in free text.
+- **A doc-versus-code mismatch is its own finding (NFR-4).** The design doc described the lock scope the code was supposed to have. A check that the change's design claims hold in the code would have raised this in round 1, not round 3.
+- **Gate results are evidence, not hearsay (NFR-4, SEC-10).** "The reviewer says the suite passed" should be replaced by a recorded run tied to the reviewed digest that the closing step can check.
