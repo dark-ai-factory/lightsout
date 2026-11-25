@@ -422,7 +422,11 @@ any whose dependencies aren't done.
 | WI | Work item | Requirement IDs | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | WI-24 | Acceptance runner and repair loop | PIP-3, PIP-15, SEC-11 (leak test) | WI-18, WI-20, WI-21 | todo |
-| WI-25 | Candidate manifest | PIP-14 | WI-03, WI-23 | todo |
+| WI-25 | Candidate manifest | PIP-14 | WI-03, WI-23 | done (a924a00) |
+| WI-25a | Union result recording and the Result model for WI-26 ([#88](https://github.com/elliott-davis/lightsout/issues/88)) | FLG-3, PIP-5, PIP-14, PIP-2, CON-4 | WI-25 | todo |
+| WI-25b | Production ArtifactVerifier (user decision) ([#89](https://github.com/elliott-davis/lightsout/issues/89)) | PIP-14 | WI-25 | todo |
+| WI-25c | Candidate fail-closed hardening deferred at the round cap ([#90](https://github.com/elliott-davis/lightsout/issues/90)) | CON-1, SEC-1, PIP-14 | WI-25 | todo |
+| WI-25d | Manifest completeness, reason accuracy and rejection rendering ([#91](https://github.com/elliott-davis/lightsout/issues/91)) | PIP-14, FLG-3, SEC-1 | WI-25 | todo |
 | WI-26 | Train scheduling and configuration matrix | PIP-5, PIP-11, PIP-10 | WI-25, WI-18 | todo |
 | WI-27 | Recovery and line stop | REC-1, REC-2, REC-3, REC-4 | WI-26 | todo |
 
@@ -441,11 +445,13 @@ any whose dependencies aren't done.
 - **WI-25** An immutable manifest pins the source commit, verified artifact digest, policy revision, release defaults,
   complete flag values and dependencies. Changing any pinned input invalidates qualification.
   From WI-23: "complete resolved flag values" means every key in switches.Detect at the manifest's source commit has a value. Refuse when Detect reports problems. Pin a hash of the detector's canonical per-key view in the manifest; a change to the Set invalidates qualification.
+  WI-25 notes (a924a00; [design/candidate.md](design/candidate.md)): completes PIP-14's v1 only, and not its "reject an unverified mapping" clause until a production `ArtifactVerifier` ships (WI-25b, a user decision between GitHub artifact attestations and trusted CI check output). It does not complete FLG-3, SEC-1 or SEC-11. Follow-ups WI-25a–d ([#88](https://github.com/elliott-davis/lightsout/issues/88)–[#91](https://github.com/elliott-davis/lightsout/issues/91)) cover: Union result recording and the Result model, owned by WI-26 (`flg3-manifestid-and-union-recording-wi26`, `qualify-attempt-authority-wi26`, `qualify-result-conclusion-binding-wi26`, `qualify-result-configuration-wi26`, `qualify-stale-malformed-wedge`); the production artifact verifier (`candidate-production-artifact-verifier`); fail-closed fixes still open at the round cap (`candidate-uncovered-policy`, `candidate-line-separator-chars`, `switches-digest-filesig-coupling`, `candidate-build-invalid-input-tree-untested`); and completeness, reason accuracy and rendering (`candidate-opaque-entries-incomplete`, `candidate-dep-reasons-after-dropped-proposal`, `reject-error-forge-rendering`).
 - **WI-26** Release defaults, all-on, all-off and the exact proposed configuration, with shared evidence for identical
   configurations (PIP-5). Daily cadence, root-contract override, a floor of twice the last run time, and skipping empty
   trains (PIP-11). Serialize overlapping hand-written files and shared non-switchable artifacts, both at plan time and per diff (PIP-10).
   From WI-07: add a train cadence field to the install schema (PIP-11).
   From WI-17: the authoritative qualification lookup ties the expand record and its merge SHA to a qualified manifest, then fills `ExpandEvidence.Qualification` and `Qualified`. Assign the contract phase to a later, distinct train, pass it as `Input.ContractTrain`, and refuse a train that holds both phases.
+  From WI-25 (a924a00, WI-25a [#88](https://github.com/elliott-davis/lightsout/issues/88)): set `switches.Qualification.ManifestID = Manifest.ID()` (FLG-3), store Union Results and provenance in an integrity envelope with a Decode, and own the P6 retry cap: the store assigns contiguous, monotonic attempt numbers and keeps earlier failures visible. Extend `candidate.Result` with a Conclusion where only explicit success passes (unknown is malformed) and bind each result to its executed SHA, artifact and configuration leg, or build a manifest per PIP-5 leg, so a neutral, skipped, wrong-leg or wrong-SHA run cannot qualify the exact configuration (PIP-2, PIP-5, CON-4); add those negative tests. Decide whether the recorder passes Qualify only results for `m.ID()` or Qualify ignores malformed results for another well-formed manifest ID, and test it. The first caller that posts a `RejectError` to GitHub escapes it for Markdown, mentions, autolinks and workflow commands (WI-25d [#91](https://github.com/elliott-davis/lightsout/issues/91)).
 - **WI-27** Qualify the replacement manifest before ejecting (REC-1). Unflagged work recovers through a verified
   inverse or an eligible source revision (REC-2). Inverse repairs are capped (REC-3). Stop the train and page the owner when
   recovery can't produce a passing candidate (REC-4).
