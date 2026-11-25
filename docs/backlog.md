@@ -366,6 +366,7 @@ any whose dependencies aren't done.
 | WI-21d | Holdout PG write path: chain lock held across readback, empty suite rows, go-cmp in production ([#84](https://github.com/elliott-davis/lightsout/issues/84)) | INT-6, NFR-4, NFR-5, SEC-1 | WI-21a | todo |
 | WI-21e | Holdout durability wiring, read-path audit and connection budget docs ([#85](https://github.com/elliott-davis/lightsout/issues/85)) | INT-6, NFR-4, NFR-5 | WI-21a | todo |
 | WI-21f | Run the holdout Store scenario suite on PostgreSQL ([#86](https://github.com/elliott-davis/lightsout/issues/86)) | INT-6, INT-9, SEC-11 | WI-21a | todo |
+| WI-21g | A SuiteID repo that isn't valid UTF-8 makes its holdout denial unauditable ([#87](https://github.com/elliott-davis/lightsout/issues/87)) | NFR-4, SEC-11 | WI-21a | todo |
 | WI-21b | Holdout store: scheduler starvation, pass finality, public-path rules ([#19](https://github.com/elliott-davis/lightsout/issues/19)) | PIP-15, INT-7, INT-9 | WI-21 | todo |
 | WI-22 | Unflagged Fix authorization | INT-17, INT-10 | WI-03, WI-20 | done (a4a1878) |
 | WI-22a | Enforce INT-10 at merge and model the Fix Acceptance skip ([#78](https://github.com/elliott-davis/lightsout/issues/78)) | INT-10, INT-17 | WI-22, WI-18, WI-12i | todo |
