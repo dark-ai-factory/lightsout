@@ -732,3 +732,52 @@ func repoCreateRace(e *Env) { // CON-2: of several racing creates of an absent r
 		e.T.Fatalf("wins = %d, conflicts = %d, want 1 and %d", wins, conflicts, n-1)
 	}
 }
+
+func newSwitchRow(id string) store.Row {
+	return store.Row{Kind: store.KindSwitch, ID: id, Repo: TestRepo, SchemaVersion: 1, Payload: json.RawMessage(`{"node":"n1"}`)}
+}
+
+func switchReservation(e *Env) { // FLG-1: a switch key is created once; a second create is a conflict
+	ctx := e.T.Context()
+	row := newSwitchRow(TestRepo + "/dark-mode")
+	if err := e.Tx(func(tx store.Txn) error {
+		_, err := tx.Put(ctx, row, 0, "")
+		return err
+	}); err != nil {
+		e.T.Fatal(err)
+	}
+	err := e.Tx(func(tx store.Txn) error {
+		_, err := tx.Put(ctx, row, 0, "")
+		return err
+	})
+	e.wantErr(err, store.ErrConflict, "second create of a switch row")
+	if err := e.Tx(func(tx store.Txn) error {
+		got, gerr := tx.Get(ctx, store.KindSwitch, row.ID)
+		if gerr != nil {
+			return gerr
+		}
+		if got.Version != 1 || got.Repo != TestRepo {
+			e.T.Errorf("switch row version %d repo %q", got.Version, got.Repo)
+		}
+		return nil
+	}); err != nil {
+		e.T.Fatal(err)
+	}
+}
+
+func switchRollback(e *Env) { // FLG-1: a rolled-back transaction leaves no reservation
+	ctx := e.T.Context()
+	row := newSwitchRow(TestRepo + "/rolled-back")
+	err := e.Tx(func(tx store.Txn) error {
+		if _, perr := tx.Put(ctx, row, 0, ""); perr != nil {
+			return perr
+		}
+		return errBoom
+	})
+	e.wantErr(err, errBoom, "rolled-back switch create")
+	err = e.Tx(func(tx store.Txn) error {
+		_, gerr := tx.Get(ctx, store.KindSwitch, row.ID)
+		return gerr
+	})
+	e.wantErr(err, store.ErrNotFound, "get of a rolled-back switch row")
+}

@@ -28,11 +28,27 @@ const (
 	stateSplitting  = "splitting"
 	stateSplit      = "split"
 	stateWithdrawn  = "withdrawn"
+
+	// The states after a classification of a feature, task or fix (WI-20).
+	stateScenarios         = "scenarios"          // the QE scenarios are being written
+	stateScenariosProposed = "scenarios-proposed" // the ideator is asked to approve or reject them
+	statePlanning          = "planning"           // the scenarios are approved (or there are none): the spec writer plans
 )
 
 func validState(s string) bool {
 	switch s {
-	case stateAwaiting, stateRefining, stateProposed, stateRefused, stateClassified, stateSplitting, stateSplit, stateWithdrawn:
+	case stateAwaiting, stateRefining, stateProposed, stateRefused, stateClassified, stateSplitting, stateSplit, stateWithdrawn,
+		stateScenarios, stateScenariosProposed, statePlanning:
+		return true
+	}
+	return false
+}
+
+// classifiedPhase reports whether the issue's classification is confirmed and the issue is on its way to a plan: the
+// states in which a change of the title or body takes the issue back to refinement and the approved revision is kept.
+func classifiedPhase(state string) bool {
+	switch state {
+	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning:
 		return true
 	}
 	return false
@@ -61,6 +77,9 @@ const (
 	kindRefuse = "refusal"
 )
 
+// attrRevision is the audit attribute that names the revision a record is about.
+const attrRevision = "revision"
+
 // Receipt kinds.
 const (
 	receiptQuestions = "questions"
@@ -68,6 +87,11 @@ const (
 	receiptRefusal   = "refusal"
 	receiptDecision  = "decision"
 	receiptConflict  = "conflict"
+	receiptScenarios = "scenarios"
+	receiptPlan      = "plan"
+	receiptEscalate  = "escalation"
+	receiptWaiting   = "handoff-waiting"
+	receiptSpec      = "spec-committed"
 )
 
 // ident is where an issue lives. The number is immutable within a repository, so a change of either part is a
@@ -196,7 +220,11 @@ type issueState struct {
 	Classification   *classification `json:"classification,omitzero"`
 	Split            *splitState     `json:"split,omitzero"`
 	Parent           *parentLink     `json:"parent,omitzero"`
-	Receipts         []receipt       `json:"receipts"`
+	// Scenarios is the QE scenario approval of a feature (INT-4). Feature mirrors the feature row of the plan
+	// (INT-5); the feature row is authoritative for the plan and this row for everything it was derived from.
+	Scenarios *scenarioState `json:"scenarios,omitzero"`
+	Feature   *featureLink   `json:"feature,omitzero"`
+	Receipts  []receipt      `json:"receipts"`
 }
 
 // stored is a decoded row: the state, and the row columns that are not in the payload.
@@ -230,7 +258,7 @@ func (st *issueState) row(node, current, approved string) (store.Row, error) {
 	if err != nil {
 		return store.Row{}, fmt.Errorf("encode issue state: %w", err)
 	}
-	if st.State != stateProposed {
+	if st.State != stateProposed && st.State != stateScenariosProposed {
 		current = ""
 	}
 	return store.Row{
@@ -272,6 +300,11 @@ func (st *issueState) clone() issueState {
 		p := *st.Parent
 		c.Parent = &p
 	}
+	c.Scenarios = st.Scenarios.clone()
+	if st.Feature != nil {
+		f := *st.Feature
+		c.Feature = &f
+	}
 	c.Receipts = append([]receipt(nil), st.Receipts...)
 	return c
 }
@@ -291,7 +324,7 @@ func (s *Service) transitionRecord(st *issueState, node, from, basis, revision s
 		Target:          st.State,
 		Outcome:         "ok",
 		Attrs: map[string]string{
-			"from": from, "basis": basis, "revision": revision, "ideator": ideator,
+			"from": from, "basis": basis, attrRevision: revision, "ideator": ideator,
 			"binding_gen": strconv.Itoa(st.BindingGen),
 		},
 	}

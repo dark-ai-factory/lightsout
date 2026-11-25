@@ -82,16 +82,29 @@ func (s *Service) HandleIssueCommand(ctx context.Context, cmd loop.IssueCommand)
 		}
 		intact, _ = s.proposalIntact(&cur.st, comments)
 	}
+	var sc scenarioSeen
+	scenarioOpen := found && cur.st.State == stateScenariosProposed
+	if scenarioOpen {
+		sc.intact, _ = s.scenariosIntact(&cur.st, comments)
+		sc.titleBody, sc.rev = titleBodyDigest(issue), cur.current
+		if cmd.Decision.Operation == authz.OpRejectScenarios {
+			sc.reject = s.collectRejection(&cur.st, cmd.Comment, comments)
+		}
+	}
 	// A command that arrives before the re-read that would notice the change is denied below, and the loop rolls
 	// that transaction back, so the request for the re-read is made in a transaction of its own.
-	if !found || cur.st.InputDigest != fresh || cur.st.Ident != id || (cur.st.State == stateWithdrawn) == open ||
-		(cur.st.State == stateProposed && (cur.st.PolicyGeneration != gen || !intact)) {
+	if !found || (!scenarioOpen && cur.st.InputDigest != fresh) || cur.st.Ident != id || (cur.st.State == stateWithdrawn) == open ||
+		(cur.st.State == stateProposed && (cur.st.PolicyGeneration != gen || !intact)) ||
+		(scenarioOpen && (cur.st.TitleBodyDigest != sc.titleBody || !sc.intact)) {
 		if werr := s.wantReread(ctx, issue); werr != nil {
 			return nil, werr
 		}
 	}
 	return func(ctx context.Context, tx store.Txn) error {
-		return s.decide(ctx, tx, cmd, seen{fresh: fresh, id: id, open: open, gen: gen, ideator: ideator, intact: intact, evidence: evidence})
+		return s.decide(ctx, tx, cmd, seen{
+			fresh: fresh, id: id, open: open, gen: gen, ideator: ideator, intact: intact, evidence: evidence, sc: sc,
+			issueVersion: issue.ContentVersion != "",
+		})
 	}, nil
 }
 
@@ -176,6 +189,10 @@ type seen struct {
 	intact  bool // the comments hold the open proposal's receipt, as the factory wrote it
 	// evidence is true when the forge supplied the content versions of the issue and of every counted comment.
 	evidence bool
+	// sc is what was read for a command on a scenario proposal, and issueVersion says the forge gave the issue's content
+	// version, which the scenario commands rely on to tell an edit that was reverted from none.
+	sc           scenarioSeen
+	issueVersion bool
 }
 
 // commandTarget is what a command is checked against, built from the row in the transaction.
@@ -210,6 +227,18 @@ func (s *Service) commandTargetOf(cmd loop.IssueCommand, row store.Row, missing 
 	ct.roles.subject = ct.target.Subject
 	if st.Ideator != nil {
 		ct.roles.bound = &binding{Forge: st.Ideator.Forge, ID: st.Ideator.ID}
+	}
+	if st.State == stateScenariosProposed {
+		// The target is the command's own operation when it is an approval or a rejection of scenarios. Any other
+		// command is checked against an approval, so it is denied as the wrong operation.
+		ct.target.Operation = authz.OpApproveScenarios
+		if d.Operation == authz.OpApproveScenarios || d.Operation == authz.OpRejectScenarios {
+			ct.target.Operation = d.Operation
+		}
+		if ct.current = scenarioCurrent(&ct, row, f); ct.current {
+			ct.target.Revision = row.CurrentRevision
+		}
+		return ct, nil
 	}
 	if st.Proposal != nil {
 		switch st.Proposal.Kind {
@@ -250,10 +279,18 @@ func (s *Service) decide(ctx context.Context, tx store.Txn, cmd loop.IssueComman
 	if err != nil {
 		return err
 	}
+	// The feature row is read before the authorization, as the write order requires (docs/design/specplan.md): an
+	// approval of scenarios creates or resets it in this transaction.
+	var frow *store.Row
+	if !missing && ct.st.State == stateScenariosProposed {
+		if frow, err = getFeatureRow(ctx, tx, node); err != nil {
+			return err
+		}
+	}
 	// The active policy is read again here, in the transaction: a generation that moved since the command was handled
 	// makes the proposal stale, and the issue is read again (INT-12).
 	policyMoved := false
-	if ct.current {
+	if ct.current && ct.st.State == stateProposed {
 		g, gerr := s.d.Policies.FenceGenerationTx(ctx, tx, forge.RepoID(ct.st.Ident.Repo))
 		if gerr != nil {
 			return fmt.Errorf("fence active policy generation: %w", gerr)
@@ -284,6 +321,9 @@ func (s *Service) decide(ctx context.Context, tx store.Txn, cmd loop.IssueComman
 	// A grant is acted on only for the open proposal.
 	if missing || !ct.current || grant.Target.Revision != row.CurrentRevision {
 		return fmt.Errorf("%w: the command names no open proposal", loop.ErrRefused)
+	}
+	if ct.st.State == stateScenariosProposed {
+		return s.decideScenarios(ctx, tx, cmd, ct, grant, f, row, frow)
 	}
 	ns, basis, err := s.granted(ct, grant, d)
 	if err != nil {

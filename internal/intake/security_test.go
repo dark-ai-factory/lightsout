@@ -113,7 +113,7 @@ func TestIdeator_EligibilityAtExecution(t *testing.T) { // INT-1, SEC-10
 		pf.set(nil)
 		r.clock.Advance(time.Hour)
 		r.drain()
-		if r.grants() != 1 || r.stateOf(i) != "classified" {
+		if r.grants() != 1 || r.stateOf(i) != "scenarios" {
 			t.Fatalf("after the retry grants %d, state %s", r.grants(), r.stateOf(i))
 		}
 	})
@@ -295,7 +295,7 @@ func TestIntake_ConfirmRacesEditCloseAndSecondConfirmation(t *testing.T) { // SE
 		}
 		r.deliverComment(c1)
 		r.deliverComment(c2)
-		if r.grants() != 1 || r.stateOf(i) != "classified" {
+		if r.grants() != 1 || r.stateOf(i) != "scenarios" {
 			t.Fatalf("grants %d, state %s: want exactly one", r.grants(), r.stateOf(i))
 		}
 		if got := r.denialReasons(); !slices.Equal(got, []string{"stale"}) {

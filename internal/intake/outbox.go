@@ -42,12 +42,31 @@ func (s *Service) effects(ctx context.Context, issue forge.Issue, comments []for
 		return err
 	}
 	st := &p.st
+	if st.State == stateScenarios && st.Scenarios != nil && st.Classification != nil {
+		key := s.scenarioKey(p.node, st.BindingGen, st.Scenarios.Round, st.Classification.Revision)
+		if key != st.Scenarios.Requested {
+			err := s.d.Scenarios.RequestScenarios(ctx, ScenarioRequest{
+				Key: key, Repo: issue.Repo, Number: issue.Number, NodeID: p.node, Round: st.Scenarios.Round,
+				ClassificationRevision: st.Classification.Revision, Previous: rejectionNote(st),
+			})
+			if err != nil {
+				return fmt.Errorf("request scenarios: %w", err)
+			}
+			st.Scenarios.Requested = key
+			p.changed = true
+		}
+	}
+	if st.State == statePlanning {
+		if err := s.planEffects(ctx, issue, p); err != nil {
+			return err
+		}
+	}
 	if st.State == stateRefining && st.Ideator != nil {
 		key := s.refineKey(p.node, st.BindingGen, st.RefineRound, st.InputDigest)
 		if key != st.RefineRequested {
 			err := s.d.Refiner.RequestRefinement(ctx, RefineRequest{
 				Key: key, Repo: issue.Repo, Number: issue.Number, NodeID: p.node, BindingGen: st.BindingGen, Round: st.RefineRound,
-				InputDigest: st.InputDigest,
+				InputDigest: st.InputDigest, ScenarioRejection: rejectionNote(st),
 			})
 			if err != nil {
 				return fmt.Errorf("request refinement: %w", err)
@@ -145,7 +164,7 @@ func (s *Service) reconcile(ctx context.Context, issue forge.Issue, p *plan) err
 			}
 		}
 	}
-	if st.State != stateClassified || st.Classification == nil {
+	if !classifiedPhase(st.State) || st.Classification == nil {
 		return nil // no type before the ideator confirms (INT-3)
 	}
 	return s.reconcileType(ctx, issue, forgeType(st.Classification.Type), p)

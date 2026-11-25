@@ -627,7 +627,7 @@ func TestIntake_FeasibilityAcrossPolicyChange(t *testing.T) { // INT-12
 		r.pol.setErr(nil)
 		r.clock.Advance(time.Hour)
 		r.drain()
-		if r.grants() != 1 || r.stateOf(i) != "classified" {
+		if r.grants() != 1 || r.stateOf(i) != "scenarios" {
 			t.Errorf("after recovery grants %d, state %s", r.grants(), r.stateOf(i))
 		}
 	})
@@ -683,7 +683,7 @@ func TestIntake_NoOwnerGate(t *testing.T) { // INT-8
 	// The only owner of the paths would be bob; alice is no owner and still confirms.
 	rev := r.propose(i, "svc/src/a.go")
 	r.say(i, r.alice, confirmText(rev))
-	if r.grants() != 1 || r.stateOf(i) != "classified" {
+	if r.grants() != 1 || r.stateOf(i) != "scenarios" {
 		t.Fatalf("grants %d, state %s", r.grants(), r.stateOf(i))
 	}
 	rf.mu.Lock()

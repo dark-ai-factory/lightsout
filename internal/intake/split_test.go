@@ -629,7 +629,7 @@ func TestSubmit_KeptChildStaysFeature(t *testing.T) { // INT-11
 	r.say(k, r.alice, confirmText(crev))
 	r.settleAll(k)
 	_, st := r.mustRow(k)
-	if st.State != "classified" || st.Classification == nil || st.Classification.Type != "feature" {
+	if st.State != "scenarios" || st.Classification == nil || st.Classification.Type != "feature" {
 		t.Errorf("child state = %+v", st)
 	}
 	if got := r.issue(k).Type; got != "feature" {

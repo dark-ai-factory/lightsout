@@ -1,0 +1,51 @@
+# Lightsout spec
+
+- Issue: `R_1` #42
+- Key: `dark-mode`
+- Kind: `feature`
+- Plan revision: `cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd`
+- Approved scenario revision: `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
+- Complete: true
+- Estimate: 1000 tokens, 0 GPU seconds, 12 CI minutes
+
+## Scenarios
+
+### `toggle`: Toggle the theme
+
+- **Given** a signed-in user
+- **And** the dark theme is off
+- **When** they press the toggle
+- **Then** the page is dark
+
+### `persist`: Remember it
+
+- **Given** the dark theme is on
+- **When** they reload
+- **Then** the page is still dark
+
+## Spec items
+
+### `s1`
+
+> Add the switch.
+
+### `s2`
+
+> A toggle in the header.
+> It flips the theme.
+
+Scenarios: `toggle`
+
+### `s3`
+
+> Remember the choice.
+
+Scenarios: `persist`
+
+## Pull requests
+
+| ID | Title | Depends on | Spec items | Non-switchable | Cross contracts |
+| --- | --- | --- | --- | --- | --- |
+| `switch` | Add the dark-mode switch (adds the switch, default off) | - | `s1` | no | - |
+| `ui` | Header toggle | `switch` | `s2` | yes (schema) | - |
+| `store` | Persist the choice | `switch` | `s3` | no | `api/openapi.yaml` |

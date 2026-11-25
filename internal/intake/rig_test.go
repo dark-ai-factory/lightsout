@@ -29,8 +29,10 @@ import (
 	"github.com/elliott-davis/lightsout/internal/contract"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/fake"
+	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/intake"
 	"github.com/elliott-davis/lightsout/internal/loop"
+	"github.com/elliott-davis/lightsout/internal/specplan"
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/memstore"
 	"github.com/elliott-davis/lightsout/internal/store/pgstore"
@@ -282,6 +284,11 @@ type rig struct {
 	svc     *intake.Service
 	pol     *policies
 	ref     *refiner
+	sw      *scenarioWriter
+	pw      *planWriter
+	cat     *catalog
+	com     *committer
+	ho      *holdoutsFake
 	logs    *logBuf
 	lp      *loop.Loop
 	router  *loop.Router
@@ -308,7 +315,10 @@ func newRig(t *testing.T, mod ...func(*rigOpts)) *rig {
 	ctx := t.Context()
 	clock := storetest.NewClock()
 	now := func() time.Time { return clock.Now().UTC() }
-	r := &rig{t: t, clock: clock, st: o.mk(t, clock.Now), pol: &policies{}, ref: &refiner{}, opts: o}
+	r := &rig{
+		t: t, clock: clock, st: o.mk(t, clock.Now), pol: &policies{}, ref: &refiner{}, opts: o, sw: &scenarioWriter{}, pw: &planWriter{},
+		cat: &catalog{}, com: newCommitter(), ho: &holdoutsFake{},
+	}
 	r.fg = fake.New(now)
 	var err error
 	if r.repo, err = r.fg.AddRepo(ctx, "app", o.issueTypes); err != nil {
@@ -357,10 +367,13 @@ func newRig(t *testing.T, mod ...func(*rigOpts)) *rig {
 	if o.wrapLoc != nil {
 		loc = o.wrapLoc(r.fg)
 	}
-	r.deps = intake.Deps{Forge: fg, Locator: loc, Store: r.st, Policies: r.pol, Refiner: r.ref, Denials: r.denials, Now: now, Logger: log}
+	r.deps = intake.Deps{
+		Forge: fg, Locator: loc, Store: r.st, Policies: r.pol, Refiner: r.ref, Scenarios: r.sw, Specs: r.pw,
+		Switches: r.cat, Committer: r.com, Holdouts: r.ho, Denials: r.denials, Now: now, Logger: log,
+	}
 	r.cfg = intake.Config{
 		Forge: forgeName, Authz: authz.Config{Forge: forgeName, InstallID: installation}, FactoryActor: r.factory, BuildVersion: buildVer,
-		RefineKeySecret: testRefineSecret,
+		RefineKeySecret: testRefineSecret, Replans: 2,
 	}
 	if o.mutCfg != nil {
 		o.mutCfg(&r.cfg)
@@ -415,6 +428,12 @@ func (r *rig) wire(svc *intake.Service) {
 	cfg := r.opts.loopCfg
 	if cfg.Owner == "" {
 		cfg.Owner = "w1"
+	}
+	if cfg.Workers == 0 {
+		// One worker, so a drain under the rig's frozen clock is deterministic. With several workers, two items of one
+		// issue can race on PostgreSQL, and the loser waits out a backoff that the frozen clock never lets elapse. The
+		// contention tests race the service directly instead.
+		cfg.Workers = 1
 	}
 	r.lp, err = loop.New(loop.Deps{
 		Store: r.st, Now: now, Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
@@ -895,3 +914,202 @@ func (e *editUnknown) mark(id string) {
 	}
 	e.ids[id] = true
 }
+
+// ---- fakes of the plan side ----
+
+// scenarioWriter records scenario requests and is idempotent on the key.
+type scenarioWriter struct {
+	mu   sync.Mutex
+	reqs []intake.ScenarioRequest
+	keys map[string]bool
+	err  error
+}
+
+func (w *scenarioWriter) RequestScenarios(_ context.Context, req intake.ScenarioRequest) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return w.err
+	}
+	if w.keys == nil {
+		w.keys = map[string]bool{}
+	}
+	if w.keys[req.Key] {
+		return nil
+	}
+	w.keys[req.Key] = true
+	w.reqs = append(w.reqs, req)
+	return nil
+}
+
+func (w *scenarioWriter) calls() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.reqs)
+}
+
+func (w *scenarioWriter) last(node string) (intake.ScenarioRequest, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for k := len(w.reqs) - 1; k >= 0; k-- {
+		if w.reqs[k].NodeID == node {
+			return w.reqs[k], true
+		}
+	}
+	return intake.ScenarioRequest{}, false
+}
+
+// planWriter records plan requests and is idempotent on the key.
+type planWriter struct {
+	mu   sync.Mutex
+	reqs []intake.PlanRequest
+	keys map[string]bool
+	err  error
+}
+
+func (w *planWriter) RequestPlan(_ context.Context, req intake.PlanRequest) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return w.err
+	}
+	if w.keys == nil {
+		w.keys = map[string]bool{}
+	}
+	if w.keys[req.Key] {
+		return nil
+	}
+	w.keys[req.Key] = true
+	w.reqs = append(w.reqs, req)
+	return nil
+}
+
+func (w *planWriter) calls() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.reqs)
+}
+
+func (w *planWriter) last(node string) (intake.PlanRequest, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for k := len(w.reqs) - 1; k >= 0; k-- {
+		if w.reqs[k].NodeID == node {
+			return w.reqs[k], true
+		}
+	}
+	return intake.PlanRequest{}, false
+}
+
+// catalog is the switch catalog: the keys each repository has.
+type catalog struct {
+	mu   sync.Mutex
+	keys map[forge.RepoID][]string
+	err  error
+}
+
+func (c *catalog) Keys(_ context.Context, repo forge.RepoID) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.keys[repo]), c.err
+}
+
+func (c *catalog) add(repo forge.RepoID, keys ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.keys == nil {
+		c.keys = map[forge.RepoID][]string{}
+	}
+	c.keys[repo] = append(c.keys[repo], keys...)
+}
+
+// holdoutsFake is the hand-off view of the holdout suite. A test sets the status per issue number.
+type holdoutsFake struct {
+	mu     sync.Mutex
+	status map[holdout.SuiteID]holdout.SuiteStatus
+	err    error
+	calls  int
+	// after, when set, runs after the n-th call returned its answer.
+	hook func(n int)
+}
+
+func (h *holdoutsFake) Status(_ context.Context, id holdout.SuiteID) (holdout.SuiteStatus, error) {
+	h.mu.Lock()
+	h.calls++
+	n, hook, err := h.calls, h.hook, h.err
+	st := h.status[id]
+	h.mu.Unlock()
+	if hook != nil {
+		defer hook(n)
+	}
+	return st, err
+}
+
+func (h *holdoutsFake) set(id holdout.SuiteID, st holdout.SuiteStatus) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.status == nil {
+		h.status = map[holdout.SuiteID]holdout.SuiteStatus{}
+	}
+	h.status[id] = st
+}
+
+// committer is the fake spec committer: it records each write per ref, is idempotent on the key, can pause through a
+// hook and can crash after it accepted a write and before it returns.
+type committer struct {
+	mu     sync.Mutex
+	writes map[string][]intake.SpecCommit // by ref
+	byKey  map[string]intake.SpecRef
+	n      int
+	// before runs at the start of a call (outside the lock): a test pauses or changes the world there.
+	before func(c intake.SpecCommit)
+	// crashAfter, when set, makes the next accepted write fail after it was accepted.
+	crashAfter bool
+}
+
+func newCommitter() *committer {
+	return &committer{writes: map[string][]intake.SpecCommit{}, byKey: map[string]intake.SpecRef{}}
+}
+
+var errCrash = errors.New("committer crashed after the write")
+
+func (c *committer) CommitSpec(_ context.Context, in intake.SpecCommit) (intake.SpecRef, error) {
+	c.mu.Lock()
+	before := c.before
+	c.mu.Unlock()
+	if before != nil {
+		before(in)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ref, ok := c.byKey[in.Key]
+	if !ok {
+		c.n++
+		ref = intake.SpecRef{Ref: specRefOf(in), SHA: fmt.Sprintf("%040x", c.n)}
+		c.byKey[in.Key] = ref
+		c.writes[ref.Ref] = append(c.writes[ref.Ref], in)
+	}
+	if c.crashAfter {
+		c.crashAfter = false
+		return intake.SpecRef{}, errCrash
+	}
+	return ref, nil
+}
+
+func (c *committer) refWrites(ref string) []intake.SpecCommit {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.writes[ref])
+}
+
+func (c *committer) total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+func specRefOf(c intake.SpecCommit) string { return specplan.SpecRef(c.SwitchKey, c.PlanRevision) }
+
+// confirmedState reports whether a feature that was just confirmed is in the state a re-read may or may not have moved
+// on from: classified, or already asking for scenarios.
+func confirmedState(s string) bool { return s == "classified" || s == "scenarios" }

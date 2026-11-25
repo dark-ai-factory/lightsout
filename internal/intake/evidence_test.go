@@ -90,7 +90,7 @@ func TestIntake_ConfirmWhileTheProposalReceiptIsPending(t *testing.T) { // INT-3
 			t.Fatalf("receipts = %+v, want the proposal's not done", st.Receipts)
 		}
 		r.say(i, r.alice, confirmText(rev))
-		if r.grants() != 1 || r.stateOf(i) != "classified" {
+		if r.grants() != 1 || !confirmedState(r.stateOf(i)) {
 			t.Errorf("grants %d, state %s, want the confirmation granted", r.grants(), r.stateOf(i))
 		}
 	})

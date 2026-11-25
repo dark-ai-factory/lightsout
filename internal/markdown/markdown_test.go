@@ -134,3 +134,14 @@ func TestFitGroupsSkipping_SkipsOnlyTheGroupsThatDoNotFit(t *testing.T) {
 		t.Error("no group fits, but there was no error")
 	}
 }
+
+func TestCodeWhole_NeverCuts(t *testing.T) {
+	t.Parallel()
+	got := markdown.CodeWhole(strings.Repeat("#", 2000) + "TAIL")
+	if !strings.Contains(got, "TAIL") || strings.Contains(got, "…") {
+		t.Errorf("cut: %q", got[len(got)-20:])
+	}
+	if got := markdown.CodeWhole(""); got != "`(empty)`" {
+		t.Errorf("empty: %q", got)
+	}
+}

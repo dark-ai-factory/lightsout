@@ -181,6 +181,8 @@ func RunCases(t *testing.T, f Factory, only ...string) {
 		{"RepoRows_RoundTrip_CON2", repoRoundTrip},
 		{"RepoRows_RepoMustEqualID_CON2", repoMismatch},
 		{"RepoRows_CreateRace_CON2", repoCreateRace},
+		{"SwitchRows_ReservationIsPermanent_FLG1", switchReservation},
+		{"SwitchRows_RollbackLeavesNoRow_FLG1", switchRollback},
 	}
 	for _, c := range cases {
 		if len(only) > 0 && !slices.Contains(only, c.name) {

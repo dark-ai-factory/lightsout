@@ -156,7 +156,7 @@ func TestOutbox_ConvergesAfterEditAndOwnWebhooks(t *testing.T) { // INT-3, NFR-5
 		r.later() // a comment post the forge failed is tried again after the loop's backoff
 	}
 	got := r.labels(i)
-	if want := []string{"lightsout:intake-classified", "type:security"}; !slices.Equal(got, want) {
+	if want := []string{"lightsout:intake-scenarios", "type:security"}; !slices.Equal(got, want) {
 		t.Errorf("labels = %v, want %v", got, want)
 	}
 	if is := r.issue(i); is.Type != "feature" {
@@ -204,7 +204,7 @@ func TestOutbox_LabelFallbackSettles(t *testing.T) { // INT-3, NFR-5
 		r.webhooks(i)
 		r.later()
 	}
-	if got, want := r.labels(i), []string{"lightsout:intake-classified", "type:feature", "type:security"}; !slices.Equal(got, want) {
+	if got, want := r.labels(i), []string{"lightsout:intake-scenarios", "type:feature", "type:security"}; !slices.Equal(got, want) {
 		t.Errorf("labels = %v, want %v", got, want)
 	}
 	writes, sets := cf.total(), cf.get("SetIssueType")
@@ -322,7 +322,8 @@ func TestIntake_EveryTransitionAudited(t *testing.T) { // INT-1, NFR-4
 		{"proposed", "refining", "input-changed"},
 		{"refining", "proposed", "proposal"},
 		{"proposed", "classified", "confirmed"},
-		{"classified", "refining", "input-changed"},
+		{"classified", "scenarios", "scenarios-requested"},
+		{"scenarios", "refining", "input-changed"},
 		{"refining", "withdrawn", "closed"},
 		{"withdrawn", "refining", "reopened"},
 	}
@@ -455,7 +456,7 @@ func TestIntake_ContentionMakesProgress(t *testing.T) { //nolint:gocognit // one
 			if failed != 0 {
 				t.FailNow()
 			}
-			if r.grants() != 1 || r.stateOf(i) != "classified" {
+			if r.grants() != 1 || !confirmedState(r.stateOf(i)) {
 				t.Fatalf("grants %d, state %s: want exactly one grant", r.grants(), r.stateOf(i))
 			}
 			if denied != len(comments)-1 {
@@ -464,10 +465,19 @@ func TestIntake_ContentionMakesProgress(t *testing.T) { //nolint:gocognit // one
 			if limit := 10 * (len(comments) + 6); attempts > limit {
 				t.Errorf("%d attempts for %d operations: not bounded progress", attempts, len(comments)+6)
 			}
-			// The state stays consistent: one more pass settles everything.
-			r.settleAll(i)
+			// The state stays consistent and converges within a few passes. On PostgreSQL an item that loses a
+			// compare-and-swap to another item of the same issue is rescheduled after the loop's backoff, and the rig's
+			// clock is frozen, so each pass first lets the backoff elapse.
 			row, st := r.mustRow(i)
-			if st.State != "classified" || row.ApprovedRevision != rev {
+			for range 5 {
+				if st.State == "scenarios" {
+					break
+				}
+				r.later()
+				r.settleAll(i)
+				row, st = r.mustRow(i)
+			}
+			if st.State != "scenarios" || row.ApprovedRevision != rev {
 				t.Errorf("row = %+v, state %+v", row, st)
 			}
 		})

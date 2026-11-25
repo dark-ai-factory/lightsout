@@ -67,7 +67,7 @@ type Store interface {
 }
 type Txn interface {
     RecordDelivery(ctx, forge, deliveryID string, digest Digest, work WorkItem) (new bool, err error) // receipt+enqueue, atomic
-    Get(ctx, kind Kind, id string) (Row, error)                  // Kind: issue, change, feature, train, repo
+    Get(ctx, kind Kind, id string) (Row, error)                  // Kind: issue, change, feature, train, repo, switch
     Put(ctx, row Row, expect Version, expectRevision string) (Version, error)
     Enqueue(ctx, WorkItem) error
     GetSubject / PutSubject / DirtySubjects                     // WI-10c: durable per-subject re-read scheduling (CAS on version)

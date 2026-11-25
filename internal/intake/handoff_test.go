@@ -1,0 +1,467 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package intake_test
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/intake"
+	"github.com/elliott-davis/lightsout/internal/specplan"
+)
+
+func head(c byte) string { return strings.Repeat(string(c), 64) }
+
+func TestHandoff_WaitsOnHoldoutAndListsBlockingIDs(t *testing.T) { // INT-9
+	t.Parallel()
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	r.ho.set(r.suite(i), holdout.SuiteStatus{Head: holdout.Revision(head('a')), Status: holdout.StatusStale, Blocking: []string{"toggle", "persist"}})
+	res, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Waiting || res.Committed || !slices.Equal(res.Blocking, []string{"persist", "toggle"}) {
+		t.Fatalf("result = %+v", res)
+	}
+	if r.com.total() != 0 {
+		t.Error("a spec was committed while the suite was not eligible")
+	}
+	receipts := func() int {
+		n := 0
+		for _, c := range r.factoryComments(i) {
+			if contains(c.Body, "waiting for the holdout suite") {
+				n++
+			}
+		}
+		return n
+	}
+	r.settleAll(i)
+	if receipts() != 1 {
+		t.Fatalf("%d waiting receipts", receipts())
+	}
+	for _, c := range r.factoryComments(i) {
+		if contains(c.Body, "waiting for the holdout suite") && (!contains(c.Body, "`persist`") || !contains(c.Body, "`toggle`")) {
+			t.Errorf("the receipt does not name the blocking scenarios:\n%s", c.Body)
+		}
+	}
+	// The same list again posts nothing; a changed list posts once more.
+	if _, err = r.svc.Handoff(t.Context(), i.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	r.settleAll(i)
+	if receipts() != 1 {
+		t.Errorf("%d waiting receipts after a repeat", receipts())
+	}
+	r.ho.set(r.suite(i), holdout.SuiteStatus{Head: holdout.Revision(head('a')), Status: holdout.StatusStale, Blocking: []string{"toggle"}})
+	if _, err = r.svc.Handoff(t.Context(), i.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	r.settleAll(i)
+	if receipts() != 2 {
+		t.Errorf("%d waiting receipts after a change", receipts())
+	}
+	if got := r.feat(i).LastBlocking; !slices.Equal(got, []string{"toggle"}) {
+		t.Errorf("last blocking = %v", got)
+	}
+	// A holdout that can not be read is an error, not a hand-off.
+	r.ho.mu.Lock()
+	r.ho.err = errors.New("holdout down")
+	r.ho.mu.Unlock()
+	if _, err = r.svc.Handoff(t.Context(), i.NodeID); err == nil {
+		t.Error("an unreadable suite was ignored")
+	}
+}
+
+// specMeta is what the hand-off renders the spec of the issue's current plan from.
+func (r *rig) wantFiles(i forge.Issue) []forge.FileWrite {
+	r.t.Helper()
+	v, err := r.svc.Plan(r.t.Context(), i.NodeID)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	row, _ := r.mustRow(i)
+	_ = row
+	meta := specplan.SpecMeta{Repo: string(i.Repo), Issue: i.Number, PlanRevision: v.Revision, ScenarioRevision: v.Plan.ScenarioRevision}
+	if v.Kind == "feature" {
+		meta.Scenarios = goodScenarios()
+	}
+	files, err := specplan.SpecFiles(meta, v.Plan)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return files
+}
+
+func TestHandoff_CommitsSpecUnderFactoryPath(t *testing.T) { // INT-5
+	t.Parallel()
+	r := newRig(t)
+	i, rev := r.featurePlanned()
+	r.eligible(i, head('a'))
+	res, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRef := specplan.SpecRef("dark-mode", rev)
+	if !res.Committed || res.Ref != wantRef || res.SHA == "" || res.Waiting {
+		t.Fatalf("result = %+v, want ref %s", res, wantRef)
+	}
+	writes := r.com.refWrites(wantRef)
+	if len(writes) != 1 {
+		t.Fatalf("%d writes to %s", len(writes), wantRef)
+	}
+	w := writes[0]
+	if diff := cmp.Diff(r.wantFiles(i), w.Files); diff != "" {
+		t.Errorf("files (-want +got):\n%s", diff)
+	}
+	for _, f := range w.Files {
+		if !strings.HasPrefix(f.Path, ".lightsout/specs/dark-mode/") {
+			t.Errorf("path %s", f.Path)
+		}
+	}
+	wantCommit := intake.SpecCommit{
+		Key: "spec/" + i.NodeID + "/" + rev, Repo: i.Repo, FeatureNode: i.NodeID, Number: i.Number, SwitchKey: "dark-mode", PlanRevision: rev,
+		ScenarioRevision: r.scen(i).Approved.Revision, SuiteHead: head('a'), Files: w.Files,
+	}
+	if diff := cmp.Diff(wantCommit, w); diff != "" {
+		t.Errorf("commit (-want +got):\n%s", diff)
+	}
+	f := r.feat(i)
+	if f.Committed == nil || f.Committed.PlanRevision != rev || f.Committed.SHA != res.SHA || f.Committed.Ref != wantRef || f.Publishing != nil {
+		t.Errorf("feature row = %+v", f)
+	}
+	r.settleAll(i)
+	found := false
+	for _, c := range r.factoryComments(i) {
+		if contains(c.Body, "committed the spec") && contains(c.Body, wantRef) && contains(c.Body, res.SHA) && contains(c.Body, rev) &&
+			contains(c.Body, ".lightsout/specs/dark-mode/spec.md") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("no hand-off receipt")
+	}
+	ts := r.featureTransitions(i.NodeID)
+	if last := ts[len(ts)-1]; last["basis"] != "spec-committed" || last["sha"] != res.SHA {
+		t.Errorf("audit = %v", last)
+	}
+	// A repeat is idempotent: nothing is committed again.
+	again, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil || !again.Committed || again.SHA != res.SHA || r.com.total() != 1 {
+		t.Errorf("repeat = %+v, %v; %d commits", again, err, r.com.total())
+	}
+}
+
+func TestHandoff_PausedStaleHandoffNeverWins(t *testing.T) { //nolint:gocognit // three worlds, each checked the same way // INT-5
+	t.Parallel()
+	tests := []struct {
+		name  string
+		world func(r *rig, i forge.Issue) forge.Issue // changes the world while the hand-off of revision A is paused
+	}{
+		{"a replan and a hand-off of B", func(r *rig, i forge.Issue) forge.Issue {
+			r.replan(i, "more work")
+			if _, err := r.submitFeaturePlan(i, "dark-mode"); err != nil {
+				r.t.Fatal(err)
+			}
+			return i
+		}},
+		{"a title edit and a re-approval", func(r *rig, i forge.Issue) forge.Issue {
+			j := r.reclassify(i, intake.TypeFeature, "Edited idea")
+			srev := r.proposeScenarios(j)
+			r.approveAs(j, r.alice, srev)
+			if _, err := r.svc.SubmitPlan(r.t.Context(), r.planDraft(j, "dark-mode", featurePlan())); err != nil {
+				r.t.Fatal(err)
+			}
+			return j
+		}},
+		{"a transfer", func(r *rig, i forge.Issue) forge.Issue {
+			moved, err := r.fg.TransferIssue(r.t.Context(), r.repo, i.Number, r.repo2)
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			r.deliver(moved)
+			r.deliver(moved)
+			return moved
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			i, revA := r.featurePlanned()
+			r.eligible(i, head('a'))
+			var once sync.Once
+			var after forge.Issue
+			var b intake.HandoffResult
+			var berr error
+			r.com.mu.Lock()
+			r.com.before = func(c intake.SpecCommit) {
+				if c.PlanRevision != revA {
+					return
+				}
+				once.Do(func() {
+					after = tt.world(r, i)
+					if tt.name == "a transfer" {
+						return
+					}
+					r.eligible(after, head('a'))
+					b, berr = r.svc.Handoff(r.t.Context(), after.NodeID)
+				})
+			}
+			r.com.mu.Unlock()
+			_, err := r.svc.Handoff(t.Context(), i.NodeID) // A, paused inside the committer
+			if !errors.Is(err, intake.ErrStaleDraft) {
+				t.Fatalf("the paused hand-off: err = %v, want ErrStaleDraft", err)
+			}
+			f := r.feat(after)
+			if tt.name == "a transfer" {
+				if f.Committed != nil {
+					t.Errorf("committed = %+v after a transfer", f.Committed)
+				}
+				return
+			}
+			if berr != nil || !b.Committed {
+				t.Fatalf("hand-off of B: %+v, %v", b, berr)
+			}
+			if f.Committed == nil || f.Committed.PlanRevision == revA || f.Committed.PlanRevision != f.PlanRevision || f.Committed.SHA != b.SHA {
+				t.Fatalf("committed = %+v, current %s, A was %s", f.Committed, f.PlanRevision, revA)
+			}
+			// B's ref never holds A's files, and A's write went to A's own ref.
+			for _, w := range r.com.refWrites(b.Ref) {
+				if w.PlanRevision != f.PlanRevision {
+					t.Errorf("a write of revision %s on B's ref", w.PlanRevision)
+				}
+			}
+			if b.Ref == specplan.SpecRef("dark-mode", revA) {
+				t.Error("B was committed under A's ref")
+			}
+		})
+	}
+}
+
+func TestHandoff_CrashAfterCommitRecoversSameSHA(t *testing.T) { // INT-5
+	t.Parallel()
+	r := newRig(t)
+	i, rev := r.featurePlanned()
+	r.eligible(i, head('a'))
+	r.com.mu.Lock()
+	r.com.crashAfter = true
+	r.com.mu.Unlock()
+	if _, err := r.svc.Handoff(t.Context(), i.NodeID); !errors.Is(err, errCrash) {
+		t.Fatalf("err = %v", err)
+	}
+	f := r.feat(i)
+	if f.Committed != nil || f.Publishing == nil || f.Publishing.PlanRevision != rev {
+		t.Fatalf("after the crash: %+v", f)
+	}
+	wrote := r.com.byKeyRef("spec/" + i.NodeID + "/" + rev)
+	res, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil || !res.Committed || res.SHA != wrote.SHA || res.Ref != wrote.Ref {
+		t.Fatalf("recovery = %+v, %v; the write was %+v", res, err, wrote)
+	}
+	if r.com.total() != 1 || len(r.com.refWrites(wrote.Ref)) != 1 {
+		t.Errorf("%d commits: the retry wrote again", r.com.total())
+	}
+	if f = r.feat(i); f.Committed == nil || f.Committed.SHA != wrote.SHA || f.Publishing != nil {
+		t.Errorf("feature row = %+v", f)
+	}
+}
+
+func (c *committer) byKeyRef(key string) intake.SpecRef {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.byKey[key]
+}
+
+func TestHandoff_NewPlanRevisionRecommitted(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	i, rev1 := r.featurePlanned()
+	r.eligible(i, head('a'))
+	first, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil || !first.Committed {
+		t.Fatalf("%+v, %v", first, err)
+	}
+	r.replan(i, "more work")
+	if res, herr := r.svc.Handoff(t.Context(), i.NodeID); !errors.Is(herr, intake.ErrStaleDraft) {
+		t.Fatalf("hand-off with a replan pending: %+v, %v", res, herr)
+	}
+	rev2, err := r.submitFeaturePlan(i, "dark-mode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil || !second.Committed || second.Ref == first.Ref || second.SHA == first.SHA {
+		t.Fatalf("second = %+v, %v (first %+v)", second, err, first)
+	}
+	if second.Ref != specplan.SpecRef("dark-mode", rev2) || first.Ref != specplan.SpecRef("dark-mode", rev1) {
+		t.Errorf("refs %s, %s", first.Ref, second.Ref)
+	}
+	if f := r.feat(i); f.Committed == nil || f.Committed.PlanRevision != rev2 {
+		t.Errorf("committed = %+v", f.Committed)
+	}
+	if r.com.total() != 2 {
+		t.Errorf("%d commits", r.com.total())
+	}
+}
+
+func TestHandoff_TaskSkipsHoldout(t *testing.T) { // INT-9
+	t.Parallel()
+	r := newRig(t)
+	i := r.unflaggedPlanning(intake.TypeFix)
+	rev, err := r.svc.SubmitPlan(t.Context(), r.planDraft(i, "", unflaggedPlan()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil || !res.Committed || res.Ref != specplan.SpecRef(specplan.IssueKey(i.Number), rev) {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if r.ho.calls != 0 {
+		t.Errorf("the holdout was asked %d times for an unflagged change", r.ho.calls)
+	}
+	w := r.com.refWrites(res.Ref)[0]
+	if w.SuiteHead != "" || w.ScenarioRevision != "" || !strings.HasPrefix(w.Files[0].Path, ".lightsout/specs/issue-") {
+		t.Errorf("commit = %+v", w)
+	}
+}
+
+func TestHandoff_HoldoutLostDuringCommitNotRecorded(t *testing.T) { // INT-9
+	t.Parallel()
+	for name, after := range map[string]holdout.SuiteStatus{
+		"no longer eligible": {Head: holdout.Revision(head('a')), Status: holdout.StatusStale, Blocking: []string{"toggle"}},
+		"a new head":         {Head: holdout.Revision(head('b')), Status: holdout.StatusActive, Eligible: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			i, rev := r.featurePlanned()
+			r.eligible(i, head('a'))
+			r.com.mu.Lock()
+			r.com.before = func(intake.SpecCommit) { r.ho.set(r.suite(i), after) }
+			r.com.mu.Unlock()
+			res, err := r.svc.Handoff(t.Context(), i.NodeID)
+			if err != nil || !res.Waiting || res.Committed {
+				t.Fatalf("result = %+v, %v", res, err)
+			}
+			f := r.feat(i)
+			if f.Committed != nil || f.Publishing == nil {
+				t.Errorf("feature row = %+v: the spec was recorded", f)
+			}
+			// When the suite is back with the head it had, the same revision commits, under the same key.
+			r.com.mu.Lock()
+			r.com.before = nil
+			r.com.mu.Unlock()
+			r.eligible(i, head('a'))
+			res, err = r.svc.Handoff(t.Context(), i.NodeID)
+			if err != nil || !res.Committed || res.Ref != specplan.SpecRef("dark-mode", rev) || r.com.total() != 1 {
+				t.Errorf("result = %+v, %v, %d commits", res, err, r.com.total())
+			}
+		})
+	}
+}
+
+func TestHandoff_RefusesForeignIssue(t *testing.T) { // SEC-11
+	t.Parallel()
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	r.eligible(i, head('a'))
+	// A forge that answers for another issue is not trusted.
+	if _, err := r.svc.Handoff(t.Context(), "I_not_a_node"); !errors.Is(err, intake.ErrStaleDraft) {
+		t.Errorf("unknown node: err = %v", err)
+	}
+	if r.com.total() != 0 {
+		t.Error("a commit was made")
+	}
+}
+
+func TestHandoff_UnprocessedEditOrCloseIsStale(t *testing.T) { // INT-9, SEC-10
+	t.Parallel()
+	for name, act := range unprocessed() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			i, _ := r.featurePlanned()
+			r.eligible(i, head('a'))
+			act(r, i)
+			if _, err := r.svc.Handoff(t.Context(), i.NodeID); !errors.Is(err, intake.ErrStaleDraft) {
+				t.Fatalf("err = %v, want ErrStaleDraft", err)
+			}
+			if r.com.total() != 0 {
+				t.Error("a spec was committed for an issue with an unprocessed edit or close")
+			}
+			if r.feat(i).Committed != nil {
+				t.Error("a commit was recorded")
+			}
+		})
+	}
+	t.Run("changed during the commit", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		i, _ := r.featurePlanned()
+		r.eligible(i, head('a'))
+		r.com.mu.Lock()
+		r.com.before = func(intake.SpecCommit) {
+			if err := r.fg.EditIssueTitle(t.Context(), i.Repo, i.Number, "Edited while committing"); err != nil {
+				t.Error(err)
+			}
+		}
+		r.com.mu.Unlock()
+		if _, err := r.svc.Handoff(t.Context(), i.NodeID); !errors.Is(err, intake.ErrStaleDraft) {
+			t.Fatalf("err = %v, want ErrStaleDraft", err)
+		}
+		if r.feat(i).Committed != nil {
+			t.Error("a commit was recorded for an issue edited during the commit")
+		}
+	})
+}
+
+func TestHandoff_ConcurrentHandoffsRecordOnce(t *testing.T) { // INT-5, NFR-4
+	t.Parallel()
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	r.eligible(i, head('a'))
+	var inner intake.HandoffResult
+	var innerErr error
+	ran := false
+	r.com.mu.Lock()
+	r.com.before = func(intake.SpecCommit) {
+		if ran {
+			return
+		}
+		ran = true
+		inner, innerErr = r.svc.Handoff(t.Context(), i.NodeID)
+	}
+	r.com.mu.Unlock()
+	outer, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if err != nil || innerErr != nil {
+		t.Fatalf("outer %v, inner %v", err, innerErr)
+	}
+	r.settleAll(i)
+	if !outer.Committed || !inner.Committed || outer.SHA != inner.SHA || outer.Ref != inner.Ref || outer.SHA == "" {
+		t.Errorf("outer %+v, inner %+v", outer, inner)
+	}
+	receipts := 0
+	for _, c := range r.factoryComments(i) {
+		if contains(c.Body, "committed the spec") {
+			receipts++
+		}
+	}
+	records := 0
+	for _, a := range r.featureTransitions(i.NodeID) {
+		if a["basis"] == "spec-committed" {
+			records++
+		}
+	}
+	if receipts != 1 || records != 1 {
+		t.Errorf("%d receipts, %d audit records, want 1 each", receipts, records)
+	}
+}

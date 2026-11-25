@@ -19,14 +19,17 @@ import (
 
 // Digest domains. Each digest starts with its own, so no two kinds can collide.
 const (
-	domainProposal = "lightsout.intake.proposal.v1"
-	domainChoice   = "lightsout.intake.split-choice.v1"
-	domainPending  = "lightsout.intake.pending-input.v1"
-	domainReceipt  = "lightsout.intake.receipt.v1"
-	domainInput    = "lightsout.intake.input.v1"
-	domainTitleBod = "lightsout.intake.titlebody.v1"
-	domainNever    = "lightsout.intake.never.v1"
-	domainRefine   = "lightsout.intake.refine-key.v1"
+	domainProposal    = "lightsout.intake.proposal.v1"
+	domainChoice      = "lightsout.intake.split-choice.v1"
+	domainPending     = "lightsout.intake.pending-input.v1"
+	domainReceipt     = "lightsout.intake.receipt.v1"
+	domainInput       = "lightsout.intake.input.v1"
+	domainTitleBod    = "lightsout.intake.titlebody.v1"
+	domainNever       = "lightsout.intake.never.v1"
+	domainRefine      = "lightsout.intake.refine-key.v1"
+	domainScenarioKey = "lightsout.intake.scenario-key.v1"
+	domainPlanKey     = "lightsout.intake.plan-key.v1"
+	domainReplan      = "lightsout.intake.replan-request.v1"
 )
 
 // lp writes s with an 8-byte big-endian length prefix, so two different field lists never share an encoding.

@@ -1,7 +1,7 @@
 # Intake on GitHub issues (INT-1, INT-2, INT-3, INT-8, INT-11, INT-12)
 
 Status: draft. WI-19 lands the state machine, the proposal and the decision commands, and split execution, all against
-the forge fake. Wiring it into `factory serve`, the production refiner and the GitHub adapter's key lookup are
+the forge fake. WI-20 extends it past the classification (scenarios, plan, hand-off: `specplan.md`). Wiring it into `factory serve`, the production refiner and the GitHub adapter's key lookup are
 follow-ups (see "Follow-ups"). INT-1's clause that GitHub Checks link gate results is out of scope here and stays open
 (see "Moved to WI-20 and WI-18").
 
@@ -32,7 +32,10 @@ Code: `internal/intake`; `internal/loop` (`issues.go`, `events.go`, `command.go`
 | `refining` | The refiner has been asked (or will be) to answer for the current input. |
 | `proposed` | An idea or split proposal is open. `Row.CurrentRevision` holds its revision, and only in this state. |
 | `refused` | The idea cannot be built (INT-12). The receipt says why and how to unblock it. |
-| `classified` | The ideator confirmed an idea. `Row.ApprovedRevision` holds the revision. The type is set on the issue. |
+| `classified` | The ideator confirmed an idea. `Row.ApprovedRevision` holds the revision. The type is set on the issue. Only briefly: the next re-read moves it on (below). |
+| `scenarios` | A classified feature: QE is asked for scenarios (WI-20, `specplan.md`). |
+| `scenarios-proposed` | The scenarios are posted. `Row.CurrentRevision` holds their revision. |
+| `planning` | The scenarios are approved (a task or fix skips them) and the spec writer plans. The feature row holds the plan. |
 | `splitting` | The ideator chose children. The factory is creating and linking them. |
 | `split` | Every kept child is linked or reported as a link conflict. |
 | `withdrawn` | The issue was closed. |
@@ -44,7 +47,12 @@ Transitions, each audited (below):
 - `proposed | refused -> refining` when the input changed, or when the policy generation moved and no reasons remain;
 - `proposed -> refused` when the policy generation moved and the paths now have reasons;
 - `proposed -> classified` (`confirm-classification`) and `proposed -> splitting` (`decide-split`);
-- `classified -> refining` when the title or body changed (a comment alone does not);
+- `classified -> scenarios` for a feature and `classified -> planning` for a task or fix, when `Classification.Revision`
+  equals `ApprovedRevision` (a mismatch moves nothing);
+- `scenarios -> scenarios-proposed` (`SubmitScenarios`), `scenarios-proposed -> planning` (`approve-scenarios`) and
+  `scenarios-proposed -> refining` (`reject-scenarios`, with the ideator's reasons), `scenarios-proposed -> scenarios`
+  when the receipt was tampered with;
+- `classified | scenarios | scenarios-proposed | planning -> refining` when the title or body changed (a comment alone does not);
 - `splitting -> split` when every kept child is linked or a link conflict;
 - any state `-> withdrawn` when the issue is closed, and `withdrawn -> refining` (or `awaiting-ideator` with no ideator)
   when it is reopened.
@@ -312,6 +320,8 @@ Every intake transaction that writes a row takes the issue's subject before the 
 `wanted`, and enqueues a re-read only if none is outstanding, subject first), then `tx.Get`, then `tx.Put` with a
 compare-and-swap, then `tx.Append`. A re-read's commit asks for another re-read only when work is left (the loop's own
 settle already holds the subject). A transaction that creates another row (a child) asks for that row's re-read first.
+From WI-20 the order extends to the feature and switch rows: issue row, then feature row, then switch row, authz in
+between, the audit records last (`specplan.md`).
 
 ## Audit
 
@@ -321,10 +331,15 @@ issue subject, target = the new state, outcome `ok`, and the attributes `from`, 
 
 ## Moved to WI-20 and WI-18
 
-- Moved to WI-20: `holdout.IntentSource`; `reject-scenarios` with the rejection comment stored in the same transaction
-  as the state change; the production call sites of `activation.PublishPlan` and `switches.CheckOutput` (shared with
-  WI-18; WI-12q must land before the first `PublishPlan` call); the INT-1 clause that GitHub Checks link gate results.
-- INT-1's Checks clause stays open until a production-path test follows the link from the issue to a gate result.
+- WI-20 landed (`specplan.md`): `holdout.IntentSource` (`Service.Current`); `approve-scenarios` and `reject-scenarios`,
+  the rejection comment stored in the same transaction as the state change; the scenarios, the plan, replans and the
+  hand-off. The commands of this file (`confirm-classification`, `decide-split`) are unchanged, and so is the scenario
+  commands' use of the same router and authorizer: a scenario command is checked against the row's scenario proposal, and
+  a verb of another operation is denied as the wrong operation.
+- Moved to WI-18: the production call sites of `activation.PublishPlan` and `switches.CheckOutput` (WI-12q must land
+  before the first `PublishPlan` call); the INT-1 clause that GitHub Checks link gate results. These criteria are still
+  open, and INT-1's Checks clause stays open until a production-path test follows the link from the issue to a gate
+  result.
 
 ## Follow-ups
 
@@ -334,9 +349,8 @@ issue subject, target = the new state, outcome `ok`, and the attributes `from`, 
 - **WI-19c**: `MinIdeatorPermission` in install config. Revisit the `write` default for product managers.
 - **WI-19d**: `sub_issues` re-reads and human unlinking.
 - **WI-19e**: re-evaluate refused issues when policy activation changes, without an issue event.
-- **WI-20 owns the switch of each split child (INT-11, FLG-1).** Every kept split child gets its own switch, minted
-  when WI-20 plans it. Intake creates and links the children and leaves their switches to the plan. The test WI-20
-  must add: after `decide-split` keeps two children, planning yields two distinct switch IDs, each bound to one
-  child's node.
+- **The switch of each split child (INT-11, FLG-1)** is minted by its own plan (`specplan.md`): every kept child is a
+  feature of its own and gets a distinct switch ID, reserved as a `switch` row bound to the child's node
+  (`TestPlan_SplitChildrenGetDistinctSwitches`).
 - **WI-12j** must supply `forge.Issue.ContentVersion` (for example from the issue's last body edit time and its title
   rename events): intake digests it so an edit that is reverted before the factory looks still withdraws a proposal.

@@ -16,6 +16,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/authz"
 	"github.com/elliott-davis/lightsout/internal/contract"
 	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/loop"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -83,6 +84,9 @@ type RefineRequest struct {
 	// Round is the refinement round of the issue: it grows each time the issue goes back to refinement.
 	Round       int
 	InputDigest string
+	// ScenarioRejection is the ideator's reasons for rejecting scenarios, when this refinement follows a rejection
+	// (INT-4). It is untrusted text.
+	ScenarioRejection *RejectionNote
 }
 
 // Refiner starts a refinement of an issue's input. The refiner answers by calling [Service.Submit]. It must be
@@ -98,6 +102,13 @@ type Deps struct {
 	Store    store.Store
 	Policies Policies
 	Refiner  Refiner
+	// Scenarios asks QE for scenarios, Specs asks the spec writer for plans, Switches lists the switch keys a repository
+	// has, Committer commits the spec at hand-off and Holdouts reports the hand-off state of a suite.
+	Scenarios ScenarioWriter
+	Specs     SpecWriter
+	Switches  SwitchCatalog
+	Committer SpecCommitter
+	Holdouts  Holdouts
 	// Denials records denials outside the transaction (see [authz.Auditor]).
 	Denials authz.Auditor
 	Now     func() time.Time
@@ -123,6 +134,9 @@ type Config struct {
 	// RefineKeySecret keys the refinement request keys (at least [MinRefineKeySecret] bytes, from the install's
 	// secrets). Without it a draft could answer another issue's request (SEC-1).
 	RefineKeySecret []byte
+	// Replans is how many times a plan may be replanned before the feature escalates (INT-15). It comes from the
+	// install's Timers().Replans and is at least 1.
+	Replans int
 }
 
 // MinRefineKeySecret is the shortest refine-key secret [New] accepts.
@@ -141,8 +155,9 @@ type Service struct {
 }
 
 var (
-	_ loop.IssueRereader = (*Service)(nil)
-	_ loop.IssueHandler  = (*Service)(nil)
+	_ loop.IssueRereader   = (*Service)(nil)
+	_ loop.IssueHandler    = (*Service)(nil)
+	_ holdout.IntentSource = (*Service)(nil)
 )
 
 // New validates the dependencies and the configuration.
@@ -158,6 +173,16 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("intake: nil policies")
 	case d.Refiner == nil:
 		return nil, errors.New("intake: nil refiner")
+	case d.Scenarios == nil:
+		return nil, errors.New("intake: nil scenario writer")
+	case d.Specs == nil:
+		return nil, errors.New("intake: nil spec writer")
+	case d.Switches == nil:
+		return nil, errors.New("intake: nil switch catalog")
+	case d.Committer == nil:
+		return nil, errors.New("intake: nil spec committer")
+	case d.Holdouts == nil:
+		return nil, errors.New("intake: nil holdouts")
 	case d.Denials == nil:
 		return nil, errors.New("intake: nil denial auditor")
 	case d.Now == nil:
@@ -174,6 +199,8 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("intake: max children %d, want 0 (the default) to %d", cfg.MaxChildren, DefaultMaxChildren)
 	case len(cfg.RefineKeySecret) < MinRefineKeySecret:
 		return nil, fmt.Errorf("intake: refine key secret needs at least %d bytes", MinRefineKeySecret)
+	case cfg.Replans < 1:
+		return nil, fmt.Errorf("intake: replans %d, want at least 1", cfg.Replans)
 	case cfg.CreateSettle < 0:
 		return nil, errors.New("intake: negative create settle time")
 	case cfg.MinIdeatorPermission != forge.PermUnknown && !cfg.MinIdeatorPermission.AtLeast(forge.PermRead):
@@ -193,7 +220,7 @@ func New(d Deps, cfg Config) (*Service, error) {
 	if _, err := authz.New(cfg.Authz, ideatorRoles{}, d.Denials, d.Now); err != nil {
 		return nil, fmt.Errorf("intake: %w", err)
 	}
-	g, err := loop.NewGrammar(map[string]bool{VerbConfirm: false, VerbDecide: true})
+	g, err := loop.NewGrammar(map[string]bool{VerbConfirm: false, VerbDecide: true, VerbApproveScenarios: false, VerbRejectScenarios: false})
 	if err != nil {
 		return nil, fmt.Errorf("intake: %w", err)
 	}
@@ -205,6 +232,8 @@ func (s *Service) IssueVerbs() []loop.IssueVerb {
 	return []loop.IssueVerb{
 		{Name: VerbConfirm, Operation: authz.OpConfirmClassification, Handler: s},
 		{Name: VerbDecide, Operation: authz.OpDecideSplit, Choice: true, Handler: s},
+		{Name: VerbApproveScenarios, Operation: authz.OpApproveScenarios, Handler: s},
+		{Name: VerbRejectScenarios, Operation: authz.OpRejectScenarios, Handler: s},
 	}
 }
 

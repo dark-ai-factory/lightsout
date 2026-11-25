@@ -143,7 +143,11 @@ func TestIntake_ConfirmClassificationSetsType(t *testing.T) { //nolint:gocognit 
 				r.say(i, r.alice, confirmText(rev))
 				r.settleAll(i)
 				row, st := r.mustRow(i)
-				if st.State != "classified" || row.ApprovedRevision != rev || row.CurrentRevision != "" || st.Classification == nil ||
+				wantState := "planning"
+				if k.idea == "feature" {
+					wantState = "scenarios"
+				}
+				if st.State != wantState || row.ApprovedRevision != rev || row.CurrentRevision != "" || st.Classification == nil ||
 					st.Classification.Type != k.idea {
 					t.Fatalf("row = %+v, state = %+v", row, st)
 				}
@@ -162,7 +166,7 @@ func TestIntake_ConfirmClassificationSetsType(t *testing.T) { //nolint:gocognit 
 						t.Errorf("type labels = %v, want exactly type:%s", typed, k.want)
 					}
 				}
-				if !has(got.Labels, "lightsout:intake-classified") || has(got.Labels, "lightsout:intake-proposed") {
+				if !has(got.Labels, "lightsout:intake-"+wantState) || has(got.Labels, "lightsout:intake-proposed") {
 					t.Errorf("labels = %v", got.Labels)
 				}
 				if r.grants() != 1 {

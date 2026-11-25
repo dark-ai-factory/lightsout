@@ -537,7 +537,7 @@ func TestIntake_ApprovalDroppedWithTheAuthority(t *testing.T) { // NFR-5
 		rev := r.propose(i)
 		r.say(i, r.alice, confirmText(rev))
 		r.settleAll(i)
-		if row, st := r.mustRow(i); st.State != "classified" || row.ApprovedRevision != rev {
+		if row, st := r.mustRow(i); st.State != "scenarios" || row.ApprovedRevision != rev {
 			t.Fatalf("state %s, approved %q", st.State, row.ApprovedRevision)
 		}
 		if err := r.fg.EditIssue(t.Context(), i.Repo, i.Number, "something else"); err != nil {

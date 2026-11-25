@@ -20,10 +20,24 @@ import (
 // be forged by input that contains it.
 func Escape(s string, limit int) string { return Safe(yamlsafe.Escape(s, limit)) }
 
+// EscapeWhole is Escape with no cut: text that is approved or acted on must be shown in full, so the limit is
+// the most the escaping can ever produce (10 bytes per input byte) and the text is never truncated. Callers bound
+// the size of the whole rendering instead.
+func EscapeWhole(s string) string { return Escape(s, 10*len(s)+len("…")) }
+
 // Code is [Escape] inside a code span. Escape replaces backticks, so the span cannot be closed early. An empty
 // string renders as "`(empty)`".
 func Code(s string, limit int) string {
 	e := Escape(s, limit)
+	if e == "" {
+		e = "(empty)"
+	}
+	return "`" + e + "`"
+}
+
+// CodeWhole is [Code] built on [EscapeWhole]: it never cuts.
+func CodeWhole(s string) string {
+	e := EscapeWhole(s)
 	if e == "" {
 		e = "(empty)"
 	}

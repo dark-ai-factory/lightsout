@@ -232,7 +232,7 @@ func (s *Service) recordIdentified(ctx context.Context, node string, i int, crea
 		if _, perr := tx.Put(ctx, out, 0, ""); perr != nil {
 			return nil, fmt.Errorf("put child row: %w", perr)
 		}
-		return []audit.Record{s.transitionRecord(&child, created.NodeID, "none", basisSplitChild, "")}, nil
+		return []audit.Record{s.transitionRecord(&child, created.NodeID, stateNone, basisSplitChild, "")}, nil
 	})
 	if errors.Is(err, errSkip) {
 		return nil

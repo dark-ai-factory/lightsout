@@ -79,3 +79,16 @@ func TestUnicodeTablesAgree(t *testing.T) {
 		}
 	}
 }
+
+func TestSwitchRowValidate(t *testing.T) { // FLG-1
+	t.Parallel()
+	ok := store.Row{Kind: store.KindSwitch, ID: "R_kgDOabc/dark-mode", Repo: "R_kgDOabc", SchemaVersion: 1, Payload: []byte(`{}`)}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	bad := ok
+	bad.Kind = "switches"
+	if err := bad.Validate(); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("unknown kind: err = %v, want ErrInvalid", err)
+	}
+}

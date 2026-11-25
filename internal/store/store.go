@@ -73,13 +73,18 @@ type Kind string
 
 // Row kinds.
 const (
-	KindIssue   Kind = "issue"
-	KindChange  Kind = "change"
+	KindIssue  Kind = "issue"
+	KindChange Kind = "change"
+	// KindFeature is a feature's planning state (WI-20). Its ID is the node ID of the issue the feature comes from.
 	KindFeature Kind = "feature"
 	KindTrain   Kind = "train"
 	// KindRepo is a managed repository's active contract-policy pointer (CON-2). Its ID is the forge repository ID and
 	// equals Row.Repo, CurrentRevision is the active policy commit SHA and the payload is opaque to the store.
 	KindRepo Kind = "repo"
+	// KindSwitch reserves a feature switch key in a repository (FLG-1). Its ID is "<repo>/<key>" and Repo is the
+	// repository. The row is a permanent reservation: it is created once (expect 0) and never deleted, so a key is
+	// never handed out twice, even after the feature that minted it was superseded.
+	KindSwitch Kind = "switch"
 )
 
 // Version is a row's compare-and-swap counter. It starts at 1 when the row is created. It is distinct from the
@@ -119,7 +124,7 @@ type Row struct {
 // Validate checks the row's own invariants. The error wraps [ErrInvalid].
 func (r Row) Validate() error {
 	switch r.Kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch:
 	default:
 		return invalidf("row kind %q", string(r.Kind))
 	}
@@ -434,7 +439,7 @@ func ValidateKey(name, s string) error { return checkKey(name, s) }
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {
 	switch kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch:
 	default:
 		return invalidf("row kind %q", string(kind))
 	}

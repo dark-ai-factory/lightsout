@@ -84,7 +84,7 @@ func TestIssueVerb_CommandAndConversationStayDistinct(t *testing.T) { //nolint:g
 		}, wantState: "refining", refineMore: 1},
 		{name: "a valid command is granted and is not input", post: func(r *rig, i forge.Issue, rev string, _ *editUnknown) forge.Comment {
 			return mustComment(r, i, r.alice, confirmText(rev))
-		}, wantState: "classified", wantGrants: 1},
+		}, wantState: "scenarios", wantGrants: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -125,7 +125,7 @@ func TestIssueVerb_CommandAndConversationStayDistinct(t *testing.T) { //nolint:g
 			case tt.wantDenial != "" && (len(got) != denials+1 || got[len(got)-1] != tt.wantDenial):
 				t.Errorf("denials %v, want one new %q", got, tt.wantDenial)
 			}
-			if tt.wantState == "classified" && st.InputDigest != before.InputDigest {
+			if tt.wantState == "scenarios" && st.InputDigest != before.InputDigest {
 				t.Error("a granted command changed the input digest: it was counted as conversation")
 			}
 		})

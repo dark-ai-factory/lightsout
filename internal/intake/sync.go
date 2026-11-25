@@ -29,6 +29,18 @@ const (
 	basisTampered     = "proposal-tampered"
 )
 
+// featureOp is what a re-read does to the feature row in the transaction that records the plan: a task or fix that was
+// classified gets one (resetting an earlier one), and one whose issue left the classified phase is superseded or
+// withdrawn. prev is the row as it was read, nil if there was none; next is the state to write.
+type featureOp struct {
+	prev    *store.Row
+	next    featureState
+	from    string
+	to      string
+	basis   string
+	created bool
+}
+
 type transition struct{ from, to, basis, revision string }
 
 // plan is what one re-read decided: the state the row must have, the transitions that lead to it, and whether work
@@ -45,6 +57,8 @@ type plan struct {
 	changed     bool
 	// postErr is why a receipt could not be posted: the pass waits and tries again (see RereadIssue).
 	postErr error
+	// feat is the change of the feature row this re-read makes, or nil.
+	feat *featureOp
 }
 
 func (p *plan) move(to, basis string) {
@@ -159,7 +173,7 @@ func (s *Service) plan(ctx context.Context, issue forge.Issue, comments []forge.
 		st.TitleBodyDigest = titleBodyDigest(issue)
 		p.st = st
 		p.changed = true
-		p.transitions = []transition{{from: "none", to: st.State, basis: basisArrival}}
+		p.transitions = []transition{{from: stateNone, to: st.State, basis: basisArrival}}
 		return p, nil
 	}
 	orig := cur.st
@@ -188,7 +202,7 @@ func (s *Service) plan(ctx context.Context, issue forge.Issue, comments []forge.
 			s.toRefining(&p, basisInputChanged)
 			p.st.InputDigest, p.st.TitleBodyDigest = fresh, tb
 		}
-	case stateClassified:
+	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning:
 		if tb != p.st.TitleBodyDigest {
 			s.toRefining(&p, basisInputChanged)
 			p.st.InputDigest, p.st.TitleBodyDigest = fresh, tb
@@ -197,21 +211,12 @@ func (s *Service) plan(ctx context.Context, issue forge.Issue, comments []forge.
 	if p.st.State == stateRefining && (p.st.InputDigest != fresh || p.st.TitleBodyDigest != tb) {
 		p.st.InputDigest, p.st.TitleBodyDigest = fresh, tb // a transfer or a reopening: the input is read again
 	}
-	if p.st.State == stateProposed {
-		// The proposal the ideator confirms is the comment the factory posted. If it was edited, replaced or deleted,
-		// the revision in it is not what the ideator saw: the issue is refined again and gets a new proposal (SEC-11).
-		if _, tampered := s.proposalIntact(&p.st, comments); tampered {
-			s.toRefining(&p, basisTampered)
-			p.st.InputDigest, p.st.TitleBodyDigest = fresh, tb
-		}
-	}
-	if p.st.State == stateProposed || p.st.State == stateRefused {
-		if err := s.refeasibility(ctx, issue, &p); err != nil {
-			return plan{}, err
-		}
+	s.checkReceipts(&p, comments, fresh, tb)
+	if err := s.followUp(ctx, issue, &p, orig.State); err != nil {
+		return plan{}, err
 	}
 	switch p.st.State {
-	case stateClassified, stateSplitting, stateSplit:
+	case stateClassified, stateScenarios, stateScenariosProposed, statePlanning, stateSplitting, stateSplit:
 	default:
 		// The approval belongs to the classification or the split it granted. Once that authority is dropped (an edit,
 		// a reopening, a transfer) the row keeps no approved revision (NFR-5).
@@ -221,6 +226,44 @@ func (s *Service) plan(ctx context.Context, issue forge.Issue, comments []forge.
 	return p, nil
 }
 
+// checkReceipts sends an issue back when the comment it asks the ideator to answer was edited, replaced or deleted: the
+// revision in it is not what the ideator saw (SEC-11).
+func (s *Service) checkReceipts(p *plan, comments []forge.Comment, fresh, tb string) {
+	switch p.st.State {
+	case stateProposed:
+		// The proposal the ideator confirms is the comment the factory posted: the issue is refined again and gets a new proposal.
+		if _, tampered := s.proposalIntact(&p.st, comments); tampered {
+			s.toRefining(p, basisTampered)
+			p.st.InputDigest, p.st.TitleBodyDigest = fresh, tb
+		}
+	case stateScenariosProposed:
+		// The scenarios are asked for again.
+		if _, tampered := s.scenariosIntact(&p.st, comments); tampered {
+			p.st.Scenarios.Proposed = nil
+			dropUndone(&p.st, receiptScenarios)
+			p.st.Scenarios.Requested, p.st.Scenarios.AnsweredKey = "", ""
+			p.st.Scenarios.Round++
+			p.move(stateScenarios, basisScenariosTampered)
+		}
+	}
+}
+
+// followUp does what the state the checks left the issue in requires: the next phase of a classified issue, the
+// feasibility of an open proposal, and the feature row of an issue that left the classified phase.
+func (s *Service) followUp(ctx context.Context, issue forge.Issue, p *plan, from string) error {
+	if p.st.State == stateClassified {
+		if err := s.advanceClassified(ctx, p); err != nil {
+			return err
+		}
+	}
+	if p.st.State == stateProposed || p.st.State == stateRefused {
+		if err := s.refeasibility(ctx, issue, p); err != nil {
+			return err
+		}
+	}
+	return s.supersedeFeature(ctx, p, from)
+}
+
 // clearOpen drops what an open proposal, a refusal or a classification held, and the request for refinement with it.
 // That starts a new refinement round: the next request gets a key no earlier request had.
 //
@@ -228,6 +271,7 @@ func (s *Service) plan(ctx context.Context, issue forge.Issue, comments []forge.
 // afterwards as if it were open. Decision and conflict receipts record things that happened and stay.
 func clearOpen(st *issueState) {
 	st.Proposal, st.Refusal, st.Classification = nil, nil, nil
+	dropScenarioRound(st)
 	dropUndone(st, receiptProposal, receiptQuestions, receiptRefusal)
 	st.RefineRequested = ""
 	st.RefineRound++
@@ -250,6 +294,84 @@ func dropUndone(st *issueState, kinds ...string) {
 func (s *Service) toRefining(p *plan, basis string) {
 	clearOpen(&p.st)
 	p.move(stateRefining, basis)
+}
+
+// advanceClassified moves an issue whose classification the ideator confirmed (and whose approved revision is the
+// classification's) on: a feature to the scenarios, a task or fix straight to the plan, creating or resetting its
+// feature row in the transaction that records this. A classification that does not match the approved revision moves
+// nothing (INT-3).
+func (s *Service) advanceClassified(ctx context.Context, p *plan) error {
+	cl := p.st.Classification
+	if cl == nil || cl.Revision == "" || cl.Revision != p.approved {
+		return nil
+	}
+	switch cl.Type {
+	case TypeFeature:
+		startScenarios(p)
+	case TypeTask, TypeFix:
+		prev, err := s.readFeatureRow(ctx, p.node)
+		if err != nil {
+			return err
+		}
+		var old *featureState
+		if prev != nil {
+			o, derr := decodeFeature(*prev)
+			if derr != nil {
+				return derr
+			}
+			old = &o
+		}
+		next := resetFeature(old, &p.st)
+		p.st.Feature = &featureLink{Round: next.Round, State: next.State, Key: next.Key}
+		p.feat = &featureOp{prev: prev, next: next, from: stateNone, to: featPlanning, basis: basisPlanRequested, created: true}
+		if old != nil {
+			p.feat.from = old.State
+		}
+		p.move(statePlanning, basisPlanRequested)
+	}
+	return nil
+}
+
+// supersedeFeature marks the feature row superseded when the issue left the classified phase for refinement (or
+// awaiting an ideator), and withdrawn when the issue was closed: the plan belonged to an intent that is gone.
+func (s *Service) supersedeFeature(ctx context.Context, p *plan, from string) error {
+	if p.feat != nil || !classifiedPhase(from) || classifiedPhase(p.st.State) {
+		return nil
+	}
+	prev, err := s.readFeatureRow(ctx, p.node)
+	if err != nil || prev == nil {
+		return err
+	}
+	old, err := decodeFeature(*prev)
+	if err != nil {
+		return err
+	}
+	if old.State == featSuperseded || old.State == featWithdrawn {
+		return nil
+	}
+	to, basis := featSuperseded, basisSuperseded
+	if p.st.State == stateWithdrawn {
+		to, basis = featWithdrawn, basisFeatWithdrawn
+	}
+	next := old.clone()
+	next.State = to
+	p.st.Feature = &featureLink{Round: next.Round, State: to, Key: next.Key, PlanRevision: next.PlanRevision}
+	p.feat = &featureOp{prev: prev, next: next, from: old.State, to: to, basis: basis}
+	return nil
+}
+
+// readFeatureRow reads the feature row of a node in a transaction of its own, nil when there is none.
+func (s *Service) readFeatureRow(ctx context.Context, node string) (*store.Row, error) {
+	var out *store.Row
+	err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		var gerr error
+		out, gerr = getFeatureRow(ctx, tx, node)
+		return gerr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read feature row: %w", err)
+	}
+	return out, nil
 }
 
 // bind returns the principal an issue is bound to on arrival (and on transfer): its author, when the author is a
@@ -286,6 +408,10 @@ func (s *Service) transfer(ctx context.Context, issue forge.Issue, p *plan) erro
 	st.Ideator = bound
 	st.PolicyGeneration = 0
 	clearOpen(st)
+	// An approval and the reasons of a rejection belong to the identity and the ideator they were made for (SEC-11).
+	if st.Scenarios != nil {
+		st.Scenarios.LastRejection, st.Scenarios.EverApproved = nil, false
+	}
 	kept := st.Receipts[:0:0]
 	for _, r := range st.Receipts {
 		if r.Done {
@@ -382,25 +508,18 @@ func (s *Service) commitPlan(p plan) func(context.Context, store.Txn) error {
 		return nil
 	}
 	return func(ctx context.Context, tx store.Txn) error {
+		if p.feat != nil && p.feat.created {
+			// The request for the next pass comes first, as in every transaction of the write order: the plan for a
+			// task or fix is asked for by the pass that sees the feature row.
+			if werr := loop.WantReread(ctx, tx, loop.IssueSubject(s.cfg.Forge, forge.RepoID(p.st.Ident.Repo), p.st.Ident.Number)); werr != nil {
+				return werr
+			}
+		}
 		row, err := tx.Get(ctx, store.KindIssue, p.node)
-		switch {
-		case p.exists && errors.Is(err, store.ErrNotFound):
-			return fmt.Errorf("%w: the issue row vanished", store.ErrConflict)
-		case !p.exists && err == nil:
-			return fmt.Errorf("%w: the issue row appeared", store.ErrConflict)
-		case err != nil && !errors.Is(err, store.ErrNotFound):
-			return fmt.Errorf("get issue row: %w", err)
-		case p.exists && row.Version != p.version:
-			return fmt.Errorf("%w: the issue row moved since it was read", store.ErrConflict)
+		if cerr := p.checkRead(row, err); cerr != nil {
+			return cerr
 		}
-		if !p.changed {
-			return nil
-		}
-		revision := ""
-		if p.st.State == stateProposed && p.st.Proposal != nil {
-			revision = p.st.Proposal.Revision
-		}
-		out, err := p.st.row(p.node, revision, p.approved)
+		out, err := p.st.row(p.node, p.currentRevision(), p.approved)
 		if err != nil {
 			return err
 		}
@@ -412,6 +531,11 @@ func (s *Service) commitPlan(p plan) func(context.Context, store.Txn) error {
 		if err != nil {
 			return fmt.Errorf("put issue row: %w", err)
 		}
+		if p.feat != nil {
+			if ferr := s.commitFeature(ctx, tx, p); ferr != nil {
+				return ferr
+			}
+		}
 		for _, t := range p.transitions {
 			v := p.st
 			v.State = t.to
@@ -421,6 +545,32 @@ func (s *Service) commitPlan(p plan) func(context.Context, store.Txn) error {
 		}
 		return nil
 	}
+}
+
+// checkRead requires the issue row to be as it was when the plan was made: absent if it was absent, at the same version.
+func (p *plan) checkRead(row store.Row, err error) error {
+	switch {
+	case p.exists && errors.Is(err, store.ErrNotFound):
+		return fmt.Errorf("%w: the issue row vanished", store.ErrConflict)
+	case !p.exists && err == nil:
+		return fmt.Errorf("%w: the issue row appeared", store.ErrConflict)
+	case err != nil && !errors.Is(err, store.ErrNotFound):
+		return fmt.Errorf("get issue row: %w", err)
+	case p.exists && row.Version != p.version:
+		return fmt.Errorf("%w: the issue row moved since it was read", store.ErrConflict)
+	}
+	return nil
+}
+
+// currentRevision is the revision of the proposal the row asks the ideator to answer, "" when there is none.
+func (p *plan) currentRevision() string {
+	switch {
+	case p.st.State == stateProposed && p.st.Proposal != nil:
+		return p.st.Proposal.Revision
+	case p.st.State == stateScenariosProposed && p.st.Scenarios != nil && p.st.Scenarios.Proposed != nil:
+		return p.st.Scenarios.Proposed.Revision
+	}
+	return ""
 }
 
 // mutateRow runs fn on a copy of the row's state in a transaction of its own and writes it back with a
@@ -461,4 +611,25 @@ func (s *Service) mutateRow(ctx context.Context, node string, wants []store.Subj
 		}
 		return nil
 	})
+}
+
+// commitFeature writes the change of the feature row a re-read decided, if the row is still as it was read, and its
+// audit record. It runs after the issue row is written and before the audit records of the issue.
+func (s *Service) commitFeature(ctx context.Context, tx store.Txn, p plan) error {
+	cur, err := getFeatureRow(ctx, tx, p.node)
+	if err != nil {
+		return err
+	}
+	if (cur == nil) != (p.feat.prev == nil) || (cur != nil && (cur.Version != p.feat.prev.Version || cur.CurrentRevision != p.feat.prev.CurrentRevision)) {
+		return fmt.Errorf("%w: the feature row moved since it was read", store.ErrConflict)
+	}
+	if perr := putFeatureRow(ctx, tx, p.node, &p.feat.next, cur); perr != nil {
+		return perr
+	}
+	st := p.st
+	rec := s.featureRecord(&st, p.node, p.feat.from, p.feat.to, p.feat.basis, nil)
+	if _, err = tx.Append(ctx, rec); err != nil {
+		return fmt.Errorf("append feature transition: %w", err)
+	}
+	return nil
 }
