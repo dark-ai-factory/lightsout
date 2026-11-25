@@ -170,6 +170,7 @@ const INTEGRATE = {
     rebased: bool,
     make_check_after_rebase: { type: 'string', enum: ['passed', 'failed', 'not_needed'] },
     worktree_removed: bool,
+    code_sha: { type: 'string', description: 'the code commit SHA as it landed on main (differs from the pre-rebase SHA when rebased)' },
     unsigned_commits: { type: 'array', items: str, description: 'SHAs on main (after any rebase) from this item that carry no gpgsig' },
     error: str,
   },
@@ -382,8 +383,8 @@ if (!record || !record.ok) return fail('record', record ? record.error : 'record
 phase('Integrate')
 const integ = await agent(`Fast-forward main to ${BRANCH} (it should end at the docs commit ${record.docs_sha || '(see git log)'}, on top of the code commit ${commit.sha}). Never push, force, stash or reset.
 1. In ${REPO}: \`git symbolic-ref --short HEAD\` must be "main", and \`git status --porcelain --untracked-files=no\` must be empty. Untracked files are fine unless ${BRANCH} adds the same paths. If either check fails, report integrated=false with the reason and stop.
-2. If \`git -C ${WT} merge-base --is-ancestor main ${BRANCH}\` fails (main moved), run \`git -C ${WT} rebase main\`. On any conflict, run \`git rebase --abort\` and report integrated=false. After a clean rebase, run \`make check\` in ${WT} (and \`make test-postgres\` if the change touches ${STORE_PATHS}; ${PG}). Check that both rebased commits are still signed (\`git cat-file commit <sha> | grep -q '^gpgsig'\`) and signed off. ${ALLOW_UNSIGNED ? 'If the rebase fails only because signing fails, abort it and run `git rebase --no-gpg-sign main` instead; unsigned commits are allowed in this run. ' : ''}Set rebased=true.
-3. \`git -C ${REPO} merge --ff-only ${BRANCH}\`. Then check that \`git -C ${REPO} rev-parse main\` equals \`git -C ${WT} rev-parse ${BRANCH}\`, and report main_sha.
+2. If \`git -C ${WT} merge-base --is-ancestor main ${BRANCH}\` fails (main moved), run \`git -C ${WT} rebase main\`. On any conflict, run \`git rebase --abort\` and report integrated=false. After a clean rebase, run \`make check\` in ${WT} (and \`make test-postgres\` if the change touches ${STORE_PATHS}; ${PG}). The rebase gives the code commit a new SHA, and the docs commit still cites the old one (${commit.sha}). Replace every occurrence of the old SHA (its 7-character short form, and the full form) in the files the docs commit changed with the new code commit's SHA in the same form, then \`git commit --amend --no-edit\` the docs commit (keep the sign-off), and run \`git -C ${WT} log -1 -p\` to confirm no old SHA is left. Check that both rebased commits are still signed (\`git cat-file commit <sha> | grep -q '^gpgsig'\`) and signed off. ${ALLOW_UNSIGNED ? 'If the rebase fails only because signing fails, abort it and run `git rebase --no-gpg-sign main` instead; unsigned commits are allowed in this run. ' : ''}Set rebased=true.
+3. \`git -C ${REPO} merge --ff-only ${BRANCH}\`. Then check that \`git -C ${REPO} rev-parse main\` equals \`git -C ${WT} rev-parse ${BRANCH}\`, and report main_sha, and code_sha (the code commit as it is now on main).
 Report in unsigned_commits every commit from this item now on main that has no gpgsig.
 4. If \`git -C ${WT} status --porcelain\` is empty, \`git -C ${REPO} worktree remove ${WT}\` (keep the branch). Report worktree_removed.`,
   { label: 'integrate', phase: 'Integrate', effort: 'medium', schema: INTEGRATE })
@@ -394,8 +395,9 @@ if (!integ || !integ.integrated || (integ.rebased && integ.make_check_after_reba
 return {
   wi: WI,
   status: 'committed',
-  commit: commit.sha,
-  docs_commit: record.docs_sha,
+  commit: integ.code_sha || commit.sha,
+  commit_before_rebase: integ.rebased ? commit.sha : undefined,
+  docs_commit: integ.main_sha || record.docs_sha,
   main_sha: integ.main_sha,
   rebased: integ.rebased,
   test_postgres: commit.test_postgres,
