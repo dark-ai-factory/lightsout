@@ -116,6 +116,7 @@ any whose dependencies aren't done.
 | WI-11 | Contract activation and protected policy path | CON-2, CON-6, CON-10 (review path) | WI-04, WI-06, WI-09, WI-10 | done (7c3fefd) |
 | WI-11b | Activation: merge wiring, production gate evidence, abandoned and aged approvals ([#30](https://github.com/elliott-davis/lightsout/issues/30)) | CON-2, CON-6 | WI-11, WI-18 | todo |
 | WI-11c | Activation: revalidate every managed repo on an install change, install generation fence ([#31](https://github.com/elliott-davis/lightsout/issues/31)) | CON-2, CON-4 | WI-11 | todo |
+| WI-11d | Activation: a concurrent duplicate delivery can fail with stale-base on PostgreSQL ([#82](https://github.com/elliott-davis/lightsout/issues/82)) | CON-6, CON-2, NFR-5 | WI-11 | todo |
 | WI-12 | GitHub adapter (lands as WI-12a–c, see design/github.md) | INTG-1 | WI-08 | in progress |
 | WI-12a | Forge contract fixes, App auth, client and read interfaces | INTG-1 | WI-08 | done (cf69d63) |
 | WI-12d | GitHub adapter: mid-list pagination deletions, bypass types that keep EnforceAdmins ([#28](https://github.com/elliott-davis/lightsout/issues/28)) | SEC-10, SEC-2 | WI-12a | todo |
