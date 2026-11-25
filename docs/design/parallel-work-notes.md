@@ -394,3 +394,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **A finding is a durable record, not round output (AGT-3, NFR-4).** Each finding needs a stable key, its full text and a state (open, fixed, deferred to an item, rejected with a reason) that every later round's reviewers and triage can read. A reviewer that re-raises a deferred finding should see the deferral, and a match should be made on the record, not on a name.
 - **Deferral creates the tracked item in the same step (INT-15, PIP-1).** When the factory defers work out of a change, the follow-up item should exist, with its findings attached, at the moment of the decision. A follow-up that exists only in prose can be lost if the run stops before its record step.
+
+## 31. Reviewers reviewed a stale index while the fix was still being written
+
+**What happened.** In WI-20's third review round, the worktree had 13 unstaged files when the reviewers started. The go reviewer saw `scenario_test.go` change mid-review: the fix implementor's edits were still being written, or were never staged with `git add -A`. The reviewers reviewed the index, not the fix.
+- **The risk:** several findings were already fixed in the working tree. Closing them would have ended the loop at "clean", and the commit stage, which doesn't stage files, would have committed the index without those fixes.
+- **How it was handled:** the triage agent left every earlier finding open, and the next round checked each fix against the index (`git show :path`) with an empty `git diff` before closing it.
+- **What caught it:** one reviewer noticing a file change under it. Nothing checked that the tree was quiescent and fully staged before review started.
+
+**Product implication.**
+- **Review an exact, frozen revision (AGT-3, SEC-10).** A review round should name the commit or tree digest it reviewed, and its findings apply only to that digest. The factory should refuse to start reviewers while the coder session is still writing, or while the reviewed tree differs from what the next stage will commit.
+- **The commit must equal what was reviewed (NFR-4).** Before committing or merging, check that the candidate's digest equals the digest of the last clean review; any difference reopens review rather than merging unreviewed changes.
