@@ -118,6 +118,21 @@ type EventStream interface {
 	Close() error
 }
 
+// Placement is where a runtime says it places a role's sessions: the namespace and worker pool, and the sandbox
+// classes the pool offers, in the order the runtime lists them (the first is the default). It is the runtime's own
+// report, untrusted (SEC-1): the adapter that reads it does not judge it, preflight compares it with the deployment
+// manifest (RUN-2, RUN-9).
+type Placement struct {
+	Namespace, Pool string
+	Classes         []PlacementClass
+}
+
+// PlacementClass is one sandbox class of a worker pool as the runtime reports it: the class name and the RuntimeClass
+// that implements it.
+type PlacementClass struct {
+	Name, RuntimeClassName string
+}
+
 // InstallSource gives the Launcher the current install config. The Launcher asks on every start, so a started session
 // is never admitted against a stale config.
 type InstallSource interface {

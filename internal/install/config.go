@@ -21,6 +21,7 @@ type Config struct {
 	installation Installation
 	manifest     string
 	revision     string
+	digest       string
 
 	quorum    int
 	approvers []Person
@@ -57,6 +58,10 @@ func (c *Config) WithRevision(revision string) (*Config, error) {
 	return &out, nil
 }
 
+// Digest returns "sha256:" and the hex SHA-256 of the exact bytes this config was parsed from (NFR-8). It is "" for a
+// Config that Parse did not make.
+func (c *Config) Digest() string { return c.digest }
+
 // Revision returns the install revision, or "" if none was set.
 func (c *Config) Revision() string { return c.revision }
 
@@ -67,7 +72,8 @@ func (c *Config) Installation() Installation {
 	return i
 }
 
-// DeploymentManifest returns the digest of the deployment manifest (WI-29 resolves and verifies it).
+// DeploymentManifest returns the digest of the deployment manifest. [deployment.Verify] resolves it in the mirror,
+// re-hashes it and checks every pin against it.
 func (c *Config) DeploymentManifest() string { return c.manifest }
 
 // ErrNoRevision is returned by [Config.Baseline] for a config that has no install revision. Every decision and piece of

@@ -513,6 +513,10 @@ func prerelease() []string {
 // bareMajor matches a version that is only a major number: 2, v1.
 var bareMajor = regexp.MustCompile(`^v?\d+$`)
 
+// Floating reports whether v pins nothing: the rule install config applies to tool, harness and model pins, exported so
+// the deployment manifest applies the same one.
+func Floating(v string, majorIsFloating bool) bool { return floating(v, majorIsFloating) }
+
 // floating reports whether v pins nothing. v is split on - _ . : / + @ and compared in any case. It floats if it starts
 // with refs/ or origin/ (a git ref), has a heads token, has a * range, has a token from alwaysFloating, or has a
 // prerelease token with no numeric token after it (so claude-3-5-sonnet-latest, llama3:latest, refs/heads/develop and

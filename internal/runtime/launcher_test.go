@@ -651,6 +651,7 @@ func TestLauncher_InvalidRequest(t *testing.T) {
 		"empty request id":      with(func(r *runtime.StartRequest) { r.RequestID = "" }),
 		"request id with space": with(func(r *runtime.StartRequest) { r.RequestID = "a b" }),
 		"request id newline":    with(func(r *runtime.StartRequest) { r.RequestID = "a\n" }),
+		"probe request id":      with(func(r *runtime.StartRequest) { r.RequestID = runtime.ProbeRequestPrefix + "x" }), // RUN-9
 		"long request id":       with(func(r *runtime.StartRequest) { r.RequestID = strings.Repeat("a", 129) }),
 		"install subject": with(func(r *runtime.StartRequest) {
 			r.Subject = audit.Subject{Kind: audit.SubjectInstall, ID: "inst-1"}

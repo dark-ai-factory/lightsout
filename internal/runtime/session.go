@@ -23,6 +23,7 @@ const (
 	reasonStreamError    = "stream-error"
 	reasonStreamEnded    = "stream-ended"
 	reasonCancelled      = "cancelled"
+	reasonPreflightProbe = "preflight-probe"
 )
 
 // Session is a running, admitted session. Its identity, role and template version are fixed at launch: nothing the

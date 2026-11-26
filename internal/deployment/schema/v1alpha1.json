@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:lightsout:deployment:v1alpha1",
+  "title": "Lightsout deployment manifest, factory/v1alpha1",
+  "description": "The deployment manifest pins what a factory installation needs from its cluster and the artifacts it deploys: Kubernetes range, served APIs, sandbox classes, worker pools and every component by digest. Every object rejects unknown fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "mode", "prerequisites", "sandbox", "components"],
+  "properties": {
+    "apiVersion": { "const": "factory/v1alpha1" },
+    "kind": { "const": "DeploymentManifest" },
+    "mode": { "enum": ["disconnected", "hosted"] },
+    "prerequisites": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kubernetes", "apis"],
+      "properties": {
+        "kubernetes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["minVersion"],
+          "properties": {
+            "minVersion": { "$ref": "#/$defs/k8sVersion" },
+            "maxVersion": { "$ref": "#/$defs/k8sVersion" }
+          }
+        },
+        "apis": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["group", "version", "resource"],
+            "properties": {
+              "group": { "type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$" },
+              "version": { "type": "string", "pattern": "^v[1-9][0-9]{0,5}((alpha|beta)[1-9][0-9]{0,5})?$" },
+              "resource": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(/[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$" }
+            }
+          }
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["classes", "workerPools"],
+      "properties": {
+        "classes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "runtimeClassName", "handler", "requiresKVM"],
+            "properties": {
+              "name": { "enum": ["gvisor", "microvm"] },
+              "runtimeClassName": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" },
+              "handler": { "type": "string", "minLength": 1, "maxLength": 253 },
+              "requiresKVM": { "type": "boolean" }
+            }
+          }
+        },
+        "workerPools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" }
+        }
+      }
+    },
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "name", "digest", "size"],
+        "properties": {
+          "kind": { "enum": ["forge", "actions-runner", "action", "chart", "image", "git-dependency", "model-weights", "harness", "tool", "scanner-db", "test-fixture", "template", "endpoint"] },
+          "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:+-]{0,255}$" },
+          "version": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$" },
+          "file": { "type": "string", "pattern": "^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,255}$" },
+          "service": { "enum": ["factory", "postgresql", "registry", "snapshot-store", "kagent", "agentgateway"] },
+          "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "size": { "type": "integer", "minimum": 0, "maximum": 1125899906842624 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "k8sVersion": { "type": "string", "pattern": "^[1-9][0-9]{0,5}\\.[0-9]{1,6}$" }
+  }
+}

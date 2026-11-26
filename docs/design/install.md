@@ -109,7 +109,7 @@ roles:
    - Every profile field is pinned: the image is an `@sha256:` digest, and the template, harness and endpoint carry digests. The model carries a revision, and each tool carries a version and permissions.
    - Every enabled role has a qualification digest.
    - WI-30 enforces the same policy at runtime. Install validation can't prove what a sandbox can actually reach.
-7. **Deployment manifest.** `deploymentManifest` is a well-formed digest. WI-29 resolves and verifies it.
+7. **Deployment manifest.** `deploymentManifest` is a well-formed digest. `deployment.Verify` resolves it in the mirror, re-hashes it and checks every role pin against it (see [deployment.md](deployment.md)).
 
 ## Admission (NFR-2)
 
@@ -277,7 +277,7 @@ transaction. A candidate's own `policyApprovers` never count. [authz.md](authz.m
   So `claude-3-5-sonnet-latest`, `chatgpt-4o-latest`, `llama3:latest`, `refs/heads/develop`, `2.x`, `canary` and `2.47-latest`
   float, and `claude-sonnet-4-5-20250929`, `2.47.0`, `2.0.0-beta.1`, `15.0.0-canary.12`, `o1-preview-2024-09-12`,
   `gemini-2.5-pro-preview-06-05` and a full SHA are pins. A model alias that moves upstream without changing its name can't be
-  seen here: `endpoint.digest` must pin the upstream model ID route, and WI-29 and WI-30 verify it.
+  seen here: `endpoint.digest` must pin the upstream model ID route. WI-29 checks that the digest is an `endpoint` component of the deployment manifest ([deployment.md](deployment.md)), and WI-30 verifies the route itself.
 - **No forge credentials through the gateway** (SEC-2, SEC-3). A role's `egress.hosts` and `gatewayCredentials[].host` may not
   name the forge: for `installation.forge: github`, `github.com`, `api.github.com`, `uploads.github.com`, `codeload.github.com`,
   `raw.githubusercontent.com` and `objects.githubusercontent.com` (any port), plus every host in the optional

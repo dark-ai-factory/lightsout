@@ -201,14 +201,27 @@ func checkIdentity(sess Session, id ResolvedIdentity, ref ResourceReference, age
 // A missing or empty resourceVersion fails closed.
 //
 // The Harness's image is the denormalised workload_image of the Harness message (spec.workload.image).
+// inspect walks to the WorkerPool, refuses an image other than wantImage ([runtime.ErrImageMismatch]) and a pool
+// without an explicit gVisor or microVM class ([runtime.ErrNotSandboxed]).
 func (a *Adapter) inspect(ctx context.Context, ref ResourceReference, wantImage string) (inspection, error) {
+	in, pool, err := a.walk(ctx, ref, &wantImage)
+	if err != nil {
+		return in, err
+	}
+	if err := decodePool(pool, in.workerPool, &in); err != nil {
+		return in, err
+	}
+	return in, nil
+}
+
+func (a *Adapter) walk(ctx context.Context, ref ResourceReference, wantImage *string) (inspection, WorkerPool, error) {
 	var in inspection
 	agent, err := a.api.GetAgent(ctx, ref)
 	if err != nil {
-		return in, fmt.Errorf("get agent: %w", err)
+		return in, WorkerPool{}, fmt.Errorf("get agent: %w", err)
 	}
 	if agent.Ref != ref {
-		return in, fmt.Errorf("get agent: kagent returned agent %s/%s", yamlsafe.Quote(agent.Ref.Namespace), yamlsafe.Quote(agent.Ref.Name))
+		return in, WorkerPool{}, fmt.Errorf("get agent: kagent returned agent %s/%s", yamlsafe.Quote(agent.Ref.Namespace), yamlsafe.Quote(agent.Ref.Name))
 	}
 	var agentDoc struct {
 		Metadata *struct {
@@ -223,33 +236,33 @@ func (a *Adapter) inspect(ctx context.Context, ref ResourceReference, wantImage 
 		} `json:"spec"`
 	}
 	if err = json.Unmarshal(agent.Resource.Value, &agentDoc); err != nil {
-		return in, fmt.Errorf("decode agent resource: %w", err)
+		return in, WorkerPool{}, fmt.Errorf("decode agent resource: %w", err)
 	}
 	if agentDoc.Metadata == nil || agentDoc.Metadata.UID == nil || !uidPattern.MatchString(*agentDoc.Metadata.UID) {
-		return in, errors.New("agent resource has no valid metadata.uid")
+		return in, WorkerPool{}, errors.New("agent resource has no valid metadata.uid")
 	}
 	if agentDoc.Metadata.ResourceVersion == nil || *agentDoc.Metadata.ResourceVersion == "" {
-		return in, errors.New("agent resource has no metadata.resourceVersion")
+		return in, WorkerPool{}, errors.New("agent resource has no metadata.resourceVersion")
 	}
 	in.agentRV = *agentDoc.Metadata.ResourceVersion
 	if agentDoc.Spec == nil || agentDoc.Spec.HarnessRef == nil || agentDoc.Spec.HarnessRef.Name == nil || *agentDoc.Spec.HarnessRef.Name == "" {
-		return in, errors.New("agent resource has no spec.harnessRef.name")
+		return in, WorkerPool{}, errors.New("agent resource has no spec.harnessRef.name")
 	}
 	if nerr := sameNamespace("spec.harnessRef", agentDoc.Spec.HarnessRef.Namespace, ref.Namespace); nerr != nil {
-		return in, nerr
+		return in, WorkerPool{}, nerr
 	}
 	in.agentUID, in.harness = *agentDoc.Metadata.UID, *agentDoc.Spec.HarnessRef.Name
 
 	harnesses, err := a.api.ListHarnesses(ctx, ref.Namespace)
 	if err != nil {
-		return in, fmt.Errorf("list harnesses: %w", err)
+		return in, WorkerPool{}, fmt.Errorf("list harnesses: %w", err)
 	}
 	harness, err := findOne(harnesses, "harness", ResourceReference{Namespace: ref.Namespace, Name: in.harness}, func(h Harness) ResourceReference { return h.Ref })
 	if err != nil {
-		return in, err
+		return in, WorkerPool{}, err
 	}
-	if harness.WorkloadImage != wantImage {
-		return in, fmt.Errorf("%w: harness %s runs %s", runtime.ErrImageMismatch, yamlsafe.Quote(in.harness), yamlsafe.Quote(harness.WorkloadImage))
+	if wantImage != nil && harness.WorkloadImage != *wantImage {
+		return in, WorkerPool{}, fmt.Errorf("%w: harness %s runs %s", runtime.ErrImageMismatch, yamlsafe.Quote(in.harness), yamlsafe.Quote(harness.WorkloadImage))
 	}
 	in.image = harness.WorkloadImage
 	var harnessDoc struct {
@@ -266,33 +279,30 @@ func (a *Adapter) inspect(ctx context.Context, ref ResourceReference, wantImage 
 		} `json:"spec"`
 	}
 	if err = json.Unmarshal(harness.Resource.Value, &harnessDoc); err != nil {
-		return in, fmt.Errorf("decode harness resource: %w", err)
+		return in, WorkerPool{}, fmt.Errorf("decode harness resource: %w", err)
 	}
 	if harnessDoc.Metadata == nil || harnessDoc.Metadata.ResourceVersion == nil || *harnessDoc.Metadata.ResourceVersion == "" {
-		return in, errors.New("harness resource has no metadata.resourceVersion")
+		return in, WorkerPool{}, errors.New("harness resource has no metadata.resourceVersion")
 	}
 	in.harnessRV = *harnessDoc.Metadata.ResourceVersion
 	if harnessDoc.Spec == nil || harnessDoc.Spec.Substrate == nil || harnessDoc.Spec.Substrate.WorkerPoolRef == nil ||
 		harnessDoc.Spec.Substrate.WorkerPoolRef.Name == nil || *harnessDoc.Spec.Substrate.WorkerPoolRef.Name == "" {
-		return in, errors.New("harness resource has no spec.substrate.workerPoolRef.name")
+		return in, WorkerPool{}, errors.New("harness resource has no spec.substrate.workerPoolRef.name")
 	}
 	if nerr := sameNamespace("spec.substrate.workerPoolRef", harnessDoc.Spec.Substrate.WorkerPoolRef.Namespace, ref.Namespace); nerr != nil {
-		return in, nerr
+		return in, WorkerPool{}, nerr
 	}
 	in.workerPool = *harnessDoc.Spec.Substrate.WorkerPoolRef.Name
 
 	pools, err := a.api.ListWorkerPools(ctx, ref.Namespace)
 	if err != nil {
-		return in, fmt.Errorf("list worker pools: %w", err)
+		return in, WorkerPool{}, fmt.Errorf("list worker pools: %w", err)
 	}
 	pool, err := findOne(pools, "worker pool", ResourceReference{Namespace: ref.Namespace, Name: in.workerPool}, func(p WorkerPool) ResourceReference { return p.Ref })
 	if err != nil {
-		return in, err
+		return in, WorkerPool{}, err
 	}
-	if err := decodePool(pool, in.workerPool, &in); err != nil {
-		return in, err
-	}
-	return in, nil
+	return in, pool, nil
 }
 
 // decodePool reads the resourceVersion and sandbox classes of the pool into in.

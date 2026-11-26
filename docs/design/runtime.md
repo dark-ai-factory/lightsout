@@ -51,8 +51,10 @@ No session runs in a plain container. `Isolation.Sandboxed()` is true only for e
 does not report the class on the session, so the adapter reads it from the Substrate WorkerPool the Harness
 references (`spec.sandboxClasses[].name`, the first being the pool's default) at launch, and refuses an empty list, an
 empty class or any class that is not a sandbox, before `CreateSession`. kagent itself would treat an empty class as
-gVisor. The factory does not rely on that default. WI-29's preflight requires an explicit class in the deployment
-manifest, which turns this launch-time read into a configuration check too.
+gVisor. The factory does not rely on that default. The deployment manifest pins an explicit class, RuntimeClass and handler
+for each sandbox class, and WI-29's preflight compares them with the pool's classes (`Adapter.Placement`) and the
+cluster's RuntimeClasses, which turns this launch-time read into a configuration check too. See
+[deployment.md](deployment.md).
 
 ## Workload identity (RUN-5)
 
@@ -143,8 +145,10 @@ harness, model, tools or egress of the running session.
   The adapter also reads `metadata.resourceVersion` of the Agent, Harness and WorkerPool before and after
   `CreateSession`, fails closed when one is missing, and refuses any change between the inspections, including a
   change that is reverted. Still open:
-  - The sandbox class is trusted by its WorkerPool name, not by its RuntimeClass handler. Resolve the handler, or
-    attest from the pod, and have WI-29's preflight check it.
+  - The sandbox class is trusted by its WorkerPool name, not by its RuntimeClass handler. WI-29's preflight now checks
+    the pool's `runtimeClassName` against the manifest pin and the cluster's handler against the allowlist, but only
+    before launch ([deployment.md](deployment.md)). The adapter's own launch-time RuntimeClass check, or an attestation
+    from the pod, is still open (WI-28a, #99).
   - The image is read from the denormalised `Harness.workload_image` and is not cross-checked against
     `spec.workload.image`.
   - The inspections are bound by `resourceVersion` but not yet to the session's `PreparedRevision` or

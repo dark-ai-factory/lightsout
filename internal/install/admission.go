@@ -318,7 +318,19 @@ func (r RoleProfile) TupleDigest() string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// Admit decides whether role may be scheduled (NFR-2). It returns nil only for a genuine, current pass, and a
+// AdmittedRecord is the verified qualification record of an admitted role (NFR-2): what [Config.AdmitRecord]
+// returns, for evidence such as a bill of materials.
+type AdmittedRecord struct {
+	Role          string
+	TupleDigest   string
+	RecordDigest  string
+	SuiteRevision string
+	KeyID         string
+	QualifiedAt   time.Time // UTC
+	Evidence      []string
+}
+
+// AdmitRecord decides whether role may be scheduled (NFR-2). It returns the verified record and a nil error only for a genuine, current pass, and a
 // [*AdmissionError] (wrapping [ErrNotAdmitted]) for every denial. Any other non-nil error, such as a store failure
 // or a cancelled context, also means the role is not admitted: callers must treat every non-nil result as a denial.
 //
@@ -330,54 +342,64 @@ func (r RoleProfile) TupleDigest() string {
 //
 // Changing any part of the tuple, such as one tool permission or the role template, therefore invalidates a genuine
 // pass: the record still verifies but qualified a different tuple.
-func (c *Config) Admit(ctx context.Context, role string, store QualificationStore) error {
+func (c *Config) AdmitRecord(ctx context.Context, role string, store QualificationStore) (AdmittedRecord, error) {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("admit role: %w", err)
+		return AdmittedRecord{}, fmt.Errorf("admit role: %w", err)
 	}
 	if store == nil {
-		return errors.New("admit role: nil qualification store")
+		return AdmittedRecord{}, errors.New("admit role: nil qualification store")
 	}
 	profile, ok := c.Role(role)
 	if !ok {
-		return deny(role, ReasonUnknownRole, "the role is not enabled")
+		return AdmittedRecord{}, deny(role, ReasonUnknownRole, "the role is not enabled")
 	}
 
 	data, err := store.Get(ctx, profile.Qualification)
 	switch {
 	case errors.Is(err, ErrRecordNotFound):
-		return deny(role, ReasonMissing, "no qualification record for %s", profile.Qualification)
+		return AdmittedRecord{}, deny(role, ReasonMissing, "no qualification record for %s", profile.Qualification)
 	case err != nil:
-		return fmt.Errorf("admit role: fetch qualification record: %w", err)
+		return AdmittedRecord{}, fmt.Errorf("admit role: fetch qualification record: %w", err)
 	}
 	if len(data) > maxRecordSize {
 		// Checked before hashing: a hostile store must not make Admit hash an unbounded blob.
-		return deny(role, ReasonMalformed, "record is %d bytes, limit is %d", len(data), maxRecordSize)
+		return AdmittedRecord{}, deny(role, ReasonMalformed, "record is %d bytes, limit is %d", len(data), maxRecordSize)
 	}
 	if got := RecordDigest(data); got != profile.Qualification {
-		return deny(role, ReasonDigestMismatch, "the record hashes to %s, the config pins %s", got, profile.Qualification)
+		return AdmittedRecord{}, deny(role, ReasonDigestMismatch, "the record hashes to %s, the config pins %s", got, profile.Qualification)
 	}
 
 	rec, err := decodeRecord(data)
 	if err != nil {
-		return deny(role, ReasonMalformed, "%s", err.Error())
+		return AdmittedRecord{}, deny(role, ReasonMalformed, "%s", err.Error())
 	}
 	if rec.Signature == "" {
-		return deny(role, ReasonUnsigned, "the record carries no signature")
+		return AdmittedRecord{}, deny(role, ReasonUnsigned, "the record carries no signature")
 	}
 	pub, ok := c.keys[rec.KeyID]
 	if !ok {
-		return deny(role, ReasonUnknownKey, "%s is not a configured qualifier key", yamlsafe.Quote(rec.KeyID))
+		return AdmittedRecord{}, deny(role, ReasonUnknownKey, "%s is not a configured qualifier key", yamlsafe.Quote(rec.KeyID))
 	}
 	sig, err := base64.StdEncoding.Strict().DecodeString(rec.Signature)
 	if !sigBase64.MatchString(rec.Signature) || err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, rec.SigningBytes(), sig) {
-		return deny(role, ReasonBadSignature, "the signature does not verify under key %s", yamlsafe.Quote(rec.KeyID))
+		return AdmittedRecord{}, deny(role, ReasonBadSignature, "the signature does not verify under key %s", yamlsafe.Quote(rec.KeyID))
 	}
 
 	if rec.Result != ResultPass {
-		return deny(role, ReasonFailed, "the qualification result is %s", yamlsafe.Quote(rec.Result))
+		return AdmittedRecord{}, deny(role, ReasonFailed, "the qualification result is %s", yamlsafe.Quote(rec.Result))
 	}
 	if want := profile.TupleDigest(); rec.TupleDigest != want {
-		return deny(role, ReasonTupleMismatch, "the record qualified tuple %s, the config's tuple is %s", rec.TupleDigest, want)
+		return AdmittedRecord{}, deny(role, ReasonTupleMismatch, "the record qualified tuple %s, the config's tuple is %s", rec.TupleDigest, want)
 	}
-	return nil
+	qualifiedAt, _ := time.Parse(time.RFC3339, rec.QualifiedAt) // decodeRecord checked it
+	return AdmittedRecord{
+		Role: role, TupleDigest: rec.TupleDigest, RecordDigest: profile.Qualification, SuiteRevision: rec.SuiteRevision,
+		KeyID: rec.KeyID, QualifiedAt: qualifiedAt.UTC(), Evidence: slices.Clone(rec.Evidence),
+	}, nil
+}
+
+// Admit is [Config.AdmitRecord] without the record: nil only for a genuine, current pass.
+func (c *Config) Admit(ctx context.Context, role string, store QualificationStore) error {
+	_, err := c.AdmitRecord(ctx, role, store)
+	return err
 }

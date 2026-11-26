@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
@@ -151,6 +152,16 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 	if err := validateStartRequest(req); err != nil {
 		return nil, fmt.Errorf("start session: %w", err)
 	}
+	cfg, err := l.current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sess, _, err := l.launch(ctx, cfg, req.Subject, req.RequestID, req.Role)
+	return sess, err
+}
+
+// current returns the install source's current config, which must have a revision.
+func (l *Launcher) current(ctx context.Context) (*install.Config, error) {
 	cfg, err := l.cfg.Install.Current(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("start session: current install config: %w", err)
@@ -158,17 +169,24 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 	if cfg == nil {
 		return nil, errors.New("start session: install source returned no config")
 	}
-	revision := cfg.Revision()
-	if revision == "" {
+	if cfg.Revision() == "" {
 		return nil, fmt.Errorf("start session: %w", install.ErrNoRevision)
 	}
+	return cfg, nil
+}
 
-	if err = cfg.Admit(ctx, req.Role, l.cfg.Qualifications); err != nil {
-		return nil, l.denyAdmission(ctx, req, cfg, err)
+// launch runs steps 3 to 7 of [Launcher.Start] against cfg for a request that is already validated. It returns the
+// admitted profile with the session.
+func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audit.Subject, requestID, role string) (*Session, install.RoleProfile, error) {
+	req := StartRequest{RequestID: requestID, Role: role, Subject: subject}
+	revision := cfg.Revision()
+	fail := func(err error) (*Session, install.RoleProfile, error) { return nil, install.RoleProfile{}, err }
+	if err := cfg.Admit(ctx, req.Role, l.cfg.Qualifications); err != nil {
+		return fail(l.denyAdmission(ctx, req, cfg, err))
 	}
 	profile, ok := cfg.Role(req.Role)
 	if !ok {
-		return nil, fmt.Errorf("start session: role %s vanished after admission", yamlsafe.Quote(req.Role))
+		return fail(fmt.Errorf("start session: role %s vanished after admission", yamlsafe.Quote(req.Role)))
 	}
 	admitted := l.factoryRecord(req.Subject, "session-admission", "admitted", map[string]string{
 		attrRole:              req.Role,
@@ -178,8 +196,8 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 		"deployment_manifest": cfg.DeploymentManifest(),
 		attrRequestID:         req.RequestID,
 	})
-	if _, err = l.cfg.Audit.Append(ctx, admitted); err != nil {
-		return nil, fmt.Errorf("start session: audit admission: %w", err)
+	if _, err := l.cfg.Audit.Append(ctx, admitted); err != nil {
+		return fail(fmt.Errorf("start session: audit admission: %w", err))
 	}
 
 	started, err := l.cfg.Runtime.Start(ctx, Spec{RequestID: req.RequestID, Role: req.Role, Profile: profile})
@@ -194,7 +212,7 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 			attrInstallRevision: revision,
 			attrRequestID:       req.RequestID,
 		}))
-		return nil, errors.Join(fmt.Errorf("start session: %w", err), aerr)
+		return fail(errors.Join(fmt.Errorf("start session: %w", err), aerr))
 	}
 
 	if reason, sentinel := checkStarted(started, profile); sentinel != nil {
@@ -209,7 +227,7 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 			attrImage:           yamlsafe.Escape(started.Image, maxAttrValue),
 			attrIsolation:       yamlsafe.Escape(string(started.Isolation), maxAttrValue),
 		}))
-		return nil, errors.Join(fmt.Errorf("start session: %w", sentinel), serr, aerr)
+		return fail(errors.Join(fmt.Errorf("start session: %w", sentinel), serr, aerr))
 	}
 
 	attrs := map[string]string{
@@ -236,7 +254,7 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 			attrImage:           started.Image,
 			attrIsolation:       string(started.Isolation),
 		}))
-		return nil, errors.Join(fmt.Errorf("start session: audit start: %w", err), serr, aerr)
+		return fail(errors.Join(fmt.Errorf("start session: audit start: %w", err), serr, aerr))
 	}
 	return &Session{
 		l:        l,
@@ -244,7 +262,7 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 		role:     req.Role,
 		template: profile.Profile.Template.Digest,
 		subject:  req.Subject,
-	}, nil
+	}, profile, nil
 }
 
 // denyAdmission audits an admission denial and returns the error Start returns: the denial, which still satisfies
@@ -264,8 +282,22 @@ func (l *Launcher) denyAdmission(ctx context.Context, req StartRequest, cfg *ins
 	return errors.Join(fmt.Errorf("start session: %w", denial), aerr)
 }
 
+// validateInstallSubject checks the subject of a preflight probe: the installation itself, which audit requires to
+// have no repo. [validateSubject] cannot be used, because it rejects an empty repo.
+func validateInstallSubject(s audit.Subject) error {
+	switch {
+	case s.Kind != audit.SubjectInstall:
+		return fmt.Errorf("%w: subject kind %s", ErrInvalidRequest, yamlsafe.Quote(string(s.Kind)))
+	case s.Repo != "":
+		return fmt.Errorf("%w: install subject repo %s", ErrInvalidRequest, yamlsafe.Quote(s.Repo))
+	case !validForgeKey(s.ID):
+		return fmt.Errorf("%w: install subject id %s", ErrInvalidRequest, yamlsafe.Quote(s.ID))
+	}
+	return nil
+}
+
 func validateStartRequest(req StartRequest) error {
-	if !requestIDPattern.MatchString(req.RequestID) {
+	if !requestIDPattern.MatchString(req.RequestID) || strings.HasPrefix(req.RequestID, ProbeRequestPrefix) {
 		return fmt.Errorf("%w: request id %s", ErrInvalidRequest, yamlsafe.Quote(req.RequestID))
 	}
 	if !rolePattern.MatchString(req.Role) {

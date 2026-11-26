@@ -5,7 +5,9 @@ package install
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,6 +98,8 @@ func Parse(data []byte) (*Config, error) {
 	if len(problems) > 0 {
 		return nil, newValidationError(problems)
 	}
+	sum := sha256.Sum256(data)
+	cfg.digest = "sha256:" + hex.EncodeToString(sum[:])
 	return cfg, nil
 }
 
