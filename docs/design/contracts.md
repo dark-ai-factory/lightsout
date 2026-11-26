@@ -76,6 +76,8 @@ gates:
     caseManifest: {path: ..., sha256: ...}   # the case manifest, pinned by digest (PIP-13)
 agents:
   verify: [security-reviewer]
+provenance:
+  trailers: [Reviewed-by]       # NFR-6: extra trailers beyond Assisted-by, at most 8
 lightsOn: false
 overrides:
   switchStaleDays: 45
@@ -90,7 +92,7 @@ plus `workflowRevision`, a full 40- or 64-hex commit ID, because PIP-2 requires 
 without a schema change.
 
 Fields the PRD needs from contracts in later work items (INT-10 switch requirement, INT-17 fix authorizations,
-NFR-6 provenance trailer, PIP-11 root-only train cadence, PIP-13 oracle inputs and nondeterminism) are added by
+PIP-11 root-only train cadence, PIP-13 oracle inputs and nondeterminism) are added by
 those items. v1alpha1 is an alpha version, so additions are backward compatible. Until a field exists, the
 operation that needs it is blocked; it is never assumed.
 
@@ -106,6 +108,7 @@ no rule or a rule names a property that doesn't exist.
 | `gates.verify`, `gates.union`, `gates.darkMergeOracle` | safety, accumulate | Union of obligations. A redeclared identity on the same stack must keep the same revision (two pins on one stack can never both pass) and may only raise `mandatory`. |
 | `gates.darkMergeOracle` (also) | safety, accumulate | A redeclared oracle identity must also keep the same `caseManifest` digest and the same `observables`, which must equal the manifest's boundary categories; they don't accumulate (PIP-13). A level that wants more coverage tightens by declaring another oracle, which accumulates. |
 | `agents.verify` | safety, accumulate | Union, always including the factory's core reviewers (`pr-reviewer`, `security-reviewer`). |
+| `provenance.trailers` | safety, accumulate | Union down the tree, at most 8 per contract, each matching `^[A-Za-z0-9][A-Za-z0-9-]{0,63}$` (NFR-6). `Effective.ProvenanceTrailers` is `Assisted-by` plus every trailer a touched stack declares, de-duplicated ASCII case-insensitively keeping the first spelling (so `Assisted-by` keeps its own), and sorted. `Assisted-by` is always present, so a child that declares an empty list cannot drop it (CON-12). `Effective.ProvenanceSources` names the declaring contract files. `PathPolicy.ProvenanceTrailers` is the same for one path's stack. WI-18 requires every agent commit of a factory change to carry all of them. |
 | `lightsOn` | safety, only on | OR down the tree. An explicit `false` under an ancestor's `true` is an error. |
 | `fixes.requireSwitch` | safety, only on | OR down the tree: no unflagged fix under this directory (INT-10). An explicit `false` under an ancestor's `true` is an error, and so is a non-empty `fixes.unflagged` under it or in the same contract. `Effective.FixSwitchRequired` is the OR over the touched stacks. |
 | `fixes.unflagged` | safety, narrow | Classes of unflagged fixes the owner authorizes (INT-17), each a name with lists of oracle boundaries, operations and fields. **The topmost contract on the path must declare it**: a non-empty list below a topmost contract that does not is an error, so a child can never open unflagged fixes under a silent root. Every class of a contract must fit inside one single class of every ancestor that declares the field (each list a subset, exact bytes); an ancestor's empty list rejects every child class. Resolution gives `FixLevels` root to leaf and keeps them empty when the topmost contract does not declare, so consumers fail closed. Classes are charged to the resolve work budget by class and list length. |

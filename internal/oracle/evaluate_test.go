@@ -823,3 +823,26 @@ func TestEvaluate_Gaps(t *testing.T) { // PIP-9
 		})
 	}
 }
+
+func TestEvaluate_NeedsAuthorizationSwitchesNotFirstIntroduction(t *testing.T) { // FLG-2
+	t.Parallel()
+	e := newEnv(t)
+	e.in.Switches = switches.Comparison{
+		Verdict:       switches.VerdictNeedsAuthorization,
+		StatusChanged: []switches.Change{{Key: "old", Status: switches.StatusDefaultOn, BaseStatus: switches.StatusDefaultOff, Reason: switches.ReasonActivation}},
+	}
+	want(t, e.eval(), oracle.Pass, oracle.ReasonNone)
+}
+
+func TestEvaluate_BlockedSwitchesStillBlocks(t *testing.T) { // FLG-2
+	t.Parallel()
+	for _, v := range []switches.Verdict{switches.VerdictBlocked, switches.VerdictError, ""} {
+		e := newEnv(t)
+		e.in.Switches = switches.Comparison{Verdict: v}
+		want(t, e.eval(), oracle.Blocked, oracle.ReasonFirstIntroduction)
+	}
+	// A needs-authorization verdict does not excuse the new-switch checks.
+	e := newEnv(t)
+	e.in.Switches = switches.Comparison{Verdict: switches.VerdictNeedsAuthorization, New: []switches.Change{{Key: "n", Status: switches.StatusDefaultOn}}}
+	want(t, e.eval(), oracle.Blocked, oracle.ReasonFirstIntroduction)
+}

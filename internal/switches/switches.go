@@ -100,6 +100,9 @@ type Definition struct {
 	// Path is the repository path of the source file. A source embedded in a string of another file has the path
 	// "file#/json/pointer" of that string.
 	Path string
+	// File is the repository file that holds the source, as it is in the tree and unescaped: Path without the
+	// "#/pointer" of an embedded source. A consumer that needs the file's owner (FLG-2) reads this, never splits Path.
+	File string
 	Kind Kind
 	Type Type
 	// Variants maps variant name to value, for flagd. It is nil for the manifest. Values are bool, string,

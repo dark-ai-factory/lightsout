@@ -237,7 +237,14 @@ any whose dependencies aren't done.
 | WI-17c | Detection for schema, data, proto, api and configuration, the migration phase and changed-path membership ([#51](https://github.com/elliott-davis/lightsout/issues/51)) | PIP-9, SEC-4 | WI-17, WI-14b | todo |
 | WI-17d | Bind gate, oracle and nonswitch decisions to one path set and the current release defaults ([#52](https://github.com/elliott-davis/lightsout/issues/52)) | PIP-9, PIP-13, PIP-2 | WI-17 | todo |
 | WI-17e | Declaration semantics: user decisions on oracle differences and empty callers; pattern breadth and undeclared coverage ([#53](https://github.com/elliott-davis/lightsout/issues/53)) | PIP-9, PIP-13, INT-18 | WI-17 | todo |
-| WI-18 | Verify orchestrator and merge | PIP-1, PIP-2, SEC-2, SEC-4, NFR-6 | WI-13–WI-17, WI-10 | todo |
+| WI-18 | Verify orchestrator and merge. PIP-2, SEC-2, SEC-4 and NFR-6 are built but not wired: nothing passes in production until WI-18a (serve wiring, with the `RevokeHalted` task) and WI-18b (reviews); WI-18a, with `RevokeHalted`, is a hard prerequisite of WI-18b | PIP-1, PIP-2, SEC-2, SEC-4, NFR-6 | WI-13–WI-17, WI-10 | todo |
+| WI-18f | Draft pull request in an active group is not revoked ([#126](https://github.com/elliott-davis/lightsout/issues/126)) | PIP-2, SEC-2 | WI-18 | todo |
+| WI-18g | Approvals are planned only for members of an active group ([#127](https://github.com/elliott-davis/lightsout/issues/127)) | CON-8 | WI-18 | todo |
+| WI-18h | Verdict output shows no switch table ([#128](https://github.com/elliott-davis/lightsout/issues/128)) | PIP-1, FLG-2 | WI-18 | todo |
+| WI-18i | Self-approval policy for code owners (owner decision: a native review rule or an opt-in four-eyes setting) ([#129](https://github.com/elliott-davis/lightsout/issues/129)) | CON-8, SEC-10 | WI-18 | todo |
+| WI-18j | Ruleset and branch protection events are not routed to the verify subject (owned by WI-18a) ([#130](https://github.com/elliott-davis/lightsout/issues/130)) | SEC-2, PIP-2 | WI-18 | todo |
+| WI-18k | Guard that the baseline gates carry the SEC-4 scan purposes ([#131](https://github.com/elliott-davis/lightsout/issues/131)) | SEC-4 | WI-18 | todo |
+| WI-18l | Contract proposals skip the SEC-4 scans (owned by WI-11b) ([#132](https://github.com/elliott-davis/lightsout/issues/132)) | SEC-4, CON-6 | WI-18 | todo |
 | WI-40 | Dev sandbox: drive `factory serve` from a disposable GitHub repo | — (contributor tooling; exercises PIP-1, INTG-1) | WI-12b, WI-18 | todo |
 
 - **WI-13** Every mandatory gate needs an execution record with its trusted producer, workflow identity, pinned

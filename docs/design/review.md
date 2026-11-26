@@ -179,6 +179,10 @@ in order.
 
 Editing and then restoring any input changes the generation, so an earlier approval is invalidated.
 
+`review.LightsOnTargets(forge, target, approval, ownerAreas)` computes the targets (and `Evaluate` uses it). The subject of a target is
+the **change node ID** (`Target.Change`, required: `Evaluate` fails closed without it), the same subject a command comment on the
+pull request is routed to, never the pull request number (WI-18 found the number made every approval a `wrong-place` denial).
+
 WI-18 authorizes each target at execution time. Until those are authorized, the result is a `needs-authorization`
 obligation, never a pass. When every other obligation passes, the overall disposition is `needs-authorization`. WI-18 may
 merge only after it authorizes every `RequiredApprovals` target at execution time, in the same state transition as the

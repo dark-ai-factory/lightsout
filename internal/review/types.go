@@ -20,9 +20,12 @@ import (
 
 // Target is the change a decision is for. HeadSHA is the only head whose approvals count.
 type Target struct {
-	Forge   string
-	Repo    forge.RepoID
-	PR      int
+	Forge string
+	Repo  forge.RepoID
+	PR    int
+	// Change is the change (pull request) node ID that approvals and audit records name as their subject (SEC-10).
+	// It is required: Evaluate fails closed without it.
+	Change  string
 	HeadSHA string // 40 or 64 lowercase hex characters
 }
 

@@ -147,14 +147,14 @@ func TestPermissions(t *testing.T) { // SEC-10
 	t.Parallel()
 	f := newFixtureServer(t)
 	f.json("/user/5", `{"id":5,"login":"alice","type":"User"}`)
-	f.json(repoAPI, `{"id":1000,"name":"app","owner":{"login":"Acme"}}`)
+	f.json(repoAPI, `{"id":1000,"name":"app","owner":{"login":"Acme"},"default_branch":"trunk"}`)
 	f.json(repoAPI+"/collaborators/alice/permission", `{"permission":"write","user":{"id":5,"permissions":{"admin":false,"maintain":true,"push":true,"triage":true,"pull":true}}}`)
 	f.json("/orgs/acme/teams/owners", `{"slug":"owners","privacy":"closed","organization":{"login":"Acme"}}`)
 	f.json("/orgs/acme/teams/ghosts", `{"slug":"ghosts","privacy":"secret","organization":{"login":"Acme"}}`)
 	f.json("/orgs/acme/teams/owners/repos/Acme/app", `{"id":1000,"permissions":{"admin":false,"maintain":false,"push":false,"triage":true,"pull":true}}`)
 	c := f.client()
 
-	if r, err := c.GetRepo(t.Context(), repoID); err != nil || r != (forge.Repo{ID: repoID, Name: "app", Owner: "Acme"}) {
+	if r, err := c.GetRepo(t.Context(), repoID); err != nil || r != (forge.Repo{ID: repoID, Name: "app", Owner: "Acme", DefaultBranch: "trunk"}) {
 		t.Fatalf("GetRepo = %+v, %v", r, err)
 	}
 	if _, err := c.GetRepo(t.Context(), "no-such-repo"); !errors.Is(err, forge.ErrNotFound) {

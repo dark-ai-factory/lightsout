@@ -242,8 +242,10 @@ Rules, in order. The first failure per oracle is its reason. All block unless no
    `repo`, `baselineSHA`, `candidateSHA`, `oracleRevision` (the GateRef's revision), `caseManifest` (the pin) and
    `comparison` equal the expected values → otherwise `report-unbound`. A report that fails strict parsing → `error`
    (`report-malformed`).
-6. **First introduction.** `Switches.Verdict` must be `pass` (not just "not error"): a removed source or a changed
-   switch blocks here too. Every `Switches.New` entry must have status
+6. **First introduction.** `Switches.Verdict` must be `pass` or `needs-authorization` (not just "not error"): a changed
+   or removed existing switch gives `needs-authorization` (FLG-2), which the oracle accepts because the merge then
+   needs the file owners' lights-on approval, enforced by the verify orchestrator (`verify.md`). Every other verdict
+   (`blocked`, `error`, a zero value) blocks here too. Every `Switches.New` entry must have status
    `default-off` (a pass verdict alone isn't trusted), and `switchOverrides` must be exactly `Switches.New`'s keys,
    each `off` → `first-introduction`.
 7. **Configs.** `requested.baseline` = `ReleaseDefaults`; `requested.candidate` = `DeriveConfig(ReleaseDefaults,

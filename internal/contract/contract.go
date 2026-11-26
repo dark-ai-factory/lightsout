@@ -26,15 +26,16 @@ const (
 // with it and must be treated as read-only. Pointer fields distinguish "absent" from
 // a declared zero value, which matters to the merge rules.
 type Contract struct {
-	Dir        string    `json:"-"` // repo-relative directory, "" for the repo root; set by the parser
-	APIVersion string    `json:"apiVersion"`
-	Kind       string    `json:"kind"`
-	Paths      Paths     `json:"paths"`
-	Gates      Gates     `json:"gates"`
-	Agents     Agents    `json:"agents"`
-	LightsOn   *bool     `json:"lightsOn,omitempty"` // nil = not declared
-	Overrides  Overrides `json:"overrides"`
-	Fixes      Fixes     `json:"fixes,omitzero"`
+	Dir        string     `json:"-"` // repo-relative directory, "" for the repo root; set by the parser
+	APIVersion string     `json:"apiVersion"`
+	Kind       string     `json:"kind"`
+	Paths      Paths      `json:"paths"`
+	Gates      Gates      `json:"gates"`
+	Agents     Agents     `json:"agents"`
+	Provenance Provenance `json:"provenance,omitzero"`
+	LightsOn   *bool      `json:"lightsOn,omitempty"` // nil = not declared
+	Overrides  Overrides  `json:"overrides"`
+	Fixes      Fixes      `json:"fixes,omitzero"`
 
 	// digest is the SHA-256 of the contract's canonical JSON, set by the Parser
 	// after the contract passed the schema. Compile skips its own schema pass
@@ -143,6 +144,13 @@ const (
 // Agents lists reviewer agents.
 type Agents struct {
 	Verify []string `json:"verify,omitempty"`
+}
+
+// Provenance declares commit provenance requirements (NFR-6).
+type Provenance struct {
+	// Trailers are extra trailer keys, besides Assisted-by, that every agent commit must carry. They accumulate down
+	// the tree and are never removed.
+	Trailers []string `json:"trailers,omitempty"`
 }
 
 // Overrides are values where the lowest level wins.

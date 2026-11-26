@@ -423,6 +423,10 @@ func (s *Service) planEffectsOnce(ctx context.Context, issue forge.Issue, p *pla
 
 // PlanView is a copy of the plan of a feature and what hangs on it.
 type PlanView struct {
+	// Node is the issue node ID of the feature.
+	Node string
+	// Number is the issue number of the feature, in Repo.
+	Number   int
 	State    string
 	Key      string
 	Kind     string
@@ -496,7 +500,7 @@ func (s *Service) Plan(ctx context.Context, featureNode string) (PlanView, error
 			return err
 		}
 		out = PlanView{
-			State: f.State, Key: f.Key, Kind: f.Kind, Revision: f.PlanRevision, Replans: f.Replans, Histories: map[string]nonswitch.History{},
+			Node: featureNode, Number: f.Number, State: f.State, Key: f.Key, Kind: f.Kind, Revision: f.PlanRevision, Replans: f.Replans, Histories: map[string]nonswitch.History{},
 			Standing: standing(&st, irow.ApprovedRevision, &f) == nil,
 		}
 		if f.Plan != nil {
@@ -600,4 +604,74 @@ func renderPlanReceipt(p *specplan.Plan, revision string, answered []replanReque
 		}
 	}
 	return b.String()
+}
+
+// PullRequestPlan reports whether pr is a factory pull request, and if so the plan of its feature and its plan PR ID
+// (WI-18). It is one only when all of these hold, read at call time from the stores and never from the pull request's
+// text: the head is in the same repository; the head ref is exactly [specplan.BranchName] of a key and a plan PR ID;
+// the switch row of the key names a feature node that stands and has a plan; the plan has that PR; and the
+// feature's bindings hold {PR: id, Number: pr.Number}. A fork, a number that was never bound and a binding that was
+// replaced are each not a factory pull request. The caller decides what a human pull request is allowed.
+func (s *Service) PullRequestPlan(ctx context.Context, repo forge.RepoID, pr forge.PullRequest) (PlanView, string, bool, error) {
+	key, id, ok := parseFactoryBranch(pr.HeadRef)
+	if !ok || pr.HeadRepo != repo || pr.Repo != repo || pr.Number < 1 {
+		return PlanView{}, "", false, nil
+	}
+	var node string
+	err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		node = ""
+		row, gerr := tx.Get(ctx, store.KindSwitch, switchRowID(string(repo), key))
+		if errors.Is(gerr, store.ErrNotFound) {
+			return nil
+		}
+		if gerr != nil {
+			return fmt.Errorf("get switch row: %w", gerr)
+		}
+		if p, ok := decodeSwitch(row.Payload); ok && p.V == payloadVersion && p.Key == key && p.Repo == string(repo) {
+			node = p.Node
+		}
+		return nil
+	})
+	if err != nil {
+		return PlanView{}, "", false, err
+	}
+	if node == "" {
+		return PlanView{}, "", false, nil
+	}
+	v, err := s.Plan(ctx, node)
+	if errors.Is(err, ErrStaleDraft) {
+		return PlanView{}, "", false, nil
+	}
+	if err != nil {
+		return PlanView{}, "", false, err
+	}
+	if !v.Standing || v.Plan == nil || v.Key != key || v.Plan.PR(id) == nil {
+		return PlanView{}, "", false, nil
+	}
+	if !slices.ContainsFunc(v.Bindings, func(b Binding) bool { return b.PR == id && b.Number == pr.Number }) {
+		return PlanView{}, "", false, nil
+	}
+	return v, id, true, nil
+}
+
+// decodeSwitch decodes a switch row's payload strictly. ok is false for a payload that is not one.
+func decodeSwitch(raw []byte) (p switchPayload, ok bool) {
+	if err := json.Unmarshal(raw, &p, json.RejectUnknownMembers(true)); err != nil {
+		return switchPayload{}, false
+	}
+	return p, true
+}
+
+// parseFactoryBranch splits "lightsout/<key>/pr/<id>" and accepts it only if [specplan.BranchName] gives the same
+// ref back, so no other spelling of the ref is a factory branch.
+func parseFactoryBranch(ref string) (key, id string, ok bool) {
+	rest, found := strings.CutPrefix(ref, "lightsout/")
+	if !found {
+		return "", "", false
+	}
+	key, id, found = strings.Cut(rest, "/pr/")
+	if !found || key == "" || id == "" || specplan.BranchName(key, id) != ref {
+		return "", "", false
+	}
+	return key, id, true
 }

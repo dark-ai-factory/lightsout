@@ -188,6 +188,7 @@ func RunCases(t *testing.T, f Factory, only ...string) {
 		{"CIRateRows_RoundTripCAS_COST3", ciRateRoundTrip},
 		{"CostNoticeRows_RoundTripCAS_COST1", costNoticeRoundTrip},
 		{"HaltRows_RoundTripCAS_SEC6", haltRoundTrip},
+		{"VerifyRows_RoundTripCAS_PIP2", verifyRoundTrip},
 		{"HaltRows_RepoMustEqualID_SEC6", haltMismatch},
 		{"Leases_Defer_DoesNotCountAttempt_NFR5", leaseDefer},
 	}

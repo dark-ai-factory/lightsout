@@ -328,6 +328,7 @@ type level struct {
 	union            []Gate
 	oracle           *Oracle
 	agents           []string
+	trailers         []string
 
 	data *stackData // merged obligations of this stack; set by buildStacks
 	up   *stackData // the parent's data, for the gate checks

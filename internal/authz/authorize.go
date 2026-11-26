@@ -505,7 +505,7 @@ func (a *Authorizer) denialRecord(d Decision, t Target, r Reason, roleChecked bo
 // recordableSubject mirrors the audit log's subject rules.
 func recordableSubject(s audit.Subject) bool {
 	switch s.Kind {
-	case audit.SubjectChange, audit.SubjectIssue:
+	case audit.SubjectChange, audit.SubjectIssue, audit.SubjectRepo:
 		return s.Repo != "" && s.ID != ""
 	case audit.SubjectInstall:
 		return s.Repo == "" && s.ID != ""

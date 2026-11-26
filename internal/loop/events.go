@@ -62,6 +62,9 @@ type EventsDeps struct {
 	// Fence is the installation's halt state (SEC-6). It is optional: nil means unfenced. While halted, a re-read of
 	// anything but a comment is deferred before it reads the forge, and re-checked inside the loop transaction.
 	Fence Fence
+	// Verify re-reads pull requests and the repository for the verify orchestrator (WI-18). It is optional: nil keeps
+	// the placeholder that settles those re-reads without reading anything.
+	Verify VerifyRereader
 }
 
 // Events handles webhook hints and the durable per-subject re-reads they coalesce into (NFR-5).
@@ -178,7 +181,22 @@ func (e *Events) handleEvent(ctx context.Context, item store.WorkItem) (Outcome,
 	if err != nil {
 		return Outcome{}, err
 	}
-	return Apply(func(ctx context.Context, tx store.Txn) error { return e.want(ctx, tx, key) }), nil
+	// A review of a pull request keeps its own subject and also wakes the pull request's, which owns the verdict.
+	var pr *store.SubjectKey
+	if e.d.Verify != nil && p.Hint.Event == "pull_request_review" {
+		if n, ok := canonicalNumber(p.Hint.Subject.Number); ok {
+			k := PRSubject(p.Forge, forge.RepoID(p.Hint.RepositoryID), n)
+			pr = &k
+		}
+	}
+	return Apply(func(ctx context.Context, tx store.Txn) error {
+		if pr != nil {
+			if err := e.want(ctx, tx, *pr); err != nil {
+				return err
+			}
+		}
+		return e.want(ctx, tx, key)
+	}), nil
 }
 
 // checkScope returns a [PermanentError] with [ReasonOutOfScope] if any repo is out of scope, and the scope's own
@@ -232,6 +250,8 @@ func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
 	case s.Ref != "" && (h.Event == "push" || h.Event == "merge_group"):
 		sum := sha256.Sum256([]byte(s.Ref)) // a ref can be long and holds characters a key must not
 		id = "ref-" + hex.EncodeToString(sum[:])
+	case h.Event == "pull_request" && issueNumber(s.Number):
+		id = "n" + s.Number
 	case s.ID != "":
 		id = s.ID
 	case s.Number != "":
@@ -381,6 +401,11 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		if act == nil {
 			act = noAction
 		}
+	case subjectPR, subjectVerify, "check-run", "check-suite", "job", "run", "merge-group", "ref":
+		var verr error
+		if act, verr = e.rereadVerify(ctx, key); verr != nil {
+			return Outcome{}, fail(verr)
+		}
 	default:
 		// Placeholder: pull requests, reviews, checks and the rest are re-read by the intake state machine
 		// (WI-19) and the verify orchestrator (WI-18). Until they land, the re-read is recorded as handled so the
@@ -411,6 +436,41 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		return act(ctx, tx)
 	}
 	return Apply(guarded(apply)).WithFallback(guarded(settle)), nil
+}
+
+// rereadVerify re-reads a pull request or a repository for the verify orchestrator. With none configured the re-read is
+// recorded as handled, as before.
+func (e *Events) rereadVerify(ctx context.Context, key store.SubjectKey) (func(context.Context, store.Txn) error, error) {
+	if e.d.Verify == nil {
+		e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
+		return noAction, nil
+	}
+	var act func(context.Context, store.Txn) error
+	var err error
+	switch key.Type {
+	case subjectPR:
+		number, ok := issueNumberOf(key.ID) // "n<number>", the same form as an issue's
+		if !ok {
+			e.d.Logger.DebugContext(ctx, "pr_reread_legacy_key")
+			return noAction, nil
+		}
+		act, err = e.d.Verify.RereadPullRequest(ctx, forge.RepoID(key.Repo), number)
+	case subjectVerify:
+		act, err = e.d.Verify.RereadRepo(ctx, forge.RepoID(key.Repo))
+	default:
+		// Every check, job, run, merge-group and ref event is a reason to look at the repository again. The wake is
+		// recorded in the transaction that settles this subject.
+		act = func(ctx context.Context, tx store.Txn) error {
+			return WantReread(ctx, tx, VerifySubject(key.Forge, forge.RepoID(key.Repo)))
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if act == nil {
+		act = noAction
+	}
+	return act, nil
 }
 
 // fenceNow is the pre-check of a re-read: a deferral while the installation is halted or the fence unreadable. A comment

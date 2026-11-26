@@ -129,7 +129,10 @@ manifest alone defines at both revisions is not new, and a change to it is only 
 reported, not blocked).
 
 The verdict is `error` if either set has a problem or was not made by `Detect` (a zero `Set` is never a pass). Otherwise it is
-`blocked` if any of these holds, and `pass` if none does:
+`blocked`, `needs-authorization` or `pass`. The precedence is error, then blocked, then needs-authorization, then pass.
+`blocked` (no approval helps) is a new-not-default-off switch or an opaque source. `needs-authorization` is activation-in-pr
+or removal-in-pr (WI-18, [#11](https://github.com/elliott-davis/lightsout/issues/11)): the change may merge only on the
+lights-on route with the approval of the owner of every file that defines the switch. The conditions are:
 - **new-not-default-off:** a new switch is not `default-off`. A new switch with no flagd definition is `unproven-default`.
 - **activation-in-pr:** an existing flagd switch's runtime definition changed (any flagd source, or the `$evaluators` and
   top-level `metadata` of its file, which carries `flagSetId`) and the head is not `default-off`, whatever the base was. Or it
@@ -140,7 +143,13 @@ The verdict is `error` if either set has a problem or was not made by `Detect` (
 - **opaque-source:** an opaque entry at the head is new, or differs from the base in kind or target. The tree does not
   expose a gitlink's commit, so a gitlink at the same path at both revisions is taken as unchanged (WI-23a).
 
-**Decision deferred ([#11](https://github.com/elliott-davis/lightsout/issues/11)).** P2 says releasing a feature is a separate
+`ApprovalFiles(base, head, comparison)` lists the raw (unescaped) repository files of every flagd source, at the base and at
+the head, of each switch that has an activation or removal reason: the file part of a source path, never split from the
+`file#/pointer` text (`Definition.File` records it, so a directory named `a#` is not mistaken for a pointer). The list is
+sorted and unique, and the verify orchestrator turns each file into a CON-8 approval target (`verify.md`). The oracle's
+Rule 6 accepts `pass` and `needs-authorization` and blocks every other verdict.
+
+**Decision (#11, WI-18).** The text below is the earlier deferral. P2 says releasing a feature is a separate
 human decision, and the PRD does not say whether a PR may change an existing switch. Until #11 is decided, this takes the
 stricter reading: **it blocks every PR that changes a switch that is
 on or has targeting**, and every PR that activates or removes a default-off one. `Compare` reports every change in `New`,

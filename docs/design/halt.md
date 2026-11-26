@@ -106,6 +106,19 @@ outage cannot post duplicates.
 - **Fail closed everywhere.** A missing or corrupt row, an install config that is not this installation's, an unreadable fence:
   all defer or retry and never act or resume.
 
+## Merges (WI-18)
+
+The merge queue merges a pull request when the required `lightsout/verify` check on its merge group candidate is a success from
+the factory's App, so the factory stops merges by making that check fail. `verify.RevokeHalted` is a periodic task, not a
+`halt.Fencer`, that does this while the installation is halted: for every member of an active group that has an intent or a
+published pass and has not merged, it writes a failure ("halted") on the candidate if the latest verify check is not one
+already, and records the pass revoked in a store transaction. A revocation only tightens, so it is the one forge write allowed
+while halted. It never writes a success and never calls `Enqueue` or `Dequeue` (dequeuing would reorder the queue). The
+residual window is a merge the forge performs between the halt and the next tick (`RevokeEvery`, as the fence's period) and a
+success a publish already in flight writes after the halt, which the next tick undoes. A resume re-queues factory pull requests
+(the orchestrator enqueues them again once their plan says they are ready); whether human pull requests are queued again is
+WI-18e. See `verify.md`.
+
 ## Known windows
 
 - A halt takes effect when its comment has been delivered, re-read and committed by the loop. A fenced transaction that

@@ -145,11 +145,13 @@ type PathPolicy struct {
 	SwitchStaleDays     Valued[int]
 	SwitchAbandonedDays Valued[int]
 	ReviewBudgetLines   Valued[int]
-	VerifyGates         []Obligation
-	UnionGates          []Obligation
-	Oracles             []OracleObligation
-	Reviewers           []Requirement
-	StackIndex          int // index into Effective.Stacks; set by Resolve only
+	// ProvenanceTrailers are the trailer keys this path's stack requires (NFR-6), with Assisted-by always present.
+	ProvenanceTrailers []string
+	VerifyGates        []Obligation
+	UnionGates         []Obligation
+	Oracles            []OracleObligation
+	Reviewers          []Requirement
+	StackIndex         int // index into Effective.Stacks; set by Resolve only
 }
 
 // Effective is the effective contract for a change: the union of the stacks of every path
@@ -178,6 +180,12 @@ type Effective struct {
 	// FixSwitchRequired is true when any touched stack sets fixes.requireSwitch (INT-10): OR over the stacks.
 	FixSwitchRequired bool
 	FixSwitchSources  []string
+	// ProvenanceTrailers are the trailer keys every agent commit of the change must carry (NFR-6): Assisted-by, which
+	// is always present (CON-12), and every trailer a touched stack declares. They are de-duplicated ASCII
+	// case-insensitively, keeping the first spelling (Assisted-by first), and sorted.
+	ProvenanceTrailers []string
+	// ProvenanceSources are the contract files that declare a trailer, sorted.
+	ProvenanceSources []string
 	Conflicts         []Conflict
 }
 
@@ -236,6 +244,7 @@ func (p *Policy) forPath(path string, b *workBudget) (PathPolicy, *stackData, er
 	pp.LightsOn = len(data.lightsOn) > 0
 	pp.FixSwitchSources = slices.Clone(data.fixSwitch)
 	pp.FixSwitchRequired = len(data.fixSwitch) > 0
+	pp.ProvenanceTrailers = data.trailerNames()
 	if b.over() {
 		return PathPolicy{}, nil, fmt.Errorf("resolve path %s: %w", quote(path), ErrTooComplex)
 	}
@@ -378,7 +387,8 @@ func (p *Policy) Resolve(paths []string) (*Effective, error) {
 	var verify, union []Obligation
 	var oracles []OracleObligation
 	var reviewers []Requirement
-	var lightsOn, fixSwitch []string
+	var lightsOn, fixSwitch, trailerFiles []string
+	trailers := []string{DefaultProvenanceTrailer}
 	for i, d := range stacks {
 		index[d] = i
 		if total.spent += d.size(); total.over() {
@@ -392,6 +402,10 @@ func (p *Policy) Resolve(paths []string) (*Effective, error) {
 		reviewers = append(reviewers, sp.Reviewers...)
 		lightsOn = append(lightsOn, d.lightsOn...)
 		fixSwitch = append(fixSwitch, d.fixSwitch...)
+		for _, t := range d.trailers {
+			trailers = append(trailers, t.name)
+			trailerFiles = append(trailerFiles, t.file)
+		}
 	}
 	for i := range eff.Paths {
 		eff.Paths[i].StackIndex = index[datas[i]]
@@ -408,6 +422,8 @@ func (p *Policy) Resolve(paths []string) (*Effective, error) {
 	eff.LightsOn = len(eff.LightsOnSources) > 0
 	eff.FixSwitchSources = sortSources(fixSwitch)
 	eff.FixSwitchRequired = len(eff.FixSwitchSources) > 0
+	eff.ProvenanceTrailers = mergeTrailers(trailers)
+	eff.ProvenanceSources = sortSources(trailerFiles)
 	eff.Conflicts = conflicts(eff)
 	return eff, nil
 }
@@ -422,6 +438,15 @@ func sourceRank(s string) int {
 		return -1
 	}
 	return strings.Count(s, "/")
+}
+
+// trailerNames are the stack's required trailer keys: Assisted-by and the declared ones, merged and sorted.
+func (d *stackData) trailerNames() []string {
+	names := []string{DefaultProvenanceTrailer}
+	for _, t := range d.trailers {
+		names = append(names, t.name)
+	}
+	return mergeTrailers(names)
 }
 
 func compareSources(a, b string) int {
@@ -629,5 +654,25 @@ func stageConflicts(stage string, pins []pin) []Conflict {
 			out = append(out, Conflict{Stage: stage, Key: k, Revisions: revs, Sources: sortSources(e.sources)})
 		}
 	}
+	return out
+}
+
+// DefaultProvenanceTrailer is the trailer every agent commit must carry (NFR-6), whatever a contract says (CON-12).
+const DefaultProvenanceTrailer = "Assisted-by"
+
+// mergeTrailers de-duplicates ASCII case-insensitively, keeping the first spelling, and sorts the result. The first
+// element of in is always the default trailer, so its spelling wins.
+func mergeTrailers(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, t := range in {
+		k := strings.ToLower(t)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, t)
+	}
+	slices.Sort(out)
 	return out
 }

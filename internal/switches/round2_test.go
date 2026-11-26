@@ -207,12 +207,12 @@ func TestCompare_RuntimeSignature_FLG2(t *testing.T) {
 		head    map[string]string
 		verdict Verdict
 	}{
-		{"on switch with changed variants blocks", flagd1(onFlag), flagd1(onOther), VerdictBlocked},
+		{"on switch with changed variants blocks", flagd1(onFlag), flagd1(onOther), VerdictNeedsAuthorization},
 		{"on switch with the same definition passes", flagd1(onFlag), flagd1(onFlag), VerdictPass},
 		{"description change on an on switch passes", flagd1(onFlag), flagd1(`{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on","description":"d"}`), VerdictPass},
 		{"evaluators added to an off switch pass", withFile("", offFlag), withFile(`"$evaluators":{"e":{"x":1}},`, offFlag), VerdictPass},
-		{"evaluators changed under an on switch block", withFile(`"$evaluators":{"e":{"x":1}},`, onFlag), withFile(`"$evaluators":{"e":{"x":2}},`, onFlag), VerdictBlocked},
-		{"flagSetId changed under an on switch blocks", withFile(`"metadata":{"flagSetId":"a"},`, onFlag), withFile(`"metadata":{"flagSetId":"b"},`, onFlag), VerdictBlocked},
+		{"evaluators changed under an on switch block", withFile(`"$evaluators":{"e":{"x":1}},`, onFlag), withFile(`"$evaluators":{"e":{"x":2}},`, onFlag), VerdictNeedsAuthorization},
+		{"flagSetId changed under an on switch blocks", withFile(`"metadata":{"flagSetId":"a"},`, onFlag), withFile(`"metadata":{"flagSetId":"b"},`, onFlag), VerdictNeedsAuthorization},
 		{"flagSetId changed under an off switch passes", withFile(`"metadata":{"flagSetId":"a"},`, offFlag), withFile(`"metadata":{"flagSetId":"b"},`, offFlag), VerdictPass},
 	}
 	for _, tt := range tests {
@@ -234,7 +234,7 @@ func TestCompare_PerPathRemoval_FLG2(t *testing.T) {
 		t.Parallel()
 		got := compareFiles(t, one("deployed/demo.flagd.json"), one("undeployed/demo.flagd.json"))
 		want := []Change{{Key: "old", Path: "deployed/demo.flagd.json", Status: StatusDefaultOff, BaseStatus: StatusDefaultOff, Reason: ReasonRemoval}}
-		if got.Verdict != VerdictBlocked || !cmp.Equal(got.Removed, want) {
+		if got.Verdict != VerdictNeedsAuthorization || !cmp.Equal(got.Removed, want) {
 			t.Errorf("comparison = %+v", got)
 		}
 	})
@@ -242,7 +242,7 @@ func TestCompare_PerPathRemoval_FLG2(t *testing.T) {
 		t.Parallel()
 		both := map[string]string{"a.flagd.json": flagdFile(map[string]string{"old": offFlag}), "b.flagd.json": flagdFile(map[string]string{"old": offFlag})}
 		got := compareFiles(t, both, one("a.flagd.json"))
-		if got.Verdict != VerdictBlocked || len(got.Removed) != 1 || got.Removed[0].Path != "b.flagd.json" {
+		if got.Verdict != VerdictNeedsAuthorization || len(got.Removed) != 1 || got.Removed[0].Path != "b.flagd.json" {
 			t.Errorf("comparison = %+v", got)
 		}
 	})

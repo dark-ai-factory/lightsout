@@ -7,9 +7,9 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/ed25519"
+	"errors"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -112,7 +112,7 @@ func validStatic(eff *contract.Effective, t Target, cfg Config, keys Keys, now t
 	if !utf8s(eff.Revision, eff.InstallRevision, t.Forge, string(t.Repo), cfg.SizeGateID, cfg.PRReviewer, eff.SecurityReviewer) {
 		return false
 	}
-	if t.Forge == "" || t.Repo == "" || t.PR <= 0 || !validSHA(t.HeadSHA) {
+	if t.Forge == "" || t.Repo == "" || t.PR <= 0 || t.Change == "" || !utf8.ValidString(t.Change) || !validSHA(t.HeadSHA) {
 		return false
 	}
 	if cfg.ReviewRounds <= 0 || cfg.VerifyAttempts <= 0 || cfg.VerifyTimeout <= 0 || cfg.SizeGateID == "" {
@@ -1115,37 +1115,63 @@ func (e *evaluator) verifyAttempts(k claimKey) int {
 	return n
 }
 
-// lightsOnObligations returns one obligation and one authz target per owner area (CON-8, PIP-9). This package can
-// never satisfy them: nothing in the snapshot claims an authorization, and WI-18 authorizes at execution time.
-func (e *evaluator) lightsOnObligations() ([]Obligation, []authz.Target) {
-	a := e.approval()
+// lightsOnArea is one owner area of a lights-on change, with its digest.
+type lightsOnArea struct {
+	digest string
+	paths  []string
+}
+
+// sortedAreas returns the owner areas with their digests, sorted by digest.
+func sortedAreas(ownerAreas [][]string) []lightsOnArea {
+	areas := make([]lightsOnArea, 0, len(ownerAreas))
+	for _, p := range ownerAreas {
+		areas = append(areas, lightsOnArea{areaDigest(p), sortedCopy(p)})
+	}
+	slices.SortFunc(areas, func(x, y lightsOnArea) int { return cmp.Compare(x.digest, y.digest) })
+	return areas
+}
+
+// ErrNoChangeNode is returned by [LightsOnTargets] for a target without a change node ID.
+var ErrNoChangeNode = errors.New("review: the target names no change node")
+
+// LightsOnTargets returns one authz target per owner area for the lights-on approval of a change (CON-8, PIP-9),
+// sorted by area digest. The subject is the change node (t.Change), the same subject a command comment on the pull
+// request is routed to (SEC-10), never the pull request number. The revision binds the approval to the exact head and
+// to the declared impact and recovery sections (a).
+func LightsOnTargets(forgeName string, t Target, a Approval, ownerAreas [][]string) ([]authz.Target, error) {
+	if t.Change == "" {
+		return nil, ErrNoChangeNode
+	}
 	rev := ApprovalManifest{
-		Forge: e.t.Forge, Repo: string(e.t.Repo), PR: e.t.PR, Generation: a.Generation, HeadSHA: e.t.HeadSHA,
+		Forge: forgeName, Repo: string(t.Repo), PR: t.PR, Generation: a.Generation, HeadSHA: t.HeadSHA,
 		ImpactRevision: a.ImpactRevision, RecoveryRevision: a.RecoveryRevision,
 		Callers: a.Callers, RolloutOrder: a.RolloutOrder,
 	}.Digest()
-	type area struct {
-		digest string
-		paths  []string
-	}
-	areas := make([]area, 0, len(e.s.OwnerAreas))
-	for _, p := range e.s.OwnerAreas {
-		areas = append(areas, area{areaDigest(p), sortedCopy(p)})
-	}
-	slices.SortFunc(areas, func(x, y area) int { return cmp.Compare(x.digest, y.digest) })
-	var obs []Obligation
 	var targets []authz.Target
-	for _, ar := range areas {
+	for _, ar := range sortedAreas(ownerAreas) {
+		targets = append(targets, authz.Target{
+			Operation: authz.OpApproveLightsOn,
+			Scope:     authz.Scope{Kind: authz.ScopeRepo, ID: string(t.Repo)},
+			Subject:   audit.Subject{Kind: audit.SubjectChange, Repo: string(t.Repo), ID: t.Change},
+			Revision:  rev,
+			Paths:     ar.paths,
+		})
+	}
+	return targets, nil
+}
+
+// lightsOnObligations returns one obligation and one authz target per owner area (CON-8, PIP-9). This package can
+// never satisfy them: nothing in the snapshot claims an authorization, and WI-18 authorizes at execution time.
+func (e *evaluator) lightsOnObligations() ([]Obligation, []authz.Target) {
+	targets, err := LightsOnTargets(e.t.Forge, e.t, *e.approval(), e.s.OwnerAreas)
+	if err != nil {
+		return nil, nil // unreachable: validStatic requires the change node
+	}
+	var obs []Obligation
+	for _, ar := range sortedAreas(e.s.OwnerAreas) {
 		obs = append(obs, Obligation{
 			ID: "lights-on:" + ar.digest, Kind: KindApproval, Disposition: NeedsAuthorization,
 			Reason: ReasonLightsOn, Action: ActionAuthorize,
-		})
-		targets = append(targets, authz.Target{
-			Operation: authz.OpApproveLightsOn,
-			Scope:     authz.Scope{Kind: authz.ScopeRepo, ID: string(e.t.Repo)},
-			Subject:   audit.Subject{Kind: audit.SubjectChange, Repo: string(e.t.Repo), ID: strconv.Itoa(e.t.PR)},
-			Revision:  rev,
-			Paths:     ar.paths,
 		})
 	}
 	return obs, targets

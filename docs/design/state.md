@@ -253,7 +253,7 @@ func WriteCheckpoints(ctx, st Store, sink checkpoint.Sink, opts VerifyOptions) e
 
 As built: `internal/loop` (workers, dispositions, coalescing, command routing) and `internal/server` (serving lifecycle).
 
-**What NFR-5 covers here.** WI-10c's coverage of NFR-5 is the **comment-command path**: a comment is re-read, parsed, authorized through `authz.Authorize` and applied with a CAS in one transaction. Issue, pull-request, review, check and other events are re-read **placeholders** (recorded as handled, so their subjects settle) until the intake state machine (WI-19) and the verify orchestrator (WI-18) give them handlers.
+**What NFR-5 covers here.** WI-10c's coverage of NFR-5 is the **comment-command path**: a comment is re-read, parsed, authorized through `authz.Authorize` and applied with a CAS in one transaction. Issue events are re-read by the intake state machine (WI-19) and pull-request, review, check, job, run, merge-group and ref events by the verify orchestrator (WI-18) when they are wired (`EventsDeps.Issues`, `EventsDeps.Verify`); with none wired they are re-read **placeholders** (recorded as handled, so their subjects settle) until the intake state machine (WI-19) and the verify orchestrator (WI-18) give them handlers.
 
 ### Workers and the transaction
 
@@ -281,6 +281,15 @@ Chosen from typed errors only, never from error text. Each is written in its own
 | a panic in any handler-supplied callback (Handle, Apply, the fallback, the Dead hook, a verb's Apply, TargetChoice or Paths) | recovered; the transaction it ran in rolls back and the item is dead-lettered `panic` (a panicking Dead hook is retried once without the hook). An errgroup does not recover a goroutine's panic, so nothing handler-supplied runs unguarded |
 
 A retry whose attempt count reaches `MaxAttempts` becomes a dead letter `max-attempts`; a deferral is never counted. Reason codes are fixed strings and never contain error text.
+
+### Verify subjects (WI-18)
+
+A `pull_request` hint with a canonical, non-zero number is keyed `{pr, n<number>}` (otherwise by its ID, which the re-read
+settles without acting). A `pull_request_review` keeps its own subject and, in the same transaction, also wakes `{pr, n<number>}`
+when its hint carries a number. `check_run`, `check_suite`, `workflow_job`, `workflow_run`, `merge_group` and `push` keep their keys and,
+when they are re-read, wake `{verify, repo}` (`loop.VerifySubject`); the re-read of that subject is the repository pass
+(`VerifyRereader.RereadRepo`), which wakes every member of an active merge group, in group order. `EventsDeps.Verify` is optional: nil keeps
+the placeholders. All of them are fenced while halted (below).
 
 ### Halt fence (WI-36, SEC-6)
 

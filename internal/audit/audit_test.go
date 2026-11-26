@@ -1221,3 +1221,46 @@ func TestHash_TextRoundTrip(t *testing.T) { // NFR-4
 		}
 	}
 }
+
+func TestAppend_PrivilegedReadAndRepoSubject(t *testing.T) { // SEC-2, #25
+	t.Parallel()
+	factory := func() Record {
+		r := agentRec()
+		r.Actor = Actor{Kind: ActorFactory, ID: "wl-factory"}
+		r.TemplateVersion = "factory@1.2.3"
+		r.Action = ActionPrivilegedRead
+		r.Target = "ruleset-auditor:branch-rules"
+		r.Subject = Subject{Kind: SubjectRepo, Repo: "github:99", ID: "main"}
+		return r
+	}
+	if _, err := newMemLog(t).Append(t.Context(), factory()); err != nil {
+		t.Fatalf("a factory privileged read of a repo branch was rejected: %v", err)
+	}
+	tests := map[string]struct {
+		mut   func(*Record)
+		field string
+	}{
+		"an agent":                      {func(r *Record) { r.Actor = Actor{Kind: ActorAgent, ID: "a"} }, "actor.kind"},
+		"a human":                       {func(r *Record) { r.Actor = Actor{Kind: ActorHuman, ID: "github:1"} }, "actor.kind"},
+		"an install subject":            {func(r *Record) { r.Subject = Subject{Kind: SubjectInstall, ID: "i"} }, "subject.kind"},
+		"a repo subject with no repo":   {func(r *Record) { r.Subject.Repo = "" }, "subject.repo"},
+		"a repo subject with no branch": {func(r *Record) { r.Subject.ID = "" }, "subject.id"},
+		"an unknown subject kind":       {func(r *Record) { r.Subject.Kind = "branch" }, "subject.kind"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := factory()
+			tt.mut(&r)
+			assertInvalid(t, r, tt.field)
+		})
+	}
+	// A repo subject is also allowed for a factory state transition and a repo write.
+	for _, action := range []Action{ActionStateTransition, ActionRepoWrite} {
+		r := factory()
+		r.Action = action
+		if _, err := newMemLog(t).Append(t.Context(), r); err != nil {
+			t.Errorf("%s on a repo subject was rejected: %v", action, err)
+		}
+	}
+}

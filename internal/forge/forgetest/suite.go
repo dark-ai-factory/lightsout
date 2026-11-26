@@ -288,7 +288,7 @@ func testPermissions(e *env) {
 	perms := need[Permissions](e)
 	ctx := e.ctx()
 	check(t, perms.SetRepoOwner(ctx, e.repo, "Acme"))
-	if r := try(e.h.GetRepo(ctx, e.repo)).get(t); r.ID != e.repo || r.Owner != "Acme" || r.Name != "app" {
+	if r := try(e.h.GetRepo(ctx, e.repo)).get(t); r.ID != e.repo || r.Owner != "Acme" || r.Name != "app" || r.DefaultBranch != wantDefaultBranch {
 		t.Fatalf("GetRepo = %+v, want ID %s, name app, owner Acme", r, e.repo)
 	}
 	_, err := e.h.GetRepo(ctx, "no-such-repo")
@@ -1197,6 +1197,9 @@ func testCommits(e *env) {
 	wantErr(t, err, forge.ErrNotFound)
 }
 
+// wantDefaultBranch is the default branch every harness repository has.
+const wantDefaultBranch = "main"
+
 // ---- rules ----
 
 func testBranchRules(e *env) {
@@ -1211,7 +1214,11 @@ func testBranchRules(e *env) {
 	rules := forge.BranchRules{
 		RequiredChecks:     []forge.RequiredCheck{{Context: "factory/verdict", AppID: e.h.FactoryAppID()}, {Context: "unpinned"}},
 		MergeQueueRequired: true,
+		MergeMethod:        forge.MergeMethodMerge,
+		MergeGrouping:      forge.MergeGroupingAllGreen,
 		BypassOther:        true,
+		Bypass:             []forge.BypassEntry{{Kind: forge.BypassKindOrgAdmin}, {Kind: forge.BypassKindTeam, ID: "7"}},
+		BypassUnknown:      true,
 		EnforceAdmins:      true,
 		Enforcement:        forge.EnforcementEvaluate,
 		Complete:           false,

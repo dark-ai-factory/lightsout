@@ -5,6 +5,7 @@ package github_test
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -47,7 +48,7 @@ func TestBranchRulesFromRulesetsAndProtection(t *testing.T) { // SEC-5
 	t.Parallel()
 	f := newFixtureServer(t)
 	rulesFixture(f,
-		`[{"type":"merge_queue","ruleset_id":77,"ruleset_source_type":"Repository","ruleset_source":"acme/app","parameters":{}},
+		`[{"type":"merge_queue","ruleset_id":77,"ruleset_source_type":"Repository","ruleset_source":"acme/app","parameters":{"merge_method":"MERGE","grouping_strategy":"ALLGREEN"}},
 		  {"type":"required_status_checks","ruleset_id":77,"ruleset_source_type":"Repository","ruleset_source":"acme/app",
 		   "parameters":{"required_status_checks":[{"context":"factory/verdict","integration_id":123},{"context":"unpinned"}]}},
 		  {"type":"deletion","ruleset_id":77,"ruleset_source_type":"Repository","ruleset_source":"acme/app"}]`,
@@ -62,6 +63,9 @@ func TestBranchRulesFromRulesetsAndProtection(t *testing.T) { // SEC-5
 	want := forge.BranchRules{
 		RequiredChecks:     []forge.RequiredCheck{{Context: "factory/verdict", AppID: "123"}, {Context: "unpinned"}, {Context: "legacy"}},
 		MergeQueueRequired: true,
+		MergeMethod:        forge.MergeMethodMerge,
+		MergeGrouping:      forge.MergeGroupingAllGreen,
+		Bypass:             []forge.BypassEntry{{Kind: forge.BypassKindIntegration, ID: "5"}, {Kind: forge.BypassKindUser, ID: "9"}},
 		BypassActors:       []forge.Actor{{Forge: "github", ID: "9", Login: "boss", Kind: forge.ActorUser}},
 		BypassOther:        true, // the ruleset's bypass entry is an app
 		EnforceAdmins:      true,
@@ -104,17 +108,17 @@ func TestBranchRulesAdminBypassAndOrgRulesets(t *testing.T) { // SEC-5
 
 // GitHub shows bypass_actors only to a caller that may write the ruleset. With a read token the key is absent, which
 // must not read as "no bypass".
-func TestBranchRulesWithoutBypassActorsKey(t *testing.T) { // SEC-5, WI-18
+func TestBranchRules_BypassUnknownWithReadToken(t *testing.T) { // SEC-5, WI-18
 	t.Parallel()
 	f := newFixtureServer(t)
-	rulesFixture(f, `[{"type":"merge_queue","ruleset_id":77,"ruleset_source_type":"Repository"}]`, `{"id":77,"enforcement":"active"}`,
+	rulesFixture(f, `[{"type":"merge_queue","ruleset_id":77,"ruleset_source_type":"Repository","parameters":{"merge_method":"MERGE","grouping_strategy":"ALLGREEN"}}]`, `{"id":77,"enforcement":"active"}`,
 		`{"enforce_admins":{"enabled":true}}`)
 	got, err := f.client().BranchRules(t.Context(), repoID, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Complete || !got.BypassOther || got.EnforceAdmins {
-		t.Fatalf("rules = %+v, want Complete=false, BypassOther=true, EnforceAdmins=false", got)
+	if !got.Complete || !got.BypassUnknown || !got.BypassOther || got.EnforceAdmins {
+		t.Fatalf("rules = %+v, want Complete=true, BypassUnknown=true, BypassOther=true, EnforceAdmins=false", got)
 	}
 }
 
@@ -206,5 +210,105 @@ func TestRepositoryRoleBypassClearsEnforceAdmins(t *testing.T) { // SEC-5
 	got, err := f.client().BranchRules(t.Context(), repoID, "main")
 	if err != nil || got.EnforceAdmins || !got.BypassOther {
 		t.Fatalf("BranchRules = %+v, %v", got, err)
+	}
+}
+
+const queueRule = `{"type":"merge_queue","ruleset_id":77,"parameters":{"merge_method":%q,"grouping_strategy":%q}}`
+
+func TestBranchRules_MergeMethodAndGrouping(t *testing.T) { // SEC-2
+	t.Parallel()
+	tests := []struct {
+		name      string
+		rules     string
+		method    forge.MergeMethod
+		grouping  forge.MergeGrouping
+		complete  bool
+		wantQueue bool
+	}{
+		{"merge allgreen", fmt.Sprintf(queueRule, "MERGE", "ALLGREEN"), forge.MergeMethodMerge, forge.MergeGroupingAllGreen, true, true},
+		{"squash headgreen", fmt.Sprintf(queueRule, "SQUASH", "HEADGREEN"), forge.MergeMethodSquash, forge.MergeGroupingHeadGreen, true, true},
+		{"rebase", fmt.Sprintf(queueRule, "REBASE", "ALLGREEN"), forge.MergeMethodRebase, forge.MergeGroupingAllGreen, true, true},
+		{"unknown method", fmt.Sprintf(queueRule, "FANCY", "ALLGREEN"), forge.MergeMethodUnknown, forge.MergeGroupingAllGreen, false, true},
+		{"unknown grouping", fmt.Sprintf(queueRule, "MERGE", "SOMEGREEN"), forge.MergeMethodMerge, forge.MergeGroupingUnknown, false, true},
+		{"absent parameters", `{"type":"merge_queue","ruleset_id":77}`, forge.MergeMethodUnknown, forge.MergeGroupingUnknown, false, true},
+		{
+			"two rules that disagree", fmt.Sprintf(queueRule, "MERGE", "ALLGREEN") + "," + fmt.Sprintf(queueRule, "SQUASH", "ALLGREEN"),
+			forge.MergeMethodMerge, forge.MergeGroupingAllGreen, false, true,
+		},
+		{
+			"two rules that agree", fmt.Sprintf(queueRule, "MERGE", "ALLGREEN") + "," + fmt.Sprintf(queueRule, "MERGE", "ALLGREEN"),
+			forge.MergeMethodMerge, forge.MergeGroupingAllGreen, true, true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixtureServer(t)
+			rulesFixture(f, "["+tc.rules+"]", `{"id":77,"enforcement":"active","bypass_actors":[]}`, "")
+			got, err := f.client().BranchRules(t.Context(), repoID, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.MergeMethod != tc.method || got.MergeGrouping != tc.grouping || got.Complete != tc.complete || got.MergeQueueRequired != tc.wantQueue {
+				t.Fatalf("rules = %+v, want method %s grouping %s complete %t", got, tc.method, tc.grouping, tc.complete)
+			}
+		})
+	}
+}
+
+func TestBranchRules_BypassEntries(t *testing.T) { // SEC-2, #25
+	t.Parallel()
+	f := newFixtureServer(t)
+	rulesFixture(f, "["+fmt.Sprintf(queueRule, "MERGE", "ALLGREEN")+"]",
+		`{"id":77,"enforcement":"active","bypass_actors":[
+		  {"actor_id":4,"actor_type":"RepositoryRole"},{"actor_id":5,"actor_type":"RepositoryRole"},{"actor_type":"OrganizationAdmin"},
+		  {"actor_id":7,"actor_type":"Team"},{"actor_id":7,"actor_type":"Team"},{"actor_id":9,"actor_type":"Integration"},
+		  {"actor_type":"DeployKey"},{"actor_id":1,"actor_type":"EnterpriseOwner"}]}`,
+		`{"enforce_admins":{"enabled":false},
+		  "required_pull_request_reviews":{"bypass_pull_request_allowances":{"users":[{"id":3,"login":"u","type":"User"}],"teams":[{"id":8}],"apps":[{"id":10}]}}}`)
+	got, err := f.client().BranchRules(t.Context(), repoID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []forge.BypassEntry{
+		{Kind: forge.BypassKindUnknown, ID: "1"},
+		{Kind: forge.BypassKindOrgAdmin},
+		{Kind: forge.BypassKindRepositoryRole, ID: "4"},
+		{Kind: forge.BypassKindRepositoryRole, ID: "5"},
+		{Kind: forge.BypassKindTeam, ID: "7"},
+		{Kind: forge.BypassKindTeam, ID: "8"},
+		{Kind: forge.BypassKindIntegration, ID: "10"},
+		{Kind: forge.BypassKindIntegration, ID: "9"},
+		{Kind: forge.BypassKindDeployKey},
+		{Kind: forge.BypassKindUser, ID: "3"},
+	}
+	if diff := cmp.Diff(want, got.Bypass); diff != "" {
+		t.Fatalf("Bypass (-want +got):\n%s", diff)
+	}
+	if got.BypassUnknown || got.EnforceAdmins {
+		t.Fatalf("rules = %+v, want a known list and EnforceAdmins=false", got)
+	}
+}
+
+func TestBypassEntry_AgentReachableMatchesTestbed(t *testing.T) { // #25
+	t.Parallel()
+	tests := []struct {
+		e    forge.BypassEntry
+		want bool
+	}{
+		{forge.BypassEntry{Kind: forge.BypassKindOrgAdmin}, false},
+		{forge.BypassEntry{Kind: forge.BypassKindRepositoryRole, ID: "5"}, false},
+		{forge.BypassEntry{Kind: forge.BypassKindRepositoryRole, ID: "4"}, true},
+		{forge.BypassEntry{Kind: forge.BypassKindRepositoryRole}, true},
+		{forge.BypassEntry{Kind: forge.BypassKindTeam, ID: "5"}, true},
+		{forge.BypassEntry{Kind: forge.BypassKindIntegration, ID: "1"}, true},
+		{forge.BypassEntry{Kind: forge.BypassKindDeployKey}, true},
+		{forge.BypassEntry{Kind: forge.BypassKindUser, ID: "1"}, true},
+		{forge.BypassEntry{Kind: forge.BypassKindUnknown}, true},
+	}
+	for _, tc := range tests {
+		if got := tc.e.AgentReachable(); got != tc.want {
+			t.Errorf("%s#%s AgentReachable = %t, want %t", tc.e.Kind, tc.e.ID, got, tc.want)
+		}
 	}
 }

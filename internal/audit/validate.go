@@ -60,7 +60,7 @@ func validateActor(r Record) error {
 
 func validateSubject(r Record) error {
 	switch r.Subject.Kind {
-	case SubjectChange, SubjectIssue:
+	case SubjectChange, SubjectIssue, SubjectRepo:
 		if r.Subject.Repo == "" {
 			return invalid("subject.repo", "required for %s subjects", r.Subject.Kind)
 		}
@@ -95,6 +95,13 @@ func validateAction(r Record) error {
 	case ActionAdmin:
 		if r.Actor.Kind != ActorHuman && r.Actor.Kind != ActorFactory {
 			return invalid("actor.kind", "%s must be performed by a human or the factory", r.Action)
+		}
+	case ActionPrivilegedRead:
+		if r.Actor.Kind != ActorFactory {
+			return invalid("actor.kind", "%s must be performed by the factory", r.Action)
+		}
+		if r.Subject.Kind == SubjectInstall {
+			return invalid("subject.kind", "%s must name a change, issue or repo", r.Action)
 		}
 	case ActionStateTransition, ActionDecision, ActionLink:
 	default:

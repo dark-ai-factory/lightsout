@@ -54,6 +54,8 @@ type Repo struct {
 	ID    RepoID
 	Name  string
 	Owner string
+	// DefaultBranch is the branch the repository's merge queue protects (WI-18). It is the short name.
+	DefaultBranch string
 }
 
 // Permission is the access level an account or team holds on one repository. The zero value is unknown and
@@ -514,18 +516,98 @@ func (e RuleEnforcement) String() string {
 	return enumName([]string{nameUnknown, "active", "evaluate", "disabled"}, int(e))
 }
 
+// MergeMethod is the merge queue's merge method.
+type MergeMethod int
+
+// Merge methods. The zero value is unknown and is never accepted by a consumer.
+const (
+	MergeMethodUnknown MergeMethod = iota
+	MergeMethodMerge
+	MergeMethodSquash
+	MergeMethodRebase
+)
+
+func (m MergeMethod) String() string {
+	return enumName([]string{nameUnknown, "merge", "squash", "rebase"}, int(m))
+}
+
+// MergeGrouping is the merge queue's grouping strategy: whether every entry of a group must be green (allgreen) or
+// only the group's head (headgreen).
+type MergeGrouping int
+
+// Merge groupings. The zero value is unknown and is never accepted by a consumer.
+const (
+	MergeGroupingUnknown MergeGrouping = iota
+	MergeGroupingAllGreen
+	MergeGroupingHeadGreen
+)
+
+func (g MergeGrouping) String() string {
+	return enumName([]string{nameUnknown, "allgreen", "headgreen"}, int(g))
+}
+
+// BypassKind is the kind of a ruleset bypass actor. Any type an adapter does not know is BypassKindUnknown, which
+// keeps the forge's raw type out of the struct.
+type BypassKind int
+
+// Bypass kinds.
+const (
+	BypassKindUnknown BypassKind = iota
+	BypassKindOrgAdmin
+	BypassKindRepositoryRole
+	BypassKindTeam
+	BypassKindIntegration
+	BypassKindDeployKey
+	BypassKindUser
+)
+
+func (k BypassKind) String() string {
+	return enumName([]string{nameUnknown, "org-admin", "repository-role", "team", "integration", "deploy-key", "user"}, int(k))
+}
+
+// repositoryAdminRoleID is the ID of GitHub's built-in "admin" repository role.
+const repositoryAdminRoleID = "5"
+
+// BypassEntry is one actor that may bypass a ruleset. ID is the forge's actor ID, empty when the forge gave none.
+type BypassEntry struct {
+	Kind BypassKind
+	ID   string
+}
+
+// AgentReachable reports whether something the factory runs could use this bypass entry. Only organization admins
+// and the admin repository role (ID "5") are human. Everything else, including an empty ID and an unknown kind,
+// fails closed as agent-reachable (the rule of the #25 testbed).
+func (b BypassEntry) AgentReachable() bool {
+	switch b.Kind {
+	case BypassKindOrgAdmin:
+		return false
+	case BypassKindRepositoryRole:
+		return b.ID != repositoryAdminRoleID
+	case BypassKindUnknown, BypassKindTeam, BypassKindIntegration, BypassKindDeployKey, BypassKindUser:
+		return true
+	}
+	return true
+}
+
 // BranchRules are the effective rules on a branch. Complete is false when the forge could not establish them all:
-// an adapter must set it false whenever it cannot map something it was shown. EnforceAdmins says administrators
-// are held to the rules, Enforcement says whether the ruleset is active at all, and BypassOther is true when the
-// bypass list holds entries that are not individual actors (roles, teams, deploy keys, apps), which BypassActors
-// cannot represent.
-// A branch with no rules reports an empty, complete set, which is what GitHub truly reports: a consumer that needs
-// a required check (WI-18) must fail on an empty set.
+// an adapter must set it false whenever it cannot map something it was shown (an unknown rule type, an unknown or
+// conflicting merge queue setting). EnforceAdmins says administrators are held to the rules, Enforcement says
+// whether the ruleset is active at all, and BypassOther is true when the bypass list holds entries that are not
+// individual actors, which BypassActors cannot represent. Bypass lists those entries by kind and ID, sorted and
+// unique, and BypassUnknown says a ruleset's bypass list was not shown to the reader (GitHub shows it only to a
+// caller that may write the ruleset). BypassUnknown clears EnforceAdmins but does not clear Complete by itself:
+// the consumer decides what an unknown bypass list means (WI-18: lights-on for every merge, #25).
+// MergeMethod and MergeGrouping come from the merge_queue rule. A branch with no rules reports an empty, complete
+// set, which is what GitHub truly reports: a consumer that needs a required check (WI-18) must fail on an empty set.
 type BranchRules struct {
 	RequiredChecks     []RequiredCheck
 	MergeQueueRequired bool
+	MergeMethod        MergeMethod
+	MergeGrouping      MergeGrouping
 	BypassActors       []Actor
 	BypassOther        bool
+	Bypass             []BypassEntry
+	BypassUnknown      bool
 	EnforceAdmins      bool
 	Enforcement        RuleEnforcement
 	Complete           bool

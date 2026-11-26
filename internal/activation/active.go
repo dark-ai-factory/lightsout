@@ -50,6 +50,31 @@ func (a *Activator) ActivePolicy(ctx context.Context, repo forge.RepoID) (*Activ
 	return out, err
 }
 
+// IsProposal reports whether the change node of a pull request holds a protected contract proposal of this repository:
+// a change row this package wrote when it recorded the first approval of a proposal. A pull request with no such row
+// is not known to be a proposal, which is why the verify orchestrator, which skips proposals (CON-6), never relies on
+// this alone: the proposal's protected paths fail its own shape and policy checks.
+func (a *Activator) IsProposal(ctx context.Context, repo forge.RepoID, prNode string) (bool, error) {
+	var is bool
+	err := a.d.State.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		is = false
+		row, err := tx.Get(ctx, store.KindChange, prNode)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get change row: %w", err)
+		}
+		_, ok := decodeProposal(row)
+		is = ok && row.Repo == string(repo)
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("read proposal state: %w", err)
+	}
+	return is, nil
+}
+
 // FenceGenerationTx returns the repository's active policy generation as the activation recorded it, read in tx, or 0
 // when there is no activation (as [ErrNoActivePolicy] says), and fences the read: it rewrites the repository row
 // unchanged with a compare-and-swap on the version it read, exactly as an activation's own write is made (observe.go).

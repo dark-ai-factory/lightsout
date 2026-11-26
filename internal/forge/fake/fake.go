@@ -582,6 +582,7 @@ func (f *Forge) BranchRules(ctx context.Context, repo forge.RepoID, branch strin
 	}
 	rules.RequiredChecks = append([]forge.RequiredCheck(nil), rules.RequiredChecks...)
 	rules.BypassActors = append([]forge.Actor(nil), rules.BypassActors...)
+	rules.Bypass = append([]forge.BypassEntry(nil), rules.Bypass...)
 	return rules, nil
 }
 
@@ -735,7 +736,7 @@ func (f *Forge) GetRepo(ctx context.Context, repo forge.RepoID) (forge.Repo, err
 	if err != nil {
 		return forge.Repo{}, err
 	}
-	return forge.Repo{ID: r.id, Name: r.name, Owner: r.owner}, nil
+	return forge.Repo{ID: r.id, Name: r.name, Owner: r.owner, DefaultBranch: "main"}, nil
 }
 
 // RepoPermission implements [forge.PermissionReader]. A revoked actor has PermNone.

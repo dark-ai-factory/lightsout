@@ -16,8 +16,12 @@ type Verdict string
 const (
 	// VerdictPass means nothing in the change can turn a switch on, and neither revision has a problem.
 	VerdictPass Verdict = "pass"
-	// VerdictBlocked means the change adds a switch that is not default-off, or changes a flagd definition in a
-	// way that can activate a feature.
+	// VerdictNeedsAuthorization means the change can activate a feature or removes a flagd definition of an existing
+	// switch (ReasonActivation, ReasonRemoval) and nothing worse. It may merge only on the lights-on route, with
+	// the approval of the owner of each file that defines the switch (FLG-2, CON-8). See [ApprovalFiles].
+	VerdictNeedsAuthorization Verdict = "needs-authorization"
+	// VerdictBlocked means the change adds a switch that is not default-off, or an opaque entry the scan cannot
+	// read. No approval can make it pass.
 	VerdictBlocked Verdict = "blocked"
 	// VerdictError means either revision has a [Problem], or a [Set] was not made by [Detect].
 	VerdictError Verdict = "error"
@@ -73,7 +77,10 @@ type Comparison struct {
 }
 
 // Compare checks the head against the base (FLG-2). The verdict is [VerdictError] if either set has a problem or
-// was not made by [Detect]. Otherwise it is [VerdictBlocked] if any of these holds, and [VerdictPass] if none does:
+// was not made by [Detect]. Otherwise the precedence is error, then [VerdictBlocked] for a new switch that is not
+// default-off or a new or changed opaque entry, then [VerdictNeedsAuthorization] for an existing switch that
+// changed in a way that can activate it or that lost a flagd source, and [VerdictPass] if none of these holds. The
+// conditions are:
 //   - a new switch (no flagd definition at the base) is not [StatusDefaultOff], including a switch only the
 //     manifest defines;
 //   - an existing flagd switch's runtime definition changed (its flagd sources, or the $evaluators and metadata of
@@ -107,10 +114,12 @@ func Compare(base, head Set) Comparison {
 		return cmp.Or(cmp.Compare(a.Key, b.Key), cmp.Compare(a.Path, b.Path))
 	})
 	c.Opaque = changedOpaque(base, head)
-	blocked = blocked || len(c.Opaque) > 0
-	if blocked {
+	switch {
+	case len(c.Opaque) > 0 || slices.ContainsFunc(c.New, func(ch Change) bool { return ch.Reason != "" }):
 		c.Verdict = VerdictBlocked
-	} else {
+	case blocked:
+		c.Verdict = VerdictNeedsAuthorization
+	default:
 		c.Verdict = VerdictPass
 	}
 	return c
@@ -211,4 +220,35 @@ func (c *Comparison) deleted(key string, b Switch) bool {
 		}
 	}
 	return true
+}
+
+// ApprovalFiles lists the repository files whose owners must approve a [VerdictNeedsAuthorization] change: every
+// flagd source file of each switch that has an activation or removal reason in c, at the base and at the head. Paths
+// are raw and unescaped (the file part, never the "#pointer" of an embedded source), sorted and unique, ready to
+// resolve against CODEOWNERS. A consumer must escape them before it prints one.
+func ApprovalFiles(base, head Set, c Comparison) []string {
+	keys := map[string]bool{}
+	for _, ch := range c.StatusChanged {
+		if ch.Reason != "" {
+			keys[ch.Key] = true
+		}
+	}
+	for _, ch := range c.Removed {
+		if ch.Reason != "" {
+			keys[ch.Key] = true
+		}
+	}
+	var files []string
+	for _, set := range []Set{base, head} {
+		for key := range keys {
+			defs := set.Switches[key].Definitions
+			for i := range defs {
+				if defs[i].Kind == KindFlagd {
+					files = append(files, defs[i].File)
+				}
+			}
+		}
+	}
+	slices.Sort(files)
+	return slices.Compact(files)
 }

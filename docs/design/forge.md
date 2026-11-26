@@ -62,7 +62,7 @@ type MergeGroup struct { Repo RepoID; CandidateSHA /* a real commit */, BaseSHA 
 type ObservedMerge struct { Repo RepoID; PR int; HeadSHA, MergedCommit string; MergedBy Actor; At time.Time }
 
 // RequiredCheck.AppID "" means unpinned (any source), which WI-18 must reject. An adapter sets Complete=false whenever it can't map something.
-type BranchRules struct { RequiredChecks []RequiredCheck /* {Context, AppID} */; MergeQueueRequired bool; BypassActors []Actor; BypassOther bool; EnforceAdmins bool; Enforcement RuleEnforcement /* unknown (zero) | active | evaluate | disabled */; Complete bool }
+type BranchRules struct { RequiredChecks []RequiredCheck /* {Context, AppID} */; MergeQueueRequired bool; MergeMethod MergeMethod /* unknown | merge | squash | rebase */; MergeGrouping MergeGrouping /* unknown | allgreen | headgreen */; BypassActors []Actor; BypassOther bool; Bypass []BypassEntry /* {Kind, ID}, sorted, unique */; BypassUnknown bool; EnforceAdmins bool; Enforcement RuleEnforcement /* unknown (zero) | active | evaluate | disabled */; Complete bool }
 type PushPolicy struct { Workflows bool; Deny func(path string) bool }
 ```
 
@@ -134,6 +134,7 @@ A re-run of one matrix leg supersedes only that leg. The consumer rule is exactl
   - An existing branch with no rules reports an empty, complete set, which is what GitHub reports. A consumer that needs a required check must fail on an empty set (WI-18).
   - `RequiredCheck.AppID` of `""` means the check is unpinned (any source may produce it), which WI-18 must reject.
   - `EnforceAdmins`, `Enforcement` (active, evaluate, disabled; zero is unknown) and `BypassOther` (bypass entries that aren't individual actors: roles, teams, deploy keys, apps) let WI-18 see how binding the rules are.
+  - **WI-18 additions.** `Repo.DefaultBranch` is the branch the merge queue protects. `MergeMethod` and `MergeGrouping` come from the merge queue rule (an unknown or conflicting value makes the answer incomplete). `Bypass` names each bypass entry by kind (org-admin, repository-role, team, integration, deploy-key, user, unknown) and ID, sorted and unique. `BypassUnknown` says a ruleset's bypass list was not shown: it clears `EnforceAdmins` but not `Complete`, and the install check reads it as "unknown", which makes every merge lights-on (#25). `BypassEntry.AgentReachable` is the rule of the #25 testbed: only organization admins and the admin role (ID `5`) are human; everything else, an empty ID and an unknown kind included, is reachable by an agent.
   - An adapter must set `Complete` false whenever it can't map something it was shown.
 - **TreeReader:** `ResolveRef(repo, ref)`, `Tree(repo, sha)` returning an `fs.FS`, and `ReadFile(repo, sha, path)`.
 - **BranchPusher:** `Push(ctx, expectedParentSHA, change)`, where change is a list of file writes and deletes. Binding one takes a ctx too, because WI-30 mints the credential there.

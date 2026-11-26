@@ -118,7 +118,7 @@ func (f *fixture) reviewTargets(d nonswitch.Decision) []authz.Target {
 	}
 	cfg := review.Config{ReviewRounds: 3, VerifyAttempts: 3, VerifyTimeout: time.Hour, SizeGateID: shape.GateReviewBudget, PRReviewer: rolePR}
 	keys := review.Keys{"k": review.Key{Pub: pub, Session: "s", Kind: review.KeyReviewer}}
-	rd := review.Evaluate(f.eff, review.Target{Forge: "github", Repo: repo, PR: 7, HeadSHA: head}, snap, cfg, keys, now)
+	rd := review.Evaluate(f.eff, review.Target{Forge: "github", Repo: repo, PR: 7, Change: "PR_node7", HeadSHA: head}, snap, cfg, keys, now)
 	if len(rd.RequiredApprovals) == 0 {
 		f.t.Fatalf("review returned no required approvals: %+v", rd)
 	}

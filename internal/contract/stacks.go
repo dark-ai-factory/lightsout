@@ -27,8 +27,9 @@ type stackData struct {
 	union     []Obligation
 	oracles   []OracleObligation
 	reviewers []Requirement
-	lightsOn  []string // files that turn lights-on on
-	fixSwitch []string // files that set fixes.requireSwitch, inherited
+	lightsOn  []string      // files that turn lights-on on
+	fixSwitch []string      // files that set fixes.requireSwitch, inherited
+	trailers  []trailerDecl // provenance trailers declared on the stack, root to leaf
 	// fixLevels are the unflagged fix classes declared on the stack, root to leaf. It is empty unless the topmost
 	// contract on the stack declares fixes.unflagged: a silent root closes the stack to unflagged fixes (INT-17).
 	// Compiled FixLevel and FixClass data is immutable after Compile: descendants share their ancestors' classes
@@ -39,6 +40,9 @@ type stackData struct {
 	// of the children. It is built only for a stack that has children.
 	idx [2]map[GateKey]gateInfo
 }
+
+// trailerDecl is a provenance trailer key and the contract file that declared it.
+type trailerDecl struct{ name, file string }
 
 // gateInfo is what a stack says about one gate identity: the revision and
 // who pinned it first, and who first made it mandatory.
@@ -153,6 +157,10 @@ func (p *Policy) buildStacks(c *collector, scope map[string]bool) bool {
 			union:     extendObligations(parent.union, ownObligations(l.union, l.file)),
 			reviewers: mergeRequirements(append(slices.Clone(parent.reviewers), ownRequirements(l)...)),
 			lightsOn:  slices.Clone(parent.lightsOn),
+			trailers:  slices.Clone(parent.trailers),
+		}
+		for _, t := range l.trailers {
+			d.trailers = append(d.trailers, trailerDecl{name: t, file: l.file})
 		}
 		oracles := slices.Clone(parent.oracles)
 		if l.oracle != nil {
@@ -279,7 +287,7 @@ func cloneFixLevels(in []FixLevel) []FixLevel {
 // size is the work of copying the stack's lists. Fix classes are charged by their classes and the length of
 // their boundary, operation and field lists.
 func (d *stackData) size() int64 {
-	n := int64(len(d.verify) + len(d.union) + len(d.oracles) + len(d.reviewers) + len(d.files) + len(d.fixSwitch) + 1)
+	n := int64(len(d.verify) + len(d.union) + len(d.oracles) + len(d.reviewers) + len(d.files) + len(d.fixSwitch) + len(d.trailers) + 1)
 	for _, lv := range d.fixLevels {
 		n += int64(len(lv.Classes))
 		for _, c := range lv.Classes {

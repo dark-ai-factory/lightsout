@@ -82,6 +82,9 @@ const (
 	SubjectChange  SubjectKind = "change"  // one PR
 	SubjectIssue   SubjectKind = "issue"   // intake work before any PR exists
 	SubjectInstall SubjectKind = "install" // the whole installation
+	// SubjectRepo is one branch of a repository: Repo is the repository and ID is the branch (WI-18, the ruleset
+	// auditor's reads of branch rules).
+	SubjectRepo SubjectKind = "repo"
 )
 
 // Subject is what an action was about.
@@ -104,6 +107,9 @@ const (
 	ActionDecision        Action = "authz-decision"
 	ActionStateTransition Action = "state-transition"
 	ActionAdmin           Action = "admin"
+	// ActionPrivilegedRead records a read made with a privileged credential, such as the ruleset auditor's
+	// administration token (#25). The factory performs it, and it is appended before the read is made.
+	ActionPrivilegedRead Action = "privileged-read"
 	// ActionLink records that a change came from an issue's intake work. The Subject is the change and Record.Link
 	// is the issue.
 	ActionLink Action = "link"

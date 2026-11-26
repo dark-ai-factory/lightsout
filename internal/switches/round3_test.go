@@ -98,7 +98,7 @@ func TestDetect_EveryYAMLDocument_FLG2(t *testing.T) {
 	if defs := set.Switches["old"].Definitions; len(set.Problems) != 0 || len(defs) != 1 || defs[0].Path != "k8s/flagd.yaml#/1/data/demo.flagd.json" {
 		t.Fatalf("set = %+v", set)
 	}
-	if c := compareFiles(t, base, map[string]string{"k8s/flagd.yaml": cm(onFlag)}); c.Verdict != VerdictBlocked {
+	if c := compareFiles(t, base, map[string]string{"k8s/flagd.yaml": cm(onFlag)}); c.Verdict != VerdictNeedsAuthorization {
 		t.Errorf("flipping the config map to on: %+v", c)
 	}
 	if c := compareFiles(t, base, base); c.Verdict != VerdictPass {
@@ -372,5 +372,23 @@ func TestDetect_NoFalsePositives_FLG2(t *testing.T) {
 		if len(set.Problems) != 0 || len(set.Switches) != 0 {
 			t.Errorf("%s: problems = %+v, switches = %v", name, set.Problems, set.Keys())
 		}
+	}
+}
+
+func TestDetect_RealFileNamedLikeAnEmbeddedSource_FLG2(t *testing.T) { // FLG-2, #11
+	t.Parallel()
+	// dir/a.json embeds a string under "b.flagd.json", which derives the path dir/a.json#/b.flagd.json: a real file of
+	// that name is itself, and its definitions are held by it and not by dir/a.json.
+	const realName = "dir/a.json#/b.flagd.json"
+	set := detectFiles(t, map[string]string{
+		"dir/a.json": `{"b.flagd.json":"this string is not a flag file at all"}`,
+		realName:     flagdFile(map[string]string{"k": offFlag}),
+	})
+	defs := set.Switches["k"].Definitions
+	if len(defs) != 1 {
+		t.Fatalf("set = %+v", set)
+	}
+	if defs[0].File != realName {
+		t.Errorf("File = %q, want %q", defs[0].File, realName)
 	}
 }

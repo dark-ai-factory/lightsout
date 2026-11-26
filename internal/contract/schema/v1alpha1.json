@@ -107,6 +107,23 @@
         }
       }
     },
+    "provenance": {
+      "description": "Commit provenance trailers (NFR-6). Adds to the parent's list and to the always-required Assisted-by, never removes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trailers": {
+          "description": "Trailer keys every agent commit of a change under this directory must carry, in addition to Assisted-by (NFR-6, CON-12).",
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,63}$"
+          }
+        }
+      }
+    },
     "lightsOn": {
       "description": "Turns on lights-on mode for this area (CON-8). It can only turn on down the tree (CON-12).",
       "type": "boolean"

@@ -3,5 +3,13 @@
 
 package github
 
+import "net/http"
+
 // SetOnWait sets the hook that tests use to learn that a caller is waiting on another caller's token refresh.
 func SetOnWait(cfg *TokenConfig, fn func()) { cfg.onWait = fn }
+
+// GetOnlyTransport exposes the auditor's transport to tests.
+func GetOnlyTransport(inner http.RoundTripper) http.RoundTripper { return getOnly{inner: inner} }
+
+// AuditorHTTPClient exposes the HTTP client the auditor's API client sends through, so tests can try a write.
+func AuditorHTTPClient(a *RulesAuditor) *http.Client { return a.c.http }

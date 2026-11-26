@@ -79,6 +79,7 @@ type repoDTO struct {
 	Owner struct {
 		Login string `json:"login"`
 	} `json:"owner"`
+	DefaultBranch string `json:"default_branch"`
 }
 
 // GetRepo implements [forge.PermissionReader].
@@ -94,7 +95,7 @@ func (c *Client) GetRepo(ctx context.Context, repo forge.RepoID) (forge.Repo, er
 	if strconv.FormatInt(r.ID, 10) != string(repo) || r.Name == "" || r.Owner.Login == "" {
 		return forge.Repo{}, fmt.Errorf("github: get repo %s: malformed answer: %w", repo, forge.ErrIncomplete)
 	}
-	return forge.Repo{ID: repo, Name: r.Name, Owner: r.Owner.Login}, nil
+	return forge.Repo{ID: repo, Name: r.Name, Owner: r.Owner.Login, DefaultBranch: r.DefaultBranch}, nil
 }
 
 type permissionDTO struct {

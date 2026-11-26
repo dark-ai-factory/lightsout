@@ -951,3 +951,35 @@ func TestIntake_RoleOfAnotherRepositoryNeverAuthorizes_SEC10(t *testing.T) {
 		}
 	})
 }
+
+func TestIsProposal_OnlyAfterAnApprovalIsRecorded(t *testing.T) { // CON-6
+	t.Parallel()
+	forEachScenario(t, scenario{"is proposal", func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r := newRig(t, mk)
+		r.bootstrap()
+		tree := r.edit(map[string]*string{".github/CODEOWNERS": s("* @dave\n")})
+		pr, _ := r.pr(r.carol, tree)
+		issue, err := r.fg.GetIssue(t.Context(), r.repo, pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		act := r.activator(func(*activation.Config) {})
+		if is, err := act.IsProposal(t.Context(), r.repo, issue.NodeID); err != nil || is {
+			t.Fatalf("before an approval: IsProposal = %t, %v, want false", is, err)
+		}
+		plan := r.prepare(pr)
+		if _, err := r.say(pr, r.carol, command(plan.Areas()[0].Revision)); err != nil {
+			t.Fatalf("carol: %v", err)
+		}
+		if is, err := act.IsProposal(t.Context(), r.repo, issue.NodeID); err != nil || !is {
+			t.Errorf("after an approval: IsProposal = %t, %v, want true", is, err)
+		}
+		if is, err := act.IsProposal(t.Context(), "other/repo", issue.NodeID); err != nil || is {
+			t.Errorf("another repository: IsProposal = %t, %v, want false", is, err)
+		}
+		if is, err := act.IsProposal(t.Context(), r.repo, "PR_unknown"); err != nil || is {
+			t.Errorf("an unknown node: IsProposal = %t, %v, want false", is, err)
+		}
+	}})
+}

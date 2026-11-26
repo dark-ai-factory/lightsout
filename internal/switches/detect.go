@@ -85,7 +85,7 @@ func Detect(ctx context.Context, tree fs.FS, lim Limits) (Set, error) {
 	if err := ctx.Err(); err != nil {
 		return Set{}, err
 	}
-	sc := &scan{tree: tree, lim: lim, defs: map[string][]Definition{}}
+	sc := &scan{tree: tree, lim: lim, defs: map[string][]Definition{}, origin: map[string]string{}, real: map[string]bool{}}
 	mpath, err := sc.manifestPath()
 	if err != nil {
 		return Set{}, err
@@ -115,6 +115,8 @@ type scan struct {
 	entries    int
 	bytes      int
 	defs       map[string][]Definition
+	origin     map[string]string // derived source path to the repository file that holds it
+	real       map[string]bool   // the paths of the repository files walked: a derived path never stands for one of them
 	problems   []Problem
 	opaque     []OpaqueEntry
 }
@@ -134,11 +136,34 @@ func (sc *scan) result() Set {
 	return set
 }
 
+// fileOf returns the repository file that holds the source at path p: p itself, or the file an embedded source or a
+// FeatureFlag resource was found in.
+func (sc *scan) fileOf(p string) string {
+	if sc.real[p] {
+		return p
+	}
+	if f, ok := sc.origin[p]; ok {
+		return f
+	}
+	return p
+}
+
+// noteFile records that the derived source path is held by the same file as from. A path that is a real file in the
+// tree has no origin: a file named like a derived path (dir/a.json#/b.flagd.json) is itself, whatever embeds a source
+// under the same name (FLG-2, #11).
+func (sc *scan) noteFile(derived, from string) {
+	if sc.real[derived] {
+		return
+	}
+	sc.origin[derived] = sc.fileOf(from)
+}
+
 // addDef adds a definition of key, within MaxDefinitionsPerKey.
 func (sc *scan) addDef(key string, d *Definition) error {
 	if len(sc.defs[key]) >= sc.lim.MaxDefinitionsPerKey {
 		return &scanError{op: opScan, path: d.Path, err: fmt.Errorf("more than %d definitions of one switch: %w", sc.lim.MaxDefinitionsPerKey, ErrTooLarge)}
 	}
+	d.File = sc.fileOf(d.Path)
 	d.finalize()
 	sc.defs[key] = append(sc.defs[key], *d)
 	return nil
@@ -202,6 +227,7 @@ func (sc *scan) visit(ctx context.Context, p string, d fs.DirEntry, err error) e
 	if d.IsDir() {
 		return nil
 	}
+	sc.real[p] = true
 	base := path.Base(p)
 	switch typ := d.Type(); {
 	case typ&fs.ModeSymlink != 0:
@@ -481,6 +507,7 @@ func (sc *scan) candidate(ctx context.Context, p string, data []byte) error {
 			if err := sc.fileDocument(p, data, m, i == 0, extra); err != nil {
 				return err
 			}
+			sc.noteFile(p+"#"+docPointer(pfx), p)
 			if err := sc.featureFlag(p+"#"+docPointer(pfx), m); err != nil {
 				return err
 			}
@@ -544,6 +571,7 @@ func (sc *scan) featureFlag(base string, m map[string]any) error {
 			continue
 		}
 		src := base + "/spec/" + k
+		sc.noteFile(src, base)
 		if err := sc.charge(src, int64(len(js))); err != nil {
 			return err
 		}
@@ -720,6 +748,7 @@ func (sc *scan) embeddedString(ctxErr func() error, p, s string, ptr []string) e
 	}
 	// The path of an embedded source is file#/pointer. The "#" is escaped for display like any other text, as \x23.
 	ep := p + "#/" + strings.Join(tokens, "/")
+	sc.noteFile(ep, p)
 	var m map[string]any
 	var js string
 	var strict func() (any, bool)

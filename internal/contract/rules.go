@@ -43,6 +43,7 @@ func fieldRules() map[string]RuleClass {
 		"/gates/union":                   RuleSafetyAccumulate,
 		"/gates/darkMergeOracle":         RuleSafetyAccumulate,
 		"/agents/verify":                 RuleSafetyAccumulate,
+		"/provenance/trailers":           RuleSafetyAccumulate,
 		"/lightsOn":                      RuleSafetyOnlyOn,
 		"/fixes/requireSwitch":           RuleSafetyOnlyOn,
 		"/fixes/unflagged":               RuleSafetyNarrow,

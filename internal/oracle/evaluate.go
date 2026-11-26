@@ -385,7 +385,9 @@ func evaluateOracle(p *prepared, d *Decision, in *Input, gd *gate.Decision) Resu
 	}
 
 	// Rule 6.
-	if in.Switches.Verdict != switches.VerdictPass {
+	// A needs-authorization verdict (an existing switch changed or removed, FLG-2) is accepted here: the merge needs
+	// the owners' approval on the lights-on route, which the verify orchestrator enforces. Everything else blocks.
+	if v := in.Switches.Verdict; v != switches.VerdictPass && v != switches.VerdictNeedsAuthorization {
 		failf(&r, Blocked, ReasonFirstIntroduction, "switch comparison verdict is %q", string(in.Switches.Verdict))
 		return r
 	}

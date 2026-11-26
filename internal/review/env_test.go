@@ -63,7 +63,7 @@ func newEnv(t *testing.T) *env {
 			SecurityReviewer: roleSec,
 			VerifyGates:      []contract.Obligation{{Gate: contract.Gate{Name: "unit", GateRef: gref, Mandatory: true}}},
 		},
-		tgt:  review.Target{Forge: "github", Repo: repo, PR: 7, HeadSHA: head1},
+		tgt:  review.Target{Forge: "github", Repo: repo, PR: 7, Change: "PR_node7", HeadSHA: head1},
 		cfg:  review.Config{ReviewRounds: 3, VerifyAttempts: 3, VerifyTimeout: 24 * time.Hour, SizeGateID: sizeGate, PRReviewer: rolePR},
 		keys: review.Keys{},
 		snap: review.Snapshot{

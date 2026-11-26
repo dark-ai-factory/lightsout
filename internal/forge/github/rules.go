@@ -34,6 +34,8 @@ type branchRuleDTO struct {
 	Type       string `json:"type"`
 	RulesetID  int64  `json:"ruleset_id"`
 	Parameters struct {
+		MergeMethod          string `json:"merge_method"`
+		GroupingStrategy     string `json:"grouping_strategy"`
 		RequiredStatusChecks []struct {
 			Context       string `json:"context"`
 			IntegrationID *int64 `json:"integration_id"`
@@ -48,6 +50,7 @@ type rulesetDTO struct {
 	// read token the key is absent, which is not the same as an empty list.
 	BypassActors *[]struct {
 		ActorType string `json:"actor_type"`
+		ActorID   *int64 `json:"actor_id"`
 	} `json:"bypass_actors"`
 }
 
@@ -103,6 +106,7 @@ func (c *Client) BranchRules(ctx context.Context, repo forge.RepoID, branch stri
 	}
 	out := forge.BranchRules{Complete: true, EnforceAdmins: true}
 	seenChecks := map[forge.RequiredCheck]bool{}
+	queueSeen := false
 	addCheck := func(rc forge.RequiredCheck) {
 		if !seenChecks[rc] {
 			seenChecks[rc] = true
@@ -118,6 +122,7 @@ func (c *Client) BranchRules(ctx context.Context, repo forge.RepoID, branch stri
 		switch r.Type {
 		case "merge_queue":
 			out.MergeQueueRequired = true
+			applyQueueRule(&out, &queueSeen, r)
 		case "required_status_checks":
 			for _, sc := range r.Parameters.RequiredStatusChecks {
 				rc := forge.RequiredCheck{Context: sc.Context}
@@ -146,6 +151,7 @@ func (c *Client) BranchRules(ctx context.Context, repo forge.RepoID, branch stri
 	if err := c.applyProtection(ctx, rp, bpath, addCheck, &out); err != nil {
 		return forge.BranchRules{}, err
 	}
+	out.Bypass = normalizeBypass(out.Bypass)
 	if out.Enforcement == forge.EnforcementUnknown {
 		out.EnforceAdmins = false // no rule source held admins to anything
 	}
@@ -205,12 +211,17 @@ func (c *Client) applyRuleset(ctx context.Context, rp string, k rulesetKey, out 
 		out.Complete = false
 	}
 	if rs.BypassActors == nil {
-		// Not shown to this token: assume the worst, and say the answer is not complete.
-		out.Complete, out.BypassOther, out.EnforceAdmins = false, true, false
+		// Not shown to this token: assume the worst. The consumer decides what an unknown list means (#25).
+		out.BypassUnknown, out.BypassOther, out.EnforceAdmins = true, true, false
 		return nil
 	}
 	for _, b := range *rs.BypassActors {
 		out.BypassOther = true
+		e := forge.BypassEntry{Kind: bypassKindOf(b.ActorType)}
+		if b.ActorID != nil {
+			e.ID = strconv.FormatInt(*b.ActorID, 10)
+		}
+		out.Bypass = append(out.Bypass, e)
 		if !bypassTypeExcludesAdmins(b.ActorType) {
 			out.EnforceAdmins = false
 		}
@@ -236,6 +247,7 @@ func (c *Client) applyProtection(ctx context.Context, rp, bpath string, addCheck
 	out.Enforcement = mergeEnforcement(out.Enforcement, forge.EnforcementActive)
 	if p.EnforceAdmins == nil || !p.EnforceAdmins.Enabled {
 		out.EnforceAdmins = false
+		out.Bypass = append(out.Bypass, forge.BypassEntry{Kind: forge.BypassKindOrgAdmin})
 	}
 	if sc := p.RequiredStatusChecks; sc != nil {
 		pinned := map[string]bool{}
@@ -256,6 +268,13 @@ func (c *Client) applyProtection(ctx context.Context, rp, bpath string, addCheck
 	if pr := p.RequiredPullRequestReviews; pr != nil && pr.Bypass != nil {
 		for i := range pr.Bypass.Users {
 			out.BypassActors = append(out.BypassActors, pr.Bypass.Users[i].actor())
+			out.Bypass = append(out.Bypass, forge.BypassEntry{Kind: forge.BypassKindUser, ID: strconv.FormatInt(pr.Bypass.Users[i].ID, 10)})
+		}
+		for _, t := range pr.Bypass.Teams {
+			out.Bypass = append(out.Bypass, forge.BypassEntry{Kind: forge.BypassKindTeam, ID: strconv.FormatInt(t.ID, 10)})
+		}
+		for _, a := range pr.Bypass.Apps {
+			out.Bypass = append(out.Bypass, forge.BypassEntry{Kind: forge.BypassKindIntegration, ID: strconv.FormatInt(a.ID, 10)})
 		}
 		if len(pr.Bypass.Teams) > 0 || len(pr.Bypass.Apps) > 0 {
 			out.BypassOther = true
@@ -268,3 +287,72 @@ func (c *Client) applyProtection(ctx context.Context, rp, bpath string, addCheck
 // and a deploy key. Every other type (OrganizationAdmin, RepositoryRole, EnterpriseOwner, Team, which may hold
 // administrators, and any type this adapter has not seen) clears EnforceAdmins.
 func bypassTypeExcludesAdmins(t string) bool { return t == "Integration" || t == "DeployKey" }
+
+func mergeMethodOf(v string) forge.MergeMethod {
+	switch v {
+	case "MERGE":
+		return forge.MergeMethodMerge
+	case "SQUASH":
+		return forge.MergeMethodSquash
+	case "REBASE":
+		return forge.MergeMethodRebase
+	}
+	return forge.MergeMethodUnknown
+}
+
+func mergeGroupingOf(v string) forge.MergeGrouping {
+	switch v {
+	case "ALLGREEN":
+		return forge.MergeGroupingAllGreen
+	case "HEADGREEN":
+		return forge.MergeGroupingHeadGreen
+	}
+	return forge.MergeGroupingUnknown
+}
+
+// bypassKindOf maps a ruleset bypass actor_type. A type this adapter has not seen is unknown.
+func bypassKindOf(t string) forge.BypassKind {
+	switch t {
+	case "OrganizationAdmin":
+		return forge.BypassKindOrgAdmin
+	case "RepositoryRole":
+		return forge.BypassKindRepositoryRole
+	case "Team":
+		return forge.BypassKindTeam
+	case "Integration":
+		return forge.BypassKindIntegration
+	case "DeployKey":
+		return forge.BypassKindDeployKey
+	}
+	return forge.BypassKindUnknown
+}
+
+// normalizeBypass sorts the entries and removes duplicates.
+func normalizeBypass(in []forge.BypassEntry) []forge.BypassEntry {
+	if len(in) == 0 {
+		return nil
+	}
+	slices.SortFunc(in, func(a, b forge.BypassEntry) int {
+		if a.Kind != b.Kind {
+			return int(a.Kind) - int(b.Kind)
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return slices.Compact(in)
+}
+
+// applyQueueRule reads one merge_queue rule's merge method and grouping into out. A value that is unknown or absent,
+// or that disagrees with an earlier merge_queue rule, leaves the answer not Complete.
+func applyQueueRule(out *forge.BranchRules, seen *bool, r *branchRuleDTO) {
+	mm, gs := mergeMethodOf(r.Parameters.MergeMethod), mergeGroupingOf(r.Parameters.GroupingStrategy)
+	switch {
+	case mm == forge.MergeMethodUnknown || gs == forge.MergeGroupingUnknown:
+		out.Complete = false
+	case *seen && (mm != out.MergeMethod || gs != out.MergeGrouping):
+		out.Complete = false
+	}
+	if !*seen {
+		out.MergeMethod, out.MergeGrouping = mm, gs
+	}
+	*seen = true
+}

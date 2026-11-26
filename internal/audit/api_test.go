@@ -27,10 +27,10 @@ func TestExportedAPI_Allowlist(t *testing.T) {
 		// funcs
 		"CheckSuccessor", "CreateFile", "New", "NewMemory", "OpenFile",
 		// consts
-		"ActionAdmin", "ActionDecision", "ActionLink", "ActionModelCall", "ActionRepoWrite", "ActionStateTransition",
+		"ActionAdmin", "ActionDecision", "ActionLink", "ActionModelCall", "ActionPrivilegedRead", "ActionRepoWrite", "ActionStateTransition",
 		"ActionToolCall", "ActorAgent", "ActorExternal", "ActorFactory", "ActorHuman", "FormatVersion", "MaxAttrKeyBytes", "MaxAttrs",
 		"MaxLineBytes", "MaxReadLimit", "MaxRecordBytes", "MaxStringBytes", "SubjectChange", "SubjectInstall",
-		"SubjectIssue", "VerdictDenied", "VerdictGranted",
+		"SubjectIssue", "SubjectRepo", "VerdictDenied", "VerdictGranted",
 		// vars
 		"ErrBrokenChain", "ErrClosed", "ErrInsecureFile", "ErrInvalidRecord", "ErrLocked", "ErrStoreFailed",
 	}

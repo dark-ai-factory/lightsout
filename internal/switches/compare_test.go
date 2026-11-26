@@ -175,17 +175,17 @@ func TestCompare_ExistingSwitches_FLG2(t *testing.T) {
 		{"unchanged", base, base, VerdictPass, nil, nil},
 		{"description only is not a change", base, flagd1(`{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off","description":"new words"}`), VerdictPass, nil, nil},
 		{"existing default-on does not block", flagd1(onFlag), flagd1(onFlag), VerdictPass, nil, nil},
-		{"flip to on", base, flagd1(onFlag), VerdictBlocked, []Change{{Key: "old", Status: StatusDefaultOn, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
-		{"targeting added", base, flagd1(`{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off","targeting":{"if":[true,"on","off"]}}`), VerdictBlocked, []Change{{Key: "old", Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
-		{"disabled", base, flagd1(`{"state":"DISABLED","variants":{"on":true,"off":false},"defaultVariant":"off"}`), VerdictBlocked, []Change{{Key: "old", Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
-		{"default variant dropped", base, flagd1(`{"state":"ENABLED","variants":{"on":true,"off":false}}`), VerdictBlocked, []Change{{Key: "old", Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
-		{"manifest added that disagrees", base, manifestOld("true"), VerdictBlocked, []Change{{Key: "old", Status: StatusConflicting, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
+		{"flip to on", base, flagd1(onFlag), VerdictNeedsAuthorization, []Change{{Key: "old", Status: StatusDefaultOn, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
+		{"targeting added", base, flagd1(`{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off","targeting":{"if":[true,"on","off"]}}`), VerdictNeedsAuthorization, []Change{{Key: "old", Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
+		{"disabled", base, flagd1(`{"state":"DISABLED","variants":{"on":true,"off":false},"defaultVariant":"off"}`), VerdictNeedsAuthorization, []Change{{Key: "old", Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
+		{"default variant dropped", base, flagd1(`{"state":"ENABLED","variants":{"on":true,"off":false}}`), VerdictNeedsAuthorization, []Change{{Key: "old", Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
+		{"manifest added that disagrees", base, manifestOld("true"), VerdictNeedsAuthorization, []Change{{Key: "old", Status: StatusConflicting, BaseStatus: StatusDefaultOff, Reason: ReasonActivation}}, nil},
 		{"manifest added that agrees", base, manifestOld("false"), VerdictPass, []Change{{Key: "old", Status: StatusDefaultOff, BaseStatus: StatusDefaultOff}}, nil},
 		{"metadata change is reported", base, flagd1(`{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off","metadata":{"a":1}}`), VerdictPass, []Change{{Key: "old", Status: StatusDefaultOff, BaseStatus: StatusDefaultOff}}, nil},
 		{"on to off is reported only", flagd1(onFlag), base, VerdictPass, []Change{{Key: "old", Status: StatusDefaultOff, BaseStatus: StatusDefaultOn}}, nil},
-		{"removed entirely", base, map[string]string{}, VerdictBlocked, nil, []Change{{Key: "old", Path: demoPath, Status: StatusDefaultOff, Reason: ReasonRemoval}}},
-		{"removed from flagd but kept in the manifest", manifestOld("false"), map[string]string{"flags.json": manifestFile("old", "boolean", "false")}, VerdictBlocked, nil, []Change{{Key: "old", Path: demoPath, Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonRemoval}}},
-		{"default-on removal also blocks", flagd1(onFlag), map[string]string{}, VerdictBlocked, nil, []Change{{Key: "old", Path: demoPath, Status: StatusDefaultOn, Reason: ReasonRemoval}}},
+		{"removed entirely", base, map[string]string{}, VerdictNeedsAuthorization, nil, []Change{{Key: "old", Path: demoPath, Status: StatusDefaultOff, Reason: ReasonRemoval}}},
+		{"removed from flagd but kept in the manifest", manifestOld("false"), map[string]string{"flags.json": manifestFile("old", "boolean", "false")}, VerdictNeedsAuthorization, nil, []Change{{Key: "old", Path: demoPath, Status: StatusUnproven, BaseStatus: StatusDefaultOff, Reason: ReasonRemoval}}},
+		{"default-on removal also blocks", flagd1(onFlag), map[string]string{}, VerdictNeedsAuthorization, nil, []Change{{Key: "old", Path: demoPath, Status: StatusDefaultOn, Reason: ReasonRemoval}}},
 		{"manifest-only switch removed is reported only", map[string]string{"flags.json": manifestFile("old", "boolean", "false")}, map[string]string{}, VerdictPass, nil, []Change{{Key: "old", Status: StatusUnproven}}},
 		{"manifest-only switch unchanged", map[string]string{"flags.json": manifestFile("old", "boolean", "false")}, map[string]string{"flags.json": manifestFile("old", "boolean", "false")}, VerdictPass, nil, nil},
 		{"manifest-only switch changed is reported only", map[string]string{"flags.json": manifestFile("old", "boolean", "false")}, map[string]string{"flags.json": manifestFile("old", "boolean", "true")}, VerdictPass, []Change{{Key: "old", Status: StatusDefaultOn, BaseStatus: StatusUnproven}}, nil},
@@ -245,7 +245,7 @@ func TestCompare_Reporting_FLG2(t *testing.T) {
 			New:           []Change{{Key: "also", Status: StatusDefaultOff}, {Key: "brand", Status: StatusDefaultOff}},
 			Removed:       []Change{{Key: "alpha", Path: "f.flagd.json", Status: StatusDefaultOn, Reason: ReasonRemoval}, {Key: "zeta", Path: "f.flagd.json", Status: StatusDefaultOn, Reason: ReasonRemoval}},
 			StatusChanged: []Change{{Key: "flip", Status: StatusDefaultOff, BaseStatus: StatusDefaultOn}},
-			Verdict:       VerdictBlocked,
+			Verdict:       VerdictNeedsAuthorization,
 		}
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("comparison (-want +got):\n%s", diff)
@@ -418,5 +418,82 @@ func TestCompare_Bypass_FLG2(t *testing.T) {
 				t.Errorf("verdict = %s, want pass", c.Verdict)
 			}
 		})
+	}
+}
+
+func TestCompare_ChangedExistingSwitchNeedsAuthorization(t *testing.T) { // FLG-2 #11
+	t.Parallel()
+	got := compareFiles(t, flagd1(offFlag), flagd1(onFlag))
+	if got.Verdict != VerdictNeedsAuthorization {
+		t.Fatalf("verdict = %s, want needs-authorization", got.Verdict)
+	}
+	if want := []string{demoPath}; !cmp.Equal(ApprovalFiles(detectFiles(t, flagd1(offFlag)), detectFiles(t, flagd1(onFlag)), got), want) {
+		t.Errorf("ApprovalFiles = %v, want %v", ApprovalFiles(detectFiles(t, flagd1(offFlag)), detectFiles(t, flagd1(onFlag)), got), want)
+	}
+}
+
+func TestCompare_RemovedSwitchNeedsAuthorization(t *testing.T) { // FLG-2 #11
+	t.Parallel()
+	base, head := detectFiles(t, flagd1(offFlag)), detectFiles(t, map[string]string{})
+	got := Compare(base, head)
+	if got.Verdict != VerdictNeedsAuthorization {
+		t.Fatalf("verdict = %s, want needs-authorization", got.Verdict)
+	}
+	if diff := cmp.Diff([]string{demoPath}, ApprovalFiles(base, head, got)); diff != "" {
+		t.Errorf("a removed switch's base file must need approval (-want +got):\n%s", diff)
+	}
+}
+
+func TestCompare_NewNotOffStillBlocked(t *testing.T) { // FLG-2
+	t.Parallel()
+	got := compareFiles(t, map[string]string{}, flagd1(onFlag))
+	if got.Verdict != VerdictBlocked {
+		t.Fatalf("verdict = %s, want blocked: no approval makes a new switch that is on pass", got.Verdict)
+	}
+	base, head := detectFiles(t, map[string]string{}), detectFiles(t, flagd1(onFlag))
+	if files := ApprovalFiles(base, head, got); len(files) != 0 {
+		t.Errorf("ApprovalFiles = %v, want none: a new switch has no change to approve", files)
+	}
+}
+
+func TestCompare_BlockedOutranksNeedsAuthorization(t *testing.T) { // FLG-2
+	t.Parallel()
+	base := map[string]string{demoPath: flagdFile(map[string]string{"old": offFlag})}
+	head := map[string]string{demoPath: flagdFile(map[string]string{"old": onFlag, "fresh": onFlag})}
+	if got := compareFiles(t, base, head); got.Verdict != VerdictBlocked {
+		t.Errorf("verdict = %s, want blocked (a new switch that is on outranks a changed one)", got.Verdict)
+	}
+	if got := Compare(Set{}, detectFiles(t, base)); got.Verdict != VerdictError {
+		t.Errorf("verdict = %s, want error for a Set not made by Detect", got.Verdict)
+	}
+}
+
+func TestApprovalFiles_RawPathsIncludingEmbedded(t *testing.T) { // FLG-2
+	t.Parallel()
+	cm := func(flag string) string {
+		return "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: flagd-config\ndata:\n  demo.flagd.json: |\n    " +
+			flagdFile(map[string]string{"emb": flag}) + "\n"
+	}
+	// "a#" is a directory whose name holds the pointer separator: the file part must not be cut at it.
+	base := map[string]string{
+		"k8s/flagd.yaml":    cm(offFlag),
+		"a#/b.flagd.json":   flagdFile(map[string]string{"plain": offFlag}),
+		"z/c.flagd.json":    flagdFile(map[string]string{"plain": offFlag}),
+		"other/d.flagd.yml": flagdYAML("untouched"),
+	}
+	head := map[string]string{
+		"k8s/flagd.yaml":    cm(onFlag),
+		"a#/b.flagd.json":   flagdFile(map[string]string{"plain": onFlag}),
+		"z/c.flagd.json":    flagdFile(map[string]string{"plain": onFlag}),
+		"other/d.flagd.yml": flagdYAML("untouched"),
+	}
+	b, h := detectFiles(t, base), detectFiles(t, head)
+	c := Compare(b, h)
+	want := []string{"a#/b.flagd.json", "k8s/flagd.yaml", "z/c.flagd.json"}
+	if diff := cmp.Diff(want, ApprovalFiles(b, h, c)); diff != "" {
+		t.Errorf("ApprovalFiles (-want +got):\n%s", diff)
+	}
+	if d := h.Switches["emb"].Definitions; len(d) != 1 || d[0].File != "k8s/flagd.yaml" || !strings.Contains(d[0].Path, "#/") {
+		t.Errorf("embedded definition = %+v, want File k8s/flagd.yaml", d)
 	}
 }

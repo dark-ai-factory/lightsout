@@ -985,3 +985,43 @@ func TestPlan_ResetDropsBindings(t *testing.T) { // INT-14, INT-4
 		t.Errorf("history of ui went backwards: %d to %d", before, after)
 	}
 }
+
+func TestPullRequestPlan_OnlyBoundSameRepoFactoryBranches(t *testing.T) { // INT-14, SEC-1
+	t.Parallel()
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	ctx := t.Context()
+	if err := r.svc.BindPullRequest(ctx, i.NodeID, "ui", "PR_1", 7); err != nil {
+		t.Fatal(err)
+	}
+	good := forge.PullRequest{Repo: r.repo, Number: 7, HeadRepo: r.repo, HeadRef: specplan.BranchName("dark-mode", "ui")}
+	v, id, ok, err := r.svc.PullRequestPlan(ctx, r.repo, good)
+	if err != nil || !ok || id != "ui" || v.Node != i.NodeID || v.Plan == nil {
+		t.Fatalf("PullRequestPlan = %+v, %q, %t, %v, want the plan of the feature", v, id, ok, err)
+	}
+	tests := map[string]func(*forge.PullRequest){
+		"a fork":                          func(p *forge.PullRequest) { p.HeadRepo = "other/fork" },
+		"an unbound number":               func(p *forge.PullRequest) { p.Number = 8 },
+		"a pull request of another repo":  func(p *forge.PullRequest) { p.Repo = "other/repo" },
+		"a plan PR that is not bound":     func(p *forge.PullRequest) { p.HeadRef = specplan.BranchName("dark-mode", "store") },
+		"a plan PR that does not exist":   func(p *forge.PullRequest) { p.HeadRef = specplan.BranchName("dark-mode", "nope") },
+		"a key that was never reserved":   func(p *forge.PullRequest) { p.HeadRef = specplan.BranchName("other-key", "ui") },
+		"a human branch":                  func(p *forge.PullRequest) { p.HeadRef = "feature/ui" },
+		"a ref with a different spelling": func(p *forge.PullRequest) { p.HeadRef = "refs/heads/" + p.HeadRef },
+		"a trailing slash":                func(p *forge.PullRequest) { p.HeadRef += "/" },
+	}
+	for name, mut := range tests {
+		pr := good
+		mut(&pr)
+		if _, _, ok, err := r.svc.PullRequestPlan(ctx, r.repo, pr); err != nil || ok {
+			t.Errorf("%s: PullRequestPlan = %t, %v, want not a factory pull request", name, ok, err)
+		}
+	}
+	// A binding that a reset dropped is stale: the same number no longer names a plan PR.
+	j := r.reclassify(i, intake.TypeFeature, "A different title")
+	srev := r.proposeScenarios(j)
+	r.approveAs(j, r.alice, srev)
+	if _, _, ok, err := r.svc.PullRequestPlan(ctx, r.repo, good); err != nil || ok {
+		t.Errorf("a stale binding: PullRequestPlan = %t, %v, want not a factory pull request", ok, err)
+	}
+}

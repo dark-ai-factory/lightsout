@@ -858,7 +858,7 @@ func TestEvaluate_LightsOn_RequiresAuthorization(t *testing.T) { // CON-8
 		want := authz.Target{
 			Operation: authz.OpApproveLightsOn,
 			Scope:     authz.Scope{Kind: authz.ScopeRepo, ID: "acme/app"},
-			Subject:   audit.Subject{Kind: audit.SubjectChange, Repo: "acme/app", ID: "7"},
+			Subject:   audit.Subject{Kind: audit.SubjectChange, Repo: "acme/app", ID: "PR_node7"},
 			Revision:  tg.Revision, Paths: tg.Paths,
 		}
 		if diff := cmp.Diff(want, tg); diff != "" {

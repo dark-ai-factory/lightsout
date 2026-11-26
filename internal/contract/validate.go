@@ -132,7 +132,7 @@ func buildLevel(dir string, c *Contract) (*level, []Problem) {
 		dir: dir, file: file,
 		hasWrite: c.Paths.Writable != nil, hasGen: c.Paths.Generated != nil,
 		verify: slices.Clone(c.Gates.Verify), union: slices.Clone(c.Gates.Union),
-		agents: slices.Clone(c.Agents.Verify),
+		agents: slices.Clone(c.Agents.Verify), trailers: slices.Clone(c.Provenance.Trailers),
 	}
 	if c.LightsOn != nil {
 		v := *c.LightsOn

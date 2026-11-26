@@ -757,6 +757,10 @@ func TestRules_AccumulateFieldsCannotBeCleared(t *testing.T) { // CON-12
 				return slices.ContainsFunc(pp.Reviewers, func(r Requirement) bool { return r.Role == "payments-specialist" })
 			},
 		},
+		"/provenance/trailers": {
+			writableAll + "provenance:\n  trailers: [Reviewed-by]\n", "provenance:\n  trailers: []\n",
+			func(pp PathPolicy) bool { return slices.Contains(pp.ProvenanceTrailers, "Reviewed-by") },
+		},
 	}
 	for key, class := range fieldRules() {
 		if class != RuleSafetyAccumulate {

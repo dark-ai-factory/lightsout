@@ -637,9 +637,12 @@ func chainsRich(e *Env) { // NFR-4: every record field survives storage, so the 
 	link.Action = audit.ActionLink
 	link.Subject = audit.Subject{Kind: audit.SubjectChange, Repo: TestRepo, ID: "9"}
 	link.Link = &audit.Subject{Kind: audit.SubjectIssue, Repo: TestRepo, ID: "7"}
+	read := Record("ruleset-auditor:branch-rules") // WI-18: a privileged read of a branch's rules
+	read.Action = audit.ActionPrivilegedRead
+	read.Subject = audit.Subject{Kind: audit.SubjectRepo, Repo: TestRepo, ID: "main"}
 	var want []audit.Entry
 	if err := e.Tx(func(tx store.Txn) error {
-		recs := []audit.Record{grant, link, Record("plain")}
+		recs := []audit.Record{grant, link, read, Record("plain")}
 		for i := range recs {
 			got, err := tx.Append(ctx, recs[i])
 			if err != nil {
@@ -856,6 +859,11 @@ func ciRateRoundTrip(e *Env) { // COST-3
 
 func costNoticeRoundTrip(e *Env) { // COST-1
 	kindRoundTrip(e, store.KindCostNotice, strings.Repeat("cd", 32), TestRepo)
+}
+
+func verifyRoundTrip(e *Env) { // PIP-2: a pull request row and a repo row of the verify orchestrator
+	kindRoundTrip(e, store.KindVerify, TestRepo+"/n7", TestRepo)
+	kindRoundTrip(e, store.KindVerify, TestRepo+"/repo", TestRepo)
 }
 
 const haltInstall = "halt-install-1"

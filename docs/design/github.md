@@ -162,11 +162,24 @@ pinned integration ID (`""` when unpinned, including classic `app_id: -1`). `Mer
 `merge_queue` rule.
 
 - **Bypass.** GitHub returns `bypass_actors` only to a caller with write access to the ruleset. With the read token the
-  key is absent, and the adapter treats that as the worst case: `Complete=false`, `BypassOther=true`,
-  `EnforceAdmins=false`. A present list never holds individual users (its types are roles, teams, apps, deploy keys and
-  organization admins), so any entry sets `BypassOther`, and any type except the known-safe `Integration` (an App) and `DeployKey` clears `EnforceAdmins` (so `OrganizationAdmin`, `RepositoryRole`, `EnterpriseOwner`, `Team` and a type not seen before all do). A ruleset answer must carry the `id` that was asked for, otherwise `ErrIncomplete`. Classic bypass allowances for users become `BypassActors`. **Open decision #25:** how the install
-  check obtains the bypass actors it cannot read with this token (a separate, narrowly scoped admin read at install
-  time, or a human attestation). It is filed, and the owner decides. Until then WI-18 sees an incomplete answer.
+  key is absent, and the adapter sets `BypassUnknown=true` (and `BypassOther=true`, `EnforceAdmins=false`) and leaves
+  `Complete` alone: an unknown list is not an incomplete answer, and the install check decides what it means. A present
+  list is parsed into `Bypass` (`actor_type` and `actor_id`; `OrganizationAdmin`, `RepositoryRole`, `Team`, `Integration` and
+  `DeployKey` have kinds of their own, any other type is `unknown`). It never holds individual users, so any entry sets
+  `BypassOther`, and any type except the known-safe `Integration` (an App) and `DeployKey` clears `EnforceAdmins`. Classic
+  protection adds `bypass_pull_request_allowances` users, teams and apps (user, team and integration entries) and, with
+  `enforce_admins` off, an org-admin entry; users are also in `BypassActors`. A ruleset answer must carry the `id` that was asked for, otherwise `ErrIncomplete`.
+  **Decision #25 (user's choice):** the install check reads the bypass list with a separate ruleset-auditor App.
+- **Merge queue.** A `merge_queue` rule's `parameters.merge_method` (MERGE, SQUASH, REBASE) and `grouping_strategy`
+  (ALLGREEN, HEADGREEN) become `MergeMethod` and `MergeGrouping`. An absent or unknown value, or two merge queue rules that
+  disagree, make the answer not `Complete`.
+- **`RulesAuditor`** (`auditor.go`). The ruleset-auditor App has `administration:write` (`AuditorPermissions`), which GitHub
+  requires to show a ruleset's bypass list. Only the install-check component holds its key, and agents never get it. The
+  adapter is a typed client whose only method is `BranchRules`, over a transport that refuses any method but GET before it
+  sends (`ErrAuditorReadOnly`), and which is not a `CheckWriter`, `IssueWriter`, `MergeQueue` or `BranchPusher`. Every use is
+  audited by the caller (`verify.AuditedRules`: a `privileged-read` record on the repo branch, appended before the read).
+  With no auditor installed or configured the read token shows no list, the bypass list is unknown, and every merge needs
+  lights-on (CON-8). Human attestation was rejected.
 - **Reading rulesets.** Every ruleset is read as `GET /repositories/{id}/rulesets/{id}?includes_parents=true`, which
   works with repository-level permission and also serves organization rulesets that apply. `/orgs/{org}/rulesets` is
   never used. A ruleset that the branch rules named and that cannot be read (404 or anything else) is `ErrIncomplete`,

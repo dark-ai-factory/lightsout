@@ -96,6 +96,10 @@ const (
 	// KindHalt is the installation's halt state (SEC-6). Its ID and Repo are both the install ID: there is one halt
 	// row per installation.
 	KindHalt Kind = "halt"
+	// KindVerify is the verify orchestrator's state (WI-18). A pull request row has ID "<repo>/n<pr>" and the pull
+	// request's head SHA as CurrentRevision. The repository row has ID "<repo>/repo" and the digest of the branch
+	// rules as CurrentRevision. Repo is the repository.
+	KindVerify Kind = "verify"
 )
 
 // Version is a row's compare-and-swap counter. It starts at 1 when the row is created. It is distinct from the
@@ -135,7 +139,7 @@ type Row struct {
 // Validate checks the row's own invariants. The error wraps [ErrInvalid].
 func (r Row) Validate() error {
 	switch r.Kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify:
 	default:
 		return invalidf("row kind %q", string(r.Kind))
 	}
@@ -465,7 +469,7 @@ func ValidateKey(name, s string) error { return checkKey(name, s) }
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {
 	switch kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify:
 	default:
 		return invalidf("row kind %q", string(kind))
 	}
