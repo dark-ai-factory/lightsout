@@ -50,9 +50,9 @@ timers:                                   # PRD defaults where the PRD gives one
   noProgressIterations: 5                 # COST-7
   spendOverEstimateFactor: 5              # COST-7
 quotas:                                   # COST-2, COST-3: install choices, the PRD gives no numbers
-  teams: [{ teamId: "github:team:9876", agentSessions: 4, ciRuns: 8 }]   # stable forge team IDs
+  teams: [{ teamId: "github:team:9876", agentSessions: 4, ciRuns: 8, repos: ["123456789"] }]   # stable forge team IDs; repos charged to the team
   defaultTeam: { agentSessions: 2, ciRuns: 4 }
-  ciRunsPerPRPerHour: 6                   # counted per (repo ID, PR number)
+  ciRunsPerPRPerHour: 6                   # counted per (repo ID, factory change); a change is one PR
 contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300 }   # CON-9
 baseline:
   verify:
@@ -181,7 +181,10 @@ store (WI-10) and the policy review path (WI-11).
   `policyApprovers.quorum` 2 and `denialAuditTimeoutSeconds` 5 (which is authz's own default). Required
   because the PRD gives none: `sameGateFailures`, `quotas` (`defaultTeam`, `ciRunsPerPRPerHour`) and `contractDefaults`.
   Every number must be at least 1. With one listed approver and no `quorum`, the default 2 is unsatisfiable and fails.
-- **Quota teams** are `<forge>:<id>` and the prefix must be the installation's forge.
+- **Quota teams** are `<forge>:<id>` and the prefix must be the installation's forge. A team's optional `repos` lists the
+  forge repository IDs charged to it (COST-2); on GitHub each is the numeric repository ID, never a name, and a repo may be
+  listed under one team only. A repo no team lists is its own team at `defaultTeam` limits (see `quota.md`). Every quota
+  number (`agentSessions`, `ciRuns`, `ciRunsPerPRPerHour`) is at most 1000, so a team's ledger row fits the store's payload cap.
 - **Gate registry.** Identities are unique per `(producerId, workflowId, workflowRevision, checkId)`. The same identity at two
   pinned revisions is two registrations, because contracts pin revisions. `purpose` (`secret-scan` or `dependency-scan`) is
   allowed only on baseline verify gates, once each, and both must be present. A baseline gate counts as registered only at

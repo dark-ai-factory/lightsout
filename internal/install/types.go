@@ -67,13 +67,16 @@ type TeamQuota struct {
 	TeamID        string `json:"teamId"`
 	AgentSessions int    `json:"agentSessions"`
 	CIRuns        int    `json:"ciRuns"`
+	// Repos are the forge repository IDs charged to this team (COST-2). A repo no team lists is its own team at
+	// DefaultTeam limits.
+	Repos []string `json:"repos,omitempty"`
 }
 
 // Quotas are the concurrency quotas and the CI rate limit (COST-2, COST-3).
 type Quotas struct {
 	Teams       []TeamQuota `json:"teams"`
 	DefaultTeam TeamLimit   `json:"defaultTeam"`
-	// CIRunsPerPRPerHour is counted per (repo ID, PR number).
+	// CIRunsPerPRPerHour is counted per (repo ID, factory change); a change is one PR.
 	CIRunsPerPRPerHour int `json:"ciRunsPerPRPerHour"`
 }
 

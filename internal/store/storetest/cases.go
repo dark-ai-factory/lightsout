@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -780,4 +781,72 @@ func switchRollback(e *Env) { // FLG-1: a rolled-back transaction leaves no rese
 		return gerr
 	})
 	e.wantErr(err, store.ErrNotFound, "get of a rolled-back switch row")
+}
+
+// kindRoundTrip creates a row at expect 0, updates it at version 1, gets ErrConflict at the stale version, and
+// checks a rolled-back create leaves no row.
+func kindRoundTrip(e *Env, kind store.Kind, id, repo string) {
+	ctx := e.T.Context()
+	row := store.Row{Kind: kind, ID: id, Repo: repo, SchemaVersion: 1, Payload: json.RawMessage(`{"seq":1}`)}
+	if err := e.Tx(func(tx store.Txn) error {
+		v, err := tx.Put(ctx, row, 0, "")
+		if err == nil && v != 1 {
+			e.T.Errorf("created version %d, want 1", v)
+		}
+		return err
+	}); err != nil {
+		e.T.Fatal(err)
+	}
+	row.Payload = json.RawMessage(`{"seq":2}`)
+	if err := e.Tx(func(tx store.Txn) error {
+		v, err := tx.Put(ctx, row, 1, "")
+		if err == nil && v != 2 {
+			e.T.Errorf("updated version %d, want 2", v)
+		}
+		return err
+	}); err != nil {
+		e.T.Fatal(err)
+	}
+	err := e.Tx(func(tx store.Txn) error {
+		_, err := tx.Put(ctx, row, 1, "")
+		return err
+	})
+	e.wantErr(err, store.ErrConflict, "update at a stale version")
+	if rerr := e.Tx(func(tx store.Txn) error {
+		got, gerr := tx.Get(ctx, kind, id)
+		if gerr != nil {
+			return gerr
+		}
+		var payload struct {
+			Seq int `json:"seq"`
+		}
+		if jerr := json.Unmarshal(got.Payload, &payload); jerr != nil || got.Version != 2 || got.Repo != repo || payload.Seq != 2 {
+			e.T.Errorf("row = version %d repo %q payload %s", got.Version, got.Repo, got.Payload)
+		}
+		return nil
+	}); rerr != nil {
+		e.T.Fatal(rerr)
+	}
+	rolled := row
+	rolled.ID = id + "-rolled-back"
+	err = e.Tx(func(tx store.Txn) error {
+		if _, perr := tx.Put(ctx, rolled, 0, ""); perr != nil {
+			return perr
+		}
+		return errBoom
+	})
+	e.wantErr(err, errBoom, "rolled-back create")
+	err = e.Tx(func(tx store.Txn) error {
+		_, gerr := tx.Get(ctx, kind, rolled.ID)
+		return gerr
+	})
+	e.wantErr(err, store.ErrNotFound, "get of a rolled-back row")
+}
+
+func quotaRoundTrip(e *Env) { // COST-2
+	kindRoundTrip(e, store.KindQuota, "github:team:42", "github:team:42")
+}
+
+func ciRateRoundTrip(e *Env) { // COST-3
+	kindRoundTrip(e, store.KindCIRate, "ci:"+strings.Repeat("ab", 32), TestRepo)
 }

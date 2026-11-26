@@ -204,7 +204,7 @@ column state_rows.payload type=jsonb notnull=t default= generated= identity= col
 constraint state_rows.state_rows_approved_revision_check type=c validated=t def=CHECK (((approved_revision = ''::text) OR (approved_revision ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'::text)))
 constraint state_rows.state_rows_current_revision_check type=c validated=t def=CHECK (((current_revision = ''::text) OR (current_revision ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'::text)))
 constraint state_rows.state_rows_id_check type=c validated=t def=CHECK (((length(id) >= 1) AND (length(id) <= 256)))
-constraint state_rows.state_rows_kind_check type=c validated=t def=CHECK ((kind = ANY (ARRAY['issue'::text, 'change'::text, 'feature'::text, 'train'::text, 'repo'::text, 'switch'::text])))
+constraint state_rows.state_rows_kind_check type=c validated=t def=CHECK ((kind = ANY (ARRAY['issue'::text, 'change'::text, 'feature'::text, 'train'::text, 'repo'::text, 'switch'::text, 'quota'::text, 'ci-rate'::text])))
 constraint state_rows.state_rows_payload_check type=c validated=t def=CHECK ((jsonb_typeof(payload) = 'object'::text))
 constraint state_rows.state_rows_pkey type=p validated=t def=PRIMARY KEY (kind, id)
 constraint state_rows.state_rows_repo_check type=c validated=t def=CHECK (((length(repo) >= 1) AND (length(repo) <= 256)))

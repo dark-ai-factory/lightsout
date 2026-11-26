@@ -202,6 +202,9 @@ func (c *Config) Timers() Timers { return c.timers }
 func (c *Config) Quotas() Quotas {
 	q := c.quotas
 	q.Teams = slices.Clone(q.Teams)
+	for i := range q.Teams {
+		q.Teams[i].Repos = slices.Clone(q.Teams[i].Repos)
+	}
 	return q
 }
 

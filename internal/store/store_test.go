@@ -92,3 +92,35 @@ func TestSwitchRowValidate(t *testing.T) { // FLG-1
 		t.Errorf("unknown kind: err = %v, want ErrInvalid", err)
 	}
 }
+
+func TestQuotaRowValidate(t *testing.T) { // COST-2
+	t.Parallel()
+	ok := store.Row{Kind: store.KindQuota, ID: "github:team:42", Repo: "github:team:42", SchemaVersion: 1, Payload: []byte(`{}`)}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ValidateRowKey(store.KindQuota, ok.ID); err != nil {
+		t.Fatal(err)
+	}
+	bad := ok
+	bad.Kind = "quotas"
+	if err := bad.Validate(); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("unknown kind: err = %v, want ErrInvalid", err)
+	}
+}
+
+func TestCIRateRowValidate(t *testing.T) { // COST-3
+	t.Parallel()
+	ok := store.Row{Kind: store.KindCIRate, ID: "ci:00ff", Repo: "R_kgDOabc", SchemaVersion: 1, Payload: []byte(`{}`)}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ValidateRowKey(store.KindCIRate, ok.ID); err != nil {
+		t.Fatal(err)
+	}
+	bad := ok
+	bad.Kind = "ci_rate"
+	if err := bad.Validate(); !errors.Is(err, store.ErrInvalid) {
+		t.Errorf("unknown kind: err = %v, want ErrInvalid", err)
+	}
+}

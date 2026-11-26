@@ -103,9 +103,15 @@ That is all the code guarantees. Known gaps, with their owners:
 
 - A `CreateSession` error after kagent created the session leaves an orphan. WI-28b reaps by `request_id`, and WI-28a
   is gated on it for production.
-- A session the caller never pumps runs unobserved. WI-33 and WI-36 must own `Pump`.
+- A session the caller never pumps runs unobserved. `quota.Scheduler` (WI-33, `quota.md`) owns `Pump` and retries `Stop`
+  until it returns nil for the sessions it starts. A direct `Launcher` caller still gets neither, and WI-36 must own
+  `Pump` for its own sessions.
 - A failed stop after `Pump` has exited is not retried by the code. The owner must retry `Stop` until it returns nil.
 - `Stop` before `Pump` has drained loses events in kagent, because `Stop` deletes the session. The fake keeps them.
+
+`StartRequest.Validate` runs the same checks as `Start` without launching, so a caller can refuse a bad request before it
+takes a resource. The `ok` `session-stopped` entry carries the first reason a stop was attempted with: a fail-closed
+stop (say `malformed-event`) whose runtime stop failed keeps that reason when a later `Stop` succeeds.
 
 `Stop` keeps two latches. A failed runtime stop appends a `session-stopped` entry with outcome `error` and latches
 nothing, so the next stop calls the runtime again. After a successful runtime stop, the `ok` entry is appended; if that

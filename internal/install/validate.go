@@ -32,6 +32,9 @@ var (
 	sigBase64 = regexp.MustCompile(`^[A-Za-z0-9+/]{86}==$`)
 )
 
+// forgeGitHub is the forge name of a GitHub installation.
+const forgeGitHub = "github"
+
 // githubID is the form of a GitHub account ID.
 var githubID = regexp.MustCompile(`^[1-9]\d{0,19}$`)
 
@@ -92,7 +95,7 @@ func (cfg *Config) checkPeople(c *collector, doc *document) {
 			if p.Forge != forge {
 				c.addf(CodeInvalid, append(idx, "forge"), "forge %s is not the installation's forge %s", q(p.Forge), q(forge))
 			}
-			if p.Forge == "github" && !githubID.MatchString(p.ID) {
+			if p.Forge == forgeGitHub && !githubID.MatchString(p.ID) {
 				c.addf(CodeInvalid, append(idx, "id"), "a GitHub person is the numeric account ID, never a login: %s", q(p.ID))
 			}
 			if seen[p] {
@@ -115,6 +118,22 @@ func (cfg *Config) checkPeople(c *collector, doc *document) {
 	if len(cfg.admins) == 0 {
 		c.addf(CodeMissing, at("admins"), "at least one admin is required")
 	}
+}
+
+// maxQuota bounds every quota number, so a team's ledger row stays inside the store's payload cap (COST-2).
+const maxQuota = 1000
+
+// printableASCII reports whether s is 1..limit printable non-space ASCII characters.
+func printableASCII(s string, limit int) bool {
+	if len(s) < 1 || len(s) > limit {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '!' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // checkTimersAndQuotas applies the PRD defaults and checks the quota team IDs.
@@ -149,9 +168,25 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 	}
 	q2 := doc.Quotas
 	cfg.quotas = Quotas{Teams: slices.Clone(q2.Teams), DefaultTeam: q2.DefaultTeam, CIRunsPerPRPerHour: q2.CIRunsPerPRPerHour}
+	for i := range cfg.quotas.Teams {
+		cfg.quotas.Teams[i].Repos = slices.Clone(cfg.quotas.Teams[i].Repos)
+	}
 	seen := map[string]bool{}
+	repoTeam := map[string]bool{}
 	for i, tm := range q2.Teams {
 		idx := strconv.Itoa(i)
+		for j, repo := range tm.Repos {
+			p := at("quotas", "teams", idx, "repos", strconv.Itoa(j))
+			switch {
+			case !printableASCII(repo, 256):
+				c.addf(CodeInvalid, p, "a repository ID is 1 to 256 printable characters without spaces")
+			case doc.Installation.Forge == forgeGitHub && !githubID.MatchString(repo):
+				c.addf(CodeInvalid, p, "a GitHub repository is the numeric repository ID, never a name")
+			case repoTeam[repo]:
+				c.addf(CodeDuplicate, p, "a repository is charged to one team only")
+			}
+			repoTeam[repo] = true
+		}
 		if seen[tm.TeamID] {
 			c.addf(CodeDuplicate, at("quotas", "teams", idx, "teamId"), "team %s is listed twice", q(tm.TeamID))
 		}
@@ -162,9 +197,18 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 		if tm.AgentSessions < 1 || tm.CIRuns < 1 {
 			c.addf(CodeInvalid, at("quotas", "teams", idx), "quota values must be at least 1")
 		}
+		if tm.AgentSessions > maxQuota || tm.CIRuns > maxQuota {
+			c.addf(CodeInvalid, at("quotas", "teams", idx), "quota values must be at most %d", maxQuota)
+		}
 	}
 	if q2.DefaultTeam.AgentSessions < 1 || q2.DefaultTeam.CIRuns < 1 {
 		c.addf(CodeInvalid, at("quotas", "defaultTeam"), "quota values must be at least 1")
+	}
+	if q2.DefaultTeam.AgentSessions > maxQuota || q2.DefaultTeam.CIRuns > maxQuota {
+		c.addf(CodeInvalid, at("quotas", "defaultTeam"), "quota values must be at most %d", maxQuota)
+	}
+	if q2.CIRunsPerPRPerHour > maxQuota {
+		c.addf(CodeInvalid, at("quotas", "ciRunsPerPRPerHour"), "must be at most %d, got %d", maxQuota, q2.CIRunsPerPRPerHour)
 	}
 	if q2.CIRunsPerPRPerHour < 1 {
 		c.addf(CodeInvalid, at("quotas", "ciRunsPerPRPerHour"), "must be at least 1, got %d", q2.CIRunsPerPRPerHour)
@@ -671,7 +715,7 @@ func (cfg *Config) IsForgeHost(hostPort string) bool { return cfg.isForgeHost(ho
 // host listed in installation.forgeHosts (any port).
 func (cfg *Config) isForgeHost(hostPort string) bool {
 	host, _, _ := strings.Cut(hostPort, ":")
-	if cfg.installation.Forge == "github" && slices.Contains(githubHosts(), host) {
+	if cfg.installation.Forge == forgeGitHub && slices.Contains(githubHosts(), host) {
 		return true
 	}
 	for _, f := range cfg.installation.ForgeHosts {

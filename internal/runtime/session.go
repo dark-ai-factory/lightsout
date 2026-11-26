@@ -43,6 +43,7 @@ type Session struct {
 	runtimeStopped bool       // Runtime.Stop succeeded
 	stopAudited    bool       // the ok session-stopped entry was appended
 	stopReason     string     // the reason of the successful Runtime.Stop
+	pendingReason  string     // the first reason a stop was attempted with
 }
 
 // ID returns the runtime's session ID.
@@ -190,12 +191,17 @@ func (s *Session) BindChange(ctx context.Context, change audit.Subject) error {
 // went away cannot leave the session running. A failed runtime stop appends one "session-stopped" entry with outcome
 // "error" and the reason, and is retryable: the next Stop, or a fail-closed stop, calls the runtime again. Once the
 // runtime stop succeeded, the "ok" entry is appended; if that append fails, the error is returned and a later Stop
-// retries only the append, never the runtime. After both succeeded, Stop is idempotent and safe to call concurrently.
+// retries only the append, never the runtime. The ok entry carries the first reason a stop was attempted with, except
+// that "requested" never masks a later one: a fail-closed or other specific reason replaces it, so a fail-closed reason
+// (such as "malformed-event") survives a retry that comes from Stop and is not hidden by an earlier failed Stop. After both succeeded, Stop is idempotent and safe to call concurrently.
 func (s *Session) Stop(ctx context.Context) error { return s.stop(ctx, reasonRequested) }
 
 func (s *Session) stop(ctx context.Context, reason string) error {
 	s.stopMu.Lock()
 	defer s.stopMu.Unlock()
+	if s.pendingReason == "" || (s.pendingReason == reasonRequested && reason != reasonRequested) {
+		s.pendingReason = reason
+	}
 	if !s.runtimeStopped {
 		sctx, cancel := s.l.detached(ctx)
 		serr := s.l.cfg.Runtime.Stop(sctx, s.started.ID)
@@ -206,7 +212,7 @@ func (s *Session) stop(ctx context.Context, reason string) error {
 			return errors.Join(serr, aerr)
 		}
 		s.runtimeStopped = true
-		s.stopReason = reason
+		s.stopReason = s.pendingReason
 	}
 	if s.stopAudited {
 		return nil

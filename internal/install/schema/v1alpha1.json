@@ -159,10 +159,10 @@
           "$ref": "#/$defs/teamLimit"
         },
         "ciRunsPerPRPerHour": {
-          "description": "Gate-of-record CI runs per PR per hour, counted per (repo ID, PR number) (COST-3).",
+          "description": "Gate-of-record CI runs per PR per hour, counted per (repo ID, factory change); a change is one PR (COST-3).",
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000000
+          "maximum": 1000
         }
       },
       "required": [
@@ -703,13 +703,13 @@
           "description": "Concurrent agent sessions (COST-2).",
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000000
+          "maximum": 1000
         },
         "ciRuns": {
           "description": "Concurrent gate-of-record CI runs (COST-2).",
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000000
+          "maximum": 1000
         }
       },
       "required": [
@@ -730,13 +730,23 @@
           "description": "Concurrent agent sessions (COST-2).",
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000000
+          "maximum": 1000
         },
         "ciRuns": {
           "description": "Concurrent gate-of-record CI runs (COST-2).",
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000000
+          "maximum": 1000
+        },
+        "repos": {
+          "description": "Forge repository IDs charged to this team (COST-2); a repo no team lists is its own team at defaultTeam limits.",
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 1000,
+          "items": {
+            "type": "string",
+            "pattern": "^[!-~]{1,256}$"
+          }
         }
       },
       "required": [

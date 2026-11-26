@@ -296,6 +296,10 @@ func validateInstallSubject(s audit.Subject) error {
 	return nil
 }
 
+// Validate checks the request without launching anything. The error wraps [ErrInvalidRequest]. A caller that must
+// not take a resource for a request that Start would refuse (a quota slot, say) validates first.
+func (r StartRequest) Validate() error { return validateStartRequest(r) }
+
 func validateStartRequest(req StartRequest) error {
 	if !requestIDPattern.MatchString(req.RequestID) || strings.HasPrefix(req.RequestID, ProbeRequestPrefix) {
 		return fmt.Errorf("%w: request id %s", ErrInvalidRequest, yamlsafe.Quote(req.RequestID))
