@@ -829,6 +829,9 @@ func kindRoundTrip(e *Env, kind store.Kind, id, repo string) {
 	}
 	rolled := row
 	rolled.ID = id + "-rolled-back"
+	if kind == store.KindHalt {
+		rolled.Repo = rolled.ID // a halt row's Repo is its ID
+	}
 	err = e.Tx(func(tx store.Txn) error {
 		if _, perr := tx.Put(ctx, rolled, 0, ""); perr != nil {
 			return perr
@@ -853,4 +856,19 @@ func ciRateRoundTrip(e *Env) { // COST-3
 
 func costNoticeRoundTrip(e *Env) { // COST-1
 	kindRoundTrip(e, store.KindCostNotice, strings.Repeat("cd", 32), TestRepo)
+}
+
+const haltInstall = "halt-install-1"
+
+func haltRoundTrip(e *Env) { // SEC-6
+	kindRoundTrip(e, store.KindHalt, haltInstall, haltInstall)
+}
+
+func haltMismatch(e *Env) { // SEC-6: a halt row's Repo is its ID
+	r := store.Row{Kind: store.KindHalt, ID: haltInstall, Repo: "halt-install-2", SchemaVersion: 1, Payload: json.RawMessage(`{"v":1}`)}
+	err := e.Tx(func(tx store.Txn) error {
+		_, err := tx.Put(e.T.Context(), r, 0, "")
+		return err
+	})
+	e.wantErr(err, store.ErrInvalid, "halt row with Repo != ID")
 }

@@ -121,6 +121,11 @@ Every stop, and every denial or refusal append, runs on `context.WithTimeout(con
 DetachTimeout)` (default 5 seconds), so a caller that went away cannot leave a session running or erase an entry, and
 a runtime that does not answer cannot hang the caller. This includes `Session.Stop`.
 
+`Session.Halt` (WI-36, SEC-6) is `Stop` with the reason `halted`, recorded on the `session-stopped` entry like the other reasons. The
+first reason a stop was attempted with is kept (except a bare `requested`), so a `Halt` whose runtime stop failed and was retried
+by a later `Stop`, a fail-closed stop or a pump cancellation still records `halted`; a `Halt` that succeeded first is never
+re-recorded as `cancelled`.
+
 `Session.Stop` appends one `session-stopped` entry per runtime attempt: outcome `error` with the reason when the
 runtime fails, `ok` when it succeeds. A failed stop is retryable: it is not latched, so the next `Stop` or fail-closed
 stop calls the runtime again. After a successful stop, calls return the cached result without calling the runtime, and

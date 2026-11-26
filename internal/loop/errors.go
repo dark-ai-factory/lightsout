@@ -35,8 +35,8 @@ var ErrRefused = errors.New("loop: refused")
 // RetryError asks the loop to reschedule the item. A zero or negative After means the loop's own backoff with jitter.
 type RetryError struct {
 	After time.Duration
-	// Deferred marks a rate-limit deferral: the item is waiting for its own turn, not failing, so the loop does not
-	// count it toward MaxAttempts and never dead-letters on it.
+	// Deferred marks a deferral (a rate-limit turn, a halt): the item is waiting, not failing, so the loop writes it
+	// with [store.Txn.Defer], does not count it toward MaxAttempts and never dead-letters on it.
 	Deferred bool
 	Err      error
 }

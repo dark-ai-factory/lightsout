@@ -417,3 +417,30 @@ func TestRouter_IssueVerbDuplicateName(t *testing.T) {
 		})
 	}
 }
+
+func TestNewRouter_RejectsControlOnNonControlOperation(t *testing.T) { // SEC-6 INT-1
+	t.Parallel()
+	h := &issueHandler{}
+	r := newRig(t, memOnly, nil)
+	base := loop.RouterDeps{Authz: indirectAuthz{r: r}, Reader: r.fg, Now: time.Now, Logger: slog.New(slog.DiscardHandler)}
+	exempt := func(context.Context, forge.Comment) (bool, error) { return true, nil }
+	tests := []struct {
+		name string
+		verb loop.IssueVerb
+	}{
+		{"control on the intake operation", loop.IssueVerb{Name: "x", Operation: authz.OpConfirmClassification, Handler: h, Control: true}},
+		{"control with exempt on another operation", loop.IssueVerb{Name: "x", Operation: authz.OpConfirmClassification, Handler: h, Control: true, Exempt: exempt}},
+		{"exempt without control", loop.IssueVerb{Name: "x", Operation: authz.OpHalt, Handler: h, Exempt: exempt}},
+		{"exempt without control on another operation", loop.IssueVerb{Name: "x", Operation: authz.OpConfirmClassification, Handler: h, Exempt: exempt}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			d := base
+			d.IssueVerbs = []loop.IssueVerb{tt.verb}
+			if _, err := loop.NewRouter(d, loop.RouterConfig{Forge: forgeName}); err == nil {
+				t.Fatal("NewRouter accepted it")
+			}
+		})
+	}
+}

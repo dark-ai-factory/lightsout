@@ -123,6 +123,25 @@ launch context ends when `Run` closes, besides ending with the caller's context 
 cannot block `Run`; the launch-failure path then stops the keeper and releases the slot. Because of that, so no goroutine outlives `Run`. `Running` does
 not expose the `runtime.Session`; callers cannot pump or stop it behind the owner.
 
+## Halt (WI-36, SEC-6)
+
+`SchedulerDeps.Fence` (required; `HaltedNow(ctx) (bool, error)`) is satisfied by the halt package's gate, which this
+package does not import, and tells a halt from an unreadable state. `Start` checks it after `Validate` and before
+`AcquireSession`: a halted installation, or one whose state cannot be read, takes no slot and launches nothing (`ErrHalted`
+or the read's error, wrapped). After a successful launch, `Start` reads again, on a context detached from the caller's
+(`context.WithoutCancel`, bounded by a short timeout), because a halt can commit while the launch runs and a caller the
+launcher cancelled must not look like a halt. If it says halted, `Start` calls `Session.Halt` (best effort; the stop is
+audited with the reason `halted`, never `cancelled`), marks the `Running` halted and stopped, and hands it to the owner,
+so the owner retries the stop with backoff and releases the slot after the runtime confirmed it; `Start` returns no session
+and an error wrapping `ErrHalted`. If the read fails, it is the ordinary fail-closed stop: the session is stopped and
+handed to the owner with a wrapped cause, but `Halt` is not called and the reason is not "halted" (AGT-6). No watcher tick
+is needed for either path.
+
+`Scheduler.Fence(ctx)` (the `halt.Fencer` method; the scheduler keeps the sessions it owns in a set under its mutex, added by
+`Start` before the hand-off, so a fence tick right after `Start` returns reaches it, and removed just before `done` closes) halts every owned session not yet halted, concurrently: `Session.Halt`, which on
+success marks the session halted, and then always `Running.Stop`, so a failed halt is still stopped by the owner and tried again by
+the next call. It returns the joined halt errors, nil with nothing owned. The wiring into `serve` is WI-31 / WI-33a.
+
 ## Isolation of failures
 
 A corrupt row fails only calls on that team or that change. Readers-first version bumps: a change to a payload version
@@ -137,8 +156,8 @@ becomes a contention hot spot, move holders to their own table keyed by (team, r
 
 ## Open items
 
-- Serve and WI-31 wiring. Loop polling of queued requests must wait for WI-10i (#29) attempt accounting, because
-  `Reschedule` increments attempts even on `Deferred` retries (`internal/loop/dispose.go`).
+- Serve and WI-31 wiring (including adding the scheduler to the halt service's `Fencers`). The attempt-accounting concern of
+  WI-10i (#29) is settled by `Txn.Defer` (WI-36): a `Deferred` retry no longer counts an attempt.
 - `ReleaseCIRun`, fenced by the pushed head SHA (WI-18).
 - A `merge_group` CI slot taken at `MergeQueue.Enqueue` (WI-12g, WI-18).
 - WI-30 routes agent pushes through `CIPusher`. It must not land before WI-18: per-change sharing of a CI-run slot is an

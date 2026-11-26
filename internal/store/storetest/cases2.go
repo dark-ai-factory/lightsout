@@ -370,6 +370,31 @@ func leaseReschedule(e *Env) { // NFR-5: a rescheduled item waits, counts the at
 	}
 }
 
+func leaseDefer(e *Env) { // NFR-5: a deferred item waits without counting an attempt and fences the old holder
+	ctx := e.T.Context()
+	e.enqueueAll("k")
+	l := e.lease("a", 1)[0]
+	at := e.Clock.Now().Add(10 * time.Minute)
+	err := e.Tx(func(tx store.Txn) error { return tx.Defer(ctx, l, time.Time{}) })
+	e.wantErr(err, store.ErrInvalid, "defer at the zero time")
+	if derr := e.Tx(func(tx store.Txn) error { return tx.Defer(ctx, l, at) }); derr != nil {
+		e.T.Fatal(derr)
+	}
+	err = e.Tx(func(tx store.Txn) error { return tx.Defer(ctx, l, at) })
+	e.wantErr(err, store.ErrLeaseLost, "second defer by the same holder")
+	err = e.Tx(func(tx store.Txn) error { return tx.Complete(ctx, l) })
+	e.wantErr(err, store.ErrLeaseLost, "complete after defer")
+	e.Clock.Advance(5 * time.Minute)
+	if got := e.lease("b", 1); len(got) != 0 {
+		e.T.Fatalf("leased before not_before: %+v", got)
+	}
+	e.Clock.Advance(5 * time.Minute)
+	got := e.lease("b", 1)
+	if len(got) != 1 || got[0].Attempts != 0 || got[0].Generation != 2 {
+		e.T.Fatalf("lease after not_before = %+v, want attempts 0 and generation 2", got)
+	}
+}
+
 func leaseDeadLetter(e *Env) { // NFR-5: a dead-lettered item is never leased again
 	ctx := e.T.Context()
 	e.enqueueAll("k")
@@ -662,6 +687,7 @@ func keyValidation(e *Env) { // SEC-1: keys from untrusted input are validated b
 		for op, f := range map[string]func(store.Txn) error{
 			"Complete":   func(tx store.Txn) error { return tx.Complete(ctx, bad) },
 			"Reschedule": func(tx store.Txn) error { return tx.Reschedule(ctx, bad, e.Clock.Now().Add(time.Hour)) },
+			"Defer":      func(tx store.Txn) error { return tx.Defer(ctx, bad, e.Clock.Now().Add(time.Hour)) },
 			"DeadLetter": func(tx store.Txn) error { return tx.DeadLetter(ctx, bad, "x") },
 		} {
 			if err := e.Tx(f); !errors.Is(err, store.ErrInvalid) {
@@ -714,3 +740,49 @@ func payloadsAccepted(e *Env) { // SEC-1: the checks do not over-reject
 
 // controlID is an ID with a control character, which every store must refuse.
 const controlID = "a\nb"
+
+// lockingReads: GetForShare and GetForUpdate return what Get returns, fail like it, and validate their keys. Their
+// blocking behavior is specific to a concurrent store and is tested against PostgreSQL.
+func lockingReads(e *Env) { // SEC-6
+	ctx := e.T.Context()
+	e.seedRow(Rev(1))
+	want := e.get()
+	for name, read := range map[string]func(store.Txn, store.Kind, string) (store.Row, error){
+		"GetForShare":  func(tx store.Txn, k store.Kind, id string) (store.Row, error) { return tx.GetForShare(ctx, k, id) },
+		"GetForUpdate": func(tx store.Txn, k store.Kind, id string) (store.Row, error) { return tx.GetForUpdate(ctx, k, id) },
+	} {
+		var got store.Row
+		err := e.Tx(func(tx store.Txn) error {
+			var err error
+			got, err = read(tx, store.KindIssue, "i1")
+			return err
+		})
+		if err != nil {
+			e.T.Errorf("%s: %v", name, err)
+		} else if diff := cmp.Diff(want, got); diff != "" {
+			e.T.Errorf("%s differs from Get (-Get +%s):\n%s", name, name, diff)
+		}
+		err = e.Tx(func(tx store.Txn) error { _, rerr := read(tx, store.KindIssue, "nope"); return rerr })
+		e.wantErr(err, store.ErrNotFound, name+" of a missing row")
+		for what, c := range map[string]struct {
+			kind store.Kind
+			id   string
+		}{"unknown kind": {"nope", "i1"}, "no id": {store.KindIssue, ""}} {
+			err = e.Tx(func(tx store.Txn) error { _, rerr := read(tx, c.kind, c.id); return rerr })
+			e.wantErr(err, store.ErrInvalid, name+" with "+what)
+		}
+		// A locked read followed by a write of the same row in the same transaction works.
+		err = e.Tx(func(tx store.Txn) error {
+			r, rerr := read(tx, store.KindIssue, "i1")
+			if rerr != nil {
+				return rerr
+			}
+			_, rerr = tx.Put(ctx, r, r.Version, r.CurrentRevision)
+			return rerr
+		})
+		if err != nil {
+			e.T.Errorf("%s then Put: %v", name, err)
+		}
+		want = e.get()
+	}
+}

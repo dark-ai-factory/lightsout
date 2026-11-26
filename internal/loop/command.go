@@ -137,6 +137,8 @@ type RouterConfig struct {
 	// MaxDeferral is the longest a rate-limited command is made to wait. A command that would wait longer is refused
 	// with [ReplyRateLimited] and its subject settles, so nothing sits dirty forever under a flood. Default 1 hour.
 	MaxDeferral time.Duration
+	// FenceRecheck is how long a command deferred by a halt waits before it looks again. Default 30 seconds.
+	FenceRecheck time.Duration
 }
 
 // RouterDeps are [Router]'s dependencies. All are required.
@@ -152,6 +154,9 @@ type RouterDeps struct {
 	// IssueVerbs are the registered issue commands that act through a handler (optional), such as the intake
 	// state machine's. Their names share a namespace with Verbs and ChangeVerbs.
 	IssueVerbs []IssueVerb
+	// Fence is the installation's halt state (SEC-6). It is optional: nil means unfenced. While halted, every verb
+	// but a control verb is deferred before it is charged, re-read or handled. Plain comments are never fenced.
+	Fence Fence
 }
 
 // Router turns a re-read comment into at most one authorized state change (NFR-5, SEC-10).
@@ -255,6 +260,12 @@ func NewRouter(d RouterDeps, cfg RouterConfig) (*Router, error) {
 	}
 	if r.cfg.MaxDeferral == 0 {
 		r.cfg.MaxDeferral = time.Hour
+	}
+	if cfg.FenceRecheck < 0 {
+		return nil, errors.New("loop: negative fence recheck")
+	}
+	if r.cfg.FenceRecheck == 0 {
+		r.cfg.FenceRecheck = defaultFenceRecheck
 	}
 	r.slots, r.maxLen, r.ttl = map[string]slot{}, maxB, r.cfg.MaxDeferral+time.Hour
 	r.principal = newLimiter(d.Now, pp, maxB)
@@ -416,13 +427,40 @@ func (r *Router) Route(ctx context.Context, c forge.Comment, hintRepo, workKey s
 	if code != "" {
 		return nil, code, nil // not audited: the limiter protects the audit backend from what is not even a command
 	}
+	// While halted, every verb but a control verb waits (SEC-6), before any charge, forge read or handler, so a halted
+	// installation spends no rate-limit tokens and makes no side effect. The state is checked again inside the loop's
+	// transaction, so a halt that commits after this check still stops the action.
+	fence := r.d.Fence != nil && (cmd.issue == nil || !cmd.issue.Control)
+	if fence {
+		halted, herr := r.d.Fence.HaltedNow(ctx)
+		if derr := fenceDeferral(ctx, r.d.Logger, r.cfg.FenceRecheck, halted, herr); derr != nil {
+			return nil, "", derr
+		}
+	}
+	fn, code, err := r.route(ctx, c, hintRepo, workKey, cmd)
+	if fence {
+		fn = fenced(r.d.Fence, r.d.Logger, r.cfg.FenceRecheck, fn)
+	}
+	return fn, code, err
+}
+
+// route is [Router.Route] after the parse and the fence.
+func (r *Router) route(ctx context.Context, c forge.Comment, hintRepo, workKey string, cmd command) (func(ctx context.Context, tx store.Txn) error, ReplyCode, error) {
 	if c.Author.ID == "" || c.Repo == "" {
 		return nil, ReplyRefused, nil
 	}
 	// Rate limit before anything durable: every denial is an audit write. The comment's author comes from the
 	// re-read (the signed hint names no author, so there is nothing to limit by before the re-read), and so does the
 	// repository, so a forged hint cannot spend another principal's tokens.
-	switch wait, verdict := r.charge(workKey, c); verdict {
+	// A control verb skips the repository bucket only where its Exempt says so: on the control issue (SEC-6, SEC-11).
+	exempt := false
+	if cmd.issue != nil && cmd.issue.Control && cmd.issue.Exempt != nil {
+		var xerr error
+		if exempt, xerr = cmd.issue.Exempt(ctx, c); xerr != nil {
+			return nil, "", fmt.Errorf("check rate-limit exemption: %w", xerr)
+		}
+	}
+	switch wait, verdict := r.charge(workKey, c, exempt); verdict {
 	case chargeDefer:
 		r.d.Logger.InfoContext(ctx, "command_deferred", "reply", ReplyRateLimited, "delay", wait)
 		return nil, ReplyRateLimited, &RetryError{After: wait, Deferred: true, Err: errRateLimited}
@@ -465,9 +503,10 @@ func (r *Router) routeChange(ctx context.Context, c forge.Comment, pr forge.Issu
 }
 
 // routeIssue hands a command on an issue to its handler. An issue verb on a pull request names no issue, so
-// nothing is audited and the handler is not called (INT-1: intake reads issues only).
+// nothing is audited and the handler is not called (INT-1: intake reads issues only). A control verb is the
+// exception: its handler sees the pull request and must deny and audit it.
 func (r *Router) routeIssue(ctx context.Context, c forge.Comment, issue forge.Issue, hintRepo string, cmd command) (func(ctx context.Context, tx store.Txn) error, ReplyCode, error) {
-	if issue.IsPullRequest {
+	if issue.IsPullRequest && !cmd.issue.Control { // a control verb's handler denies and audits a pull request
 		r.d.Logger.InfoContext(ctx, "command_refused", "reply", ReplyRefused)
 		return nil, ReplyRefused, nil
 	}
@@ -525,7 +564,10 @@ const (
 // each allowed to go into debt, so the wait is this item's own turn in the queue. If either wait is beyond
 // MaxDeferral nothing is taken and the command is refused, so a refused command spends no one's tokens. Retries of
 // the same item find their place and are not charged again.
-func (r *Router) charge(workKey string, c forge.Comment) (time.Duration, chargeVerdict) {
+//
+// A control verb on the control issue (SEC-6) is charged to the principal's bucket only (exempt): other principals
+// cannot exhaust the repository's bucket and lock the admins out of halting.
+func (r *Router) charge(workKey string, c forge.Comment, exempt bool) (time.Duration, chargeVerdict) {
 	now := r.d.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -539,13 +581,18 @@ func (r *Router) charge(workKey string, c forge.Comment) (time.Duration, chargeV
 	pk := c.Author.Forge + ":" + c.Author.ID
 	rk := string(c.Repo)
 	pw, pok := r.principal.projected(pk)
-	rw, rok := r.repo.projected(rk)
+	rw, rok := time.Duration(0), true
+	if !exempt {
+		rw, rok = r.repo.projected(rk)
+	}
 	wait := max(pw, rw)
 	if !pok || !rok || wait > r.cfg.MaxDeferral {
 		return 0, chargeRefuse
 	}
 	r.principal.take(pk)
-	r.repo.take(rk)
+	if !exempt {
+		r.repo.take(rk)
+	}
 	if len(r.order)-r.head >= r.maxLen { // full: forget the oldest, whose retry (if any) would pay again
 		delete(r.slots, r.order[r.head])
 		r.head++

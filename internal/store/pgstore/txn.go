@@ -122,6 +122,19 @@ func (t *txn) RecordDelivery(ctx context.Context, forge, deliveryID string, dige
 }
 
 func (t *txn) Get(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	return t.getRow(ctx, kind, id, "")
+}
+
+func (t *txn) GetForShare(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	return t.getRow(ctx, kind, id, " FOR SHARE")
+}
+
+func (t *txn) GetForUpdate(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	return t.getRow(ctx, kind, id, " FOR UPDATE")
+}
+
+// getRow reads one row; lock is "", " FOR SHARE" or " FOR UPDATE", a constant of this package.
+func (t *txn) getRow(ctx context.Context, kind store.Kind, id, lock string) (store.Row, error) {
 	if err := t.check(ctx); err != nil {
 		return store.Row{}, err
 	}
@@ -130,7 +143,7 @@ func (t *txn) Get(ctx context.Context, kind store.Kind, id string) (store.Row, e
 	}
 	r := store.Row{Kind: kind, ID: id}
 	err := t.tx.QueryRow(ctx,
-		`SELECT repo, version, current_revision, approved_revision, schema_version, payload FROM ONLY state_rows WHERE kind = $1 AND id = $2`,
+		`SELECT repo, version, current_revision, approved_revision, schema_version, payload FROM ONLY state_rows WHERE kind = $1 AND id = $2`+lock,
 		string(kind), id).Scan(&r.Repo, &r.Version, &r.CurrentRevision, &r.ApprovedRevision, &r.SchemaVersion, &r.Payload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.Row{}, store.ErrNotFound
@@ -362,6 +375,13 @@ func (t *txn) Reschedule(ctx context.Context, l store.Lease, notBefore time.Time
 		return err
 	}
 	return t.fenced(ctx, l, `attempts = attempts + 1, not_before = $4, leased_until = NULL, owner = ''`, notBefore.UTC().Truncate(time.Microsecond))
+}
+
+func (t *txn) Defer(ctx context.Context, l store.Lease, notBefore time.Time) error {
+	if err := store.ValidateTime("defer time", notBefore); err != nil {
+		return err
+	}
+	return t.fenced(ctx, l, `not_before = $4, leased_until = NULL, owner = ''`, notBefore.UTC().Truncate(time.Microsecond))
 }
 
 func (t *txn) DeadLetter(ctx context.Context, l store.Lease, reason string) error {

@@ -42,6 +42,8 @@ type EventsConfig struct {
 	RepairBatch int
 	// RepairEvery is how often the repair task runs. Default 30 seconds.
 	RepairEvery time.Duration
+	// FenceRecheck is how long a re-read deferred by a halt waits before it looks again. Default 30 seconds.
+	FenceRecheck time.Duration
 }
 
 // EventsDeps are [Events]' dependencies. All are required.
@@ -57,6 +59,9 @@ type EventsDeps struct {
 	// Issues re-reads issue subjects (the intake state machine, WI-19). It is optional: nil keeps the placeholder
 	// that settles an issue re-read without reading it, so an install without intake behaves as before.
 	Issues IssueRereader
+	// Fence is the installation's halt state (SEC-6). It is optional: nil means unfenced. While halted, a re-read of
+	// anything but a comment is deferred before it reads the forge, and re-checked inside the loop transaction.
+	Fence Fence
 }
 
 // Events handles webhook hints and the durable per-subject re-reads they coalesce into (NFR-5).
@@ -91,7 +96,7 @@ func NewEvents(d EventsDeps, cfg EventsConfig) (*Events, error) {
 		return nil, errors.New("loop: nil logger")
 	case cfg.Forge == "" || cfg.InstallationID == "":
 		return nil, errors.New("loop: events need a forge and an installation ID")
-	case cfg.RepairBatch < 0 || cfg.RepairEvery < 0:
+	case cfg.RepairBatch < 0 || cfg.RepairEvery < 0 || cfg.FenceRecheck < 0:
 		return nil, errors.New("loop: negative events configuration")
 	}
 	if cfg.RepairBatch == 0 {
@@ -99,6 +104,9 @@ func NewEvents(d EventsDeps, cfg EventsConfig) (*Events, error) {
 	}
 	if cfg.RepairEvery == 0 {
 		cfg.RepairEvery = 30 * time.Second
+	}
+	if cfg.FenceRecheck == 0 {
+		cfg.FenceRecheck = defaultFenceRecheck
 	}
 	return &Events{cfg: cfg, d: d}, nil
 }
@@ -343,6 +351,11 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		return Outcome{}, fail(cerr)
 	}
 
+	// While the installation is halted, nothing but a comment (which may be the resume) is re-read (SEC-6): the check
+	// comes before any forge read, and is repeated inside the loop's transaction below.
+	if derr := e.fenceNow(ctx, key); derr != nil {
+		return Outcome{}, fail(derr)
+	}
 	act := noAction
 	switch key.Type {
 	case subjectComment:
@@ -374,6 +387,7 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		// subject settles instead of re-queueing forever.
 		e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
 	}
+	act = e.fenceAct(key, act)
 	// Every callback is guarded here as well as by the loop, so a panic or error carries the snapshot.
 	guarded := func(fn func(context.Context, store.Txn) error) func(context.Context, store.Txn) error {
 		return func(ctx context.Context, tx store.Txn) (gerr error) {
@@ -397,6 +411,24 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		return act(ctx, tx)
 	}
 	return Apply(guarded(apply)).WithFallback(guarded(settle)), nil
+}
+
+// fenceNow is the pre-check of a re-read: a deferral while the installation is halted or the fence unreadable. A comment
+// subject, or an install with no fence, is never fenced.
+func (e *Events) fenceNow(ctx context.Context, key store.SubjectKey) error {
+	if e.d.Fence == nil || key.Type == subjectComment {
+		return nil
+	}
+	halted, err := e.d.Fence.HaltedNow(ctx)
+	return fenceDeferral(ctx, e.d.Logger, e.cfg.FenceRecheck, halted, err)
+}
+
+// fenceAct wraps a re-read's transaction function so it checks the fence first, inside the loop's transaction.
+func (e *Events) fenceAct(key store.SubjectKey, act func(context.Context, store.Txn) error) func(context.Context, store.Txn) error {
+	if key.Type == subjectComment {
+		return act
+	}
+	return fenced(e.d.Fence, e.d.Logger, e.cfg.FenceRecheck, act)
 }
 
 // settle records that a re-read covered the snapshot, and enqueues the successor if more was wanted since, in the

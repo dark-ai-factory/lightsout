@@ -304,6 +304,16 @@ func (t *txn) Get(ctx context.Context, kind store.Kind, id string) (store.Row, e
 	return cloneRow(r), nil
 }
 
+// GetForShare is Get: the memory store runs one transaction at a time, so a row read is never overtaken.
+func (t *txn) GetForShare(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	return t.Get(ctx, kind, id)
+}
+
+// GetForUpdate is Get, for the same reason.
+func (t *txn) GetForUpdate(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	return t.Get(ctx, kind, id)
+}
+
 func (t *txn) Put(ctx context.Context, row store.Row, expect store.Version, expectRevision string) (store.Version, error) {
 	if err := t.check(ctx); err != nil {
 		return 0, err
@@ -490,6 +500,21 @@ func (t *txn) Reschedule(ctx context.Context, l store.Lease, notBefore time.Time
 		return err
 	}
 	w.attempts++
+	w.notBefore = notBefore.UTC().Truncate(time.Microsecond)
+	w.leasedUntil = time.Time{}
+	w.owner = ""
+	t.st.work[l.Key] = w
+	return nil
+}
+
+func (t *txn) Defer(ctx context.Context, l store.Lease, notBefore time.Time) error {
+	if err := store.ValidateTime("defer time", notBefore); err != nil {
+		return err
+	}
+	w, err := t.fenced(ctx, l)
+	if err != nil {
+		return err
+	}
 	w.notBefore = notBefore.UTC().Truncate(time.Microsecond)
 	w.leasedUntil = time.Time{}
 	w.owner = ""

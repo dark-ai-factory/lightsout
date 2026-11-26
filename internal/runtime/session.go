@@ -24,6 +24,7 @@ const (
 	reasonStreamEnded    = "stream-ended"
 	reasonCancelled      = "cancelled"
 	reasonPreflightProbe = "preflight-probe"
+	reasonHalted         = "halted"
 )
 
 // Session is a running, admitted session. Its identity, role and template version are fixed at launch: nothing the
@@ -195,6 +196,12 @@ func (s *Session) BindChange(ctx context.Context, change audit.Subject) error {
 // that "requested" never masks a later one: a fail-closed or other specific reason replaces it, so a fail-closed reason
 // (such as "malformed-event") survives a retry that comes from Stop and is not hidden by an earlier failed Stop. After both succeeded, Stop is idempotent and safe to call concurrently.
 func (s *Session) Stop(ctx context.Context) error { return s.stop(ctx, reasonRequested) }
+
+// Halt stops the session because the installation was halted (SEC-6) and audits it with the reason "halted". It is
+// [Session.Stop] with a specific reason, so it has the same semantics: detached from ctx, retryable, idempotent. A
+// failed Halt that a later Stop (or a fail-closed stop) retries still records "halted", because the first reason a
+// stop was attempted with is kept unless it was only "requested".
+func (s *Session) Halt(ctx context.Context) error { return s.stop(ctx, reasonHalted) }
 
 func (s *Session) stop(ctx context.Context, reason string) error {
 	s.stopMu.Lock()

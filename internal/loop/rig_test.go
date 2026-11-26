@@ -254,6 +254,8 @@ type rigOpts struct {
 	issues   loop.IssueRereader // enables the issue re-read
 	iverbs   []loop.IssueVerb
 	second   bool // a second repository, with an issue, that is also in scope
+	fence    loop.Fence
+	recheck  time.Duration // the fence recheck of the router and the events
 }
 
 func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
@@ -326,13 +328,13 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 		verbs = o.verbs
 	}
 	r.router, err = loop.NewRouter(loop.RouterDeps{
-		Authz: indirectAuthz{r: r, real: az}, Reader: reader, Now: now, Logger: log, Verbs: verbs, ChangeVerbs: o.changes, IssueVerbs: o.iverbs,
-	}, withForge(o.router))
+		Authz: indirectAuthz{r: r, real: az}, Reader: reader, Now: now, Logger: log, Verbs: verbs, ChangeVerbs: o.changes, IssueVerbs: o.iverbs, Fence: o.fence,
+	}, withForge(o.router, o.recheck))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.events, err = loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues},
-		loop.EventsConfig{Forge: forgeName, InstallationID: installation})
+	r.events, err = loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues, Fence: o.fence},
+		loop.EventsConfig{Forge: forgeName, InstallationID: installation, FenceRecheck: o.recheck})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +368,11 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 	return r
 }
 
-func withForge(c loop.RouterConfig) loop.RouterConfig { c.Forge = forgeName; return c }
+func withForge(c loop.RouterConfig, recheck time.Duration) loop.RouterConfig {
+	c.Forge = forgeName
+	c.FenceRecheck = recheck
+	return c
+}
 
 // indirectAuthz lets a test wrap the real authorizer after the rig is built.
 type indirectAuthz struct {

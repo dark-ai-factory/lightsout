@@ -93,6 +93,9 @@ const (
 	// KindCostNotice is the record of one cost notice or receipt (COST-1). Its ID is 64 hex digits (a digest of the
 	// notice key). Repo is the issue's repo for a feature notice or receipt, and the team key for a team notice.
 	KindCostNotice Kind = "cost-notice"
+	// KindHalt is the installation's halt state (SEC-6). Its ID and Repo are both the install ID: there is one halt
+	// row per installation.
+	KindHalt Kind = "halt"
 )
 
 // Version is a row's compare-and-swap counter. It starts at 1 when the row is created. It is distinct from the
@@ -132,7 +135,7 @@ type Row struct {
 // Validate checks the row's own invariants. The error wraps [ErrInvalid].
 func (r Row) Validate() error {
 	switch r.Kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt:
 	default:
 		return invalidf("row kind %q", string(r.Kind))
 	}
@@ -144,6 +147,9 @@ func (r Row) Validate() error {
 	}
 	if r.Kind == KindRepo && r.Repo != r.ID {
 		return invalidf("repo row repo %q must equal its id %q", r.Repo, r.ID)
+	}
+	if r.Kind == KindHalt && r.Repo != r.ID {
+		return invalidf("halt row repo %q must equal its id %q", r.Repo, r.ID)
 	}
 	if r.CurrentRevision != "" && !validDigest(r.CurrentRevision) {
 		return invalidf("current revision is not a 40- or 64-digit lowercase hex digest")
@@ -229,6 +235,15 @@ type Txn interface {
 	RecordDelivery(ctx context.Context, forge, deliveryID string, digest Digest, work WorkItem) (bool, error)
 	// Get returns the row, or [ErrNotFound].
 	Get(ctx context.Context, kind Kind, id string) (Row, error)
+	// GetForShare is Get that also locks the row against writes until this transaction ends (PostgreSQL's FOR SHARE).
+	// A writer of the row waits for every transaction that read it this way, so a read that saw the row's value is
+	// still current when the transaction commits. Other shared readers do not wait. The store's memory
+	// implementation serializes whole transactions, so there it is Get.
+	GetForShare(ctx context.Context, kind Kind, id string) (Row, error)
+	// GetForUpdate is Get that also locks the row against other writers and shared readers until this transaction ends
+	// (FOR UPDATE). A transaction that will write the row, and also write elsewhere first, takes it first, so that its
+	// lock order is the same as that of the shared readers and they cannot deadlock.
+	GetForUpdate(ctx context.Context, kind Kind, id string) (Row, error)
 	// Put writes row. With expect 0 it creates the row and fails with [ErrConflict] if it exists; expectRevision
 	// must then be empty ([ErrInvalid] otherwise). Otherwise it updates only if the stored version is expect and the stored current revision is expectRevision (empty
 	// means none), else [ErrConflict]. It returns the new version.
@@ -254,6 +269,9 @@ type Txn interface {
 	// Reschedule gives the item back for a later retry: fenced like [Txn.Complete], it clears the lease, makes the
 	// item leasable again only from notBefore on, and increments its attempt count. The generation is not reset.
 	Reschedule(ctx context.Context, l Lease, notBefore time.Time) error
+	// Defer is like [Txn.Reschedule]: fenced by the lease, it clears the lease and owner and sets not_before. It
+	// does not count an attempt, so it is for a deferral that is waiting its turn, not failing.
+	Defer(ctx context.Context, l Lease, notBefore time.Time) error
 	// DeadLetter parks the item for good: fenced like [Txn.Complete], it marks the item dead with a short reason
 	// code and it is never leased again.
 	DeadLetter(ctx context.Context, l Lease, reason string) error
@@ -447,7 +465,7 @@ func ValidateKey(name, s string) error { return checkKey(name, s) }
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {
 	switch kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt:
 	default:
 		return invalidf("row kind %q", string(kind))
 	}

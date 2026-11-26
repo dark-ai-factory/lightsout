@@ -23,10 +23,25 @@ type Launcher interface {
 	Start(ctx context.Context, req runtime.StartRequest) (*runtime.Session, error)
 }
 
+// ErrHalted is the cause of a start refused or undone because the installation is halted (SEC-6).
+var ErrHalted = errors.New("scheduler: installation halted")
+
+// postLaunchFenceTimeout bounds the fence read after a launch, which runs detached from the caller's context.
+const postLaunchFenceTimeout = 5 * time.Second
+
+// Fence says whether new work may start (SEC-6). HaltedNow reports whether the installation is halted, and an error
+// when the answer is unknown, so the scheduler can tell a halt from a failed read. It is satisfied by the halt
+// package's gate, which this package does not import.
+type Fence interface {
+	HaltedNow(ctx context.Context) (bool, error)
+}
+
 // SchedulerDeps are the collaborators of a Scheduler. All are required.
 type SchedulerDeps struct {
 	Quota    *Quota
 	Launcher Launcher
+	// Fence is checked before a slot is taken and again after the launch (SEC-6).
+	Fence Fence
 	// Sleep waits d or until ctx is done, in which case it returns ctx's error.
 	Sleep  func(ctx context.Context, d time.Duration) error
 	Logger *slog.Logger
@@ -57,6 +72,7 @@ type Scheduler struct {
 	closed   chan struct{}
 	inFlight int
 	adopt    chan *Running // unbuffered: a send completes only when the owner took the session
+	owned    map[*Running]struct{}
 }
 
 // NewScheduler returns a Scheduler.
@@ -66,6 +82,8 @@ func NewScheduler(d SchedulerDeps, cfg SchedulerConfig) (*Scheduler, error) {
 		return nil, errors.New("new scheduler: nil quota")
 	case d.Launcher == nil:
 		return nil, errors.New("new scheduler: nil launcher")
+	case d.Fence == nil:
+		return nil, errors.New("new scheduler: nil fence")
 	case d.Sleep == nil:
 		return nil, errors.New("new scheduler: nil sleep")
 	case d.Logger == nil:
@@ -88,7 +106,7 @@ func NewScheduler(d SchedulerDeps, cfg SchedulerConfig) (*Scheduler, error) {
 	if cfg.StopRetryMax < cfg.StopRetryBase {
 		return nil, errors.New("new scheduler: stop retry max is under the base")
 	}
-	s := &Scheduler{d: d, cfg: cfg, closed: make(chan struct{}), adopt: make(chan *Running)}
+	s := &Scheduler{d: d, cfg: cfg, closed: make(chan struct{}), adopt: make(chan *Running), owned: map[*Running]struct{}{}}
 	s.idle = sync.NewCond(&s.mu)
 	return s, nil
 }
@@ -102,6 +120,7 @@ type Running struct {
 	mu      sync.Mutex
 	cancel  context.CancelFunc // cancels the pump; set by the owner
 	stopped bool               // Stop was called
+	halted  bool               // the session was stopped because the installation is halted (SEC-6)
 	err     error
 
 	done chan struct{}
@@ -226,6 +245,14 @@ func (s *Scheduler) Start(ctx context.Context, req runtime.StartRequest) (*Runni
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
+	// A halted installation starts nothing: no slot is taken and nothing is launched (SEC-6).
+	halted, err := s.d.Fence.HaltedNow(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("start session: read halt state: %w", err)
+	}
+	if halted {
+		return nil, fmt.Errorf("start session: %w", ErrHalted)
+	}
 	grant, err := s.d.Quota.AcquireSession(ctx, forge.RepoID(req.Subject.Repo), req.RequestID)
 	if errors.Is(err, ErrHeldElsewhere) {
 		return nil, ErrInUse
@@ -250,6 +277,46 @@ func (s *Scheduler) Start(ctx context.Context, req runtime.StartRequest) (*Runni
 		return nil, err
 	}
 	run := &Running{sess: sess, k: k, done: make(chan struct{})}
+	// A halt that committed while the launch ran must not leave a session behind: the check before the launch passed,
+	// so the session exists, and nothing else would stop it until the next fence tick. The read runs detached from
+	// the caller, which may be gone by now (the launcher may cancel it), so a cancelled caller is not mistaken for a
+	// halt. A halted answer stops the session as halted. A failed read is the ordinary fail-closed stop: the owner
+	// stops the session, but nothing says it was halted (SEC-6, AGT-6).
+	fctx, cancelFence := context.WithTimeout(context.WithoutCancel(ctx), postLaunchFenceTimeout)
+	halted, ferr := s.d.Fence.HaltedNow(fctx)
+	cancelFence()
+	switch {
+	case ferr != nil:
+		cause := fmt.Errorf("start session: read halt state: %w", ferr)
+		run.stopped = true
+		s.register(run)
+		select {
+		case s.adopt <- run:
+			return nil, cause
+		case <-s.closed:
+			s.unregister(run)
+			return nil, s.abandon(ctx, sess, k, cause)
+		}
+	case halted:
+		// Best effort: the owner retries the stop. Halt runs detached too.
+		hctx, cancelHalt := s.detached(ctx)
+		herr := sess.Halt(hctx)
+		cancelHalt()
+		if herr != nil {
+			s.d.Logger.WarnContext(ctx, "session_halt_failed", "error_type", fmt.Sprintf("%T", herr))
+		}
+		// A failed halt is not marked halted, so [Scheduler.Fence] tries it again; the owner is told to stop either way.
+		run.stopped, run.halted = true, herr == nil
+		cause := fmt.Errorf("start session: %w", ErrHalted)
+		s.register(run)
+		select {
+		case s.adopt <- run:
+			return nil, cause
+		case <-s.closed:
+			s.unregister(run)
+			return nil, s.abandon(ctx, sess, k, cause)
+		}
+	}
 	// A caller that is already gone does not get a race between its ctx and the owner taking the session. A lease
 	// that tripped during the launch means the slot may be gone: the owner stops the session.
 	cause := ctx.Err()
@@ -257,25 +324,47 @@ func (s *Scheduler) Start(ctx context.Context, req runtime.StartRequest) (*Runni
 		cause = k.leaseErr()
 	}
 	if cause == nil {
+		s.register(run)
 		select {
 		case s.adopt <- run:
 			return run, nil
 		case <-s.closed:
+			s.unregister(run)
 			return nil, s.abandon(ctx, sess, k, ErrNotRunning)
 		case <-ctx.Done():
+			s.unregister(run)
 			cause = ctx.Err()
 		}
 	}
 	// The session is launched but could not be handed over as a healthy one. An owner still stops it, with backoff
 	// and under Run's context, and releases the slot after the runtime confirmed. The hand-off waits on the owner or
 	// on shutdown only, not on ctx, which is done or is about to be.
+	// A Fence from an earlier snapshot may still hold run and call Stop, so the write takes run.mu (SEC-6).
+	run.mu.Lock()
 	run.stopped = true
+	run.mu.Unlock()
+	s.register(run)
 	select {
 	case s.adopt <- run:
 		return nil, cause
 	case <-s.closed:
+		s.unregister(run)
 		return nil, s.abandon(ctx, sess, k, cause)
 	}
+}
+
+// register makes r visible to [Scheduler.Fence] before its owner goroutine exists, so a fence tick that follows
+// Start's return cannot miss it. The owner removes it when the session ends; Start removes it if no owner took it.
+func (s *Scheduler) register(r *Running) {
+	s.mu.Lock()
+	s.owned[r] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) unregister(r *Running) {
+	s.mu.Lock()
+	delete(s.owned, r)
+	s.mu.Unlock()
 }
 
 // launch runs the Launcher with ctx, which it also cancels when Run shuts down, so a launch that hangs cannot hold Run
@@ -347,6 +436,9 @@ func (s *Scheduler) own(gctx context.Context, r *Running) {
 	r.mu.Lock()
 	r.err = errors.Join(perr, serr, rerr)
 	r.mu.Unlock()
+	s.mu.Lock()
+	delete(s.owned, r)
+	s.mu.Unlock()
 	close(r.done)
 }
 
@@ -367,4 +459,47 @@ func (s *Scheduler) stopWithRetry(gctx context.Context, sess *runtime.Session) e
 		}
 		delay = min(delay*2, s.cfg.StopRetryMax)
 	}
+}
+
+// Fence stops every session this scheduler owns that was not yet stopped for a halt (SEC-6). It implements
+// halt.Fencer. Each session is halted concurrently: [runtime.Session.Halt] stops it with the reason "halted" and,
+// once that succeeded, it is marked halted so a later call skips it. Whether or not the halt succeeded, the session's
+// owner is then told to stop, which ends the pump and retries the stop with backoff, and releases the slot after the
+// runtime confirmed it. A halt that failed is tried again by the next call. It returns the joined halt errors, nil
+// with nothing owned.
+func (s *Scheduler) Fence(ctx context.Context) error {
+	s.mu.Lock()
+	snap := make([]*Running, 0, len(s.owned))
+	for r := range s.owned {
+		snap = append(snap, r)
+	}
+	s.mu.Unlock()
+	var (
+		emu  sync.Mutex
+		errs []error
+		g    errgroup.Group
+	)
+	for _, r := range snap {
+		r.mu.Lock()
+		done := r.halted
+		r.mu.Unlock()
+		if done {
+			continue
+		}
+		g.Go(func() error {
+			if err := r.sess.Halt(ctx); err != nil {
+				emu.Lock()
+				errs = append(errs, err)
+				emu.Unlock()
+			} else {
+				r.mu.Lock()
+				r.halted = true
+				r.mu.Unlock()
+			}
+			r.Stop()
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return errors.Join(errs...)
 }

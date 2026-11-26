@@ -156,6 +156,7 @@ func RunCases(t *testing.T, f Factory, only ...string) {
 		{"Payloads_NumbersRoundTripExactly_NFR5", jsonPrecision},
 		{"Payloads_EdgeOfValidIsAccepted_SEC1", payloadsAccepted},
 		{"Keys_UntrustedKeysValidated_SEC1", keyValidation},
+		{"Rows_LockingReadsMatchGet_SEC6", lockingReads},
 		{"Leases_CompleteWithGenerationZeroFails_NFR5", completeGenerationZero},
 		{"Leases_OrderIsOldestFirst_NFR5", leaseOrder},
 		{"Leases_TimesAreUTCMicroseconds_NFR5", leaseTime},
@@ -186,6 +187,9 @@ func RunCases(t *testing.T, f Factory, only ...string) {
 		{"QuotaRows_RoundTripCAS_COST2", quotaRoundTrip},
 		{"CIRateRows_RoundTripCAS_COST3", ciRateRoundTrip},
 		{"CostNoticeRows_RoundTripCAS_COST1", costNoticeRoundTrip},
+		{"HaltRows_RoundTripCAS_SEC6", haltRoundTrip},
+		{"HaltRows_RepoMustEqualID_SEC6", haltMismatch},
+		{"Leases_Defer_DoesNotCountAttempt_NFR5", leaseDefer},
 	}
 	for _, c := range cases {
 		if len(only) > 0 && !slices.Contains(only, c.name) {

@@ -115,6 +115,7 @@ type sched struct {
 	log     *audit.Log
 	s       *Scheduler
 	sl      *ctlSleep
+	fence   *switchFence
 	cancel  context.CancelFunc
 	runDone chan error
 	// runReturned is set just before Run's result is sent on runDone.
@@ -125,6 +126,50 @@ type launcherFunc func(context.Context, runtime.StartRequest) (*runtime.Session,
 
 func (f launcherFunc) Start(ctx context.Context, req runtime.StartRequest) (*runtime.Session, error) {
 	return f(ctx, req)
+}
+
+// switchFence is a Fence that tests flip: set(err) with an error halts it, set(nil) resumes it. readErr makes the
+// read fail instead, and hook runs at the start of every read. Reads honor ctx, as the store's do.
+type switchFence struct {
+	mu      sync.Mutex
+	halted  bool
+	readErr error
+	hook    func(ctx context.Context, call int)
+	checks  int
+}
+
+func (f *switchFence) HaltedNow(ctx context.Context) (bool, error) {
+	f.mu.Lock()
+	f.checks++
+	n, hook := f.checks, f.hook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx, n)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.halted, f.readErr
+}
+
+func (f *switchFence) set(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.halted = err != nil
+}
+
+func (f *switchFence) setReadErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readErr = err
+}
+
+func (f *switchFence) setHook(h func(ctx context.Context, call int)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hook = h
 }
 
 // newSched builds a Scheduler on q, but does not run it. wrap, if set, wraps the launcher.
@@ -149,11 +194,12 @@ func newSched(t *testing.T, r *rig, q *Quota, rt *fake.Runtime, wrap func(Launch
 		launcher = wrap(launcher)
 	}
 	sl := newCtlSleep()
-	s, err := NewScheduler(SchedulerDeps{Quota: q, Launcher: launcher, Sleep: sl.Sleep, Logger: nopLogger()}, SchedulerConfig{})
+	fence := &switchFence{}
+	s, err := NewScheduler(SchedulerDeps{Quota: q, Launcher: launcher, Fence: fence, Sleep: sl.Sleep, Logger: nopLogger()}, SchedulerConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &sched{t: t, r: r, rt: rt, log: log, s: s, sl: sl}
+	return &sched{t: t, r: r, rt: rt, log: log, s: s, sl: sl, fence: fence}
 }
 
 // run starts the Scheduler's Run. The test's cleanup cancels it and waits.
@@ -669,12 +715,13 @@ func TestScheduler_ShutdownStopsOwnedSessions(t *testing.T) { // COST-2, AGT-6
 func TestNewScheduler_Validates(t *testing.T) { // COST-2
 	t.Parallel()
 	r := newRig(t, memStore, Config{})
-	ok := SchedulerDeps{Quota: r.q, Launcher: launcherFunc(nil), Sleep: newCtlSleep().Sleep, Logger: nopLogger()}
+	ok := SchedulerDeps{Quota: r.q, Launcher: launcherFunc(nil), Fence: &switchFence{}, Sleep: newCtlSleep().Sleep, Logger: nopLogger()}
 	for name, d := range map[string]SchedulerDeps{
-		"quota":    {Launcher: ok.Launcher, Sleep: ok.Sleep, Logger: ok.Logger},
-		"launcher": {Quota: ok.Quota, Sleep: ok.Sleep, Logger: ok.Logger},
-		"sleep":    {Quota: ok.Quota, Launcher: ok.Launcher, Logger: ok.Logger},
-		"logger":   {Quota: ok.Quota, Launcher: ok.Launcher, Sleep: ok.Sleep},
+		"quota":    {Launcher: ok.Launcher, Fence: ok.Fence, Sleep: ok.Sleep, Logger: ok.Logger},
+		"launcher": {Quota: ok.Quota, Fence: ok.Fence, Sleep: ok.Sleep, Logger: ok.Logger},
+		"fence":    {Quota: ok.Quota, Launcher: ok.Launcher, Sleep: ok.Sleep, Logger: ok.Logger},
+		"sleep":    {Quota: ok.Quota, Launcher: ok.Launcher, Fence: ok.Fence, Logger: ok.Logger},
+		"logger":   {Quota: ok.Quota, Launcher: ok.Launcher, Fence: ok.Fence, Sleep: ok.Sleep},
 	} {
 		if _, err := NewScheduler(d, SchedulerConfig{}); err == nil {
 			t.Errorf("missing %s accepted", name)

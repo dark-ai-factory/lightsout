@@ -100,6 +100,17 @@ type Budgets struct {
 	Teams []TeamBudget `json:"teams"`
 }
 
+// ControlIssue names the issue where admins post `/lightsout halt` and `/lightsout resume` (SEC-6).
+type ControlIssue struct {
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+}
+
+// Halt is the optional halt settings (SEC-6).
+type Halt struct {
+	ControlIssue *ControlIssue `json:"controlIssue"`
+}
+
 // QualifierKey is an IT-controlled qualification runner's public key.
 type QualifierKey struct {
 	ID  string `json:"id"`
@@ -228,6 +239,7 @@ type document struct {
 	} `json:"timers"`
 	Quotas           Quotas  `json:"quotas"`
 	Budgets          Budgets `json:"budgets"`
+	Halt             *Halt   `json:"halt"`
 	ContractDefaults struct {
 		SwitchStaleDays     int `json:"switchStaleDays"`
 		SwitchAbandonedDays int `json:"switchAbandonedDays"`

@@ -87,7 +87,20 @@ type IssueVerb struct {
 	Name      string
 	Operation authz.Operation
 	// Choice says the verb takes a second argument.
-	Choice  bool
+	Choice bool
+	// Control marks an installation control verb (SEC-6; only halt and resume set it). It runs while the
+	// installation is halted, is charged only to the principal's rate-limit bucket (not the repository's, so a flood
+	// from others cannot lock out the admins), and also receives comments on pull requests, which its handler must
+	// deny and audit.
+	Control bool
+	// Exempt, set with Control, says whether the re-read comment is where the verb is exempt from the repository's
+	// rate-limit bucket: for halt and resume, only the configured control issue. A control verb anywhere else is
+	// charged like any command, so a flood of them on another issue cannot make the exemption a way around the
+	// limit (SEC-11). Nil, or false, charges the repository bucket. It is called before the charge and must not
+	// block on the forge. An error (the install config could not be read) is a plain retryable failure: nothing is
+	// charged, recorded or audited, and the command is delivered again, so a config outage cannot get a command
+	// refused or deferred as if it were charged.
+	Exempt  func(ctx context.Context, c forge.Comment) (bool, error)
 	Handler IssueHandler
 }
 
@@ -97,6 +110,13 @@ func (v IssueVerb) validate() error {
 	}
 	if v.Operation == "" || v.Handler == nil {
 		return fmt.Errorf("loop: issue verb %q needs an operation and a handler", v.Name)
+	}
+	// Control verbs run while halted and skip the fence, so only the verbs that halt and resume may be one (SEC-6).
+	if v.Control && v.Operation != authz.OpHalt && v.Operation != authz.OpResume {
+		return fmt.Errorf("loop: issue verb %q is a control verb but its operation is not halt or resume", v.Name)
+	}
+	if v.Exempt != nil && !v.Control {
+		return fmt.Errorf("loop: issue verb %q has Exempt without Control", v.Name)
 	}
 	return nil
 }

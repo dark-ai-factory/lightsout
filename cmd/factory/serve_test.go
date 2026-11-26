@@ -37,6 +37,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/api"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/github"
+	"github.com/elliott-davis/lightsout/internal/halt"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -58,7 +59,12 @@ type fakeGitHub struct {
 	appID       string
 	appHits     int
 	seen        []seenRequest
+	// issues are the issues of repository 7 that GET /repositories/7/issues/{n} knows. Issue 5 is the control issue.
+	issues map[int]fakeIssue
 }
+
+// fakeIssue is one issue of the fake GitHub: a pull request has the pull_request member and the PullRequest node type.
+type fakeIssue struct{ pr bool }
 
 // seenRequest is a request to an API route that is not the token mint, with the Authorization header it carried.
 type seenRequest struct{ Method, Path, Auth string }
@@ -70,8 +76,55 @@ type tokenBody struct {
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	t.Helper()
-	f := &fakeGitHub{appID: serveAppID}
+	f := &fakeGitHub{appID: serveAppID, issues: map[int]fakeIssue{5: {}}}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repositories/7/issues/{number}", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.PathValue("number"))
+		f.mu.Lock()
+		is, ok := f.issues[n]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"Not Found"}`)
+			return
+		}
+		doc := map[string]any{
+			"number": n, "node_id": "I_" + strconv.Itoa(n), "user": map[string]any{"id": 1, "login": "someone", "type": "User"},
+			"title": "control", "state": "open", "created_at": "2026-06-01T12:00:00Z", "updated_at": "2026-06-01T12:00:00Z",
+		}
+		if is.pr {
+			doc["pull_request"] = map[string]any{"url": "x"}
+		}
+		_ = json.NewEncoder(w).Encode(doc)
+	})
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Variables struct {
+				IDs []string `json:"ids"`
+			} `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		nodes := []any{}
+		for _, id := range in.Variables.IDs {
+			n, _ := strconv.Atoi(strings.TrimPrefix(id, "I_"))
+			f.mu.Lock()
+			is, ok := f.issues[n]
+			f.mu.Unlock()
+			if !ok {
+				nodes = append(nodes, nil)
+				continue
+			}
+			typ := "Issue"
+			if is.pr {
+				typ = "PullRequest"
+			}
+			nodes = append(nodes, map[string]any{
+				"__typename": typ, "id": id, "number": n, "repository": map[string]any{"databaseId": 7},
+				"lastEditedAt": nil, "timelineItems": map[string]any{"nodes": []any{}},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"nodes": nodes}})
+	})
 	mux.HandleFunc("GET /app", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -220,6 +273,12 @@ func newServeRig(t *testing.T) *serveRig {
 	if doc == string(fixture) {
 		t.Fatal("the install fixture has no installation ID to replace")
 	}
+	// The control issue (SEC-6) is issue 5 of repository 7, which the fake GitHub serves.
+	withHalt := strings.Replace(doc, "contractDefaults:", `halt: { controlIssue: { repo: "7", number: 5 } }`+"\ncontractDefaults:", 1)
+	if withHalt == doc {
+		t.Fatal("the install fixture has no contractDefaults to put the halt section before")
+	}
+	doc = withHalt
 	ckpt := filepath.Join(dir, "checkpoints")
 	if err := os.Mkdir(ckpt, 0o700); err != nil {
 		t.Fatal(err)
@@ -927,5 +986,86 @@ func TestServe_MemoryStoreRefusesReusedCheckpointDir_NFR4(t *testing.T) {
 	}
 	if strings.Contains(r.logs.String(), "checkpoints start empty") {
 		t.Error("the memory-store warning still claims the checkpoints start empty")
+	}
+}
+
+// editInstall rewrites the rig's install config file.
+func (r *serveRig) editInstall(edit func(doc string) string) {
+	r.t.Helper()
+	data, err := os.ReadFile(r.opts.installFile)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	doc := edit(string(data))
+	if doc == string(data) {
+		r.t.Fatal("the edit changed nothing")
+	}
+	if err = os.WriteFile(r.opts.installFile, []byte(doc), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func TestServe_RefusesToStartWithoutAUsableControlIssue_SEC6(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		setup func(r *serveRig)
+		want  string
+	}{
+		{"no control issue", func(r *serveRig) {
+			r.editInstall(func(doc string) string {
+				return strings.Replace(doc, `halt: { controlIssue: { repo: "7", number: 5 } }`+"\n", "", 1)
+			})
+		}, "halt.controlIssue"},
+		{"control repo out of scope", func(r *serveRig) {
+			r.editInstall(func(doc string) string { return strings.Replace(doc, `repo: "7"`, `repo: "9"`, 1) })
+		}, "--repository"},
+		{"control issue not found", func(r *serveRig) {
+			r.gh.mu.Lock()
+			delete(r.gh.issues, 5)
+			r.gh.mu.Unlock()
+		}, "does not exist"},
+		{"control issue is a pull request", func(r *serveRig) {
+			r.gh.mu.Lock()
+			r.gh.issues[5] = fakeIssue{pr: true}
+			r.gh.mu.Unlock()
+		}, "pull request"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newServeRig(t)
+			tc.setup(r)
+			app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+			if err == nil {
+				_ = app.close()
+				t.Fatal("buildServe succeeded")
+			}
+			if !strings.Contains(err.Error(), "SEC-6") || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name SEC-6 and %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestServe_CreatesRunningHaltState_SEC6(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	if err = app.st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+		s, _, lerr := halt.Load(ctx, tx, "42")
+		if lerr != nil {
+			return lerr
+		}
+		if s.Halted || s.Generation != 0 {
+			return fmt.Errorf("state = %+v, want running at generation 0", s)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("the halt state after startup: %v", err)
 	}
 }

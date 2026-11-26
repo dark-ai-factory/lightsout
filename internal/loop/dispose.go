@@ -24,7 +24,7 @@ const (
 
 // disposition is what to do with a failed item.
 type disposition struct {
-	deferred bool // a rate-limit deferral: never counted toward MaxAttempts
+	deferred bool // a deferral (rate limit, halt): written with Defer, never counted toward MaxAttempts
 	kind     dispositionKind
 	after    time.Duration // for a retry; zero means the loop's backoff
 	reason   string        // for a dead letter
@@ -101,7 +101,9 @@ func (l *Loop) deadLetter(ctx context.Context, ls store.Lease, reason string, ca
 	})
 }
 
-// dispose writes a failed item's disposition in its own fenced transaction.
+// dispose writes a failed item's disposition in its own fenced transaction. A retry that is a deferral (a rate-limit
+// wait, a halt) is written with [store.Txn.Defer], so a long wait cannot use up the item's attempts and dead-letter
+// the first real transient error that follows it.
 func (l *Loop) dispose(ctx context.Context, log *slog.Logger, ls store.Lease, cause error) {
 	d := l.classify(cause)
 	if d.kind == dispRetry && !d.deferred && ls.Attempts+1 >= l.cfg.MaxAttempts {
@@ -124,6 +126,9 @@ func (l *Loop) dispose(ctx context.Context, log *slog.Logger, ls store.Lease, ca
 			delay = l.backoff(ls.Attempts)
 		}
 		err = l.d.Store.Tx(tctx, func(ctx context.Context, tx store.Txn) error {
+			if d.deferred {
+				return tx.Defer(ctx, ls, l.d.Now().Add(delay)) // waiting its turn, not failing: no attempt counted
+			}
 			return tx.Reschedule(ctx, ls, l.d.Now().Add(delay))
 		})
 		if err == nil {

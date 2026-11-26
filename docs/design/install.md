@@ -55,6 +55,8 @@ quotas:                                   # COST-2, COST-3: install choices, the
   ciRunsPerPRPerHour: 6                   # counted per (repo ID, factory change); a change is one PR
 budgets:                                  # COST-1: optional monthly budgets, by listed team; absent means none
   teams: [{ teamId: "github:team:9876", tokens: 50000000, gpuSeconds: 36000, ciMinutes: 6000 }]   # each value 1..1e15; at least one
+halt:                                     # SEC-6: optional in the schema, required by `factory serve`
+  controlIssue: { repo: "123456789", number: 7 }   # the issue where admins post /lightsout halt and /lightsout resume
 contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300 }   # CON-9
 baseline:
   verify:
@@ -252,6 +254,16 @@ count, so quorum is the caller's job (WI-10 and WI-11): gather `quorum` granted 
 policy approvers of the *active* revision (`Config.RoleSource()` of the active config), each carrying the same
 `ActivationRevision`, and consume them with the compare-and-swap of the active generation in one
 transaction. A candidate's own `policyApprovers` never count. [authz.md](authz.md), "Install activation", carries the caller contract.
+
+### Halt (WI-36, SEC-6)
+
+`halt` is an optional, closed top-level object whose one member, `controlIssue`, is required inside it:
+`{repo: ^[!-~]{1,256}$, number: 1..2147483647}`. `Config.ControlIssue()` returns a copy and false when the section is
+absent. The schema bounds both members and the build repeats the check, so a config that skipped the schema still cannot
+name an unusable issue; problems carry the pointers `/halt/controlIssue/repo` and `/halt/controlIssue/number`. The install
+config only names the place: whether the issue exists and is not a pull request is the forge's to say, so `factory serve`
+refuses to start unless the control issue is configured, its repo is one of `--repository`, and it reads back as an issue
+(`halt.md`). The admins who may post there are the existing `admins` list, read at every execution.
 
 ### Open items
 

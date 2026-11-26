@@ -7,17 +7,19 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +29,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/authz"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/github"
+	"github.com/elliott-davis/lightsout/internal/halt"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/loop"
 	"github.com/elliott-davis/lightsout/internal/server"
@@ -309,6 +312,15 @@ func buildServe(ctx context.Context, o serveOptions, env serveEnv) (*serveApp, e
 	if au, perr := url.Parse(o.apiURL); perr != nil || !cfg.IsForgeHost(au.Host) {
 		return nil, errors.New("--github-api-url must name a public GitHub host or a host listed in installation.forgeHosts in the install config")
 	}
+	// The installation must say where its admins halt and resume it (SEC-6), and that place must be one the factory
+	// serves: a halt that nobody can post could not be undone.
+	ctl, ok := cfg.ControlIssue()
+	if !ok {
+		return nil, errors.New("the install config needs halt.controlIssue (SEC-6): the issue where admins post /lightsout halt and /lightsout resume")
+	}
+	if !slices.Contains([]string(o.repositories), ctl.Repo) {
+		return nil, fmt.Errorf("halt.controlIssue.repo %q (SEC-6) is not one of the --repository IDs", ctl.Repo)
+	}
 	installationID, err := strconv.ParseInt(inst.ID, 10, 64)
 	if err != nil || installationID <= 0 || strconv.FormatInt(installationID, 10) != inst.ID {
 		return nil, errors.New("the installation ID in the install config must be a positive decimal number: it is the GitHub installation ID")
@@ -399,6 +411,8 @@ type wiring struct {
 type githubClients struct {
 	reader, writer *github.Client
 	appID          string
+	// botID is the forge ID of the App's bot account: the author of every comment the factory posts.
+	botID string
 }
 
 // connectGitHub proves the credentials and builds both clients. It mints both tokens, so a bad key, a missing or
@@ -447,7 +461,7 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	if err != nil {
 		return nil, fmt.Errorf("resolve the bot account of the App: %w", err)
 	}
-	c := &githubClients{appID: appIDText, reader: reader}
+	c := &githubClients{appID: appIDText, reader: reader, botID: bot.ID}
 	// The write token has no contents grant, so the reader answers "does this commit exist" for a 422 on a check run.
 	if c.writer, err = mk(write, github.Factory{AppID: appIDText, BotID: bot.ID}, reader); err != nil {
 		return nil, err
@@ -474,21 +488,38 @@ func wire(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*serve
 	if err != nil {
 		return nil, fmt.Errorf("authorizer: %w", err)
 	}
-	// No verbs yet: WI-19 adds the issue verbs, and WI-11b and WI-18 register activation.Verb().
-	router, err := loop.NewRouter(loop.RouterDeps{Authz: az, Reader: gc.reader, Now: env.Now, Logger: env.Logger},
+	ctl, _ := w.cfg.ControlIssue() // buildServe refused a config without one
+	if cerr := checkControlIssue(ctx, gc.reader, ctl); cerr != nil {
+		return nil, cerr
+	}
+	// Halt and resume (SEC-6). The gate fences the loop here. The session fence (WI-31, WI-33a adds the quota
+	// scheduler to Fencers) and the merge dequeue (WI-18) join when those are wired into serve.
+	gate := halt.NewGate(w.st, w.cfg.Installation().ID)
+	svc, err := halt.New(halt.Deps{
+		Gate: gate, Store: w.st, Install: staticInstall{cfg: w.cfg}, Denials: auditLog, Comments: gc.reader, Poster: gc.writer,
+		Now: env.Now, Rand: rand.Reader, Logger: env.Logger,
+	}, halt.Config{InstallID: w.cfg.Installation().ID, Forge: githubForgeName, FactoryActorID: gc.botID})
+	if err != nil {
+		return nil, fmt.Errorf("halt service: %w", err)
+	}
+	if err = svc.Ensure(ctx); err != nil {
+		return nil, fmt.Errorf("create the halt state: %w", err)
+	}
+	// No other verbs yet: WI-19 adds the issue verbs, and WI-11b and WI-18 register activation.Verb().
+	router, err := loop.NewRouter(loop.RouterDeps{Authz: az, Reader: gc.reader, Now: env.Now, Logger: env.Logger, IssueVerbs: svc.Verbs(), Fence: gate},
 		loop.RouterConfig{Forge: githubForgeName})
 	if err != nil {
 		return nil, err
 	}
-	events, err := loop.NewEvents(loop.EventsDeps{Store: w.st, Scope: scope, Reader: gc.reader, Commands: router, Logger: env.Logger},
+	events, err := loop.NewEvents(loop.EventsDeps{Store: w.st, Scope: scope, Reader: gc.reader, Commands: router, Logger: env.Logger, Fence: gate},
 		loop.EventsConfig{Forge: githubForgeName, InstallationID: installationID})
 	if err != nil {
 		return nil, err
 	}
 	host, _ := os.Hostname() // only names the lease owner
 	lp, err := loop.New(loop.Deps{
-		Store: w.st, Now: env.Now, Sleep: env.Sleep, Jitter: rand.Float64, Logger: env.Logger,
-		Handlers: events.Handlers(), Tasks: []loop.Task{events.Task()},
+		Store: w.st, Now: env.Now, Sleep: env.Sleep, Jitter: mrand.Float64, Logger: env.Logger,
+		Handlers: events.Handlers(), Tasks: []loop.Task{events.Task(), svc.Task(), svc.FenceTask()},
 	}, loop.Config{Owner: fmt.Sprintf("%s/%d", host, os.Getpid())})
 	if err != nil {
 		return nil, err
@@ -515,4 +546,28 @@ func wire(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*serve
 		return nil, err
 	}
 	return &serveApp{srv: srv, writer: gc.writer, reader: gc.reader, st: w.st}, nil
+}
+
+// staticInstall serves the install config loaded at startup, as the halt service's source of the current config.
+type staticInstall struct{ cfg *install.Config }
+
+func (s staticInstall) Current(context.Context) (*install.Config, error) { return s.cfg, nil }
+
+// checkControlIssue refuses to start unless the control issue exists and is an issue, not a pull request (SEC-6): a
+// halt command on a pull request is denied, so a control issue that is one could never halt anything. Another error
+// (the forge is down) is a startup error too.
+func checkControlIssue(ctx context.Context, r interface {
+	GetIssue(ctx context.Context, repo forge.RepoID, number int) (forge.Issue, error)
+}, ctl install.ControlIssue,
+) error {
+	is, err := r.GetIssue(ctx, forge.RepoID(ctl.Repo), ctl.Number)
+	switch {
+	case errors.Is(err, forge.ErrNotFound):
+		return fmt.Errorf("halt.controlIssue (SEC-6): issue %d in repository %s does not exist", ctl.Number, ctl.Repo)
+	case err != nil:
+		return fmt.Errorf("read halt.controlIssue (SEC-6): %w", err)
+	case is.IsPullRequest:
+		return fmt.Errorf("halt.controlIssue (SEC-6): %d in repository %s is a pull request, not an issue", ctl.Number, ctl.Repo)
+	}
+	return nil
 }

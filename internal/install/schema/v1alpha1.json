@@ -185,6 +185,35 @@
       },
       "description": "Optional monthly spend budgets of the teams that quotas lists (COST-1). The period is the UTC calendar month. Going over notifies and never pauses work. There is no default-team budget."
     },
+    "halt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "controlIssue": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[!-~]{1,256}$"
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ]
+        }
+      },
+      "required": [
+        "controlIssue"
+      ],
+      "description": "Optional installation halt settings (SEC-6). controlIssue is the issue where admins post /lightsout halt or /lightsout resume."
+    },
     "contractDefaults": {
       "type": "object",
       "additionalProperties": false,

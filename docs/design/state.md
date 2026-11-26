@@ -272,14 +272,34 @@ Chosen from typed errors only, never from error text. Each is written in its own
 | Error | Disposition |
 | --- | --- |
 | `store.ErrLeaseLost` | drop (another holder owns the item) |
-| `*loop.RetryError{After}` | reschedule after `After` (zero: backoff) |
+| `*loop.RetryError{After}` | reschedule after `After` (zero: backoff); counts an attempt |
+| `*loop.RetryError{After, Deferred: true}` | **defer** with `Txn.Defer` at `After` (zero: backoff): the same fenced write as a reschedule, but the attempt count does not move, so a long wait (a rate-limit turn, a halt) can never use up `MaxAttempts` and a transient error after it is retried like a first one (WI-36) |
 | `*forge.RateLimitError` | reschedule at `RetryAfter`, capped at `MaxRetryAfter` |
 | `forge.ErrIncomplete`, `store.ErrRetry`, `store.ErrConflict` (CAS race), a deadline, any untyped error | exponential backoff from `BackoffBase` to `BackoffMax`, jittered into the upper half |
 | `*loop.PermanentError{Code}`, `store.ErrInvalid`, `store.ErrDuplicateWork`, `ErrRefused` without a fallback | dead letter with a short fixed reason code |
 | `*authz.DeniedError` | dead letter `denied` only when it is a real denial (the error tree is the denial alone). A denial joined with another error is **transient**: `ReasonRoleError` (the role lookup failed) or a denial that could not be audited. It is retried |
 | a panic in any handler-supplied callback (Handle, Apply, the fallback, the Dead hook, a verb's Apply, TargetChoice or Paths) | recovered; the transaction it ran in rolls back and the item is dead-lettered `panic` (a panicking Dead hook is retried once without the hook). An errgroup does not recover a goroutine's panic, so nothing handler-supplied runs unguarded |
 
-A retry whose attempt count reaches `MaxAttempts` becomes a dead letter `max-attempts`. Reason codes are fixed strings and never contain error text.
+A retry whose attempt count reaches `MaxAttempts` becomes a dead letter `max-attempts`; a deferral is never counted. Reason codes are fixed strings and never contain error text.
+
+### Halt fence (WI-36, SEC-6)
+
+`loop.Fence` (`Halted(ctx, tx)`, `HaltedNow(ctx)`) says whether the installation is halted; the `halt` package's gate is the
+implementation (`halt.md`). `EventsDeps.Fence` and `RouterDeps.Fence` are optional (nil means unfenced). While halted:
+
+- A re-read of any subject but a comment checks `HaltedNow` after the snapshot and the scope check and **before any forge
+  read or `RereadIssue`**, and returns a deferral. The transaction function it returns is wrapped so `Halted(ctx, tx)` is read
+  first inside the loop's transaction: a halt that commits between the pre-check and the commit makes the transaction roll back
+  with the same deferral (a deferral is not `ErrRefused`, so no fallback runs). Comment subjects are never fenced: the resume is one.
+- `Route` checks `HaltedNow` right after a successful parse, before the rate limiter, the issue read or any handler, for every
+  verb but a **control verb** (`IssueVerb.Control`; only halt and resume set it), and wraps the returned function the same
+  way. Comment subjects are exempt from the pre-read fence (above), so a halted command's comment is still re-read with
+  `GetComment` on every `FenceRecheck` (default 30 s) before `Route` defers it. `Route` itself then makes no further forge
+  call, no handler call, no `Consume`, no grant and no rate-limit charge, and the deferral does not count an attempt. Plain comments with no command are not fenced.
+- A fence that cannot be read defers as if halted (fail closed) and logs `fence_unreadable` with the error type only.
+- A control verb runs while halted. It is charged to the principal's bucket only, so other principals exhausting the
+  repository's bucket cannot lock the admins out, and it also receives comments on pull requests, which its handler must deny
+  and audit.
 
 ### Durable per-subject coalescing
 
@@ -316,6 +336,11 @@ A deduplicated delivery (receipts are keyed by body digest) must never lose a re
    - **Issue commands (`IssueVerbs`).** `RouterDeps.IssueVerbs` registers verbs that act through a `loop.IssueHandler` (intake's `confirm-classification` and `decide-split`). They share one namespace with `Verbs` and `ChangeVerbs` (a duplicate is an error), and the grammar's choice argument comes from the verb. After the same parse, rate limit and issue re-read, an issue verb on an issue with `IsPullRequest` is refused with no audit and the handler is not called (intake reads issues only). Otherwise the handler gets an `IssueCommand` (comment, the freshly read issue, command and a decision with subject `{issue, repo, issue node ID}`) and returns the function for the loop's transaction. Both handlers share one wrapper: a real (non-transient) denial becomes `ErrRefused`, a handler error wrapping `ErrRefused` is no action, and no function is a permanent `invalid`.
    - **Change commands on pull requests.** `RouterDeps.ChangeVerbs` registers verbs (sharing the namespace with issue verbs, no choice) whose `ChangeHandler` builds its own target per execution. After the same parse, rate limit and issue re-read, a change verb on an issue that is not a pull request is no action (`refused`, not audited: nothing names a change). Otherwise the handler gets a `ChangeCommand` (comment, PR, command and a decision with subject `{change, repo, PR node ID}`) and returns the function the loop runs in its transaction. A real (non-transient) denial from that function becomes `ErrRefused`; an `ErrRefused` or any other error passes through, and a handler error wrapping `ErrRefused` is no action. A panic in the handler or the function is contained by the re-read's guard and dead-lettered `panic`.
 5. **Inside the loop's one transaction:** resolve the `authz.Target` from the store row (revision from `current_revision`), call `Authorize` with that `Txn`, then `Put` the new row with the expected version **and** `Target.Revision`. A revision that moved after the check is `ErrConflict`: everything rolls back and the retry denies the now-stale decision. A real denial, a replay or a missing row is `ErrRefused`; the reply code is the single `refused`, so "stale" cannot be told from "no role". `DeniedError.Reason` is never logged or echoed (it is in the denial chain).
+
+### Row kind `halt` (WI-36)
+
+`KindHalt` (migration `0009_halt_kind.sql`, additive) is the installation's halt state: ID and Repo are both the install ID
+(`Row.Validate` requires it, like `KindRepo`). The payload is the halt package's (`halt.md`).
 
 ### HTTP serving and lifecycle (`internal/server`)
 

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"maps"
+	"math"
 	"net/netip"
 	pathpkg "path"
 	"regexp"
@@ -37,6 +38,29 @@ const forgeGitHub = "github"
 
 // githubID is the form of a GitHub account ID.
 var githubID = regexp.MustCompile(`^[1-9]\d{0,19}$`)
+
+// checkHalt checks the optional halt settings (SEC-6). The schema bounds the repo and the number, so this is a
+// backstop that keeps a config that skipped it from naming an unusable control issue.
+func (cfg *Config) checkHalt(c *collector, doc *document) {
+	if doc.Halt == nil {
+		return
+	}
+	ci := doc.Halt.ControlIssue
+	if ci == nil {
+		c.addf(CodeInvalid, at("halt", "controlIssue"), "is required")
+		return
+	}
+	if ci.Repo == "" || len(ci.Repo) > 256 || strings.ContainsFunc(ci.Repo, func(r rune) bool { return r < '!' || r > '~' }) {
+		c.addf(CodeInvalid, at("halt", "controlIssue", "repo"), "must be 1 to 256 printable ASCII characters without spaces")
+	} else if doc.Installation.Forge == forgeGitHub && !githubID.MatchString(ci.Repo) {
+		c.addf(CodeInvalid, at("halt", "controlIssue", "repo"), "a GitHub repository is the numeric repository ID, never a name")
+	}
+	if ci.Number < 1 || ci.Number > math.MaxInt32 {
+		c.addf(CodeInvalid, at("halt", "controlIssue", "number"), "must be from 1 to %d, got %d", math.MaxInt32, ci.Number)
+	}
+	cp := *ci
+	cfg.controlIssue = &cp
+}
 
 var revisionPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
@@ -217,6 +241,7 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 		c.addf(CodeInvalid, at("quotas", "ciRunsPerPRPerHour"), "must be at least 1, got %d", q2.CIRunsPerPRPerHour)
 	}
 	cfg.checkBudgets(c, doc)
+	cfg.checkHalt(c, doc)
 	d := doc.ContractDefaults
 	for _, f := range []struct {
 		name string

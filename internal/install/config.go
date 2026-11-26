@@ -30,6 +30,7 @@ type Config struct {
 	timers           Timers
 	quotas           Quotas
 	budgets          Budgets
+	controlIssue     *ControlIssue
 	contractDefaults contract.Defaults
 
 	baseline struct {
@@ -216,6 +217,15 @@ func (c *Config) Budgets() Budgets {
 		out.Teams[i].Budget = Budget{Tokens: cloneInt(t.Tokens), GPUSeconds: cloneInt(t.GPUSeconds), CIMinutes: cloneInt(t.CIMinutes)}
 	}
 	return out
+}
+
+// ControlIssue returns the issue where admins post `/lightsout halt` and `/lightsout resume` (SEC-6), and false if
+// the config names none. The result is a copy.
+func (c *Config) ControlIssue() (ControlIssue, bool) {
+	if c.controlIssue == nil {
+		return ControlIssue{}, false
+	}
+	return *c.controlIssue, true
 }
 
 func cloneInt(p *int64) *int64 {
