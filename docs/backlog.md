@@ -474,7 +474,12 @@ any whose dependencies aren't done.
 | WI-28c | Session pump ownership and Stop/Pump ordering ([#101](https://github.com/elliott-davis/lightsout/issues/101)) | AGT-6, NFR-4 | WI-28 | todo |
 | WI-28d | Runtime test determinism and missing denial tests ([#102](https://github.com/elliott-davis/lightsout/issues/102)) | SEC-11, RUN-2, RUN-6 | WI-28 | todo |
 | WI-28e | Open PRD questions and traceability for RUN-5, AGT-6 and RUN-2 (user decision) ([#103](https://github.com/elliott-davis/lightsout/issues/103)) | RUN-5, AGT-6, RUN-2 | WI-28 | todo |
-| WI-29 | Install manifest, pinning, BOM and preflight | RUN-1, RUN-9, NFR-8 | WI-07 | todo |
+| WI-29 | Install manifest, pinning, BOM and preflight | RUN-1, RUN-9, NFR-8, RUN-2 (all partial) | WI-07 | done (9c27d74) |
+| WI-29a | Production preflight, install preflight command and serve gate ([#107](https://github.com/elliott-davis/lightsout/issues/107)) | RUN-9 | WI-29 | todo |
+| WI-29b | Runtime-derived prerequisites and independent isolation evidence ([#108](https://github.com/elliott-davis/lightsout/issues/108)) | RUN-9, RUN-2 | WI-29 | todo |
+| WI-29c | BOM provenance, Agent Substrate pinning and disconnected enforcement ([#109](https://github.com/elliott-davis/lightsout/issues/109)) | NFR-8, RUN-1 | WI-29 | todo |
+| WI-29d | Deployment verification cleanups left at the round cap ([#110](https://github.com/elliott-davis/lightsout/issues/110)) | RUN-2, RUN-9 | WI-29 | todo |
+| WI-29e | Open PRD questions for RUN-9, NFR-8 and NFR-2 (user decision) ([#111](https://github.com/elliott-davis/lightsout/issues/111)) | RUN-9, NFR-8, NFR-2, RUN-1 | WI-29 | todo |
 | WI-30 | Egress, credentials and least privilege | RUN-3, RUN-4, SEC-1, SEC-2, SEC-3 | WI-28, WI-12 | todo |
 | WI-31 | Coding harness launcher and inner loop | SEC-9, AGT-1, AGT-8, RUN-10 (headless) | WI-28 | todo |
 | WI-32 | Agent catalog and role qualification suite | AGD-1, AGD-3, AGT-7, NFR-2, INT-2, CON-10 (drafting) | WI-28, WI-31 | todo |
@@ -490,6 +495,7 @@ any whose dependencies aren't done.
   offline mirror (RUN-1). Preflight names each unmet prerequisite (RUN-9). A BOM covers every component (NFR-8).
   From WI-07: resolve and verify deploymentManifest and every profile digest against the offline mirror. Preflight runs Admit for every enabled role (RUN-9). Put the install revision and qualification records in the BOM (NFR-8).
   From WI-28 (4e220ed, WI-28a [#99](https://github.com/elliott-davis/lightsout/issues/99)): preflight resolves each WorkerPool sandbox class to its RuntimeClass handler and refuses a mislabelled class (RUN-2); a class name alone is not evidence.
+  WI-29 notes (9c27d74; [design/deployment.md](design/deployment.md)): lands `internal/deployment` (pinned manifest, offline OCI mirror verification, BOM) and `internal/preflight`, plus `factory install verify` and `install bom`. Every claimed ID is partial, although the commit subject lists RUN-1, RUN-9 and NFR-8 without saying so. RUN-9: nothing outside tests calls `preflight.Run` (no production `Cluster`, `install preflight` or serve gate), and identity is checked by shape only. RUN-2: the RuntimeClass check runs at preflight, not at launch (WI-28a [#99](https://github.com/elliott-davis/lightsout/issues/99)). NFR-8: BOM archiving is WI-39, local-only installs are not enforced, and Agent Substrate is not pinned. RUN-1: the install revision is asserted, not resolved from git. `CompleteServices` now includes kagent and agentgateway. Follow-ups WI-29a–e ([#107](https://github.com/elliott-davis/lightsout/issues/107)–[#111](https://github.com/elliott-davis/lightsout/issues/111)) cover: the production preflight path (`run9-no-production-preflight`, `preflight-cancel-drops-report`, `probe-runid-freshness`); runtime-derived evidence (`run2-launch-time-runtimeclass`, `probe-isolation-not-independent`, `run9-required-apis-not-tied-to-adapter`); BOM provenance and disconnected enforcement (`nfr8-local-only-unenforced`, `nfr8-bom-archive`, `agent-substrate-bom-pin`, `run1-revision-from-git`); fixes left at the round cap (`oci-toplevel-oversize-bare-image-name`, `package-level-mutable-tables`, `oci-mediatype-optional`); and user questions (`run9-identity-unverified`, `hosted-mode-nfr8-exemption`, plus tuple binding of the manifest digest, building versus verifying the mirror, and who owns the 'installation stops' gate).
 - **WI-30** agentgateway deny-by-default egress per role, with blocked calls logged (RUN-3). Credentials are injected at egress,
   and a secret scan of a running sandbox finds none (RUN-4). No agent token can merge or push to protected branches (SEC-2).
   Reviewers are read-only (SEC-3).
@@ -498,6 +504,7 @@ any whose dependencies aren't done.
   From WI-21: implement `holdout.Verifier`: a workload's role, repo, principal, session and assignment from the factory's own workload identity, never from caller input. QE and scenario-reviewer workloads carry an assignment naming their suite; runners carry their run's assignment.
   From WI-20 (26fbdfe): carry each agent session's scoped workload identity into intake (`ReplanRequest`, `SubmitPlan`, `SubmitScenarios`, `BindPullRequest`, `Handoff`), deny a session not bound to this feature's plan, and audit every denial through `authz.Auditor` (WI-20e #69).
   From WI-28 (4e220ed, WI-28a [#99](https://github.com/elliott-davis/lightsout/issues/99)): gateway model and MCP audit feed the `model_usage` and tool-call (`function_call`/`function_response`) wire events the Launcher already pumps (AGT-6 is partial until then), and build a `holdout.Verifier` from the runtime Session.
+  From WI-29 (9c27d74): pin endpoint routes by `endpoint.digest`; WI-29 only checks that the digest names an endpoint component.
 - **WI-31** Bare-mode Claude Code and factory-supplied Codex config. A fixture checkout plants hooks, MCP config and
   settings, and the test asserts none of them load (SEC-9). Inner-loop results are never gate results (AGT-1). A recipe is
   accepted only after it reproduces a green CI result, with CI as the fallback (AGT-8).
@@ -551,6 +558,7 @@ any whose dependencies aren't done.
   Checkpoint from WI-16b ([#15](https://github.com/elliott-davis/lightsout/issues/15)): v1's oracle compares exactly, and the pinned harness removes nondeterminism. If the OTel Demo harness can't be made deterministic, build the `comparisonPolicy` pin with `tolerance-ms` only before closing Milestone A.
 - **WI-39** A clean install with external routes denied, two full runs through Union, retained flow evidence and
   the BOM, and a role qualification record for each enabled role.
+  From WI-29 (9c27d74, WI-29c [#109](https://github.com/elliott-davis/lightsout/issues/109)): archive the deployment manifest and the `factory install bom` output with both runs (NFR-8), run `install verify` and preflight (WI-29a [#107](https://github.com/elliott-davis/lightsout/issues/107)) against the disconnected install, and refuse a hosted-mode BOM.
 
 ## Notes
 
