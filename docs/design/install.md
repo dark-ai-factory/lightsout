@@ -53,6 +53,8 @@ quotas:                                   # COST-2, COST-3: install choices, the
   teams: [{ teamId: "github:team:9876", agentSessions: 4, ciRuns: 8, repos: ["123456789"] }]   # stable forge team IDs; repos charged to the team
   defaultTeam: { agentSessions: 2, ciRuns: 4 }
   ciRunsPerPRPerHour: 6                   # counted per (repo ID, factory change); a change is one PR
+budgets:                                  # COST-1: optional monthly budgets, by listed team; absent means none
+  teams: [{ teamId: "github:team:9876", tokens: 50000000, gpuSeconds: 36000, ciMinutes: 6000 }]   # each value 1..1e15; at least one
 contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300 }   # CON-9
 baseline:
   verify:
@@ -93,6 +95,7 @@ roles:
 
 1. **Schema.** The schema check runs first, then everything below.
 2. **Timers and quotas.** Every value must be at least 1. Absent fields take the PRD defaults. Quota team IDs must be unique.
+   **Budgets** (optional): every `teamId` must be one that `quotas.teams` lists, once; each budget sets at least one of `tokens`, `gpuSeconds` or `ciMinutes`, each from 1 to 1e15. There is no `defaultTeam` budget, so a repo that no team lists (its own `_repo:` team) has none. The period is the UTC calendar month, an install choice (the PRD gives none). A budget only notifies the ideator and the code owners and never pauses work (COST-1); COST-6 later lets a contract enforce it.
 3. **Baseline:**
    - Both purposes, `secret-scan` and `dependency-scan`, are present as mandatory `verify` gates (SEC-4).
    - Every baseline gate is in the gate registry.

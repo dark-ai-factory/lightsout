@@ -850,3 +850,7 @@ func quotaRoundTrip(e *Env) { // COST-2
 func ciRateRoundTrip(e *Env) { // COST-3
 	kindRoundTrip(e, store.KindCIRate, "ci:"+strings.Repeat("ab", 32), TestRepo)
 }
+
+func costNoticeRoundTrip(e *Env) { // COST-1
+	kindRoundTrip(e, store.KindCostNotice, strings.Repeat("cd", 32), TestRepo)
+}

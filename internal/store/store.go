@@ -90,6 +90,9 @@ const (
 	KindQuota Kind = "quota"
 	// KindCIRate is one factory change's CI trigger window (COST-3). Its ID is "ci:<hex>" and Repo is the repo.
 	KindCIRate Kind = "ci-rate"
+	// KindCostNotice is the record of one cost notice or receipt (COST-1). Its ID is 64 hex digits (a digest of the
+	// notice key). Repo is the issue's repo for a feature notice or receipt, and the team key for a team notice.
+	KindCostNotice Kind = "cost-notice"
 )
 
 // Version is a row's compare-and-swap counter. It starts at 1 when the row is created. It is distinct from the
@@ -129,7 +132,7 @@ type Row struct {
 // Validate checks the row's own invariants. The error wraps [ErrInvalid].
 func (r Row) Validate() error {
 	switch r.Kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice:
 	default:
 		return invalidf("row kind %q", string(r.Kind))
 	}
@@ -444,7 +447,7 @@ func ValidateKey(name, s string) error { return checkKey(name, s) }
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {
 	switch kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice:
 	default:
 		return invalidf("row kind %q", string(kind))
 	}

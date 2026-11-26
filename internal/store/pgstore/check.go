@@ -54,7 +54,7 @@ func protectedTriggers() map[string]triggerSpec {
 		"audit_chain_heads_no_delete":   {tblHeads, tgRow | tgBefore | tgDelete, fnForbid},
 		"audit_chain_heads_no_truncate": {tblHeads, tgBefore | tgTruncate, fnForbid},
 	}
-	for _, t := range append([]string{"audit_entries", "consumed_decisions", "deliveries"}, holdoutInsertOnlyTables()...) {
+	for _, t := range append([]string{"audit_entries", "consumed_decisions", "deliveries"}, insertOnlyTables()...) {
 		out[t+"_append_only_row"] = triggerSpec{t, tgRow | tgBefore | tgUpdate | tgDelete, fnForbid}
 		out[t+"_append_only_stmt"] = triggerSpec{t, tgBefore | tgTruncate, fnForbid}
 	}

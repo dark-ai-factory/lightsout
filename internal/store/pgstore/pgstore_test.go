@@ -30,7 +30,7 @@ import (
 )
 
 // embeddedMigrations is how many migrations the package embeds (migrations/NNNN_*.sql).
-const embeddedMigrations = 7
+const embeddedMigrations = 8
 
 const envURL = "LIGHTSOUT_TEST_POSTGRES_URL"
 
@@ -865,6 +865,16 @@ func TestOpenRefusals_PG(t *testing.T) { // NFR-4, SEC-10: Open checks the datab
 	}
 	if _, err := pgstore.Open(t.Context(), cfg(roleURL(t, u, role))); !errors.Is(err, pgstore.ErrSchema) {
 		t.Errorf("Open as the runtime role with a disabled holdout trigger: err = %v, want ErrSchema", err)
+	}
+
+	// And of the cost ledger (COST-5, SEC-11).
+	mustExec(t, admin(t, u), `ALTER TABLE holdout_outcomes ENABLE ALWAYS TRIGGER holdout_outcomes_append_only_row`)
+	mustExec(t, admin(t, u), `ALTER TABLE cost_records DISABLE TRIGGER cost_records_append_only_row`)
+	if _, err := pgstore.Open(t.Context(), allowed); !errors.Is(err, pgstore.ErrSchema) {
+		t.Errorf("Open with a disabled cost trigger: err = %v, want ErrSchema", err)
+	}
+	if _, err := pgstore.Open(t.Context(), cfg(roleURL(t, u, role))); !errors.Is(err, pgstore.ErrSchema) {
+		t.Errorf("Open as the runtime role with a disabled cost trigger: err = %v, want ErrSchema", err)
 	}
 }
 

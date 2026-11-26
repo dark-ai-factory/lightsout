@@ -229,7 +229,7 @@ rows are not rolled back. Run the new version on every worker before the first i
   `RenderFixSpec` (`.lightsout/specs/issue-<n>/fix.md`), and `PlanView.Fix` holds the recorded fix.
 - **WI-24**: `PlanView.AcceptanceReady` (INT-16).
 - **WI-31**: `BindPullRequest` and `specplan.BranchName`, and coding only from `committed.ref` at the current plan revision.
-- **WI-34 and WI-35**: the estimate (COST-1), on the issue in the plan receipt and in the audit record of every plan.
+- **WI-34 and WI-35**: the estimate (COST-1), on the issue in the plan receipt and in the audit record of every plan. WI-35 compares it with the actual cost and notifies on a breach; see [cost.md](cost.md).
 
 ## Follow-ups
 

@@ -80,6 +80,26 @@ type Quotas struct {
 	CIRunsPerPRPerHour int `json:"ciRunsPerPRPerHour"`
 }
 
+// Budget is a team's monthly spend budget (COST-1). A nil field is unlimited in that dimension. The period is the UTC
+// calendar month, an install choice (the PRD gives none). A budget only notifies: it never pauses work.
+type Budget struct {
+	Tokens     *int64 `json:"tokens,omitempty"`
+	GPUSeconds *int64 `json:"gpuSeconds,omitempty"`
+	CIMinutes  *int64 `json:"ciMinutes,omitempty"`
+}
+
+// TeamBudget is the budget of one team listed under quotas.teams.
+type TeamBudget struct {
+	TeamID string `json:"teamId"`
+	Budget
+}
+
+// Budgets are the optional monthly budgets (COST-1). A team that is not listed, including every repo that no team
+// lists, has none.
+type Budgets struct {
+	Teams []TeamBudget `json:"teams"`
+}
+
 // QualifierKey is an IT-controlled qualification runner's public key.
 type QualifierKey struct {
 	ID  string `json:"id"`
@@ -206,7 +226,8 @@ type document struct {
 		NoProgressIterations    *int `json:"noProgressIterations"`
 		SpendOverEstimateFactor *int `json:"spendOverEstimateFactor"`
 	} `json:"timers"`
-	Quotas           Quotas `json:"quotas"`
+	Quotas           Quotas  `json:"quotas"`
+	Budgets          Budgets `json:"budgets"`
 	ContractDefaults struct {
 		SwitchStaleDays     int `json:"switchStaleDays"`
 		SwitchAbandonedDays int `json:"switchAbandonedDays"`

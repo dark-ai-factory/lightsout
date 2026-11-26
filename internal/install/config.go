@@ -29,6 +29,7 @@ type Config struct {
 
 	timers           Timers
 	quotas           Quotas
+	budgets          Budgets
 	contractDefaults contract.Defaults
 
 	baseline struct {
@@ -206,6 +207,23 @@ func (c *Config) Quotas() Quotas {
 		q.Teams[i].Repos = slices.Clone(q.Teams[i].Repos)
 	}
 	return q
+}
+
+// Budgets returns the monthly team budgets. Absent means the zero value. The result is a deep copy.
+func (c *Config) Budgets() Budgets {
+	out := Budgets{Teams: slices.Clone(c.budgets.Teams)}
+	for i, t := range out.Teams {
+		out.Teams[i].Budget = Budget{Tokens: cloneInt(t.Tokens), GPUSeconds: cloneInt(t.GPUSeconds), CIMinutes: cloneInt(t.CIMinutes)}
+	}
+	return out
+}
+
+func cloneInt(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // Role returns the enabled role called name. A role that is not listed is not enabled.

@@ -171,6 +171,20 @@
       ],
       "description": "Concurrency quotas and CI rate limits (COST-2, COST-3). The PRD gives no numbers: required."
     },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "teams": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "$ref": "#/$defs/teamBudget"
+          }
+        }
+      },
+      "description": "Optional monthly spend budgets of the teams that quotas lists (COST-1). The period is the UTC calendar month. Going over notifies and never pauses work. There is no default-team budget."
+    },
     "contractDefaults": {
       "type": "object",
       "additionalProperties": false,
@@ -715,6 +729,38 @@
       "required": [
         "agentSessions",
         "ciRuns"
+      ]
+    },
+    "teamBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "teamId": {
+          "description": "A teamId that quotas.teams lists.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9._:-]{1,160}$"
+        },
+        "tokens": {
+          "description": "Model tokens per UTC month.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000000000
+        },
+        "gpuSeconds": {
+          "description": "GPU seconds per UTC month.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000000000
+        },
+        "ciMinutes": {
+          "description": "CI minutes per UTC month.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000000000
+        }
+      },
+      "required": [
+        "teamId"
       ]
     },
     "teamQuota": {

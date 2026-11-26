@@ -39,7 +39,7 @@ func runtimeTableGrants() []tableGrant {
 		{"holdout_blob_sets", []string{privSelect, privInsert}},
 		{"holdout_blob_files", []string{privSelect, privInsert}},
 	}
-	for _, t := range holdoutInsertOnlyTables() {
+	for _, t := range insertOnlyTables() {
 		out = append(out, tableGrant{t, []string{privSelect, privInsert}})
 	}
 	return out
@@ -311,4 +311,10 @@ func holdoutInsertOnlyTables() []string {
 		"holdout_revisions", "holdout_reviews", "holdout_attestations", "holdout_disclosures", "holdout_runs",
 		"holdout_attempts", "holdout_redemptions", "holdout_abandonments", "holdout_outcomes",
 	}
+}
+
+// insertOnlyTables are the holdout tables and the cost ledger (migration 0008): SELECT and INSERT only, with the
+// append-only triggers.
+func insertOnlyTables() []string {
+	return append(holdoutInsertOnlyTables(), "cost_records")
 }

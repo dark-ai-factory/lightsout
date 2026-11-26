@@ -28,6 +28,45 @@ column consumed_decisions.consumed_at type=timestamp with time zone notnull=t de
 constraint consumed_decisions.consumed_decisions_decision_id_check type=c validated=t def=CHECK (((length(decision_id) >= 1) AND (length(decision_id) <= 256)))
 constraint consumed_decisions.consumed_decisions_pkey type=p validated=t def=PRIMARY KEY (decision_id)
 index consumed_decisions.consumed_decisions_pkey valid=t def=CREATE UNIQUE INDEX consumed_decisions_pkey ON consumed_decisions USING btree (decision_id)
+table cost_records relkind=r persistence=p am=heap
+column cost_records.record_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.source type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.source_ref type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.feature type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.change type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.plan_revision type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.train type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.team type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.role type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.outcome type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column cost_records.recorded_at type=timestamp with time zone notnull=t default= generated= identity= collation=
+column cost_records.tokens type=bigint notnull=t default= generated= identity= collation=
+column cost_records.gpu_seconds type=bigint notnull=t default= generated= identity= collation=
+column cost_records.ci_seconds type=bigint notnull=t default= generated= identity= collation=
+constraint cost_records.cost_records_change_check type=c validated=t def=CHECK (((length(change) <= 256) AND (change ~ '^[!-~]*$'::text)))
+constraint cost_records.cost_records_check type=c validated=t def=CHECK (((source <> 'session'::text) OR (ci_seconds = 0)))
+constraint cost_records.cost_records_check1 type=c validated=t def=CHECK (((source <> 'ci-job'::text) OR ((tokens = 0) AND (gpu_seconds = 0))))
+constraint cost_records.cost_records_check2 type=c validated=t def=CHECK (((feature <> ''::text) OR (train <> ''::text)))
+constraint cost_records.cost_records_check3 type=c validated=t def=CHECK (((change = ''::text) OR (feature <> ''::text)))
+constraint cost_records.cost_records_ci_seconds_check type=c validated=t def=CHECK (((ci_seconds >= 0) AND (ci_seconds <= 3024000)))
+constraint cost_records.cost_records_feature_check type=c validated=t def=CHECK (((length(feature) <= 256) AND (feature ~ '^[!-~]*$'::text)))
+constraint cost_records.cost_records_gpu_seconds_check type=c validated=t def=CHECK (((gpu_seconds >= 0) AND (gpu_seconds <= 1000000000)))
+constraint cost_records.cost_records_outcome_check type=c validated=t def=CHECK ((outcome = ANY (ARRAY['succeeded'::text, 'failed'::text])))
+constraint cost_records.cost_records_pkey type=p validated=t def=PRIMARY KEY (record_id)
+constraint cost_records.cost_records_plan_revision_check type=c validated=t def=CHECK (((length(plan_revision) <= 128) AND (plan_revision ~ '^[!-~]*$'::text)))
+constraint cost_records.cost_records_record_id_check type=c validated=t def=CHECK ((record_id ~ '^[0-9a-f]{64}$'::text))
+constraint cost_records.cost_records_repo_check type=c validated=t def=CHECK ((((length(repo) >= 1) AND (length(repo) <= 256)) AND (repo ~ '^[!-~]+$'::text)))
+constraint cost_records.cost_records_role_check type=c validated=t def=CHECK ((role ~ '^([a-z][a-z0-9-]{0,63})?$'::text))
+constraint cost_records.cost_records_source_check type=c validated=t def=CHECK ((source = ANY (ARRAY['session'::text, 'ci-job'::text])))
+constraint cost_records.cost_records_source_ref_check type=c validated=t def=CHECK ((((length(source_ref) >= 1) AND (length(source_ref) <= 256)) AND (source_ref ~ '^[!-~]+$'::text)))
+constraint cost_records.cost_records_team_check type=c validated=t def=CHECK ((((length(team) >= 1) AND (length(team) <= 193)) AND (team ~ '^[!-~]+$'::text)))
+constraint cost_records.cost_records_tokens_check type=c validated=t def=CHECK (((tokens >= 0) AND (tokens <= '1000000000000'::bigint)))
+constraint cost_records.cost_records_train_check type=c validated=t def=CHECK ((train ~ '^([A-Za-z0-9._:-]{1,128})?$'::text))
+index cost_records.cost_records_feature valid=t def=CREATE INDEX cost_records_feature ON cost_records USING btree (feature, change)
+index cost_records.cost_records_pkey valid=t def=CREATE UNIQUE INDEX cost_records_pkey ON cost_records USING btree (record_id)
+index cost_records.cost_records_team valid=t def=CREATE INDEX cost_records_team ON cost_records USING btree (team, recorded_at)
+index cost_records.cost_records_train valid=t def=CREATE INDEX cost_records_train ON cost_records USING btree (train) WHERE (train <> ''::text)
 table deliveries relkind=r persistence=p am=heap
 column deliveries.forge type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 column deliveries.delivery_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
@@ -204,7 +243,7 @@ column state_rows.payload type=jsonb notnull=t default= generated= identity= col
 constraint state_rows.state_rows_approved_revision_check type=c validated=t def=CHECK (((approved_revision = ''::text) OR (approved_revision ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'::text)))
 constraint state_rows.state_rows_current_revision_check type=c validated=t def=CHECK (((current_revision = ''::text) OR (current_revision ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'::text)))
 constraint state_rows.state_rows_id_check type=c validated=t def=CHECK (((length(id) >= 1) AND (length(id) <= 256)))
-constraint state_rows.state_rows_kind_check type=c validated=t def=CHECK ((kind = ANY (ARRAY['issue'::text, 'change'::text, 'feature'::text, 'train'::text, 'repo'::text, 'switch'::text, 'quota'::text, 'ci-rate'::text])))
+constraint state_rows.state_rows_kind_check type=c validated=t def=CHECK ((kind = ANY (ARRAY['issue'::text, 'change'::text, 'feature'::text, 'train'::text, 'repo'::text, 'switch'::text, 'quota'::text, 'ci-rate'::text, 'cost-notice'::text])))
 constraint state_rows.state_rows_payload_check type=c validated=t def=CHECK ((jsonb_typeof(payload) = 'object'::text))
 constraint state_rows.state_rows_pkey type=p validated=t def=PRIMARY KEY (kind, id)
 constraint state_rows.state_rows_repo_check type=c validated=t def=CHECK (((length(repo) >= 1) AND (length(repo) <= 256)))

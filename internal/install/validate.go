@@ -120,6 +120,9 @@ func (cfg *Config) checkPeople(c *collector, doc *document) {
 	}
 }
 
+// maxBudget bounds every budget number (COST-1).
+const maxBudget = 1e15
+
 // maxQuota bounds every quota number, so a team's ledger row stays inside the store's payload cap (COST-2).
 const maxQuota = 1000
 
@@ -213,6 +216,7 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 	if q2.CIRunsPerPRPerHour < 1 {
 		c.addf(CodeInvalid, at("quotas", "ciRunsPerPRPerHour"), "must be at least 1, got %d", q2.CIRunsPerPRPerHour)
 	}
+	cfg.checkBudgets(c, doc)
 	d := doc.ContractDefaults
 	for _, f := range []struct {
 		name string
@@ -724,4 +728,39 @@ func (cfg *Config) isForgeHost(hostPort string) bool {
 		}
 	}
 	return false
+}
+
+// checkBudgets checks the optional team budgets: each names a team that quotas lists, once, with at least one
+// dimension, each from 1 to maxBudget. There is no default-team budget, so a repo no team lists has none.
+func (cfg *Config) checkBudgets(c *collector, doc *document) {
+	listed := map[string]bool{}
+	for _, tm := range doc.Quotas.Teams {
+		listed[tm.TeamID] = true
+	}
+	seen := map[string]bool{}
+	for i, tb := range doc.Budgets.Teams {
+		idx := strconv.Itoa(i)
+		switch {
+		case !listed[tb.TeamID]:
+			c.addf(CodeInvalid, at("budgets", "teams", idx, "teamId"), "team %s is not listed under quotas.teams", q(tb.TeamID))
+		case seen[tb.TeamID]:
+			c.addf(CodeDuplicate, at("budgets", "teams", idx, "teamId"), "team %s has two budgets", q(tb.TeamID))
+		}
+		seen[tb.TeamID] = true
+		if tb.Tokens == nil && tb.GPUSeconds == nil && tb.CIMinutes == nil {
+			c.addf(CodeInvalid, at("budgets", "teams", idx), "set at least one of tokens, gpuSeconds or ciMinutes")
+		}
+		for _, f := range []struct {
+			name string
+			v    *int64
+		}{{"tokens", tb.Tokens}, {"gpuSeconds", tb.GPUSeconds}, {"ciMinutes", tb.CIMinutes}} {
+			if f.v != nil && (*f.v < 1 || *f.v > maxBudget) {
+				c.addf(CodeInvalid, at("budgets", "teams", idx, f.name), "must be from 1 to %d, got %d", int64(maxBudget), *f.v)
+			}
+		}
+	}
+	cfg.budgets = Budgets{Teams: slices.Clone(doc.Budgets.Teams)}
+	for i, t := range cfg.budgets.Teams {
+		cfg.budgets.Teams[i].Budget = Budget{Tokens: cloneInt(t.Tokens), GPUSeconds: cloneInt(t.GPUSeconds), CIMinutes: cloneInt(t.CIMinutes)}
+	}
 }
