@@ -474,6 +474,9 @@ any whose dependencies aren't done.
 | WI-28c | Session pump ownership and Stop/Pump ordering ([#101](https://github.com/elliott-davis/lightsout/issues/101)) | AGT-6, NFR-4 | WI-28 | todo |
 | WI-28d | Runtime test determinism and missing denial tests ([#102](https://github.com/elliott-davis/lightsout/issues/102)) | SEC-11, RUN-2, RUN-6 | WI-28 | todo |
 | WI-28e | Open PRD questions and traceability for RUN-5, AGT-6 and RUN-2 (user decision) ([#103](https://github.com/elliott-davis/lightsout/issues/103)) | RUN-5, AGT-6, RUN-2 | WI-28 | todo |
+| WI-28f | Session.Stop blocks past DetachTimeout behind an in-flight audit append ([#104](https://github.com/elliott-davis/lightsout/issues/104)) | RUN-2, NFR-4, SEC-6 | WI-28 | todo |
+| WI-28g | Refuse an empty admitted image in kagent Adapter.Start ([#105](https://github.com/elliott-davis/lightsout/issues/105)) | RUN-6 | WI-28 | todo |
+| WI-28h | Audit a mid-create config change as session-refused ([#106](https://github.com/elliott-davis/lightsout/issues/106)) | RUN-2, RUN-6, NFR-4 | WI-28 | todo |
 | WI-29 | Install manifest, pinning, BOM and preflight | RUN-1, RUN-9, NFR-8, RUN-2 (all partial) | WI-07 | done (9c27d74) |
 | WI-29a | Production preflight, install preflight command and serve gate ([#107](https://github.com/elliott-davis/lightsout/issues/107)) | RUN-9 | WI-29 | todo |
 | WI-29b | Runtime-derived prerequisites and independent isolation evidence ([#108](https://github.com/elliott-davis/lightsout/issues/108)) | RUN-9, RUN-2 | WI-29 | todo |
