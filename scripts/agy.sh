@@ -71,7 +71,7 @@ else
   prompt=""
 fi
 
-shell_rules="Shell commands run headless with an allowlist: run one plain command per call (git status/diff/show/log/ls-files/grep/rev-parse/blame, go doc/list/vet/version/env), with no pipes, redirections, &&, ;, subshells or cd. Any other command is denied. Use your file-reading and search tools instead of cat, grep, sed or find."
+shell_rules="Shell commands run headless with an allowlist: run one plain command per call (git status/diff/show/log/ls-files/grep/rev-parse/blame, go doc/list/vet/version/env), with no pipes, redirections, &&, ;, subshells or cd. Any other command is denied. Use your file-reading and search tools instead of cat, grep, sed or find. Never read files under .git (use git commands instead), and stay inside the repository, the Go module cache and GOROOT."
 readonly_rules="You are in a read-only session: inspect files and run read-only commands as needed, but never create, modify or delete any file, and never commit. $shell_rules"
 case "$sub" in
   delegate)

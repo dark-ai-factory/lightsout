@@ -594,6 +594,8 @@ any whose dependencies aren't done.
 
 ## Notes
 
+- **Owner decisions of 2026-11-26** (each recorded as an owner comment on its issue): #25 ruleset-auditor App with a lights-on fallback (WI-18); #72 strict INT-14; #96 an edit after the first merge becomes a replan, and a close leaves the switch off with a cleanup task (WI-18 needs a merge observation for intake); #98 a fix plan has exactly one PR, and a split reclassifies it as a Feature; #99 kagent identity from the Session record plus status-bound revisions (WI-28a); #66 only the owner clears an escalation; #62 refuse protected-path ideas now, offer a split later; #53 declared PIP-9 deltas authorize matching oracle differences, and callers must say "none" explicitly; #8 strict YAML subset (WI-23b); #89 artifact verification from gate-of-record check output first, attestations later; #103 RUN-5, AGT-6 and Kata readings; #111 manifest split into a tuple-bound role profile and an inventory, hosted BOMs dev-only, `install preflight` gates `serve`; #115 COST-2 counts per run after WI-18, unlisted repos share one pool, COST-3 per change with a repo override; #117 team-level budget notices; #120 split shared merge-group CI evenly; #97 a re-added switch gets a new linked record.
+
 - **NFR-7** was satisfied by the tooling commit: Apache-2.0 `LICENSE`, the DCO commit-msg hook and the CI check.
 - **Infrastructure-bound items** (WI-28 to WI-32, WI-38, WI-39) need a Kubernetes cluster with kagent, Agent
   Substrate and agentgateway. Their code and unit tests can be written against fakes. Their acceptance evidence
