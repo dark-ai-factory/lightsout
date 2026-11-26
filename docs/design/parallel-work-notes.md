@@ -492,3 +492,16 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Notes 35 and 36's implication is now three items overdue (NFR-4, AGT-5).** The claimed IDs and their complete or partial status, and the IDs touched in passing (AGT-6 here), have to come from the final review's traceability verdict and be checked at commit time. Repeating the request in triage notes has not worked once.
 - **A gate's time budget needs the same meter as its connection budget (NFR-5, PIP-4).** A package at 748s against a 600s default fails only when it crosses the line. Record each gate step's duration against its limit, as note 33 asks for connections.
 - **A gate that starts infrastructure owns its teardown.** A test database that a sandboxed agent starts should be created by the factory's gate runner with a lifetime tied to the run and reaped automatically. An agent that is allowed to start a container but not to stop it leaks resources on every item.
+
+## 38. A flaky test and four unclosed test findings landed at the round cap, and the commit again claimed partial requirements as complete
+
+**What happened.** WI-35 (ef5b6b4) went through three review rounds with four reviewers (go, prd, gemini, sec) and landed with COST-1 and COST-5 in its subject.
+- **The flake:** in the last round the orchestrator, not a reviewer, saw `TestRecordCIJobs_EveryAttemptCounted` fail once: it rejects any "35" in a log line that carries the wall-clock time, so it fails on roughly 5% of runs. Six reruns passed. As in note 35, the cap turned a test-only fix into a follow-up (WI-35d, #119), and the commit carries a test known to fail now and then under `make check`.
+- **Tests that do not test:** the orchestrator ran `go -overlay` mutation probes in a scratch copy. Removing the cc lines from team notices, or the login and slug checks on code-owner mentions (a SEC-1 control), left every test green. Both findings had been open for three fix rounds; the reviewers' "add a test" requests never produced a test that fails on the mutation.
+- **The claim, a fourth time:** the design doc and every round's triage said COST-1 and COST-5 are library only (nothing in production records usage or posts a notice). The commit subject still names them without "partial", and only the docs commit records it (as in notes 35 to 37).
+- **The database run:** `make test-postgres` took about 17 minutes against a fresh `postgres:16-alpine` container started by the orchestrator, which was the only way to close the reviewers' "PostgreSQL unverified" concern.
+
+**Product implication.**
+- **Mutation-check every "add a test" fix (PIP-4, SEC-11).** A fix for a missing-test finding is done only when the factory reverts or mutates the guarded code and the new test fails. The gate runner can do this mechanically with an overlay, and it would have closed two findings in round 1 instead of leaving them at the cap.
+- **Tests must not read the wall clock (NFR-5).** Log and time assertions in test rigs should use an injected clock or drop time attributes. The factory's lint or review brief should flag substring checks against output that includes a timestamp.
+- **Notes 35 to 37's implication is four items overdue (NFR-4, AGT-5).** Compute the claimed IDs and their complete or partial status from the final traceability verdict at commit time.
