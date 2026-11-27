@@ -586,3 +586,19 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **A WI ID in the docs must resolve (NFR-4, AGT-5).** The docs step should fail when a design doc or the backlog names a WI ID with no backlog row, and the allocator from notes 40 and 41 should create the row and issue when an agent first writes the ID, not at record time.
 - **Fold re-raised findings by key, whatever their severity (AGT-5).** As in note 42, a finding that matches a tracked key with no new evidence is folded. A severity disagreement on a tracked item is recorded, not re-triaged.
 - **A partial gate run is reported as partial (PIP-4, NFR-5).** When a suite times out and a targeted subset is run in its place, the round's result must say which suites ran and which didn't, and the record step carries that into the backlog notes.
+
+## 44. A gate run left behind by a previous agent, a stash in a shared worktree, and a commit without one clean full gate run
+
+**What happened.** WI-24 (e8943d0) landed `internal/acceptance` after three review rounds, with six follow-ups (WI-24a–f, #157–#162); seven fix-scope findings were still open at the round cap and became WI-24d.
+- **Leftover processes:** a reviewer arrived to find a `make test-postgres` started by the previous implementor still running in the worktree, and waited for it before starting Gemini so the build would not race with edits. Later, `docker ps` showed other `postgres:16-alpine` containers that no agent in the run owned, so each agent could stop only the ones it knew it had started. Two wait loops matched themselves through `pgrep -f` and had to be killed.
+- **A stash in the shared tree:** one agent ran `git stash` in the worktree by accident and restored it at once with `git stash pop --index`. Nothing was lost, but for that moment every other agent's view of the tree was wrong.
+- **The gate:** the last full `make check` passed lint and then hit a flake in an unrelated package (`internal/cost`), so no single clean `make check` ran on the final tree. A first `make test-postgres` failed because `timeout` is not on macOS, and the default `go test` 10m timeout is too short for pgstore, so it needs the Makefile's 30m.
+- **Second opinions:** Codex was out of credit, so every disputed finding went to Gemini (`scripts/agy.sh ask -e high`). Gemini's sandbox had to allow loopback TCP for `httptest` to run the tests.
+- **Probes:** as in notes 42 and 43, the reviewers reproduced most findings with throwaway probes in a scratch copy of the staged tree, not in the worktree.
+
+**Product implication.**
+- **Every process and container a session starts has an owner (SEC-6, COST-2).** The factory labels test databases and long-running jobs with the session and change that started them, waits on or reaps them by that label, and never matches processes by command line. A session that ends hands its leftovers to its successor explicitly, or stops them.
+- **Agents sharing a workspace get no tree-rewriting commands (AGT-5).** `git stash`, `checkout` and `reset` change what every other agent sees. A reviewer works in a read-only view or its own copy, as the probes here did; the harness refuses those commands outside the session's own worktree.
+- **The gate result is one run on the exact tree (PIP-4, NFR-5).** A change lands on a single full gate run on the final tree. A flake in another package is retried or quarantined and recorded, not counted as a pass because the changed package's tests passed (notes 34, 43).
+- **The gate's tools and timeouts are part of the factory, not the host (NFR-8).** Time limits and per-suite timeouts come from the gate definition, not from whatever `timeout` or `go test` default the host has.
+- **Record which reviewer gave an opinion (NFR-4),** as in notes 33 and 42: these rounds' second opinions were all Gemini's.
