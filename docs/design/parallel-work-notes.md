@@ -574,3 +574,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Record which reviewer gave an opinion (NFR-4).** As in note 33, a review record must name the reviewer that actually ran (Codex, Gemini, or another), not a boolean named after one of them.
 - **Carry findings across rounds by key (AGT-5).** A re-raised finding that matches a rejected or tracked key with no new evidence should be folded automatically, and re-opened only when it cites new code or evidence (note 40).
 - **Tests that guard a fix should be mutation-checked (PIP-4, SEC-11).** A test written to prove a fix should be shown to fail with the fix reverted; the gate can do this mechanically for the lines the fix changed.
+
+## 43. A follow-up ID named in a design doc had no issue for four rounds, and the PostgreSQL gate never ran in full
+
+**What happened.** WI-21d (7874831) moved the holdout decision-chain lock to commit time and landed with two new follow-ups (WI-21k #155, WI-21da #156) and a note on WI-21f (#86).
+- **The dangling ID:** round 1 wrote "a follow-up (WI-21k)" into `docs/design/holdouts.md`, but nothing could file an issue or add a backlog row until the record step. In every later round the go and prd reviewers re-raised it as a new finding, at different severities (low and medium). The orchestrator matched it to the round-1 key `wi-21k-untracked` by hand each time and left a free-text reminder for the record step to file it.
+- **The gate run:** the first `make test-postgres` timed out in the foreground. The orchestrator stopped it and its container and ran only the targeted holdout PG tests, so the full PostgreSQL suite for the change never completed. The round still reported its checks as done.
+- **Mutation probes and a second opinion:** the orchestrator again showed with mutations in a scratch copy that the two new guard tests fail with the fix reverted. It consulted Gemini, not Codex, to overturn a prd claim that an untested branch was reachable.
+
+**Product implication.**
+- **A WI ID in the docs must resolve (NFR-4, AGT-5).** The docs step should fail when a design doc or the backlog names a WI ID with no backlog row, and the allocator from notes 40 and 41 should create the row and issue when an agent first writes the ID, not at record time.
+- **Fold re-raised findings by key, whatever their severity (AGT-5).** As in note 42, a finding that matches a tracked key with no new evidence is folded. A severity disagreement on a tracked item is recorded, not re-triaged.
+- **A partial gate run is reported as partial (PIP-4, NFR-5).** When a suite times out and a targeted subset is run in its place, the round's result must say which suites ran and which didn't, and the record step carries that into the backlog notes.
