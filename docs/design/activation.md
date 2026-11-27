@@ -279,8 +279,11 @@ breach is the merge wiring's (#30). Observe itself neither logs nor audits it.
 5. In one transaction: require the change row to be unchanged and the repo row to be exactly the intent's (absent at
    generation 0, else the same revision and generation, else `stale-base`), CAS the repo row to
    `CurrentRevision = merged commit`, generation + 1, the new digests; set the change row to `activated`; append a
-   state-transition audit record. Delivering the same observation twice activates once. Two observations built
-   before either commits activate once: the second finds the repo row moved.
+   state-transition audit record. Delivering the same observation twice activates once: the transaction takes the
+   change row `FOR UPDATE` first, so a second delivery of the same observation waits for the first and then finds the
+   change `activated` (a no-op success, never `stale-base` or a conflict). A different proposal approved under the
+   same policy state finds the repo row moved (`stale-base`), or fails its CAS and is redone. The lock order is change
+   row, then repo row, then audit head, and no other transaction takes a repo row lock before a change row lock.
 
 ## Not in WI-11 (follow-ups)
 

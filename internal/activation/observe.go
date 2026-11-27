@@ -26,8 +26,8 @@ import (
 //
 // A merge that fails any of these, or of a tree that is not what was approved, adopts nothing and returns a
 // *[BlockedError]: it is a policy breach to report, not to adopt. Reporting it (and auditing it as a breach) is the
-// caller's: the merge wiring of #30. Delivering the same observation again is a no-op. The returned function writes
-// the new active policy, the activated change and the audit record in one transaction.
+// caller's: the merge wiring of #30. Delivering the same observation again, even concurrently, is a no-op. The
+// returned function writes the new active policy, the activated change and the audit record in one transaction.
 func (a *Activator) Observe(ctx context.Context, repo forge.RepoID, merge forge.ObservedMerge) (func(ctx context.Context, tx store.Txn) error, error) {
 	if merge.Repo != "" && merge.Repo != repo {
 		return nil, errors.New("observed merge belongs to another repository")
@@ -149,7 +149,10 @@ func (a *Activator) confirmMerge(ctx context.Context, rd Forge, repo forge.RepoI
 
 // activate is the transaction of [Activator.Observe].
 func (a *Activator) activate(ctx context.Context, tx store.Txn, plan *Plan, intent mergeIntent, next policyState, merge forge.ObservedMerge) error {
-	crow, err := tx.Get(ctx, store.KindChange, plan.nodeID)
+	// The change row is locked first so a second delivery of the same observation waits for the first one's
+	// transaction and then sees activated (a no-op) instead of a moved repo row. Unlike the repo row at generation 0,
+	// it always exists for an approved proposal. The lock order is change row, then repo row, then audit head.
+	crow, err := tx.GetForUpdate(ctx, store.KindChange, plan.nodeID)
 	if err != nil {
 		return fmt.Errorf("get change row: %w", err)
 	}

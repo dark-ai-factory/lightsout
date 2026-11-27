@@ -4,10 +4,13 @@
 package activation_test
 
 import (
+	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/activation"
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -106,7 +109,8 @@ func TestObserve_TwiceActivatesOnce_CON6(t *testing.T) {
 }
 
 // Two deliveries of one observation, both built before either commits and run concurrently, activate once.
-// CON-6, CON-2.
+// CON-6, CON-2. The two run without forced overlap, so on PostgreSQL this passes most of the time even without the
+// change-row lock; TestObserve_DuplicateDeliveryWaitsForWinner_CON6 is the test that reliably pins that race (#82).
 func TestObserve_ConcurrentDeliveriesActivateOnce_CON6(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, mk storeMaker) {
@@ -147,6 +151,176 @@ func TestObserve_ConcurrentDeliveriesActivateOnce_CON6(t *testing.T) {
 			t.Errorf("repo row = %+v", row)
 		}
 	})
+}
+
+// hookTxn runs hook once, after the first read of a row of kind.
+type hookTxn struct {
+	store.Txn
+	kind store.Kind
+	once sync.Once
+	hook func()
+}
+
+func (h *hookTxn) after(k store.Kind) {
+	if k == h.kind {
+		h.once.Do(h.hook)
+	}
+}
+
+func (h *hookTxn) Get(ctx context.Context, k store.Kind, id string) (store.Row, error) {
+	row, err := h.Txn.Get(ctx, k, id)
+	h.after(k)
+	return row, err
+}
+
+func (h *hookTxn) GetForShare(ctx context.Context, k store.Kind, id string) (store.Row, error) {
+	row, err := h.Txn.GetForShare(ctx, k, id)
+	h.after(k)
+	return row, err
+}
+
+func (h *hookTxn) GetForUpdate(ctx context.Context, k store.Kind, id string) (store.Row, error) {
+	row, err := h.Txn.GetForUpdate(ctx, k, id)
+	h.after(k)
+	return row, err
+}
+
+// A second delivery that overlaps the first waits for the first and is then a no-op: never stale-base, never a
+// conflict. PostgreSQL only, as the memory store runs transactions one at a time. CON-6, CON-2, NFR-5
+//
+// The change row is read FOR UPDATE, so under the fix delivery B blocks on that lock and returns a no-op without ever
+// reading the repo row. In every subtest the wait therefore ends through awaitLockWaiter, and the hook fires, if at
+// all, only after A commits. The two hook points pin the two failure modes of an unlocked change-row read and act as
+// regression guards: B paused after reading the change row sees the repo row A moved (stale-base), and B paused
+// after reading the repo row loses its compare-and-swap (a conflict). The generation 0 cases cover the first-ever
+// activation, where there is no repo row yet and the winner inserts it.
+func TestObserve_DuplicateDeliveryWaitsForWinner_CON6(t *testing.T) {
+	t.Parallel()
+	url := os.Getenv("LIGHTSOUT_TEST_POSTGRES_URL")
+	if url == "" {
+		t.Skip("LIGHTSOUT_TEST_POSTGRES_URL is not set: skipping the PostgreSQL activation tests")
+	}
+	for _, tc := range []struct {
+		name string
+		kind store.Kind
+		gen0 bool
+	}{
+		{"hook after the change row read", store.KindChange, false},
+		{"hook after the repo row read", store.KindRepo, false},
+		{"generation 0, hook after the change row read", store.KindChange, true},
+		{"generation 0, hook after the repo row read", store.KindRepo, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			duplicateDelivery(t, url, tc.kind, tc.gen0)
+		})
+	}
+}
+
+// duplicateDelivery overlaps two deliveries of one merge and checks that exactly one activates and neither fails.
+// Delivery A is held open before its commit until B is waiting for a lock (or, if B were to read freely, has reached
+// its hook after the first read of kind). With gen0 the merge is the bootstrap proposal, so no repo row exists yet;
+// otherwise it is an edit on top of generation 1.
+func duplicateDelivery(t *testing.T, url string, kind store.Kind, gen0 bool) {
+	t.Helper()
+	var db string
+	r := newRig(t, func(t *testing.T, clock func() time.Time) store.Store {
+		t.Helper()
+		st, name := openPGNamed(t, url, clock)
+		db = name
+		return st
+	})
+	ctx := t.Context()
+	var (
+		m       forge.ObservedMerge
+		wantGen = 2
+		pr      int
+	)
+	if gen0 {
+		m, wantGen = r.bootstrapMerge(), 1
+		pr = m.PR
+	} else {
+		var head string
+		var tree map[string]string
+		pr, head, tree = approvedProposal(t, r)
+		m = r.merge(pr, head, tree)
+	}
+	base := len(r.transitions("activated"))
+	fnA, err := r.act.Observe(ctx, r.repo, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fnB, err := r.act.Observe(ctx, r.repo, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		aReady, aCommitted = make(chan struct{}), make(chan struct{})
+		releaseA, bHooked  = make(chan struct{}), make(chan struct{})
+		readyOnce          sync.Once
+		wg                 sync.WaitGroup
+		errA, errB         error
+	)
+	// Every exit path, including a t.Fatalf on a failed connect, releases A and waits for both goroutines before
+	// t.Cleanup closes the store: A holds a pool connection, so a blocked A would hang st.Close.
+	release := sync.OnceFunc(func() { close(releaseA) })
+	defer wg.Wait()
+	defer release()
+	lockWaiter := awaitLockWaiter(ctx, t, url, db)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(aCommitted)
+		errA = r.st.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+			if err := fnA(ctx, tx); err != nil {
+				readyOnce.Do(func() { close(aReady) })
+				return err
+			}
+			readyOnce.Do(func() { close(aReady) })
+			select {
+			case <-releaseA:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+		readyOnce.Do(func() { close(aReady) })
+	}()
+	<-aReady
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errB = r.st.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+			return fnB(ctx, &hookTxn{Txn: tx, kind: kind, hook: func() {
+				close(bHooked)
+				select {
+				case <-aCommitted:
+				case <-ctx.Done():
+				}
+			}})
+		})
+	}()
+	select {
+	case <-bHooked:
+	case <-lockWaiter:
+	}
+	release()
+	wg.Wait()
+	if errA != nil {
+		t.Errorf("delivery A: %v (reason %q)", errA, blockedReason(errA))
+	}
+	if errB != nil {
+		t.Errorf("delivery B: %v (reason %q)", errB, blockedReason(errB))
+	}
+	if got := len(r.transitions("activated")) - base; got != 1 {
+		t.Errorf("activation records = %d, want 1", got)
+	}
+	row, _ := r.repoRow()
+	if row.CurrentRevision != m.MergedCommit || decode[policyPayload](t, row).Generation != wantGen {
+		t.Errorf("repo row = %+v, want generation %d", row, wantGen)
+	}
+	if cr, _ := r.changeRow(pr); decode[changePayload](t, cr).State != "activated" {
+		t.Errorf("change row = %+v", cr)
+	}
 }
 
 // The landed tree must be what was approved: an extra protected change, a different mode, a dropped change or a

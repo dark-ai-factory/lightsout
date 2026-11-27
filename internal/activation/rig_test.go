@@ -81,6 +81,13 @@ func forEachStore(t *testing.T, fn func(t *testing.T, mk storeMaker)) {
 // name when the test ends.
 func openPG(t *testing.T, base string, clock func() time.Time) store.Store {
 	t.Helper()
+	st, _ := openPGNamed(t, base, clock)
+	return st
+}
+
+// openPGNamed is openPG that also returns the name of the database it created.
+func openPGNamed(t *testing.T, base string, clock func() time.Time) (store.Store, string) {
+	t.Helper()
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		t.Fatal(err)
@@ -116,7 +123,54 @@ func openPG(t *testing.T, base string, clock func() time.Time) store.Store {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	return st
+	return st, name
+}
+
+// awaitLockWaiter returns a channel that is closed when some session of database db is waiting for a lock, or when
+// ctx is done, or after a hard deadline (which fails the test).
+func awaitLockWaiter(ctx context.Context, t *testing.T, base, db string) <-chan struct{} {
+	t.Helper()
+	ready := make(chan struct{})
+	conn, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatalf("connect to PostgreSQL: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	t.Cleanup(func() {
+		wg.Wait()
+		_ = conn.Close(context.WithoutCancel(ctx))
+	})
+	go func() {
+		defer wg.Done()
+		defer close(ready)
+		deadline := time.NewTimer(30 * time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(3 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-deadline.C:
+				t.Error("no session waited for a lock within 30s")
+				return
+			case <-tick.C:
+			}
+			var waiting bool
+			err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock')", db).Scan(&waiting)
+			if err != nil {
+				if ctx.Err() == nil {
+					t.Errorf("poll lock waiters: %v", err)
+				}
+				return
+			}
+			if waiting {
+				return
+			}
+		}
+	}()
+	return ready
 }
 
 // ---- fakes ----
@@ -677,6 +731,16 @@ func sum(s string) string {
 // both owners and merged. It returns the merged commit.
 func (r *rig) bootstrap() forge.ObservedMerge {
 	r.t.Helper()
+	m := r.bootstrapMerge()
+	if err := r.observe(m); err != nil {
+		r.t.Fatalf("bootstrap observe: %v", err)
+	}
+	return m
+}
+
+// bootstrapMerge approves and merges the generation 0 proposal but does not observe the merge, so no repo row exists.
+func (r *rig) bootstrapMerge() forge.ObservedMerge {
+	r.t.Helper()
 	tree := r.edit(map[string]*string{
 		".factory.yaml":       s(contractYAML(withGates(verifyGate("build", true)))),
 		"svc-a/.factory.yaml": s(contractYAML("")),
@@ -687,11 +751,7 @@ func (r *rig) bootstrap() forge.ObservedMerge {
 	if err := r.approve(pr, head); err != nil {
 		r.t.Fatalf("bootstrap approve: %v", err)
 	}
-	m := r.merge(pr, head, tree)
-	if err := r.observe(m); err != nil {
-		r.t.Fatalf("bootstrap observe: %v", err)
-	}
-	return m
+	return r.merge(pr, head, tree)
 }
 
 // scenario is one named case that runs against every store.
