@@ -74,3 +74,21 @@ func TestRender_ShowsStageAndDisposition(t *testing.T) { // PIP-1
 		t.Errorf("AdmissionOutput = %+v", o)
 	}
 }
+
+func TestRender_LightsOnStatesRemainingRisk_SEC2(t *testing.T) {
+	t.Parallel()
+	in := good()
+	in.Rules = verify.RulesDecision{Mode: verify.RulesLightsOn, Reasons: []string{verify.ReasonListHidden, verify.ReasonDirectPushUnverified}, Digest: strings.Repeat("d", 64)}
+	out := verify.Render(verify.Decide(in))
+	for _, want := range []string{"bypass list was not shown to the factory", "not ruled out", "lights-on approval of the exact head"} {
+		if !strings.Contains(out.Summary, want) {
+			t.Errorf("the summary lacks %q:\n%s", want, out.Summary)
+		}
+	}
+	if strings.Contains(out.Summary, "auditor") {
+		t.Errorf("the summary blames the auditor:\n%s", out.Summary)
+	}
+	if dark := verify.Render(verify.Decide(good())); strings.Contains(dark.Summary, "not ruled out") {
+		t.Errorf("a dark verdict states the lights-on risk:\n%s", dark.Summary)
+	}
+}

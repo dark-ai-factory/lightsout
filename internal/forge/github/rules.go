@@ -88,6 +88,12 @@ type protectionDTO struct {
 // organization admins), so any entry sets BypassOther. EnforceAdmins is true only when no ruleset lets
 // organization admins or repository roles bypass and classic protection (if any) includes administrators.
 func (c *Client) BranchRules(ctx context.Context, repo forge.RepoID, branch string) (forge.BranchRules, error) {
+	return c.branchRules(ctx, repo, branch, c)
+}
+
+// branchRules is BranchRules with the ruleset read (and only that read) sent through rulesets, which may be a
+// client with another token: the ruleset-auditor's, which alone may see a bypass list (#25).
+func (c *Client) branchRules(ctx context.Context, repo forge.RepoID, branch string, rulesets *Client) (forge.BranchRules, error) {
 	rp, err := repoPath(repo)
 	if err != nil {
 		return forge.BranchRules{}, err
@@ -113,7 +119,7 @@ func (c *Client) BranchRules(ctx context.Context, repo forge.RepoID, branch stri
 			out.RequiredChecks = append(out.RequiredChecks, rc)
 		}
 	}
-	rulesets := map[string]rulesetKey{}
+	rulesetKeys := map[string]rulesetKey{}
 	for i := range rules {
 		r := &rules[i]
 		if !knownRuleType(r.Type) {
@@ -136,15 +142,15 @@ func (c *Client) BranchRules(ctx context.Context, repo forge.RepoID, branch stri
 			out.Complete = false
 			continue
 		}
-		rulesets[strconv.FormatInt(r.RulesetID, 10)] = rulesetKey{r.RulesetID}
+		rulesetKeys[strconv.FormatInt(r.RulesetID, 10)] = rulesetKey{r.RulesetID}
 	}
-	ids := make([]string, 0, len(rulesets))
-	for id := range rulesets {
+	ids := make([]string, 0, len(rulesetKeys))
+	for id := range rulesetKeys {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		if err := c.applyRuleset(ctx, rp, rulesets[id], &out); err != nil {
+		if err := rulesets.applyRuleset(ctx, rp, rulesetKeys[id], &out); err != nil {
 			return forge.BranchRules{}, err
 		}
 	}

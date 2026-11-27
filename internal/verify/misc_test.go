@@ -76,6 +76,8 @@ func TestVerify_MergeObservationNotifiesIntake(t *testing.T) { // #96
 		t.Helper()
 		pr := r.addPR(r.alice, map[string]string{"svc/b/f.go": "package b\n"}, true)
 		cand := r.queue(pr).Members[0].CandidateSHA
+		r.tick() // the first repository pass: merges before it are baseline history
+		r.clock.Advance(time.Second)
 		head, _ := r.fg.GetPullRequest(t.Context(), r.repo, pr)
 		if err := r.fg.RecordMerge(t.Context(), r.repo, forge.ObservedMerge{Repo: r.repo, PR: pr, HeadSHA: head.HeadSHA, MergedCommit: cand, MergedBy: r.carol}); err != nil {
 			t.Fatal(err)

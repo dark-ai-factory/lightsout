@@ -160,3 +160,13 @@ func TestRulesDigest_ChangesWithEveryField(t *testing.T) { // SEC-2
 		}
 	}
 }
+
+func TestCheckRules_LightsOnSaysDirectPushNotRuledOut_SEC2(t *testing.T) {
+	t.Parallel()
+	r := goodRules()
+	r.BypassUnknown, r.BypassOther, r.EnforceAdmins = true, true, false
+	d := verify.CheckRules(r, factoryApp)
+	if d.Mode != verify.RulesLightsOn || len(d.Reasons) < 2 || d.Reasons[0] != verify.ReasonListHidden || d.Reasons[1] != verify.ReasonDirectPushUnverified {
+		t.Fatalf("CheckRules = %+v, want lights-on with [list hidden, direct push not ruled out]", d)
+	}
+}

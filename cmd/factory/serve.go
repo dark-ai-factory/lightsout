@@ -62,19 +62,23 @@ var positiveDecimal = regexp.MustCompile(`^[1-9]\d{0,18}$`)
 // serveOptions are the flags of "factory serve". The flag surface is not stable until WI-40, which settles the
 // deployment shape.
 type serveOptions struct {
-	listen             string
-	installFile        string
-	installRevision    string
-	store              string
-	postgresURLFile    string
-	checkpointDir      string
-	bootstrap          bool
-	apiURL             string
-	graphqlURL         string
-	appID              string
-	privateKeyFile     string
-	webhookSecretFiles stringList
-	repositories       stringList
+	listen          string
+	installFile     string
+	installRevision string
+	store           string
+	postgresURLFile string
+	checkpointDir   string
+	bootstrap       bool
+	apiURL          string
+	graphqlURL      string
+	appID           string
+	privateKeyFile  string
+	// The ruleset auditor (#25) is optional, and its three flags are all or none.
+	auditorAppID          string
+	auditorInstallationID string
+	auditorKeyFile        string
+	webhookSecretFiles    stringList
+	repositories          stringList
 }
 
 // serveEnv is everything buildServe takes from the process, so a test runs it with a fake GitHub, a fixed listener
@@ -91,11 +95,13 @@ type serveEnv struct {
 // serveApp is a built, not yet running control plane.
 type serveApp struct {
 	srv *server.Server
-	// writer posts to GitHub with the least-privilege write token. Nothing calls it yet: WI-17 and WI-18 do.
+	// writer posts to GitHub with the least-privilege write token: the halt service and verify's checks and labels.
 	writer *github.Client
 	// reader holds the read token. Its write methods fail before any request (SEC-3).
 	reader *github.Client
 	st     store.Store
+	// tasks are the loop's periodic tasks.
+	tasks []loop.Task
 }
 
 // close releases the store.
@@ -127,6 +133,9 @@ func runServe(ctx context.Context, args []string, _, stderr io.Writer) error {
 	fs.StringVar(&o.graphqlURL, "github-graphql-url", "", "GitHub GraphQL endpoint, if not derived from the API root")
 	fs.StringVar(&o.appID, "github-app-id", "", "numeric ID of the factory's GitHub App (required)")
 	fs.StringVar(&o.privateKeyFile, "github-private-key-file", "", "PEM file with the App's private key (required)")
+	fs.StringVar(&o.auditorAppID, "github-auditor-app-id", "", "numeric ID of the ruleset-auditor GitHub App (optional: without it every merge needs lights-on)")
+	fs.StringVar(&o.auditorInstallationID, "github-auditor-installation-id", "", "numeric ID of the ruleset-auditor App's installation")
+	fs.StringVar(&o.auditorKeyFile, "github-auditor-private-key-file", "", "PEM file with the ruleset-auditor App's private key")
 	fs.Var(&o.webhookSecretFiles, "github-webhook-secret-file", "file holding a webhook secret; repeat it to accept two during a rotation (at least one)")
 	fs.Var(&o.repositories, "repository", "numeric ID of a repository in scope; repeat it (at least one)")
 	if err := parseFlags(fs, args, stderr, serveUsage); err != nil {
@@ -150,6 +159,11 @@ func runServe(ctx context.Context, args []string, _, stderr io.Writer) error {
 	return runErr
 }
 
+// auditorConfigured reports whether the ruleset-auditor flags are set. problem has refused a partial set.
+func (o *serveOptions) auditorConfigured() bool {
+	return o.auditorAppID != "" && o.auditorInstallationID != "" && o.auditorKeyFile != ""
+}
+
 // problem names the first flag that is missing or malformed, or returns "".
 func (o *serveOptions) problem() string {
 	switch {
@@ -169,6 +183,10 @@ func (o *serveOptions) problem() string {
 		return "--github-app-id is required and must be a number"
 	case o.privateKeyFile == "":
 		return "--github-private-key-file is required"
+	case (o.auditorAppID != "" || o.auditorInstallationID != "" || o.auditorKeyFile != "") && !o.auditorConfigured():
+		return "--github-auditor-app-id, --github-auditor-installation-id and --github-auditor-private-key-file go together: set all three or none"
+	case o.auditorConfigured() && (!positiveDecimal.MatchString(o.auditorAppID) || !positiveDecimal.MatchString(o.auditorInstallationID)):
+		return "--github-auditor-app-id and --github-auditor-installation-id must be numbers"
 	case len(o.webhookSecretFiles) == 0:
 		return "at least one --github-webhook-secret-file is required"
 	case len(o.webhookSecretFiles) > api.MaxSecrets:
@@ -245,6 +263,8 @@ type serveSecrets struct {
 	pgURL   string
 	pem     []byte
 	webhook [][]byte
+	// auditorPEM is the ruleset auditor's key, set only when its flags are.
+	auditorPEM []byte
 }
 
 func loadServeSecrets(o *serveOptions) (serveSecrets, error) {
@@ -261,6 +281,11 @@ func loadServeSecrets(o *serveOptions) (serveSecrets, error) {
 	}
 	if s.pem, err = readSecretFile(o.privateKeyFile); err != nil {
 		return s, err
+	}
+	if o.auditorConfigured() {
+		if s.auditorPEM, err = readSecretFile(o.auditorKeyFile); err != nil {
+			return s, err
+		}
 	}
 	for _, name := range o.webhookSecretFiles {
 		raw, rerr := readSecretFile(name)
@@ -295,6 +320,7 @@ func redact(err error, secrets ...string) error {
 // credentials (both tokens are minted now, so a bad key, a missing grant or a wrong App ID stops the start), then the
 // loop and the HTTP surface. server.Run then verifies the audit chains before it listens.
 func buildServe(ctx context.Context, o serveOptions, env serveEnv) (*serveApp, error) {
+	startedAt := env.Now()
 	// (a) the install config, the secrets and the store.
 	cfg, err := loadInstall(env.Stderr, o.installFile)
 	if err != nil {
@@ -356,7 +382,7 @@ func buildServe(ctx context.Context, o serveOptions, env serveEnv) (*serveApp, e
 			return nil, err
 		}
 	}
-	app, err := wire(ctx, &o, env, &wiring{cfg: cfg, installationID: installationID, repos: repos, key: key, secrets: secrets, st: st, sink: sink})
+	app, err := wire(ctx, &o, env, &wiring{cfg: cfg, installationID: installationID, repos: repos, key: key, secrets: secrets, st: st, sink: sink, startedAt: startedAt})
 	if err != nil {
 		_ = st.Close()
 		return nil, err
@@ -405,6 +431,8 @@ type wiring struct {
 	secrets        serveSecrets
 	st             store.Store
 	sink           *checkpoint.File
+	// startedAt is when buildServe began: the verifier watches every repository from no later than it (SEC-2).
+	startedAt time.Time
 }
 
 // githubClients are the two GitHub clients: the reader holds the read token and the writer the write token.
@@ -439,7 +467,7 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	if err != nil {
 		return nil, err
 	}
-	for name, src := range map[string]*github.TokenSource{"read": read, "write": write} {
+	for name, src := range map[string]*github.TokenSource{permRead: read, "write": write} {
 		if _, err = src.Token(ctx); err != nil {
 			return nil, fmt.Errorf("mint the %s token: %w", name, err)
 		}
@@ -493,7 +521,8 @@ func wire(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*serve
 		return nil, cerr
 	}
 	// Halt and resume (SEC-6). The gate fences the loop here. The session fence (WI-31, WI-33a adds the quota
-	// scheduler to Fencers) and the merge dequeue (WI-18) join when those are wired into serve.
+	// scheduler to Fencers) joins when it is wired into serve. Verify's revocation of published passes is a task of the
+	// loop below; the merge queue itself is never dequeued (docs/design/halt.md).
 	gate := halt.NewGate(w.st, w.cfg.Installation().ID)
 	svc, err := halt.New(halt.Deps{
 		Gate: gate, Store: w.st, Install: staticInstall{cfg: w.cfg}, Denials: auditLog, Comments: gc.reader, Poster: gc.writer,
@@ -505,21 +534,29 @@ func wire(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*serve
 	if err = svc.Ensure(ctx); err != nil {
 		return nil, fmt.Errorf("create the halt state: %w", err)
 	}
-	// No other verbs yet: WI-19 adds the issue verbs, and WI-11b and WI-18 register activation.Verb().
+	verifier, err := newVerifier(ctx, o, env, w, gc, verifyParts{audit: auditLog, gate: gate, scope: scope})
+	if err != nil {
+		return nil, err
+	}
+	// Only the halt verbs are registered. verifier.Verbs() (the lights-on and path-exception approvals) and
+	// activation.Verb() wait for WI-36c (#123): a non-control verb must not be wired until halted command comments stop
+	// polling GetComment every 30s (halt.md "Open items"). Until then lights-on approvals are unreachable. WI-19 adds
+	// the issue verbs.
 	router, err := loop.NewRouter(loop.RouterDeps{Authz: az, Reader: gc.reader, Now: env.Now, Logger: env.Logger, IssueVerbs: svc.Verbs(), Fence: gate},
 		loop.RouterConfig{Forge: githubForgeName})
 	if err != nil {
 		return nil, err
 	}
-	events, err := loop.NewEvents(loop.EventsDeps{Store: w.st, Scope: scope, Reader: gc.reader, Commands: router, Logger: env.Logger, Fence: gate},
+	events, err := loop.NewEvents(loop.EventsDeps{Store: w.st, Scope: scope, Reader: gc.reader, Commands: router, Logger: env.Logger, Fence: gate, Verify: verifier},
 		loop.EventsConfig{Forge: githubForgeName, InstallationID: installationID})
 	if err != nil {
 		return nil, err
 	}
+	tasks := serveTasks(events, svc, verifier)
 	host, _ := os.Hostname() // only names the lease owner
 	lp, err := loop.New(loop.Deps{
 		Store: w.st, Now: env.Now, Sleep: env.Sleep, Jitter: mrand.Float64, Logger: env.Logger,
-		Handlers: events.Handlers(), Tasks: []loop.Task{events.Task(), svc.Task(), svc.FenceTask()},
+		Handlers: events.Handlers(), Tasks: tasks,
 	}, loop.Config{Owner: fmt.Sprintf("%s/%d", host, os.Getpid())})
 	if err != nil {
 		return nil, err
@@ -545,13 +582,18 @@ func wire(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*serve
 	if err != nil {
 		return nil, err
 	}
-	return &serveApp{srv: srv, writer: gc.writer, reader: gc.reader, st: w.st}, nil
+	return &serveApp{srv: srv, writer: gc.writer, reader: gc.reader, st: w.st, tasks: tasks}, nil
 }
 
 // staticInstall serves the install config loaded at startup, as the halt service's source of the current config.
 type staticInstall struct{ cfg *install.Config }
 
 func (s staticInstall) Current(context.Context) (*install.Config, error) { return s.cfg, nil }
+
+// InstallRevision is the revision of the install config loaded at startup, the same for every repository.
+func (s staticInstall) InstallRevision(context.Context, forge.RepoID) (string, error) {
+	return s.cfg.Revision(), nil
+}
 
 // checkControlIssue refuses to start unless the control issue exists and is an issue, not a pull request (SEC-6): a
 // halt command on a pull request is denied, so a control issue that is one could never halt anything. Another error

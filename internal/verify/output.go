@@ -5,6 +5,7 @@ package verify
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -19,6 +20,10 @@ const (
 	itemLimit    = 200
 )
 
+// lightsOnRisk is the fixed line a lights-on verdict carries: what the install check could not rule out (#25).
+const lightsOnRisk = "\nThe branch rules' bypass list was not shown to the factory, so a push that bypasses the merge queue " +
+	"is not ruled out, and every merge needs an owner's lights-on approval of the exact head.\n"
+
 // Render is the check output of a verdict (PIP-1): the disposition and the stage by stage reasons, as the pull request
 // shows them. Every string that came from the forge, a plan, a pull request or a repository is escaped, and each field
 // is bounded, with a line saying how many items were left out.
@@ -27,6 +32,9 @@ func Render(v Verdict) forge.CheckOutput {
 		fmt.Sprintf("**Disposition:** %s\n", markdown.Code(string(v.Disposition), 32)),
 		fmt.Sprintf("**Route:** %s\n", markdown.Code(string(v.Route), 32)),
 		fmt.Sprintf("**Candidate:** %s\n", markdown.Code(v.CandidateSHA, 64)),
+	}
+	if slices.ContainsFunc(v.Stages, func(s Stage) bool { return slices.Contains(s.Reasons, ReasonListHidden) }) {
+		summary = append(summary, lightsOnRisk)
 	}
 	for _, s := range v.Stages {
 		line := fmt.Sprintf("- %s: %s", markdown.Code(s.ID, 64), markdown.Escape(string(s.Disposition), 32))

@@ -32,20 +32,25 @@ const (
 
 // Rules reasons. A reason is a fixed word.
 const (
-	ReasonEmptyRules          = "empty-rules"
-	ReasonEnforcementInactive = "enforcement-not-active"
-	ReasonNoMergeQueue        = "no-merge-queue"
-	ReasonMergeMethod         = "merge-method-not-merge"
-	ReasonGrouping            = "grouping-not-allgreen"
-	ReasonVerifyNotRequired   = "verify-check-not-pinned"
-	ReasonActivationRequired  = "activation-check-required"
-	ReasonRulesIncomplete     = "rules-incomplete"
-	ReasonAgentBypass         = "agent-reachable-bypass"
-	ReasonAppBypass           = "app-bypass"
-	ReasonListHidden          = "bypass-list-unknown"
-	ReasonAdminBypass         = "human-admin-bypass"
-	ReasonAdminsNotEnforced   = "admins-not-enforced"
-	ReasonUnpinnedCheck       = "required-check-unpinned"
+	ReasonEmptyRules           = "empty-rules"
+	ReasonEnforcementInactive  = "enforcement-not-active"
+	ReasonNoMergeQueue         = "no-merge-queue"
+	ReasonMergeMethod          = "merge-method-not-merge"
+	ReasonGrouping             = "grouping-not-allgreen"
+	ReasonVerifyNotRequired    = "verify-check-not-pinned"
+	ReasonActivationRequired   = "activation-check-required"
+	ReasonRulesIncomplete      = "rules-incomplete"
+	ReasonAgentBypass          = "agent-reachable-bypass"
+	ReasonAppBypass            = "app-bypass"
+	ReasonListHidden           = "bypass-list-unknown"
+	ReasonDirectPushUnverified = "direct-push-not-ruled-out"
+	ReasonAdminBypass          = "human-admin-bypass"
+	ReasonAdminsNotEnforced    = "admins-not-enforced"
+	ReasonUnpinnedCheck        = "required-check-unpinned"
+	// ReasonQueueUnreadable and ReasonMergesUnreadable are set by the repository pass, not by CheckRules: the forge
+	// could not show the merge queue or the merged pull requests completely, which refuses the install (SEC-2).
+	ReasonQueueUnreadable  = "merge-queue-unreadable"
+	ReasonMergesUnreadable = "observed-merges-unreadable"
 )
 
 // RulesDecision is the install check's verdict on the branch rules.
@@ -96,7 +101,8 @@ func RulesDigest(r forge.BranchRules) string {
 //     not allgreen, the factory's check is not required from the factory's own App, the contract-activation check is
 //     required, a required check is not pinned to an App, the rules are not complete, or any bypass entry is reachable by an agent (an App, a bot, a deploy key,
 //     a team, a write role, an unknown kind). An empty rule set is refused.
-//   - LightsOn: the rules hold and a ruleset's bypass list was not shown, so a bypass cannot be ruled out.
+//   - LightsOn: the rules hold and a ruleset's bypass list was not shown, so a bypass cannot be ruled out. The
+//     reasons say so: the list is hidden and a direct push that bypasses the merge queue is not ruled out.
 //   - Dark: otherwise. Human-only bypass (organization admins, the admin role) and admins not being held to the rules
 //     are listed as informational reasons.
 func CheckRules(r forge.BranchRules, factoryAppID string) RulesDecision {
@@ -150,7 +156,7 @@ func CheckRules(r forge.BranchRules, factoryAppID string) RulesDecision {
 		info = append(info, ReasonAdminsNotEnforced)
 	}
 	if r.BypassUnknown {
-		d.Mode, d.Reasons = RulesLightsOn, append([]string{ReasonListHidden}, info...)
+		d.Mode, d.Reasons = RulesLightsOn, append([]string{ReasonListHidden, ReasonDirectPushUnverified}, info...)
 		return d
 	}
 	d.Mode, d.Reasons = RulesDark, info

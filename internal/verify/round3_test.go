@@ -6,6 +6,7 @@ package verify_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -488,5 +489,100 @@ func TestVerify_ApprovalConflictsWithABodyEdit(t *testing.T) { // CON-8, SEC-10
 	}
 	if n := r.pendingCount(pr); n != 0 {
 		t.Errorf("pending approvals = %d, want 0", n)
+	}
+}
+
+// repoRowOf reads the repository row's mode, reasons and the PRs of its remembered groups.
+func (r *rig) repoRowOf() (mode string, reasons []string, members []int) {
+	r.t.Helper()
+	var row store.Row
+	err := r.st.Tx(r.t.Context(), func(ctx context.Context, tx store.Txn) error {
+		var gerr error
+		row, gerr = tx.Get(ctx, store.KindVerify, string(r.repo)+"/repo")
+		return gerr
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var st struct {
+		Mode    string   `json:"rules_mode"`
+		Reasons []string `json:"rules_reasons"`
+		Groups  []struct {
+			Members []struct {
+				PR int `json:"pr"`
+			} `json:"members"`
+		} `json:"groups"`
+	}
+	if err = jsonUnmarshal(row.Payload, &st); err != nil {
+		r.t.Fatal(err)
+	}
+	for _, g := range st.Groups {
+		for _, m := range g.Members {
+			members = append(members, m.PR)
+		}
+	}
+	return st.Mode, st.Reasons, members
+}
+
+// queueUnreadable has a published pass on a queue the repository pass saw, then an unreadable forge listing, with good
+// rules, so the unreadable listing alone refuses the install.
+func queueUnreadable(t *testing.T, op, wantReason string) {
+	t.Helper()
+	r := newRig(t, memStore)
+	pr, cand := ready(t, r)
+	r.ticks(3, pr) // a published pass the unreadable queue must revoke
+	if r.candidateState(pr, cand) != "published" || r.latest(cand).Conclusion != forge.ConclusionSuccess {
+		t.Fatalf("setup: state %s, %+v", r.candidateState(pr, cand), r.runs(cand))
+	}
+	if _, _, m := r.repoRowOf(); len(m) != 1 || m[0] != pr {
+		t.Fatalf("setup: remembered members %v", m)
+	}
+	if mode, reasons, _ := r.repoRowOf(); mode != string(verify.RulesDark) {
+		t.Fatalf("setup: the rules are good, so the install is dark: %s %v", mode, reasons)
+	}
+	if err := r.fg.InjectIncomplete(t.Context(), op); err != nil {
+		t.Fatal(err)
+	}
+	before := r.wanted(verify.PRSubject(forgeName, r.repo, pr))
+	if err := r.repoPass(); err != nil {
+		t.Fatalf("an incomplete read must be a refusal, not a stall: %v", err)
+	}
+	mode, reasons, members := r.repoRowOf()
+	if mode != string(verify.RulesRefused) || !slices.Contains(reasons, wantReason) || slices.Contains(reasons, verify.ReasonMergeMethod) {
+		t.Errorf("row = %s %v, want refused for %s alone", mode, reasons, wantReason)
+	}
+	if len(members) != 1 || members[0] != pr {
+		t.Errorf("the remembered groups were not kept: %v", members)
+	}
+	if after := r.wanted(verify.PRSubject(forgeName, r.repo, pr)); after <= before {
+		t.Errorf("the member was not woken (%d -> %d)", before, after)
+	}
+	if st := r.candidateState(pr, cand); st == "ejected" {
+		t.Error("an unreadable queue recorded an ejection")
+	}
+	// The member's own re-read sees the refusal and fails its candidate.
+	r.ticks(2, pr)
+	if r.latest(cand).Conclusion != forge.ConclusionFailure || r.candidateState(pr, cand) != "revoked" {
+		t.Errorf("the published pass was not revoked: state %s, %+v", r.candidateState(pr, cand), r.runs(cand))
+	}
+}
+
+func TestRereadRepo_QueueIncompleteStillRefuses_SEC2(t *testing.T) {
+	t.Parallel()
+	queueUnreadable(t, "MergeGroups", verify.ReasonQueueUnreadable)
+}
+
+func TestRereadRepo_ObservedMergesIncompleteStillRefuses_SEC2(t *testing.T) {
+	t.Parallel()
+	queueUnreadable(t, "ObservedMerges", verify.ReasonMergesUnreadable)
+}
+
+func TestRereadRepo_TransientErrorStillRetries(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, memStore)
+	r.flaky.groupsErr = errors.New("connection reset")
+	fn, err := r.v.RereadRepo(t.Context(), r.repo)
+	if err == nil || errors.Is(err, forge.ErrIncomplete) || fn != nil {
+		t.Fatalf("RereadRepo = %v, %v, want the transient error and nothing to apply", fn != nil, err)
 	}
 }

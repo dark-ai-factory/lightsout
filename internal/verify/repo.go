@@ -17,6 +17,10 @@ import (
 	"github.com/elliott-davis/lightsout/internal/store"
 )
 
+// watchSkew is the margin the first watch cutoff is moved back by, so a merge whose recorded time is a little before the
+// pass that observes it is not taken for history.
+const watchSkew = time.Minute
+
 // Audit targets and outcomes of the verifier's own records.
 const (
 	targetMergeWithoutVerdict = "merge-without-verdict"
@@ -72,6 +76,7 @@ type observedMerge struct {
 // it observed, and wakes the pull request subject of every member of an active group, in group order, and of every
 // ejected one. It collects no member's inputs: each member's own re-read does.
 func (v *Verifier) RereadRepo(ctx context.Context, repo forge.RepoID) (func(ctx context.Context, tx store.Txn) error, error) {
+	started := v.d.Clock().UTC()
 	info, err := v.d.Forge.GetRepo(ctx, repo)
 	if err != nil {
 		return nil, fmt.Errorf("get repo: %w", err)
@@ -84,21 +89,63 @@ func (v *Verifier) RereadRepo(ctx context.Context, repo forge.RepoID) (func(ctx 
 	if err != nil {
 		return nil, err
 	}
+	// A queue or merge list the forge could not show completely is a refusal, not a stall: the install is not safe
+	// while the factory cannot see the queue (SEC-2, PIP-2), and the refusal must reach the row for every member's
+	// re-read to see. Any other error is transient and retried.
 	groups, err := v.d.Forge.MergeGroups(ctx, repo)
-	if err != nil {
+	groupsKnown := true
+	switch {
+	case errors.Is(err, forge.ErrIncomplete):
+		groupsKnown = false
+		decision.Reasons = append(slices.Clone(decision.Reasons), ReasonQueueUnreadable)
+	case err != nil:
 		return nil, fmt.Errorf("list merge groups: %w", err)
 	}
 	merges, err := v.d.Forge.ObservedMerges(ctx, repo)
-	if err != nil {
+	mergesKnown := true
+	switch {
+	case errors.Is(err, forge.ErrIncomplete):
+		mergesKnown = false
+		decision.Reasons = append(slices.Clone(decision.Reasons), ReasonMergesUnreadable)
+	case err != nil:
 		return nil, fmt.Errorf("list observed merges: %w", err)
 	}
-	fresh, err := v.newMerges(ctx, repo, merges)
-	if err != nil {
-		return nil, err
+	if !groupsKnown || !mergesKnown {
+		decision.Mode = RulesRefused
 	}
 	now := v.d.Clock().UTC()
+	// The baseline: the repository is watched from the start of the first pass that writes its row, or the factory's
+	// start when that is earlier, less a margin for clock skew. Merges before it that the factory has no row for are
+	// history, not breaches (SEC-2). A merge that landed during the reads, or that triggered the pass, is after it.
+	watchFrom := started
+	if !v.cfg.WatchFrom.IsZero() && v.cfg.WatchFrom.Before(watchFrom) {
+		watchFrom = v.cfg.WatchFrom
+	}
+	cutoff := watchFrom.UTC().Add(-watchSkew).Truncate(time.Second)
+	var prev repoState
+	if err = v.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		var gerr error
+		prev, _, gerr = getRepoState(ctx, tx, repo)
+		return gerr
+	}); err != nil {
+		return nil, fmt.Errorf("read the repository row: %w", err)
+	}
+	if prev.WatchedSince != "" {
+		// An unparseable time fails closed: the cutoff is the zero time, so every unrecorded merge in the window is
+		// observed.
+		cutoff = time.Time{}
+		if t, perr := time.Parse(time.RFC3339Nano, prev.WatchedSince); perr == nil {
+			cutoff = t
+		}
+	}
+	var fresh []observedMerge
+	if mergesKnown {
+		if fresh, err = v.newMerges(ctx, repo, merges, cutoff); err != nil {
+			return nil, err
+		}
+	}
 	return func(ctx context.Context, tx store.Txn) error {
-		return v.applyRepo(ctx, tx, repo, decision, required, groups, fresh, now)
+		return v.applyRepo(ctx, tx, repo, decision, required, groups, fresh, groupsKnown, mergesKnown, now, cutoff)
 	}, nil
 }
 
@@ -111,6 +158,11 @@ func (v *Verifier) readRules(ctx context.Context, repo forge.RepoID, branch stri
 	case err != nil:
 		return RulesDecision{}, nil, fmt.Errorf("read the branch rules: %w", err)
 	}
+	if !v.cfg.RulesAudited {
+		// No auditor: a bypass list the reader shows empty is not evidence of an empty list, because GitHub hides it from a
+		// caller that may not write the ruleset. The bypass list is unknown, so every merge needs lights-on (#25, CON-8).
+		rules.BypassUnknown, rules.BypassOther, rules.EnforceAdmins = true, true, false
+	}
 	var checks []checkRef
 	for _, c := range rules.RequiredChecks {
 		checks = append(checks, checkRef{Context: c.Context, AppID: c.AppID})
@@ -120,22 +172,29 @@ func (v *Verifier) readRules(ctx context.Context, repo forge.RepoID, branch stri
 
 // newMerges finds the merges no row records yet, reads whether the factory had published its pass for each, and tells
 // the merge observers (which are idempotent, so a retry of the transaction is safe).
-func (v *Verifier) newMerges(ctx context.Context, repo forge.RepoID, merges []forge.ObservedMerge) ([]observedMerge, error) {
+//
+// A merge of a pull request the factory has no row for, from before the cutoff (the repository's watched-since time), is
+// baseline history: it is skipped before anything is read or told to anyone. A pull request with a row is always
+// recorded, because a member's re-read can run before the first repository pass.
+func (v *Verifier) newMerges(ctx context.Context, repo forge.RepoID, merges []forge.ObservedMerge, cutoff time.Time) ([]observedMerge, error) {
 	var out []observedMerge
 	for i := range merges {
 		m := merges[i]
 		var recorded bool
 		var st prState
+		var hasRow bool
 		err := v.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
 			var gerr error
-			st, _, gerr = getPR(ctx, tx, repo, m.PR)
+			var row store.Row
+			st, row, gerr = getPR(ctx, tx, repo, m.PR)
+			hasRow = row.Version != 0
 			recorded = gerr == nil && st.Merged != nil && st.Merged.Commit == m.MergedCommit
 			return gerr
 		})
 		if err != nil {
 			return nil, fmt.Errorf("read the row of pull request %d: %w", m.PR, err)
 		}
-		if recorded {
+		if recorded || (!hasRow && m.At.Before(cutoff)) {
 			continue
 		}
 		om, err := v.observe(ctx, repo, m, &st)
@@ -213,30 +272,26 @@ func publishTitle() string { return Render(Verdict{Disposition: Pass}).Title }
 
 // applyRepo is the repository pass's transaction. Subjects are woken before any row is written, so every transaction
 // takes the subject's lock before the row's.
-func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoID, rules RulesDecision, required []checkRef, groups []forge.MergeGroup, fresh []observedMerge, now time.Time) error {
+func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoID, rules RulesDecision, required []checkRef, groups []forge.MergeGroup, fresh []observedMerge, groupsKnown, mergesKnown bool, now, cutoff time.Time) error {
 	prev, prevRow, err := getRepoState(ctx, tx, repo)
 	if err != nil {
 		return err
 	}
 	next := repoState{
 		V: payloadVersion, RulesMode: string(rules.Mode), RulesReasons: rules.Reasons, RulesDigest: rules.Digest,
-		ReadAt: now.Format(time.RFC3339Nano), Checks: required,
+		ReadAt: now.Format(time.RFC3339Nano), Checks: required, WatchedSince: prev.WatchedSince,
+	}
+	if next.WatchedSince == "" {
+		next.WatchedSince = cutoff.Format(time.RFC3339Nano)
 	}
 	groupRows, wake, active := groupStates(groups)
 	next.Groups = groupRows
-	var ejected []int
 	merged := map[int]bool{}
 	for i := range fresh {
 		merged[fresh[i].merge.PR] = true
 	}
-	// Members that were in an active group and are neither in one now nor merged were ejected.
-	for gi := range prev.Groups {
-		for _, m := range prev.Groups[gi].Members {
-			if !merged[m.PR] && !active[m.PR] && !slices.Contains(ejected, m.PR) {
-				ejected = append(ejected, m.PR)
-			}
-		}
-	}
+	var ejected []int
+	next.Groups, next.Left, wake, ejected = settleGroups(&prev, next.Groups, wake, merged, active, groupsKnown, mergesKnown)
 	subjects := append(slices.Clone(wake), ejected...)
 	for i := range fresh {
 		subjects = append(subjects, fresh[i].merge.PR)
@@ -279,6 +334,58 @@ func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoI
 	return nil
 }
 
+// settleGroups decides what the row remembers of the groups, whom to wake and whom to record ejected, from what the pass
+// could read. Both lists readable: the live groups, and the remembered members (and the ones that left unclassified
+// earlier) that neither merged nor are live are ejected. Groups unreadable: the remembered groups and the unclassified
+// leavers are kept, the members woken so their re-reads see the refusal, and no ejection recorded. Merges unreadable:
+// the live groups are stored, the live members and the remembered ones that are no longer live are woken, and no
+// ejection is recorded, because a member that left may have merged or been ejected; those members are kept in Left so
+// the next pass that reads both classifies them.
+func settleGroups(prev *repoState, live []groupState, wake []int, merged, active map[int]bool, groupsKnown, mergesKnown bool) (groups []groupState, left, woken, ejected []int) {
+	switch {
+	case groupsKnown && mergesKnown:
+		return live, nil, wake, ejectedMembers(prev, merged, active)
+	case !groupsKnown:
+		return prev.Groups, prev.Left, memberPRs(prev.Groups), nil
+	}
+	left = slices.Clone(prev.Left)
+	for _, pr := range memberPRs(prev.Groups) {
+		if active[pr] {
+			continue
+		}
+		if !slices.Contains(wake, pr) {
+			wake = append(wake, pr)
+		}
+		if !slices.Contains(left, pr) {
+			left = append(left, pr)
+		}
+	}
+	return live, left, wake, nil
+}
+
+// ejectedMembers are the members of the remembered groups, and the ones that left unclassified, that were neither
+// merged nor are in an active group now.
+func ejectedMembers(prev *repoState, merged, active map[int]bool) []int {
+	var ejected []int
+	for _, pr := range append(memberPRs(prev.Groups), prev.Left...) {
+		if !merged[pr] && !active[pr] && !slices.Contains(ejected, pr) {
+			ejected = append(ejected, pr)
+		}
+	}
+	return ejected
+}
+
+// memberPRs are the pull requests of the groups, in group order.
+func memberPRs(groups []groupState) []int {
+	var prs []int
+	for gi := range groups {
+		for _, m := range groups[gi].Members {
+			prs = append(prs, m.PR)
+		}
+	}
+	return prs
+}
+
 // groupStates is the active groups as the repository row remembers them, the pull requests to wake in group order, and
 // the set of pull requests that are members now.
 func groupStates(groups []forge.MergeGroup) (states []groupState, wake []int, active map[int]bool) {
@@ -305,6 +412,9 @@ func (v *Verifier) recordEjected(ctx context.Context, tx store.Txn, repo forge.R
 	st, row, err := getPR(ctx, tx, repo, pr)
 	if err != nil || row.Version == 0 {
 		return err
+	}
+	if st.Merged != nil {
+		return nil // a merged pull request's candidate was not ejected, whatever the remembered groups say
 	}
 	changed := false
 	for i := range st.Candidates {

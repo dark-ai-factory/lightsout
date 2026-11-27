@@ -815,3 +815,47 @@ func TestTokenSourcesApp_JWTNeverInLogsOrErrors(t *testing.T) {
 		t.Errorf("the JWT leaked: %v / %s", err, logs.String())
 	}
 }
+
+func TestTokenSourcesInstallation(t *testing.T) { // SEC-2 #25
+	t.Parallel()
+	clock := &fakeClock{t: testNow}
+	ts := newTokenServer(t, clock)
+	ts.json("/app/installations/42", `{"id":42,"app_id":12345,"repository_selection":"selected","permissions":{"metadata":"read","administration":"write"}}`)
+	got, err := ts.sources(t, clock).Installation(t.Context(), 42)
+	want := github.Installation{ID: 42, AppID: 12345, RepositorySelection: "selected", Permissions: map[string]string{"metadata": "read", "administration": "write"}}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("Installation (-want +got):\n%s", diff)
+	}
+	if a := ts.auth[len(ts.auth)-1]; !strings.HasPrefix(a, "Bearer ") {
+		t.Errorf("Installation did not authenticate with a JWT: %q", a)
+	}
+	for name, body := range map[string]string{
+		"another installation": `{"id":43,"app_id":12345}`,
+		"another app":          `{"id":42,"app_id":999}`,
+		"no app":               `{"id":42}`,
+	} {
+		ts.json("/app/installations/42", body)
+		if _, err := ts.sources(t, clock).Installation(t.Context(), 42); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestTokenSourcesInstallation_NonNumericAppIDRefused(t *testing.T) { // SEC-2 #25
+	t.Parallel()
+	for _, appID := range []string{"Iv1.client-id", "0", "-5"} {
+		t.Run(appID, func(t *testing.T) {
+			t.Parallel()
+			clock := &fakeClock{t: testNow}
+			ts := newTokenServer(t, clock)
+			ts.json("/app/installations/42", `{"id":42,"app_id":12345,"permissions":{"metadata":"read"}}`)
+			src := ts.sources(t, clock, func(c *github.TokenConfig) { c.AppID = appID })
+			if got, err := src.Installation(t.Context(), 42); err == nil {
+				t.Errorf("Installation = %+v, want an error: the app ID cannot be compared", got)
+			}
+		})
+	}
+}

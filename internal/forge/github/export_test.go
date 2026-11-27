@@ -12,4 +12,4 @@ func SetOnWait(cfg *TokenConfig, fn func()) { cfg.onWait = fn }
 func GetOnlyTransport(inner http.RoundTripper) http.RoundTripper { return getOnly{inner: inner} }
 
 // AuditorHTTPClient exposes the HTTP client the auditor's API client sends through, so tests can try a write.
-func AuditorHTTPClient(a *RulesAuditor) *http.Client { return a.c.http }
+func AuditorHTTPClient(a *RulesAuditor) *http.Client { return a.admin.http }

@@ -173,13 +173,18 @@ pinned integration ID (`""` when unpinned, including classic `app_id: -1`). `Mer
 - **Merge queue.** A `merge_queue` rule's `parameters.merge_method` (MERGE, SQUASH, REBASE) and `grouping_strategy`
   (ALLGREEN, HEADGREEN) become `MergeMethod` and `MergeGrouping`. An absent or unknown value, or two merge queue rules that
   disagree, make the answer not `Complete`.
-- **`RulesAuditor`** (`auditor.go`). The ruleset-auditor App has `administration:write` (`AuditorPermissions`), which GitHub
+- **`RulesAuditor`** (`auditor.go`). The ruleset-auditor App has `administration:write` (`AuditorPermissions`, with
+  `metadata:read`, which GitHub always grants and the exact-grant mint check would otherwise refuse), which GitHub
   requires to show a ruleset's bypass list. Only the install-check component holds its key, and agents never get it. The
-  adapter is a typed client whose only method is `BranchRules`, over a transport that refuses any method but GET before it
-  sends (`ErrAuditorReadOnly`), and which is not a `CheckWriter`, `IssueWriter`, `MergeQueue` or `BranchPusher`. Every use is
-  audited by the caller (`verify.AuditedRules`: a `privileged-read` record on the repo branch, appended before the read).
-  With no auditor installed or configured the read token shows no list, the bypass list is unknown, and every merge needs
-  lights-on (CON-8). Human attestation was rejected.
+  adapter is a typed client whose only method is `BranchRules`, and it is not a `CheckWriter`, `IssueWriter`,
+  `MergeQueue` or `BranchPusher`. It holds two clients: the factory's read client (`AuditorConfig.Reader`, required) does
+  `/branches`, `/rules/branches` and `/branches/{b}/protection`, and the auditor's own client does only
+  `GET /repositories/{id}/rulesets/{n}` (`Client.branchRules` takes the ruleset client as a parameter). Its transport
+  refuses any method but GET and any path that does not match `^/(api/v3/)?repositories/[0-9]+/rulesets/[0-9]+$`, before
+  anything is sent (`ErrAuditorReadOnly`). Every use is audited by the caller (`verify.AuditedRules`: a `privileged-read`
+  record on the repo branch, appended before the read). With no auditor installed or configured the read token shows no
+  list, and the factory treats the bypass list as unknown whatever the reader showed (`verify.Config.RulesAudited` false
+  forces `BypassUnknown`), so every merge needs lights-on (CON-8). Human attestation was rejected.
 - **Reading rulesets.** Every ruleset is read as `GET /repositories/{id}/rulesets/{id}?includes_parents=true`, which
   works with repository-level permission and also serves organization rulesets that apply. `/orgs/{org}/rulesets` is
   never used. A ruleset that the branch rules named and that cannot be read (404 or anything else) is `ErrIncomplete`,
@@ -191,6 +196,78 @@ pinned integration ID (`""` when unpinned, including classic `app_id: -1`). `Mer
   enforced rules, so a weaker value is a signal worth surfacing. `EnforceAdmins` is the AND of the sources, and is
   false when no source held admins to anything.
 - A branch with no rules is an empty, Complete set, and WI-18 must fail on it (WI-08 note).
+
+### Merge queue reads (WI-18a, PIP-2)
+
+`MergeGroups` and `ObservedMerges` are the read half of WI-12g (`queue.go`, both GraphQL). `Enqueue`, `Dequeue` and
+`QueueEntries`, and their write token, stay with WI-12g.
+
+- **`MergeGroups`.** `GetRepo` gives the owner, name and default branch, then one query reads
+  `repository.mergeQueue(branch).entries(first: 100)` with each entry's `position`, `state`, `pullRequest`
+  (`number`, `headRefOid`), `baseCommit` and `headCommit` (with its first three parents). The cap is `maxQueueEntries` = 100.
+  These are `ErrIncomplete`: a `databaseId` other than the repository's (rename safety); `totalCount` over the nodes read
+  or over the cap; a null pull request; a number that is not positive or a `headRefOid` that is not a full lowercase
+  40- or 64-digit SHA; a duplicate pull request number or position; a null `headCommit` in any state but `QUEUED`;
+  and, for an entry with a `headCommit`, anything but exactly two parents with `parents[0]` equal to `baseCommit.oid`
+  and `parents[1]` equal to `headRefOid` (so a squash or rebase queue fails here), a null `baseCommit` or a malformed SHA.
+  A `QUEUED` entry with no `headCommit` is not in a group yet and is left out. A null `mergeQueue`, or no entries, is no
+  groups. Entries are sorted by position. An entry continues the current group when its `baseCommit` equals the previous
+  built entry's `headCommit`; otherwise it starts a group. A group is `{BaseSHA: first baseCommit, Members in order,
+  CandidateSHA: the last member's}`, always active. A `headCommit` shared by two entries (a fork) is `ErrIncomplete`.
+  The `baseCommit` chaining and the parent order are **unconfirmed against live GitHub** (WI-40); a wrong assumption
+  fails closed, because the validation returns `ErrIncomplete` instead of a guessed group. `gh-readonly-queue` refs are
+  not read and there is no commit cache.
+- **`ObservedMerges`.** One query reads the merged pull requests into the default branch, `first: 100`, ordered by
+  `UPDATED_AT` descending (GitHub has no `MERGED_AT` order): `number`, `headRefOid`, `mergedAt`, `mergeCommit` and
+  `mergedBy`. The window is `maxObservedMerges` = 100. A merge is missed only if 100 or more other merged pull requests
+  into the base were updated after it before the next pass, and anyone who can comment on or label a merged pull request
+  (on a public repository, any user) can drive that number. Overflow detection (against the last pass, or by walking the
+  default branch's history) is WI-18s. A `databaseId` mismatch, a null `mergeCommit`, a malformed SHA or a missing `mergedAt`
+  is `ErrIncomplete`. `mergedBy` is a User or Bot with its `databaseId`; any other type is `ActorUnknown`, and null is the
+  zero `Actor`.
+- **Consumer.** An `ErrIncomplete` from either call is a refusal in `verify.RereadRepo`, not a stall: the repository row
+  is written refused with `merge-queue-unreadable` or `observed-merges-unreadable`, keeps its remembered groups, records
+  no ejection and no merge, and wakes the members of the remembered groups, whose re-reads fail their candidates.
+  A member re-read that finds the queue unreadable while the row is not yet refused writes nothing, returns the error and
+  wakes the repository pass, which records the refusal.
+
+**Install requirement for the verify check (WI-18a, until WI-18m).** GitHub required checks match by name, App and SHA,
+not by branch. WI-18a writes the admission `Admitted` success live on every eligible pull request head, and that success
+satisfies any branch's or ruleset's requirement of `lightsout/verify` for the same commit. Until WI-18m enforces it, an
+install must not require `lightsout/verify` on any branch or ruleset other than the queue-protected default branch.
+
+### Auditor custody (#25, SEC-2)
+
+The auditor is a separate GitHub App, installation and key, wired by `--github-auditor-app-id`,
+`--github-auditor-installation-id` and `--github-auditor-private-key-file` (all or none).
+
+- `serve` refuses to start when the auditor's public key equals the factory's, when `GET /app` for the auditor's JWT
+  returns the factory's App ID (one App with two keys) or any ID but the flag's, or when its installation (read with
+  `TokenSources.Installation`) grants anything but `metadata:read` and `administration`, or no administration.
+- One token per scoped repository, each with `repository_ids` of that one repository and exactly
+  `metadata:read` and `administration:write`, minted once at startup so a bad grant stops the start. Each is cached and
+  refreshed by its `TokenSource` (a token lives at most an hour and is refreshed at most halfway).
+- The token is used only for `GET /repositories/{id}/rulesets/{n}`, through the path-allowlisted GET-only transport, behind
+  `AuditedRules`, which appends a `privileged-read` record before each read. It is never given to the loop, the readers,
+  the writers or a session: the sources and clients live only in the `rulesByRepo` value passed as `verify.Deps.Rules`,
+  and a repository without an auditor is an error, never a fallback to the read token.
+- These are guards against code mistakes, **not a compromise boundary**. A compromise of the serve process yields the key
+  and every token. Isolating the key in a GET-only sidecar, minting per read and alerting out of band on ruleset changes
+  is WI-18r.
+- Without the flags, `serve` logs `rules_auditor_not_configured`: the bypass list is unknown, so every merge needs
+  lights-on, a direct push is not ruled out, and lights-on approvals are unavailable until WI-36c lands (decision #25).
+- The App must subscribe to `repository_ruleset`, `branch_protection_rule`, `branch_protection_configuration` and `merge_group`. A repository ruleset event
+  wakes the repository's verify subject; an organization-level one carries no repository and is refused as
+  `ErrMissingScope` until WI-18t fans it out.
+
+### To confirm live (WI-40)
+
+- The `mergeQueue` entries' `baseCommit` chaining and the parent order of `headCommit`.
+- Whether the read token can read `mergeQueue`.
+- What `mergedBy` is for a queue merge.
+- Whether `/branches/{b}` needs `contents:read` (moot for the auditor, which never calls it).
+- The real `gh-readonly-queue` ref names, for the fake.
+- Whether a later failing `lightsout/verify` on a locked group's candidate stops the merge (the halt window).
 
 ### Jobs (PIP-2, CON-4, SEC-11)
 
@@ -302,15 +379,18 @@ WI-40.
 | `--github-app-id` | required, numeric |
 | `--github-private-key-file` | required, PEM |
 | `--github-webhook-secret-file` | repeatable, at least one (rotation). Each is read once, bounded, trimmed of its trailing newline, and must not be empty |
+| `--github-auditor-app-id`, `--github-auditor-installation-id`, `--github-auditor-private-key-file` | the ruleset auditor (#25), optional and all or none. See "Auditor custody" |
 | `--repository` | repeatable, at least one, a numeric repository ID |
 
 Startup order: the install config, the secret files, the store and the checkpoint directory, then the GitHub
 credentials. `GET /app` must name the App ID of the flag, and both the read and the write token are minted at once, so
 a bad key, a revoked installation, a downgraded grant or a wrong App stops the start. Then the bot account is resolved
-and the clients built, then the scope, audit log, authorizer, router (no verbs yet: WI-19 adds issue verbs, WI-11b and
-WI-18 register `activation.Verb()`), event handlers, loop and HTTP handler. Only then does `server.Run` verify the audit
-chains against the checkpoints, and only after that does it listen. The write client is kept on the built app for
-WI-17 and WI-18.
+and the clients built, then the scope, audit log, authorizer, the halt service, the verify orchestrator (with the
+auditor, when configured) and the router (halt verbs only: the verify and activation verbs wait for WI-36c, #123, and
+WI-19 adds issue verbs), event handlers, loop and HTTP handler. The loop's tasks include `verify-revoke-halted`. Only
+then does `server.Run` verify the audit chains against the checkpoints, and only after that does it listen. The write
+client posts the halt notices and verify's check runs and labels. Verify's queue writes (`Enqueue`, `QueueEntries`) answer
+an error until WI-12g.
 
 ## Plan for 12c
 

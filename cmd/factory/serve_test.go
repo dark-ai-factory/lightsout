@@ -61,6 +61,25 @@ type fakeGitHub struct {
 	seen        []seenRequest
 	// issues are the issues of repository 7 that GET /repositories/7/issues/{n} knows. Issue 5 is the control issue.
 	issues map[int]fakeIssue
+
+	// auditorApp is the ID of the ruleset-auditor App the fake knows: a JWT issued by it gets auditorReports from
+	// GET /app, and its installation answers installPerms. rules is the answer of the branch rules route.
+	auditorApp, auditorReports string
+	installPerms               map[string]string
+	// emptyBypassToAll makes the ruleset route show "bypass_actors":[] to every token, the auditor's or not.
+	emptyBypassToAll bool
+	// commentBody, when set, is the body of every issue comment the fake serves.
+	commentBody string
+	// queued, when set, is the merge commit of the one queue entry (pull request 9) the fake's merge queue shows.
+	queued string
+	rules  string
+	// all is every request the fake received, whatever its route.
+	all []seenRequest
+	// missed are the requests no route answered.
+	missed []string
+	// runs are the check runs posted to repository 7, and labels the labels posted per issue.
+	runs   []map[string]any
+	labels map[int][]string
 }
 
 // fakeIssue is one issue of the fake GitHub: a pull request has the pull_request member and the PullRequest node type.
@@ -72,11 +91,15 @@ type seenRequest struct{ Method, Path, Auth string }
 type tokenBody struct {
 	RepositoryIDs []int64           `json:"repository_ids"`
 	Permissions   map[string]string `json:"permissions"`
+	Installation  string            `json:"-"`
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	t.Helper()
-	f := &fakeGitHub{appID: serveAppID, issues: map[int]fakeIssue{5: {}}}
+	f := &fakeGitHub{
+		appID: serveAppID, issues: map[int]fakeIssue{5: {}}, rules: `[]`, labels: map[int][]string{},
+		installPerms: map[string]string{"metadata": "read", "administration": "write"},
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repositories/7/issues/{number}", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.PathValue("number"))
@@ -97,34 +120,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		}
 		_ = json.NewEncoder(w).Encode(doc)
 	})
-	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Variables struct {
-				IDs []string `json:"ids"`
-			} `json:"variables"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		nodes := []any{}
-		for _, id := range in.Variables.IDs {
-			n, _ := strconv.Atoi(strings.TrimPrefix(id, "I_"))
-			f.mu.Lock()
-			is, ok := f.issues[n]
-			f.mu.Unlock()
-			if !ok {
-				nodes = append(nodes, nil)
-				continue
-			}
-			typ := "Issue"
-			if is.pr {
-				typ = "PullRequest"
-			}
-			nodes = append(nodes, map[string]any{
-				"__typename": typ, "id": id, "number": n, "repository": map[string]any{"databaseId": 7},
-				"lastEditedAt": nil, "timelineItems": map[string]any{"nodes": []any{}},
-			})
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"nodes": nodes}})
-	})
+	mux.HandleFunc("POST /graphql", f.graphql)
 	mux.HandleFunc("GET /app", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -133,6 +129,9 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		f.mu.Lock()
 		f.appHits++
 		id := f.appID
+		if f.auditorApp != "" && jwtIssuer(r.Header.Get("Authorization")) == f.auditorApp {
+			id = f.auditorReports
+		}
 		f.mu.Unlock()
 		fmt.Fprintf(w, `{"id":%s,"slug":"lightsout-factory"}`, id)
 	})
@@ -147,23 +146,36 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	mux.HandleFunc("POST /repositories/7/check-runs", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
 		var in struct {
-			Name    string `json:"name"`
-			HeadSHA string `json:"head_sha"`
+			Name       string         `json:"name"`
+			HeadSHA    string         `json:"head_sha"`
+			Status     string         `json:"status"`
+			Conclusion string         `json:"conclusion"`
+			Output     map[string]any `json:"output"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		var conclusion any
+		if in.Conclusion != "" {
+			conclusion = in.Conclusion
+		}
+		f.mu.Lock()
+		doc := map[string]any{
+			"id": 9 + len(f.runs), "name": in.Name, "head_sha": in.HeadSHA, "status": in.Status, "conclusion": conclusion,
+			"started_at": "2026-06-01T12:00:00Z", "completed_at": "2026-06-01T12:00:00Z", "app": map[string]any{"id": 12345},
+			"output": in.Output,
+		}
+		f.runs = append(f.runs, doc)
+		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": 9, "name": in.Name, "head_sha": in.HeadSHA, "status": "queued", "conclusion": nil,
-			"started_at": "2026-06-01T12:00:00Z", "app": map[string]any{"id": 12345},
-		})
+		_ = json.NewEncoder(w).Encode(doc)
 	})
 	mux.HandleFunc("POST /repositories/7/issues/5/comments", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r) // the reader must never get here
 		w.WriteHeader(http.StatusCreated)
 	})
-	mux.HandleFunc("POST /app/installations/42/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /app/installations/{id}/access_tokens", func(w http.ResponseWriter, r *http.Request) {
 		var req tokenBody
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		req.Installation = r.PathValue("id")
 		f.mu.Lock()
 		f.tokenReq = append(f.tokenReq, req)
 		status, omit := f.tokenStatus, f.omitGrant
@@ -189,9 +201,69 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			"permissions": perms, "repository_selection": "selected", "repositories": repos,
 		})
 	})
-	f.srv = httptest.NewServer(mux)
+	f.verifyRoutes(mux)
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.all = append(f.all, seenRequest{r.Method, r.URL.Path, r.Header.Get("Authorization")})
+		f.mu.Unlock()
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// graphql answers the GraphQL queries: the merge queue and merged pull requests of repository 7 (empty), and the nodes query.
+func (f *fakeGitHub) graphql(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Query     string `json:"query"`
+		Variables struct {
+			IDs []string `json:"ids"`
+		} `json:"variables"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	switch {
+	case strings.Contains(in.Query, "mergeQueue"):
+		f.mu.Lock()
+		queued := f.queued
+		f.mu.Unlock()
+		if queued != "" {
+			// One entry for pull request 9, whose merge commit is queued, a two-parent merge of the base and the head.
+			fmt.Fprintf(w, `{"data":{"repository":{"databaseId":7,"mergeQueue":{"entries":{"totalCount":1,"nodes":[{"position":1,"state":"AWAITING_CHECKS",`+
+				`"pullRequest":{"number":9,"headRefOid":%q},"baseCommit":{"oid":%q},"headCommit":{"oid":%q,"parents":{"nodes":[{"oid":%q},{"oid":%q}]}}}]}}}}}`,
+				prHeadSHA, prBaseSHA, queued, prBaseSHA, prHeadSHA)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"repository":{"databaseId":7,"mergeQueue":null}}}`)
+		return
+	case strings.Contains(in.Query, "states:MERGED"):
+		_, _ = io.WriteString(w, `{"data":{"repository":{"databaseId":7,"pullRequests":{"nodes":[]}}}}`)
+		return
+	}
+	nodes := []any{}
+	for _, id := range in.Variables.IDs {
+		n, _ := strconv.Atoi(strings.TrimPrefix(id, "I_"))
+		f.mu.Lock()
+		is, ok := f.issues[n]
+		f.mu.Unlock()
+		if !ok {
+			nodes = append(nodes, nil)
+			continue
+		}
+		typ := "Issue"
+		if is.pr {
+			typ = "PullRequest"
+		}
+		nodes = append(nodes, map[string]any{
+			"__typename": typ, "id": id, "number": n, "repository": map[string]any{"databaseId": 7},
+			"lastEditedAt": nil, "timelineItems": map[string]any{"nodes": []any{}},
+		})
+	}
+	out, err := json.Marshal(map[string]any{"data": map[string]any{"nodes": nodes}})
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	_, _ = w.Write(out)
 }
 
 func (f *fakeGitHub) record(r *http.Request) {
@@ -230,6 +302,10 @@ type serveRig struct {
 	pem    string
 	logs   *syncBuffer
 	stderr *syncBuffer
+	// deliveries counts the webhook deliveries of this rig, for their IDs.
+	deliveries atomic.Int64
+	// now, when set, is the clock of the serve environment instead of the wall clock.
+	now func() time.Time
 }
 
 type syncBuffer struct {
@@ -293,8 +369,12 @@ func newServeRig(t *testing.T) *serveRig {
 }
 
 func (r *serveRig) env(ln net.Listener) serveEnv {
+	now := time.Now
+	if r.now != nil {
+		now = r.now
+	}
 	return serveEnv{
-		Now: time.Now, Sleep: sleepCtx, Stderr: r.stderr, Listener: ln,
+		Now: now, Sleep: sleepCtx, Stderr: r.stderr, Listener: ln,
 		Logger: slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	}
 }

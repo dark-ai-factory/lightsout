@@ -94,6 +94,18 @@ func TestParse(t *testing.T) { // NFR-5
 			forge.EventHint{Event: "membership", Action: "removed", RepositoryID: "-", Subject: sub{ID: "5", Related: "6"}},
 		},
 		{
+			"repository_ruleset", "repository_ruleset", `{"action":"edited",` + scope + `,"repository_ruleset":{"id":77}}`,
+			forge.EventHint{Event: "repository_ruleset", Action: "edited", Subject: sub{ID: "77"}},
+		},
+		{
+			"branch_protection_rule", "branch_protection_rule", `{"action":"edited",` + scope + `,"rule":{"id":88}}`,
+			forge.EventHint{Event: "branch_protection_rule", Action: "edited", Subject: sub{ID: "88"}},
+		},
+		{
+			"branch_protection_configuration", "branch_protection_configuration", `{"action":"disabled",` + scope + `}`,
+			forge.EventHint{Event: "branch_protection_configuration", Action: "disabled", Subject: sub{ID: "7"}},
+		},
+		{
 			"repository", "repository", `{"action":"renamed",` + scope + `}`,
 			forge.EventHint{Event: "repository", Action: "renamed", Subject: sub{ID: "7"}},
 		},
@@ -248,5 +260,18 @@ func TestParseTruncatesLongRepositoryLists(t *testing.T) { // NFR-5
 	}
 	if len(h.Subject.RemovedRepositoryIDs) != forge.MaxHintRepositories || !h.Subject.Truncated {
 		t.Errorf("removed = %d, truncated = %v", len(h.Subject.RemovedRepositoryIDs), h.Subject.Truncated)
+	}
+}
+
+func TestParseHint_OrgRulesetWithoutRepositoryRefused(t *testing.T) { // SEC-2, WI-18t
+	t.Parallel()
+	for event, body := range map[string]string{
+		"repository_ruleset":              `{"action":"edited","installation":{"id":42},"repository_ruleset":{"id":77}}`,
+		"branch_protection_rule":          `{"action":"edited","installation":{"id":42},"rule":{"id":88}}`,
+		"branch_protection_configuration": `{"action":"disabled","installation":{"id":42}}`,
+	} {
+		if _, err := github.Parse(event, []byte(body)); !errors.Is(err, forge.ErrMissingScope) {
+			t.Errorf("%s without a repository: error = %v, want ErrMissingScope", event, err)
+		}
 	}
 }

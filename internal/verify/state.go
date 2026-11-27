@@ -139,6 +139,12 @@ type repoState struct {
 	RulesDigest  string       `json:"rules_digest"`
 	ReadAt       string       `json:"read_at"`
 	Groups       []groupState `json:"groups"`
+	// WatchedSince (RFC3339Nano) is the start of the watch: the first pass's start (or the factory's start) less a skew margin, set by the first pass that wrote the row. A merge before it of a pull
+	// request the factory has no row for is baseline history, not a breach (SEC-2). It never changes once set.
+	WatchedSince string `json:"watched_since,omitempty"`
+	// Left are members that left the remembered groups during a pass whose merges could not be read, so neither a merge
+	// nor an ejection could be told apart. The next pass that reads both classifies them (SEC-2).
+	Left []int `json:"left,omitempty"`
 	// Checks are the branch's required checks, from the rules read.
 	Checks []checkRef `json:"checks"`
 }

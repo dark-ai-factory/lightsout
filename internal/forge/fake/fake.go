@@ -175,7 +175,7 @@ func (f *Forge) repo(id forge.RepoID) (*repoRec, error) {
 
 // InjectIncomplete makes every later call of the named operation fail with ErrIncomplete and a nil result, as a
 // truncated forge answer would. The operations are the method names ListComments, ListReviews, Compare, Commits,
-// ListJobExecutions and Tree.
+// ListJobExecutions, Tree, MergeGroups and ObservedMerges.
 func (f *Forge) InjectIncomplete(ctx context.Context, op string) error {
 	release, err := f.acquire(ctx)
 	if err != nil {
@@ -183,6 +183,17 @@ func (f *Forge) InjectIncomplete(ctx context.Context, op string) error {
 	}
 	defer release()
 	f.faults[op] = true
+	return nil
+}
+
+// ClearIncomplete undoes [Forge.InjectIncomplete] for the named operation.
+func (f *Forge) ClearIncomplete(ctx context.Context, op string) error {
+	release, err := f.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	delete(f.faults, op)
 	return nil
 }
 

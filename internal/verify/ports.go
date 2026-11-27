@@ -150,6 +150,8 @@ type Denials = authz.Auditor
 // a queue entry (SEC-6).
 type HaltState interface {
 	HaltedNow(ctx context.Context) (bool, error)
+	// StateNow is HaltedNow with the revision of the halt state, which changes on every transition.
+	StateNow(ctx context.Context) (halted bool, revision string, err error)
 }
 
 // RepoSource lists the repositories the installation manages. A *loop.StaticScope is one.
@@ -202,8 +204,13 @@ type Config struct {
 	// TemplateVersion is the build version audit records carry for the factory actor.
 	TemplateVersion string
 	// RulesAudited says the rules reader is the ruleset auditor (#25): its reads are audited and its bypass lists
-	// are shown. Without it every read shows an unknown bypass list and every merge needs lights-on.
+	// are shown. Without it the factory treats every bypass list as unknown, whatever the reader showed, and every merge
+	// needs lights-on.
 	RulesAudited bool
+	// WatchFrom is when the factory started. The first watch cutoff of a repository is no later than it (less a skew
+	// margin), so a merge that landed while the factory was starting is not taken for history (SEC-2). Zero means the
+	// start of the first pass.
+	WatchFrom time.Time
 	// Authz is the install's authorization configuration.
 	Authz authz.Config
 	// PendingTimeout is how long a gate may stay pending. Default 2 hours.
@@ -245,6 +252,8 @@ type Verifier struct {
 	rules RulesReader
 	// grammar parses an approval comment again, as the router does.
 	grammar *loop.Grammar
+	// revokePace paces [Verifier.RevokeHalted]. The mutex is never held across store or forge I/O.
+	revokePace revokePace
 }
 
 // New validates the configuration and the dependencies.
@@ -312,6 +321,15 @@ func (noRoles) HasRole(context.Context, authz.Principal, authz.Role, authz.Targe
 
 // RevokeEvery is how often the revocation task should run.
 func (v *Verifier) RevokeEvery() time.Duration { return v.cfg.RevokeEvery }
+
+// stateNow reads the halt state and its revision from the store, bypassing any cache.
+func (v *Verifier) stateNow(ctx context.Context) (bool, string, error) {
+	halted, rev, err := v.d.Halt.StateNow(ctx)
+	if err != nil {
+		return false, "", fmt.Errorf("read the halt state: %w", err)
+	}
+	return halted, rev, nil
+}
 
 // haltedNow reads the halt state from the store, bypassing any cache.
 func (v *Verifier) haltedNow(ctx context.Context) (bool, error) {

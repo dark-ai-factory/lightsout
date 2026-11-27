@@ -221,3 +221,30 @@ func TestRevokeHalted_NoopWhenRunning(t *testing.T) { // SEC-6
 		}
 	})
 }
+
+func TestVerifier_TaskRunsRevokeHalted_SEC6(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, memStore)
+	task := r.v.Task()
+	if task.Name != "verify-revoke-halted" || task.Every != 2*time.Second || task.Run == nil {
+		t.Fatalf("Task = %+v, want verify-revoke-halted every 2s", task)
+	}
+	pr, cand := ready(t, r)
+	r.ticks(2, pr)
+	if r.successes(cand) != 1 {
+		t.Fatalf("setup: %+v", r.runs(cand))
+	}
+	if err := task.Run(t.Context()); err != nil || r.latest(cand).Conclusion != forge.ConclusionSuccess {
+		t.Fatalf("an unhalted run changed the pass: %v %+v", err, r.latest(cand))
+	}
+	r.halt.set(true)
+	if err := task.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if latest := r.latest(cand); latest.Conclusion != forge.ConclusionFailure || !strings.Contains(latest.Output.Summary, "halted") {
+		t.Fatalf("latest = %+v, want a halted failure", latest)
+	}
+	if st := r.candidateState(pr, cand); st != "revoked" {
+		t.Errorf("state = %s, want revoked", st)
+	}
+}

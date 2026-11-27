@@ -189,18 +189,26 @@ type fakeHalt struct {
 	halted bool
 	// armed makes the state flip to halted after the first read that follows [fakeHalt.armFlip].
 	armed, seen bool
+	// gen counts transitions, like the real halt state's generation; it is the revision.
+	gen int
 }
 
-func (f *fakeHalt) HaltedNow(context.Context) (bool, error) {
+func (f *fakeHalt) HaltedNow(ctx context.Context) (bool, error) {
+	h, _, err := f.StateNow(ctx)
+	return h, err
+}
+
+func (f *fakeHalt) StateNow(context.Context) (bool, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.armed {
-		if f.seen {
+		if f.seen && !f.halted {
 			f.halted = true
+			f.gen++
 		}
 		f.seen = true
 	}
-	return f.halted, nil
+	return f.halted, "rev-" + strconv.Itoa(f.gen), nil
 }
 
 // armFlip makes the next read answer as before and every read after it answer halted: a halt that comes while a
@@ -216,6 +224,9 @@ func (f *fakeHalt) Halted(ctx context.Context, _ store.Txn) (bool, error) { retu
 func (f *fakeHalt) set(h bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.halted != h {
+		f.gen++
+	}
 	f.halted, f.armed = h, false
 }
 
@@ -259,10 +270,40 @@ type flakyForge struct {
 	isFrozen   bool
 	// staleCalls makes the next calls of MergeGroups answer the frozen listing even after [flakyForge.thawGroups].
 	staleCalls int
+	// groupsErr, when set, is what MergeGroups answers, as a transient failure.
+	groupsErr error
 	// execErr, when set, is what ListJobExecutions answers.
 	execErr error
 	// enqueueNeedsPass makes Enqueue fail unless the head's latest factory verify run is a completed success.
 	enqueueNeedsPass bool
+	// groupCalls counts MergeGroups per repository and runCalls the ListCheckRuns calls.
+	groupCalls map[forge.RepoID]int
+	runCalls   int
+}
+
+// forgeCalls is the number of MergeGroups and ListCheckRuns calls so far.
+func (f *flakyForge) forgeCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := f.runCalls
+	for _, c := range f.groupCalls {
+		n += c
+	}
+	return n
+}
+
+// groupCallsOf is the number of MergeGroups calls for repo.
+func (f *flakyForge) groupCallsOf(repo forge.RepoID) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.groupCalls[repo]
+}
+
+func (f *flakyForge) ListCheckRuns(ctx context.Context, repo forge.RepoID, sha string) ([]forge.CheckRun, error) {
+	f.mu.Lock()
+	f.runCalls++
+	f.mu.Unlock()
+	return f.Forge.ListCheckRuns(ctx, repo, sha)
 }
 
 func (f *flakyForge) ObservedMerges(ctx context.Context, repo forge.RepoID) ([]forge.ObservedMerge, error) {
@@ -277,6 +318,15 @@ func (f *flakyForge) ObservedMerges(ctx context.Context, repo forge.RepoID) ([]f
 
 func (f *flakyForge) MergeGroups(ctx context.Context, repo forge.RepoID) ([]forge.MergeGroup, error) {
 	f.mu.Lock()
+	if f.groupCalls == nil {
+		f.groupCalls = map[forge.RepoID]int{}
+	}
+	f.groupCalls[repo]++
+	if f.groupsErr != nil {
+		err := f.groupsErr
+		f.mu.Unlock()
+		return nil, err
+	}
 	frozen, is := f.frozen, f.isFrozen
 	if f.staleCalls > 0 {
 		f.staleCalls--
@@ -486,6 +536,8 @@ type rigOpts struct {
 	files       map[string]string
 	noRouter    bool
 	skipRepoRow bool
+	watchFrom   bool     // the factory started at the rig's first instant
+	extraRepos  []string // repositories the revocation task sweeps after the rig's own
 }
 
 func goodRulesFor(appID string) forge.BranchRules {
@@ -505,6 +557,10 @@ func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {
 	ctx := t.Context()
 	clock := storetest.NewClock()
 	now := func() time.Time { return clock.Now().UTC() }
+	var watchFrom time.Time
+	if o.watchFrom {
+		watchFrom = clock.Now()
+	}
 	r := &rig{t: t, clock: clock, st: mk(t, clock.Now), changes: map[int]map[string]string{}}
 	r.fg = fake.New(now)
 	r.flaky = &flakyForge{Forge: r.fg, shortHead: map[string]bool{}}
@@ -555,11 +611,11 @@ func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {
 	}
 	r.v, err = verify.New(verify.Deps{
 		Store: r.st, Forge: r.flaky, Rules: r.fg, Policy: r.pol, Install: r.inst, Plans: r.plans, Proposals: r.props, Reviews: r.reviews,
-		Identities: r.fg, Denials: r.denials, Halt: r.halt, Repos: repos{string(r.repo)}, MergeObservers: []verify.MergeObserver{r.rec},
+		Identities: r.fg, Denials: r.denials, Halt: r.halt, Repos: repoList(r.repo, o.extraRepos), MergeObservers: []verify.MergeObserver{r.rec},
 		RunObservers: []verify.RunObserver{r.rec}, Clock: now, Logger: slog.New(slog.DiscardHandler),
 	}, verify.Config{
 		Forge: forgeName, FactoryAppID: r.fg.FactoryAppID(), FactoryActorID: "wl-factory", TemplateVersion: buildVer,
-		RulesAudited: !o.unaudited, Authz: authz.Config{Forge: forgeName, InstallID: installID},
+		RulesAudited: !o.unaudited, WatchFrom: watchFrom, Authz: authz.Config{Forge: forgeName, InstallID: installID},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1034,4 +1090,9 @@ type tgt struct {
 // lightsOnRules are rules whose bypass list the factory cannot see: every merge needs a lights-on approval (#25).
 func lightsOnRules(r *forge.BranchRules) {
 	r.BypassUnknown, r.BypassOther, r.EnforceAdmins = true, true, false
+}
+
+// repoList is the repositories a rig's verifier sweeps: its own, then extra.
+func repoList(own forge.RepoID, extra []string) repos {
+	return append(repos{string(own)}, extra...)
 }

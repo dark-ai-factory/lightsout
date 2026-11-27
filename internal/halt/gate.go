@@ -51,6 +51,25 @@ func (g *Gate) HaltedNow(ctx context.Context) (bool, error) {
 	return halted, nil
 }
 
+// StateNow reads the halt state in a transaction of its own and returns whether it is halted with the revision of the
+// state row, which changes on every transition. [Verifier.RevokeHalted] keys its pacing on the revision (SEC-6).
+func (g *Gate) StateNow(ctx context.Context) (bool, string, error) {
+	var halted bool
+	var rev string
+	err := g.st.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		s, row, err := loadShared(ctx, tx, g.installID)
+		if err != nil {
+			return err
+		}
+		halted, rev = s.Halted, row.CurrentRevision
+		return nil
+	})
+	if err != nil {
+		return false, "", fmt.Errorf("read halt state: %w", err)
+	}
+	return halted, rev, nil
+}
+
 // Check returns [ErrHalted] while the installation is halted, and the read's error when the state cannot be read.
 func (g *Gate) Check(ctx context.Context) error {
 	halted, err := g.HaltedNow(ctx)

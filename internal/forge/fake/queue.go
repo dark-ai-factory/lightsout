@@ -139,6 +139,9 @@ func (f *Forge) MergeGroups(ctx context.Context, repo forge.RepoID) ([]forge.Mer
 	if err != nil {
 		return nil, err
 	}
+	if ierr := f.incomplete("MergeGroups"); ierr != nil {
+		return nil, ierr
+	}
 	out := make([]forge.MergeGroup, 0, len(r.groups))
 	for _, g := range r.groups {
 		out = append(out, cloneGroup(g))
@@ -156,6 +159,9 @@ func (f *Forge) ObservedMerges(ctx context.Context, repo forge.RepoID) ([]forge.
 	r, err := f.repo(repo)
 	if err != nil {
 		return nil, err
+	}
+	if ierr := f.incomplete("ObservedMerges"); ierr != nil {
+		return nil, ierr
 	}
 	return slices.Clone(r.merges), nil
 }

@@ -31,6 +31,9 @@ const (
 	subjectComment = "comment"
 	subjectIssue   = "issue"
 	typeMembership = "membership"
+	// subjectRuleset is a repository ruleset or branch protection rule that changed. It only wakes the repository's
+	// verify subject (SEC-2).
+	subjectRuleset = "ruleset"
 )
 
 // EventsConfig configures [Events].
@@ -238,6 +241,10 @@ func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
 		"member":                    "member",
 		"membership":                typeMembership,
 		"repository":                "repo",
+		"repository_ruleset":        subjectRuleset,
+		"branch_protection_rule":    subjectRuleset,
+		// Branch protection switched on or off for the repository: the same wake as a rule change.
+		"branch_protection_configuration": subjectRuleset,
 	}[h.Event]
 	if !ok {
 		return store.SubjectKey{}, Permanent(ReasonInvalid, nil)
@@ -401,7 +408,7 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		if act == nil {
 			act = noAction
 		}
-	case subjectPR, subjectVerify, "check-run", "check-suite", "job", "run", "merge-group", "ref":
+	case subjectPR, subjectVerify, subjectRuleset, "check-run", "check-suite", "job", "run", "merge-group", "ref":
 		var verr error
 		if act, verr = e.rereadVerify(ctx, key); verr != nil {
 			return Outcome{}, fail(verr)
@@ -458,7 +465,7 @@ func (e *Events) rereadVerify(ctx context.Context, key store.SubjectKey) (func(c
 	case subjectVerify:
 		act, err = e.d.Verify.RereadRepo(ctx, forge.RepoID(key.Repo))
 	default:
-		// Every check, job, run, merge-group and ref event is a reason to look at the repository again. The wake is
+		// Every check, job, run, merge-group, ref and ruleset event is a reason to look at the repository again. The wake is
 		// recorded in the transaction that settles this subject.
 		act = func(ctx context.Context, tx store.Txn) error {
 			return WantReread(ctx, tx, VerifySubject(key.Forge, forge.RepoID(key.Repo)))

@@ -114,10 +114,17 @@ the factory's App, so the factory stops merges by making that check fail. `verif
 published pass and has not merged, it writes a failure ("halted") on the candidate if the latest verify check is not one
 already, and records the pass revoked in a store transaction. A revocation only tightens, so it is the one forge write allowed
 while halted. It never writes a success and never calls `Enqueue` or `Dequeue` (dequeuing would reorder the queue). The
-residual window is a merge the forge performs between the halt and the next tick (`RevokeEvery`, as the fence's period) and a
+task is paced by the halt revision: every `RevokeEvery` tick sweeps for a 2-minute grace after the halt (and after any sweep that wrote), then a settled halt is swept once a minute, a rate limit waits out its retry-after and other forge errors back off to a minute. The
+residual window is a merge the forge performs between the halt and the next tick (`RevokeEvery`, as the fence's period, up to a minute once settled) and a
 success a publish already in flight writes after the halt, which the next tick undoes. A resume re-queues factory pull requests
 (the orchestrator enqueues them again once their plan says they are ready); whether human pull requests are queued again is
 WI-18e. See `verify.md`.
+
+**Known window (SEC-6, awaiting an owner decision, WI-18u, [#145](https://github.com/elliott-davis/lightsout/issues/145)).** After a
+halt a merge can still happen for up to one `RevokeEvery` tick, plus a publish already in flight. GitHub's merge queue cannot
+be stopped atomically, a `Dequeue` would need WI-12g's token and would not close the window (a group the queue has locked may
+still merge), and `RevokeHalted` deliberately never dequeues. Whether a halt should dequeue, and whether this window is
+acceptable, is the owner's decision. `factory serve` runs it as the `verify-revoke-halted` task (WI-18a).
 
 ## Known windows
 
@@ -162,7 +169,7 @@ WI-18e. See `verify.md`.
 
 ## Open items
 
-- The merge fence: WI-18's dequeue and merge must honor `Gate.Check`.
+- The merge fence: verify's writes of a success and of a queue entry read the halt state; `RevokeHalted` is wired into `serve` (WI-18a) and never dequeues (see "Merges"). The verify verbs (`approve-lights-on`, `approve-path-exception`) are held back by the WI-36c blocker below: serve registers none of them.
 - Session fence wiring and reconciliation of sessions that outlive a restart: WI-31 and WI-33a add the quota scheduler to
   `Fencers`. After a restart, sessions of the previous process are not in any scheduler's owned set until WI-28b reaps orphans.
 - Intake fence and the control-issue skip: intake's own reads are fenced only through the loop's re-read today. When intake is

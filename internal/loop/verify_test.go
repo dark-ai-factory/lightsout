@@ -162,3 +162,42 @@ func TestEvents_HaltDefersVerifySubjects(t *testing.T) { // SEC-6
 		t.Errorf("after the resume: %v", prs)
 	}
 }
+
+func TestEvents_RulesetEventWakesRepoSubjectOnce_SEC2(t *testing.T) {
+	t.Parallel()
+	for _, ev := range []string{"repository_ruleset", "branch_protection_rule", "branch_protection_configuration"} {
+		t.Run(ev, func(t *testing.T) {
+			t.Parallel()
+			fr := &verifyReader{}
+			r := newRig(t, memOnly, withVerify(fr))
+			r.deliverHint("d1", r.hint(ev, forge.EventSubject{ID: "77"}))
+			for range 4 {
+				r.drain()
+				r.clock.Advance(time.Second)
+			}
+			if _, ok := r.subjectOf(store.SubjectKey{Forge: forgeName, Repo: string(r.repo), Type: "ruleset", ID: "77"}); !ok {
+				t.Error("the event has no ruleset subject")
+			}
+			s, ok := r.subjectOf(loop.VerifySubject(forgeName, r.repo))
+			if !ok || s.Wanted != 1 {
+				t.Fatalf("verify subject = %+v (found %t), want wanted 1", s, ok)
+			}
+			if _, repos := fr.seen(); repos != 1 {
+				t.Errorf("RereadRepo ran %d times, want 1", repos)
+			}
+			r.wantSettled()
+		})
+	}
+}
+
+func TestEvents_RulesetEventWithoutVerifySettles(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, memOnly, nil)
+	r.deliverHint("d1", r.hint("repository_ruleset", forge.EventSubject{ID: "77"}))
+	r.deliverHint("d2", r.hint("branch_protection_rule", forge.EventSubject{ID: "78"}))
+	r.drain()
+	r.wantSettled()
+	if _, ok := r.subjectOf(loop.VerifySubject(forgeName, r.repo)); ok {
+		t.Error("a ruleset event woke the repository pass with no verifier")
+	}
+}

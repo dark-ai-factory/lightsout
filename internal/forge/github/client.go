@@ -431,7 +431,7 @@ func (c *Client) ResolveBot(ctx context.Context, slug string) (forge.Actor, erro
 	if _, err = c.get(ctx, "resolve bot", path, nil, &u); err != nil {
 		return forge.Actor{}, err
 	}
-	if u.ID <= 0 || u.Type != "Bot" || !asciiFold(u.Login, login) {
+	if u.ID <= 0 || u.Type != typeBot || !asciiFold(u.Login, login) {
 		return forge.Actor{}, fmt.Errorf("github: resolve bot: the answer is not the bot account of %q: %w", slug, forge.ErrIncomplete)
 	}
 	return u.actor(), nil
@@ -673,7 +673,7 @@ func (u *userDTO) actor() forge.Actor {
 	switch u.Type {
 	case "User":
 		kind = forge.ActorUser
-	case "Bot":
+	case typeBot:
 		kind = forge.ActorBot
 	}
 	return forge.Actor{Forge: ForgeName, ID: strconv.FormatInt(u.ID, 10), Login: u.Login, Kind: kind}

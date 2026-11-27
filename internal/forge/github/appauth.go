@@ -116,7 +116,7 @@ type TokenSpec struct {
 // administration is read-only here: it is what GitHub requires to read rulesets and branch protection.
 func ReadPermissions() map[string]string {
 	return map[string]string{
-		"metadata": levelRead, "contents": levelRead, permIssues: levelRead, "pull_requests": levelRead, "checks": levelRead,
+		permMetadata: levelRead, "contents": levelRead, permIssues: levelRead, "pull_requests": levelRead, "checks": levelRead,
 		"actions": levelRead, "administration": levelRead, "members": levelRead,
 	}
 }
@@ -126,13 +126,14 @@ func ReadPermissions() map[string]string {
 // check runs. pull_requests is absent until an operation needs it, contents is absent until the branch and merge
 // work (WI-12g, WI-12h) names its own specs, and workflows is never granted (SEC-3).
 func WritePermissions() map[string]string {
-	return map[string]string{"metadata": levelRead, permIssues: levelWrite, "checks": levelWrite}
+	return map[string]string{permMetadata: levelRead, permIssues: levelWrite, "checks": levelWrite}
 }
 
 const (
-	levelRead  = "read"
-	levelWrite = "write"
-	permIssues = "issues"
+	levelRead    = "read"
+	levelWrite   = "write"
+	permIssues   = "issues"
+	permMetadata = "metadata"
 )
 
 // levelRank orders the permission levels. An unknown level is 0, which is never valid.
@@ -504,4 +505,53 @@ func (ts *TokenSources) App(ctx context.Context) (App, error) {
 		return App{}, fmt.Errorf("github app: the credentials belong to app %d, not the configured app %d", out.ID, want)
 	}
 	return App{ID: out.ID, Slug: out.Slug}, nil
+}
+
+// Installation is a GitHub App installation, as the App itself sees it.
+type Installation struct {
+	ID                  int64
+	AppID               int64
+	Permissions         map[string]string
+	RepositorySelection string
+}
+
+// Installation reads one installation of the App, authenticating with the App JWT. The answer's ID must equal id,
+// and its app_id must equal the configured AppID, which must be a positive number, so an installation of another App is never taken for this
+// one's. The JWT never appears in an error or a log.
+func (ts *TokenSources) Installation(ctx context.Context, id int64) (Installation, error) {
+	if id <= 0 {
+		return Installation{}, errors.New("github installation: the installation ID must be positive")
+	}
+	want, perr := strconv.ParseInt(ts.cfg.AppID, 10, 64)
+	if perr != nil || want <= 0 {
+		return Installation{}, errors.New("github installation: the configured app ID is not a positive number, so the installation's app cannot be checked")
+	}
+	jwt, err := signAppJWT(ts.cfg.AppID, ts.cfg.Key, ts.cfg.Clock())
+	if err != nil {
+		return Installation{}, err
+	}
+	req, err := ts.gh.NewRequest(ctx, http.MethodGet, "app/installations/"+strconv.FormatInt(id, 10), nil)
+	if err != nil {
+		return Installation{}, fmt.Errorf("github installation: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	var out struct {
+		ID                  int64             `json:"id"`
+		AppID               int64             `json:"app_id"`
+		Permissions         map[string]string `json:"permissions"`
+		RepositorySelection string            `json:"repository_selection"`
+	}
+	if _, err := ts.gh.Do(req, &out); err != nil {
+		return Installation{}, fmt.Errorf("github installation: %w", ts.tokenError(err))
+	}
+	if out.ID != id {
+		return Installation{}, fmt.Errorf("github installation: the answer is for installation %d, not %d", out.ID, id)
+	}
+	if want != out.AppID {
+		return Installation{}, fmt.Errorf("github installation %d: it belongs to app %d, not the configured app %d", id, out.AppID, want)
+	}
+	if out.AppID <= 0 {
+		return Installation{}, errors.New("github installation: the answer has no app ID")
+	}
+	return Installation{ID: out.ID, AppID: out.AppID, Permissions: out.Permissions, RepositorySelection: out.RepositorySelection}, nil
 }

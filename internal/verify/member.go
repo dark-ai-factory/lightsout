@@ -128,19 +128,33 @@ func (v *Verifier) RereadPullRequest(ctx context.Context, repo forge.RepoID, num
 	}
 	if err = v.verifyMember(ctx, w, &pr, &issue, &rs); err != nil {
 		v.retrying(ctx, repo, &pr, &issue, &rs, err)
+		if w.wakeRepo {
+			// No admission, intent or enqueue was written; only the repository pass is woken, to record the refusal.
+			if werr := v.wakeRepoPass(ctx, repo); werr != nil {
+				err = errors.Join(err, werr)
+			}
+		}
 		return nil, err
 	}
 	if w.wakeRepo {
 		// The repository subject is woken in a transaction of its own, before the work's transaction takes any row:
 		// the work function never takes a second subject's lock after a row's, and the wake is only a nudge (WI-18).
-		werr := v.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
-			return loop.WantReread(ctx, tx, loop.VerifySubject(v.cfg.Forge, repo))
-		})
-		if werr != nil {
-			return nil, fmt.Errorf("wake the repository pass: %w", werr)
+		if werr := v.wakeRepoPass(ctx, repo); werr != nil {
+			return nil, werr
 		}
 	}
 	return v.finish(w), nil
+}
+
+// wakeRepoPass wakes the repository subject in a transaction of its own.
+func (v *Verifier) wakeRepoPass(ctx context.Context, repo forge.RepoID) error {
+	err := v.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		return loop.WantReread(ctx, tx, loop.VerifySubject(v.cfg.Forge, repo))
+	})
+	if err != nil {
+		return fmt.Errorf("wake the repository pass: %w", err)
+	}
+	return nil
 }
 
 // mergedWork labels a merged pull request.
@@ -162,12 +176,30 @@ func (v *Verifier) verifyMember(ctx context.Context, w *work, pr *forge.PullRequ
 	if err != nil {
 		return fmt.Errorf("read the halt state: %w", err)
 	}
+	refused := rs.RulesMode == string(RulesRefused)
 	groups, err := v.d.Forge.MergeGroups(ctx, w.repo)
+	remembered := false
+	if errors.Is(err, forge.ErrIncomplete) && refused {
+		// The queue cannot be read and the install is refused: the groups the repository row remembers stand in, so the
+		// candidates they hold are failed (SEC-2) instead of left with the passes they have.
+		groups, err, remembered = rememberedGroups(w.repo, rs), nil, true
+	}
 	if err != nil {
+		if errors.Is(err, forge.ErrIncomplete) {
+			// The queue cannot be read and the row is not refused yet: the repository pass records the refusal and
+			// fails the candidates, so it is woken even though this re-read fails and retries (SEC-2).
+			w.wakeRepo = true
+		}
 		return fmt.Errorf("list merge groups: %w", err)
 	}
+	if remembered {
+		// The queue was not readable: the pass this pull request holds on a candidate the row does not remember (a
+		// rebuilt one) is not in the stand-in, so every pass it holds is revoked here, in the group or not (SEC-2).
+		if rerr := v.revokeOwnCandidates(ctx, w); rerr != nil {
+			return rerr
+		}
+	}
 	g, idx, inGroup := findMember(groups, pr.Number)
-	refused := rs.RulesMode == string(RulesRefused)
 	if !inGroup {
 		// The head's admission is written before the pull request is queued: the rules require the check on the head
 		// for the queue to take it (PIP-1, INT-14).
@@ -192,6 +224,24 @@ func (v *Verifier) verifyMember(ctx context.Context, w *work, pr *forge.PullRequ
 		}
 	}
 	return v.admission(ctx, w, pr, issue, rs, verdict, groups, halted)
+}
+
+// revokeOwnCandidates revokes every candidate of the pull request that has an intent or a published pass, because the
+// rules are refused and the queue could not be listed. The residual: a pull request the repository pass could not list
+// is revoked only by its own next re-read.
+func (v *Verifier) revokeOwnCandidates(ctx context.Context, w *work) error {
+	for i := range w.next.Candidates {
+		cs := &w.next.Candidates[i]
+		if cs.State != stateIntent && cs.State != statePublished {
+			continue
+		}
+		q := forge.QueueMember{PR: w.pr, HeadSHA: cs.Head, CandidateSHA: cs.SHA}
+		g := forge.MergeGroup{Members: []forge.QueueMember{q}}
+		if err := v.revokeCandidate(ctx, w, q, cs, &g, 0, ReasonRulesRefused); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // refuseCandidate fails the candidate of a member while the rules are refused. A candidate with an intent or a
@@ -1195,4 +1245,17 @@ func (v *Verifier) applyWork(ctx context.Context, tx store.Txn, w *work) error {
 		}
 	}
 	return nil
+}
+
+// rememberedGroups is the active groups the repository row remembers, as the forge would list them.
+func rememberedGroups(repo forge.RepoID, rs *repoState) []forge.MergeGroup {
+	out := make([]forge.MergeGroup, 0, len(rs.Groups))
+	for _, g := range rs.Groups {
+		mg := forge.MergeGroup{Repo: repo, CandidateSHA: g.Candidate, BaseSHA: g.Base, State: forge.GroupActive}
+		for _, m := range g.Members {
+			mg.Members = append(mg.Members, forge.QueueMember{PR: m.PR, HeadSHA: m.Head, CandidateSHA: m.Candidate})
+		}
+		out = append(out, mg)
+	}
+	return out
 }

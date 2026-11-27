@@ -85,6 +85,10 @@ type envelope struct {
 	ParentIssueRepo repoObj `json:"parent_issue_repo"`
 	SubIssueRepo    repoObj `json:"sub_issue_repo"`
 
+	// RepositoryRuleset and Rule are the ruleset and the classic branch protection rule an event is about.
+	RepositoryRuleset obj `json:"repository_ruleset"`
+	Rule              obj `json:"rule"`
+
 	Member            repoObj   `json:"member"`
 	Team              repoObj   `json:"team"`
 	Repositories      []repoObj `json:"repositories"`
@@ -172,6 +176,22 @@ func planFor(event string) (plan, bool) {
 	case "membership":
 		return plan{repoless: true, subject: func(e *envelope) (forge.EventSubject, bool) {
 			return forge.EventSubject{ID: e.Member.ID.String(), Related: e.Team.ID.String()}, e.Member.ID != 0
+		}}, true
+	// Rule changes are repository-bound hints to re-read the repository's rules (SEC-2, PIP-2). An organization-level
+	// ruleset event carries no repository and is refused as ErrMissingScope; fanning it out to every scoped
+	// repository is WI-18t.
+	case "repository_ruleset":
+		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
+			return forge.EventSubject{ID: e.RepositoryRuleset.ID.String()}, e.RepositoryRuleset.ID != 0
+		}}, true
+	case "branch_protection_rule":
+		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
+			return forge.EventSubject{ID: e.Rule.ID.String()}, e.Rule.ID != 0
+		}}, true
+	case "branch_protection_configuration":
+		// Branch protection enabled or disabled for the whole repository: the subject is the repository.
+		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
+			return forge.EventSubject{ID: e.Repository.ID.String()}, true
 		}}, true
 	case "repository":
 		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
