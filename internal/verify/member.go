@@ -67,6 +67,14 @@ type intentWork struct {
 // RereadPullRequest re-reads one pull request and returns the function the loop runs in its transaction. It does the
 // admission, the enqueue of a factory pull request, and, for a member of an active merge group, the verdict and the
 // two-phase pass (WI-18). It writes a success only through [Verifier.publishSuccess].
+//
+// Its forge writes are made from the row it read and are safe to repeat while the lease holds. It relies on the loop
+// running at most one re-read of a pull request subject at a time (NFR-5), which also makes it the single writer of a
+// non-failure verify run on the member's candidate as its verdict. The exception is another pull request's admission,
+// which can write on its own head when that head equals a candidate the look's group listing does not yet show (the
+// draft path has no shaIsCandidate recheck). The lease fences the store commit, not forge writes, so an overlap can
+// supersede a success (republished on the next look) or land a stale success after a newer withdraw or revoke, which
+// stands until a later look of the pull request, and nothing schedules one. See docs/design/verify.md.
 func (v *Verifier) RereadPullRequest(ctx context.Context, repo forge.RepoID, number int) (func(ctx context.Context, tx store.Txn) error, error) {
 	pr, err := v.d.Forge.GetPullRequest(ctx, repo, number)
 	if err != nil {

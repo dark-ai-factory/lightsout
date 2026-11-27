@@ -501,22 +501,24 @@ func (f *fakeReviews) ReviewInputs(_ context.Context, req verify.ReviewRequest) 
 // ---- the rig ----
 
 type rig struct {
-	t       *testing.T
-	clock   *storetest.Clock
-	st      store.Store
-	fg      *fake.Forge
-	flaky   *flakyForge
-	repo    forge.RepoID
-	v       *verify.Verifier
-	pol     *fakePolicy
-	plans   *fakePlans
-	props   *fakeProposals
-	reviews *fakeReviews
-	halt    *fakeHalt
-	inst    *fakeInstall
-	rec     *recorder
-	router  *loop.Router
-	denials *audit.Log
+	t         *testing.T
+	subjMu    sync.Mutex
+	subjLocks map[string]*sync.Mutex
+	clock     *storetest.Clock
+	st        store.Store
+	fg        *fake.Forge
+	flaky     *flakyForge
+	repo      forge.RepoID
+	v         *verify.Verifier
+	pol       *fakePolicy
+	plans     *fakePlans
+	props     *fakeProposals
+	reviews   *fakeReviews
+	halt      *fakeHalt
+	inst      *fakeInstall
+	rec       *recorder
+	router    *loop.Router
+	denials   *audit.Log
 
 	alice, bob, carol, dave forge.Actor
 
@@ -874,6 +876,36 @@ func (r *rig) reread(pr int) error {
 	r.t.Helper()
 	fn, err := r.v.RereadPullRequest(r.t.Context(), r.repo, pr)
 	return r.run(fn, err)
+}
+
+// loopReread and loopRepoPass run a re-read the way the loop does: at most one at a time per subject (one outstanding
+// work item per subject, fenced by the lease; NFR-5). Comment routes are their own subjects and stay concurrent.
+func (r *rig) loopReread(pr int) error {
+	r.t.Helper()
+	return r.asSubject("pr/n"+strconv.Itoa(pr), func() error { return r.reread(pr) })
+}
+
+func (r *rig) loopRepoPass() error {
+	r.t.Helper()
+	return r.asSubject("verify/repo", r.repoPass)
+}
+
+// asSubject runs fn while holding the subject's lock.
+func (r *rig) asSubject(key string, fn func() error) error {
+	r.t.Helper()
+	r.subjMu.Lock()
+	if r.subjLocks == nil {
+		r.subjLocks = map[string]*sync.Mutex{}
+	}
+	mu, ok := r.subjLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		r.subjLocks[key] = mu
+	}
+	r.subjMu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
 }
 
 // tick is one round of the loop: the repository pass, then each pull request in the given order.

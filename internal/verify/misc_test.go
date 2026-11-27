@@ -198,42 +198,104 @@ func TestVerifyPG_ConcurrentRepoAndPRPassesComplete(t *testing.T) { // PIP-2, NF
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, mk storeMaker) {
 		t.Helper()
-		r := newRig(t, mk, func(o *rigOpts) { o.unaudited, o.rules = true, lightsOnRules })
-		pr, cand := ready(t, r)
-		r.setBody(pr, declaration)
-		r.tick(pr)
-		var wg sync.WaitGroup
-		errs := make(chan error, 64)
-		retry := func(fn func() error) {
-			defer wg.Done()
-			for range 40 {
-				err := fn()
-				if err == nil || (!errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrRetry)) {
-					if err != nil {
-						errs <- err
-					}
-					return
-				}
-			}
-			errs <- errors.New("never committed")
-		}
-		for _, tg := range r.targetsOf(pr) {
-			wg.Add(1)
-			go retry(func() error { return r.approve(pr, r.carol, "approve-lights-on", tg.Revision) })
-		}
-		for range 3 {
-			wg.Add(2)
-			go retry(r.repoPass)
-			go retry(func() error { return r.reread(pr) })
-		}
-		wg.Wait()
-		close(errs)
-		for err := range errs {
-			t.Errorf("a concurrent pass failed: %v", err)
-		}
-		r.ticks(3, pr)
+		r, pr, cand := runConcurrentPasses(t, mk)
 		if r.successes(cand) != 1 {
 			t.Errorf("did not converge to one pass: %+v", r.runs(cand))
 		}
+		requirePublishedSuccessLatest(t, r, pr, cand)
 	})
+}
+
+// TestVerifyPG_OverlappingRereadsOfOnePRConvergeOnThePublishedPass keeps the overlap deterministic. The loop does
+// not schedule overlapping re-reads of one subject in normal operation, but one can remain (a lease taken over while
+// a forge write is in flight). Here a stale re-read's in-progress verdict lands on the candidate right after the
+// success is written, as that overlap would. The next looks must publish the pass again, once and no more, because a
+// later run never stands (docs/design/verify.md). It covers only the direction where the verdict is still a pass;
+// the worsening direction (a stale success after a withdraw or revoke) is WI-18ab
+// (https://github.com/elliott-davis/lightsout/issues/152). Related: TestVerify_PublishedPassIsPublishedAgainWhenSuperseded.
+func TestVerifyPG_OverlappingRereadsOfOnePRConvergeOnThePublishedPass(t *testing.T) { // PIP-2, NFR-5
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r := newRig(t, mk)
+		pr, cand := ready(t, r)
+		var once sync.Once
+		r.flaky.setAfterCreate(func(in forge.CheckRunInput) {
+			if in.HeadSHA != cand || in.Conclusion != forge.ConclusionSuccess {
+				return
+			}
+			// The hook runs outside the wrapper's lock; write through the underlying forge, as a stale re-read would.
+			once.Do(func() {
+				_, err := r.fg.CreateCheckRun(t.Context(), r.repo, forge.CheckRunInput{
+					HeadSHA: cand, Name: verify.CheckName, Status: forge.CheckInProgress, Output: verify.AdmissionOutput("Stale verdict", nil),
+				})
+				if err != nil {
+					t.Errorf("write the overlapping verdict: %v", err)
+				}
+			})
+		})
+		r.ticks(2, pr) // the intent, then the publish
+		if l := r.latest(cand); l.Status != forge.CheckInProgress || r.successes(cand) != 1 {
+			t.Fatalf("the overlap did not happen: %+v", r.runs(cand))
+		}
+		r.ticks(3, pr)
+		requirePublishedSuccessLatest(t, r, pr, cand)
+		if n := r.successes(cand); n != 2 {
+			t.Errorf("successes = %d, want exactly one republish: %+v", n, r.runs(cand))
+		}
+	})
+}
+
+// runConcurrentPasses sets up a ready candidate with a declaration, then runs three repository passes and three
+// re-reads of its pull request concurrently with the approvals, and ticks the loop until it settles. It fails the
+// test on any pass error.
+func runConcurrentPasses(t *testing.T, mk storeMaker) (r *rig, pr int, cand string) {
+	t.Helper()
+	r = newRig(t, mk, func(o *rigOpts) { o.unaudited, o.rules = true, lightsOnRules })
+	pr, cand = ready(t, r)
+	r.setBody(pr, declaration)
+	r.tick(pr)
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	retry := func(fn func() error) {
+		defer wg.Done()
+		for range 40 {
+			err := fn()
+			if err == nil || (!errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrRetry)) {
+				if err != nil {
+					errs <- err
+				}
+				return
+			}
+		}
+		errs <- errors.New("never committed")
+	}
+	for _, tg := range r.targetsOf(pr) {
+		wg.Add(1)
+		go retry(func() error { return r.approve(pr, r.carol, "approve-lights-on", tg.Revision) })
+	}
+	for range 3 {
+		wg.Add(2)
+		go retry(r.loopRepoPass)
+		go retry(func() error { return r.loopReread(pr) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("a concurrent pass failed: %v", err)
+	}
+	r.ticks(3, pr)
+	return r, pr, cand
+}
+
+// requirePublishedSuccessLatest asserts that the latest run of the candidate is the completed success and that the
+// candidate is published.
+func requirePublishedSuccessLatest(t *testing.T, r *rig, pr int, cand string) {
+	t.Helper()
+	if l := r.latest(cand); l.Status != forge.CheckCompleted || l.Conclusion != forge.ConclusionSuccess {
+		t.Errorf("latest run is not the published success: %+v", r.runs(cand))
+	}
+	if st := r.candidateState(pr, cand); st != "published" {
+		t.Errorf("candidate state = %q, want published; runs %+v", st, r.runs(cand))
+	}
 }
