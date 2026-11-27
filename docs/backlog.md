@@ -267,6 +267,7 @@ any whose dependencies aren't done.
 | WI-18x | Merge-without-verdict detection: false breaches after a halt and the `watched_since` baseline ([#149](https://github.com/elliott-davis/lightsout/issues/149)) | SEC-2, SEC-6 | WI-18a | todo |
 | WI-18y | Auditor organization-ruleset bypass list and App ID check hardening ([#150](https://github.com/elliott-davis/lightsout/issues/150)) | SEC-2 | WI-18a | todo |
 | WI-18z | Serve-level tests for the halt revoke loop and the Admitted success ([#151](https://github.com/elliott-davis/lightsout/issues/151)) | SEC-6, PIP-2, SEC-11 | WI-18a | todo |
+| WI-18aa | Concurrent Verify passes publish duplicate `lightsout/verify` runs; `make check` flaky about 1 in 6; before WI-40 ([#146](https://github.com/elliott-davis/lightsout/issues/146)) | PIP-2, NFR-5 | WI-18 | todo |
 | WI-40 | Dev sandbox: drive `factory serve` from a disposable GitHub repo | — (contributor tooling; exercises PIP-1, INTG-1) | WI-12b, WI-18 | todo |
 
 - **WI-13** Every mandatory gate needs an execution record with its trusted producer, workflow identity, pinned
