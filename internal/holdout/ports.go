@@ -77,8 +77,10 @@ type WriteTx interface {
 //     path and not a commit failure.
 //   - A [WriteTx] that also implements [Auditor] appends audit records in the same transaction as the state, so a
 //     commit failure leaves no success entry. The store buffers its success entries and flushes them through it
-//     after fn's own I/O is done. A backend whose WriteTx does not must serialize every writer, because the entries
-//     then go to the configured auditor before the commit.
+//     after fn's own I/O is done. The backend may stage the records and append them just before commit, after its
+//     own checks, so the audit chain's lock covers only the commit; Append then returns the zero Entry. A backend
+//     whose WriteTx does not must serialize every writer, because the entries then go to the configured auditor
+//     before the commit.
 //   - Records are append-only per [CheckAppendOnly] ([ErrConflict]), and state a backend cannot store faithfully is
 //     [ErrInvalid] per [CheckStorable] ([CheckStorableFiles] for blobs).
 //   - [ReadTx] lookups for text no record could hold return not-found.

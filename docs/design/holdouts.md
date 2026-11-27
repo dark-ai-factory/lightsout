@@ -233,7 +233,8 @@ were added. It changes the backend contract as follows.
    lock on the suite (`INSERT ... ON CONFLICT DO NOTHING`, then `SELECT ... FOR UPDATE`), which serializes across
    processes. Within one process each suite's writers use at most one holdout connection, so suites do not block each
    other. Isolation across suites is still bounded by `HoldoutConns` concurrent busy suites per process, and by the
-   decision-chain head lock at the end of each write.
+   decision-chain head lock, which covers only the final staged appends and the commit, not the function, writes,
+   reload or verify (see "Revisions for WI-21d").
 2. **Uniqueness is enforced at commit.** A run ID belongs to one suite and an assignment to one attempt, enforced by the
    primary key of `holdout_runs` and the unique `holdout_attempts.assignment`. A commit that breaks either is
    `ErrConflict` and stores nothing. The `ReadTx` lookups remain, so the refusal is the common path, but they are
@@ -306,7 +307,8 @@ failed statement does not log bound private bytes.
 - **Same-suite serialization spans the intent lookup.** The suite gate and row lock are held while the function calls
   the intent source, so a second writer of that suite waits (holding no connection) and gives up as `store.ErrRetry`
   after `LockTimeout`. Other suites are affected only through the `HoldoutConns` bound on concurrent busy suites per
-  process and the decision-chain head lock at the end of each write.
+  process and the decision-chain head lock, which covers only the final staged appends and the commit, not the
+  function, writes, reload or verify (see "Revisions for WI-21d").
 - **A View snapshot is held during the intent lookup**, at most `IdleInTxTimeout` (60s by default).
 - **Holdout bytes are readable by the runtime role and present in backups (v1).** Operators should set
   `log_parameter_max_length` (and `log_statement` off) on the server so private bytes stay out of its log.
@@ -317,3 +319,24 @@ failed statement does not log bound private bytes.
   lock in its own transaction, so it would wait on the caller's lock until `lock_timeout` and return `store.ErrRetry`.
 - **Read entries use the reserved pool**, the same as denials.
 - **`memholdout` flushes success entries before its own checks** (test-only), because its transaction is not an auditor.
+
+## Revisions for WI-21d (2026-11-27)
+WI-21d fixes the three findings of #84 in the PostgreSQL backend (INT-6, NFR-4, NFR-5, SEC-1). They replace the
+conflicting parts of the WI-21a section.
+
+1. **The transaction's Auditor stages records.** `Append` keeps a copy and returns the zero `Entry`; `Update` appends
+   the staged records to the decision chain after the writes, the reload and the verify, right before commit. The head
+   lock therefore covers only the appends and the commit, not the function, the writes, the reload or the verify. This
+   fixes contract items 1 and 3 and the first residual of #84. A record that cannot be appended (invalid, lock
+   timeout) fails the call as `ErrAudit` and rolls the state back, so an entry and its state still commit together.
+2. **A write that stores nothing rolls back.** If the diff is empty and no blobs or staged entries were written, `Update`
+   returns without committing, so a refusal leaves no `holdout_suites` row. The upfront `INSERT ... ON CONFLICT DO
+   NOTHING` and the `FOR UPDATE` stay, so serialization across processes is unchanged.
+3. **No reload when nothing was written.** The transaction is the same, the row is locked and no statement ran, so
+   verify compares the requested state with the loaded one.
+4. **The write path compares through a canonical form and `reflect.DeepEqual`.** Empty slices and maps are nil and times
+   are UTC; every field is compared, so a field storage drops is still a difference. go-cmp is test-only, and a test
+   checks that no production file in `pgstore` imports it.
+
+Residual: a suite's own writes still reload the whole suite, so one large suite slows only its own writers. Capping
+revisions and metadata is a follow-up (WI-21k).

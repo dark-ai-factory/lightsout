@@ -212,3 +212,24 @@ func TestAppend_DecisionOutcomeAndExternalActors(t *testing.T) { // SEC-10 data
 		assertInvalid(t, r, "actor.kind")
 	})
 }
+
+func TestRecordCloneIsDeep(t *testing.T) {
+	t.Parallel()
+	r := linkRec()
+	r.Decision = &Decision{Operation: "approve-scenarios", Role: "reviewer"}
+	r.Attrs = map[string]string{"k": "v"}
+	c := r.Clone()
+	c.Attrs["k"] = "changed"
+	c.Attrs["new"] = "x"
+	c.Decision.Operation = "changed"
+	c.Link.ID = "changed"
+	if r.Attrs["k"] != "v" || len(r.Attrs) != 1 {
+		t.Errorf("Attrs shared with the clone: %v", r.Attrs)
+	}
+	if r.Decision.Operation != "approve-scenarios" {
+		t.Errorf("Decision shared with the clone: %+v", r.Decision)
+	}
+	if r.Link.ID != "7" {
+		t.Errorf("Link shared with the clone: %+v", r.Link)
+	}
+}

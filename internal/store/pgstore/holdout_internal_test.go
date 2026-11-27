@@ -7,14 +7,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -105,6 +111,35 @@ func TestHoldoutWriteVerify(t *testing.T) { // NFR-4
 	if err := holdoutVerify(&want, &got); err != nil {
 		t.Fatalf("equal states: %v", err)
 	}
+	now := time.Now()
+	for name, mut := range map[string]func(*holdout.State){
+		"last reject nil vs empty":     func(s *holdout.State) { s.LastReject = []string{} },
+		"disclosed empty":              func(s *holdout.State) { s.Disclosed = map[string]bool{} },
+		"review mismatched empty":      func(s *holdout.State) { s.Revisions[rev].Review.Mismatched = []string{} },
+		"proposed at local, monotonic": func(s *holdout.State) { s.Revisions[rev].ProposedAt = now },
+	} {
+		w, g := mk(), mk()
+		switch name {
+		case "proposed at local, monotonic":
+			w.Revisions[rev].ProposedAt = now.UTC()
+		case "last reject nil vs empty":
+			w.LastReject = nil
+		case "disclosed empty":
+			w.Disclosed = nil
+		}
+		mut(&g)
+		if err := holdoutVerify(&w, &g); err != nil {
+			t.Errorf("%s: equal states refused: %v", name, err)
+		}
+	}
+	{
+		w, g := mk(), mk()
+		w.Runs["run"].Attempts, g.Runs["run"].Attempts = nil, []holdout.AttemptState{}
+		w.Runs["idle"], g.Runs["idle"] = &holdout.RunState{}, &holdout.RunState{Attempts: []holdout.AttemptState{}}
+		if err := holdoutVerify(&w, &g); err != nil {
+			t.Errorf("attempts nil vs empty: %v", err)
+		}
+	}
 	for name, mut := range map[string]func(*holdout.State){
 		"head":         func(s *holdout.State) { s.Head = "x" },
 		"last reject":  func(s *holdout.State) { s.LastReject = []string{"SC-2"} },
@@ -119,6 +154,10 @@ func TestHoldoutWriteVerify(t *testing.T) { // NFR-4
 		"report by":    func(s *holdout.State) { s.Runs["run"].Attempts[0].ReportBy = time.Time{} },
 		"outcome":      func(s *holdout.State) { s.Runs["run"].Attempts[0].Outcome = &holdout.Outcome{Passed: true} },
 		"revision set": func(s *holdout.State) { delete(s.Revisions, rev) },
+		"private":      func(s *holdout.State) { s.Revisions[rev].Bundle.Scenarios[0].Private = []string{"PRIVATE"} },
+		"attested": func(s *holdout.State) {
+			s.Revisions[rev].Attestation = &holdout.Attestation{Disclosed: map[string]bool{"PRIVATE": true}}
+		},
 	} {
 		g := mk()
 		mut(&g)
@@ -295,4 +334,118 @@ func TestSuiteGate(t *testing.T) { // INT-6
 			t.Fatalf("entries = %d, want 0", n)
 		}
 	})
+}
+
+func TestHoldoutProductionCodeAvoidsGoCmp(t *testing.T) { // NFR-4 (#84 gocmp-in-production)
+	t.Parallel()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, perr := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", name, perr)
+		}
+		for _, imp := range f.Imports {
+			if strings.HasPrefix(strings.Trim(imp.Path.Value, `"`), "github.com/google/go-cmp") {
+				t.Errorf("%s imports %s; go-cmp is test-only", name, imp.Path.Value)
+			}
+		}
+	}
+}
+
+// noExecTx is a pgx.Tx that fails the test on any statement: the no-write path must run none.
+type noExecTx struct {
+	pgx.Tx
+	t *testing.T
+}
+
+func (n noExecTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	n.t.Helper()
+	n.t.Fatal("a statement ran on the no-write path")
+	return pgconn.CommandTag{}, nil
+}
+
+func (n noExecTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	n.t.Helper()
+	n.t.Fatal("a query ran on the no-write path")
+	return nil, errors.New("unreachable")
+}
+
+func TestStoreHoldoutStateNoWriteStillVerifies(t *testing.T) { // NFR-4, INT-6 (fidelity of the no-write path)
+	t.Parallel()
+	suite := holdout.SuiteID{Repo: "r", Issue: 1}
+	rev := holdout.Revision("sha256:" + strings.Repeat("1", 64))
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	mk := func(session string) holdout.State {
+		return holdout.State{
+			Head: rev,
+			Revisions: map[holdout.Revision]*holdout.RevisionRecord{rev: {
+				Revision: rev, Status: holdout.StatusActive, ProposedAt: at,
+				Bundle: holdout.Bundle{Suite: suite},
+			}},
+			Runs: map[string]*holdout.RunState{"run": {
+				Record:   holdout.RunRecord{RunID: "run", Suite: suite},
+				Attempts: []holdout.AttemptState{{Number: 1, Assignment: "a", Session: session}},
+			}},
+		}
+	}
+	t.Run("a state storage would not reproduce is refused", func(t *testing.T) {
+		t.Parallel()
+		// Storage cannot hold a session on an unopened attempt, so this before simulates storage dropping a field.
+		before := mk("x")
+		st := before.Clone()
+		st.Runs["run"].Attempts[0].Session = ""
+		wrote, err := storeHoldoutState(t.Context(), noExecTx{t: t}, suite, &before, &st)
+		if !errors.Is(err, holdout.ErrInvalid) {
+			t.Fatalf("got %v, want ErrInvalid", err)
+		}
+		if wrote {
+			t.Error("wrote = true, want false")
+		}
+	})
+	t.Run("an unchanged state passes", func(t *testing.T) {
+		t.Parallel()
+		before := mk("")
+		st := before.Clone()
+		wrote, err := storeHoldoutState(t.Context(), noExecTx{t: t}, suite, &before, &st)
+		if err != nil {
+			t.Fatalf("got %v, want nil", err)
+		}
+		if wrote {
+			t.Error("wrote = true, want false")
+		}
+	})
+}
+
+func TestHoldoutWriteTxAppendStagesACopy(t *testing.T) { // NFR-4
+	t.Parallel()
+	w := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{}}
+	r := audit.Record{
+		Decision: &audit.Decision{Operation: "approve-scenarios", Role: "owner"},
+		Link:     &audit.Subject{Repo: "r", ID: "1"},
+		Attrs:    map[string]string{"k": "v"},
+	}
+	want := r.Clone()
+	e, err := w.Append(t.Context(), r)
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if diff := cmp.Diff(audit.Entry{}, e); diff != "" {
+		t.Errorf("Append returned a non-zero entry (-want +got):\n%s", diff)
+	}
+	r.Attrs["k"] = "changed"
+	r.Decision.Role = "changed"
+	r.Link.ID = "changed"
+	if len(w.staged) != 1 {
+		t.Fatalf("staged = %d records, want 1", len(w.staged))
+	}
+	if diff := cmp.Diff(want, w.staged[0]); diff != "" {
+		t.Errorf("the staged record shares memory with the caller's (-want +got):\n%s", diff)
+	}
 }

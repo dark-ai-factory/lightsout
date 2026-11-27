@@ -10,11 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -63,10 +62,6 @@ type fileMetaDTO struct {
 	SHA256 string `json:"sha256"`
 }
 
-// holdoutCmp is how stored and requested state are compared: nil and empty are the same, and times compare by
-// instant (cmp uses time.Time's Equal method).
-func holdoutCmp() cmp.Option { return cmpopts.EquateEmpty() }
-
 // normalizedBundle returns b with scenarios and files sorted, as State.Clone keeps them. The domain's own
 // normalization is unexported, and Clone applies it to every revision record, so a throwaway state reaches it.
 func normalizedBundle(b holdout.Bundle) holdout.Bundle {
@@ -93,7 +88,7 @@ func encodeBundle(b holdout.Bundle) ([]byte, error) {
 	// json.Marshal replaces invalid UTF-8 with U+FFFD instead of failing, so decode and compare: nothing is stored
 	// that does not read back as the same bundle.
 	back, err := decodeBundle(data)
-	if err != nil || !cmp.Equal(back, n, holdoutCmp()) {
+	if err != nil || !reflect.DeepEqual(canonicalBundle(back), canonicalBundle(n)) {
 		return nil, fmt.Errorf("%w: bundle does not survive storage", holdout.ErrInvalid)
 	}
 	return data, nil
@@ -128,7 +123,7 @@ func encodeFiles(files []holdout.FileMeta) ([]byte, error) {
 		return nil, fmt.Errorf("%w: encode files", holdout.ErrInvalid)
 	}
 	back, err := decodeFiles(data)
-	if err != nil || !cmp.Equal(back, files, holdoutCmp()) {
+	if err != nil || !reflect.DeepEqual(canonicalFiles(back), canonicalFiles(files)) {
 		return nil, fmt.Errorf("%w: file list does not survive storage", holdout.ErrInvalid)
 	}
 	return data, nil
@@ -161,7 +156,7 @@ func strictJSON(data []byte, v any) error {
 // holdoutVerify compares the state read back after the writes with the state the function asked for. Any
 // difference is an error that names no value: the stored state must be exactly what was requested.
 func holdoutVerify(want, got *holdout.State) error {
-	if !cmp.Equal(want.Clone(), got.Clone(), holdoutCmp()) {
+	if !reflect.DeepEqual(canonicalState(want), canonicalState(got)) {
 		return fmt.Errorf("%w: the stored state differs from the requested state", holdout.ErrInvalid)
 	}
 	return nil
@@ -399,9 +394,9 @@ func sameAttestation(a, b *holdout.Attestation) bool {
 	return a.Reviewer == b.Reviewer && a.At.Equal(b.At) && maps.Equal(a.Disclosed, b.Disclosed)
 }
 
-// writeHoldoutDiff writes what changed between before and st in foreign-key order. The two have passed
+// writeHoldoutDiff writes what changed between before and st in foreign-key order and returns how many statements it ran. The two have passed
 // CheckStorable and CheckAppendOnly, so every change is an insert, a status change, or a head or last_reject change.
-func writeHoldoutDiff(ctx context.Context, q queryer, suite holdout.SuiteID, before, st *holdout.State) error {
+func writeHoldoutDiff(ctx context.Context, q queryer, suite holdout.SuiteID, before, st *holdout.State) (int, error) {
 	w := diffWriter{q: q, repo: string(suite.Repo), issue: suite.Issue}
 	if st.Head != before.Head || !slices.Equal(st.LastReject, before.LastReject) {
 		w.exec(ctx, `UPDATE holdout_suites SET head = $3, last_reject = $4 WHERE repo = $1 AND issue = $2`,
@@ -416,7 +411,7 @@ func writeHoldoutDiff(ctx context.Context, q queryer, suite holdout.SuiteID, bef
 		}
 	}
 	w.runs(ctx, before, st)
-	return w.err
+	return w.n, w.err
 }
 
 // diffWriter runs statements bound to a suite and keeps the first error.
@@ -424,6 +419,7 @@ type diffWriter struct {
 	q     queryer
 	repo  string
 	issue int
+	n     int // statements executed
 	err   error
 }
 
@@ -434,7 +430,9 @@ func (w *diffWriter) exec(ctx context.Context, sql string, args ...any) {
 	}
 	if _, err := w.q.Exec(ctx, sql, append([]any{w.repo, w.issue}, args...)...); err != nil {
 		w.err = holdoutErr("holdout write", err)
+		return
 	}
+	w.n++
 }
 
 // execRaw runs a statement with exactly the arguments given.
@@ -444,7 +442,9 @@ func (w *diffWriter) execRaw(ctx context.Context, sql string, args ...any) {
 	}
 	if _, err := w.q.Exec(ctx, sql, args...); err != nil {
 		w.err = holdoutErr("holdout write", err)
+		return
 	}
+	w.n++
 }
 
 func (w *diffWriter) revision(ctx context.Context, rev holdout.Revision, old, cur *holdout.RevisionRecord) {
@@ -550,3 +550,79 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 }
 
 func forgeRepo(s string) forge.RepoID { return forge.RepoID(s) }
+
+// canonicalState returns s in the form the comparison uses: normalized by Clone, with every empty slice and map nil
+// and every time in UTC, so nil and empty are the same and times compare by instant. reflect.DeepEqual compares
+// every field, so a field storage drops is still a difference. A field this function does not canonicalize can only
+// cause a false difference, which fails closed as [holdout.ErrInvalid].
+func canonicalState(s *holdout.State) holdout.State {
+	c := s.Clone()
+	for _, r := range c.Revisions {
+		r.Bundle = canonicalBundle(r.Bundle)
+		r.Files = canonicalFiles(r.Files)
+		r.ProposedAt = r.ProposedAt.UTC()
+		if r.Review != nil {
+			if len(r.Review.Mismatched) == 0 {
+				r.Review.Mismatched = nil
+			}
+			r.Review.At = r.Review.At.UTC()
+		}
+		if r.Attestation != nil {
+			if len(r.Attestation.Disclosed) == 0 {
+				r.Attestation.Disclosed = nil
+			}
+			r.Attestation.At = r.Attestation.At.UTC()
+		}
+	}
+	for _, r := range c.Runs {
+		if len(r.Attempts) == 0 {
+			r.Attempts = nil
+		}
+		for i := range r.Attempts {
+			a := &r.Attempts[i]
+			a.ExpiresAt = a.ExpiresAt.UTC()
+			a.ReportBy = a.ReportBy.UTC()
+			if a.Outcome != nil && len(a.Outcome.FailedScenarios) == 0 {
+				a.Outcome.FailedScenarios = nil
+			}
+		}
+	}
+	if len(c.Revisions) == 0 {
+		c.Revisions = nil
+	}
+	if len(c.Runs) == 0 {
+		c.Runs = nil
+	}
+	if len(c.Disclosed) == 0 {
+		c.Disclosed = nil
+	}
+	if len(c.LastReject) == 0 {
+		c.LastReject = nil
+	}
+	return c
+}
+
+// canonicalBundle returns b normalized, with every empty slice nil.
+func canonicalBundle(b holdout.Bundle) holdout.Bundle {
+	n := normalizedBundle(b)
+	if len(n.Scenarios) == 0 {
+		n.Scenarios = nil
+	}
+	for i := range n.Scenarios {
+		if len(n.Scenarios[i].Private) == 0 {
+			n.Scenarios[i].Private = nil
+		}
+	}
+	if len(n.Files) == 0 {
+		n.Files = nil
+	}
+	return n
+}
+
+// canonicalFiles returns files, or nil if it is empty.
+func canonicalFiles(files []holdout.FileMeta) []holdout.FileMeta {
+	if len(files) == 0 {
+		return nil
+	}
+	return files
+}

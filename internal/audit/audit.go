@@ -297,6 +297,9 @@ func (e Entry) String() string {
 
 func headOf(e Entry) Head { return Head{Seq: e.Seq, Hash: e.Hash} }
 
+// Clone returns a deep copy of r.
+func (r Record) Clone() Record { return cloneRecord(r) }
+
 func cloneRecord(r Record) Record {
 	if r.Decision != nil {
 		d := *r.Decision

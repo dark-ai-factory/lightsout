@@ -979,6 +979,9 @@ func TestHoldoutAuditAppendErrorIsSanitized_PG(t *testing.T) { // AGT-2, INT-6
 	if !errors.Is(err, store.ErrRetry) {
 		t.Fatalf("got %v, want ErrRetry", err)
 	}
+	if !errors.Is(err, holdout.ErrAudit) {
+		t.Errorf("got %v, want ErrAudit", err)
+	}
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) {
 		t.Error("the driver's PgError is reachable from the error")

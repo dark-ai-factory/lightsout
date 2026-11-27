@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -29,17 +30,24 @@ import (
 // Update serializes per suite: first an in-process gate taken before any connection (so writers queued on one suite
 // hold no holdout-pool connection and give up as [store.ErrRetry] after the lock timeout), then a row lock on the
 // suite, which serializes across processes. Within one process each suite's writers use at most one holdout
-// connection; suites are still bounded by HoldoutConns concurrent busy suites and by the decision chain's head
-// lock at the end of each write. The
-// global rules (a run ID or an assignment belongs to one suite and one attempt) are enforced at commit by the
-// primary key of holdout_runs and the unique assignment of holdout_attempts, so a conflict between two suites is
-// [holdout.ErrConflict] at the later commit and the lookups in the function are advisory. That is safe because the
-// store appends its success entries through the transaction: the entry commits only with the state, so a refused
-// commit leaves no entry behind. The append takes the decision chain's head lock, which serializes the final step of
-// every audited writer. For that reason a holdout write must never be called while the caller holds a [store.Tx]
+// connection; suites are still bounded by HoldoutConns concurrent busy suites. The global rules (a run ID or an
+// assignment belongs to one suite and one attempt) are enforced at commit by the primary key of holdout_runs and
+// the unique assignment of holdout_attempts, so a conflict between two suites is [holdout.ErrConflict] at the later
+// commit and the lookups in the function are advisory.
+//
+// The transaction's Auditor only stages records. Update appends them to the decision chain after the state is
+// written and verified, right before commit, so a refused commit leaves no entry behind. The append takes the
+// decision chain's head lock, so the lock covers the appends and the commit, not the function, the writes, the
+// reload or the verify. For that reason a holdout write must never be called while the caller holds a [store.Tx]
 // that has appended a decision: the write waits on that transaction's head lock, which the caller will not release
 // until it returns, so it fails with [store.ErrRetry] at lock_timeout.
-type HoldoutBackend struct{ s *Store }
+//
+// beforeChainAppend is nil outside tests; a test sets it to run code after the state is verified and before the
+// staged records are appended.
+type HoldoutBackend struct {
+	s                 *Store
+	beforeChainAppend func(context.Context)
+}
 
 var _ holdout.DurableBackend = (*HoldoutBackend)(nil)
 
@@ -155,11 +163,12 @@ WHERE repo = $1 AND issue = $2 AND revision = $3 ORDER BY ord`, repo, issue, str
 	return files, true
 }
 
-// holdoutWriteTx adds blob writes and the transaction's audit log to the read side.
+// holdoutWriteTx adds blob writes and staged audit records to the read side. Update appends the staged records to
+// the decision chain right before commit.
 type holdoutWriteTx struct {
 	*holdoutReadTx
-	b   *HoldoutBackend
-	log *audit.Log
+	staged     []audit.Record
+	wroteFiles bool
 }
 
 var (
@@ -208,24 +217,16 @@ func (t *holdoutWriteTx) PutFiles(rev holdout.Revision, files []holdout.File) er
 		t.fail("holdout put files", err)
 		return t.sticky
 	}
+	t.wroteFiles = true
 	return nil
 }
 
-// Append implements [holdout.Auditor]: it appends to the decision chain inside this transaction, so the entry
-// commits or rolls back with the state. It mirrors the state transactions' append (txn.Append).
-func (t *holdoutWriteTx) Append(ctx context.Context, r audit.Record) (audit.Entry, error) {
-	if t.log == nil {
-		l, err := audit.New(txChain{id: store.ChainDecision, tx: t.tx}, t.b.s.now)
-		if err != nil {
-			return audit.Entry{}, auditAppendErr(err)
-		}
-		t.log = l
-	}
-	e, err := t.log.Append(ctx, r)
-	if err != nil {
-		return audit.Entry{}, auditAppendErr(err)
-	}
-	return e, nil
+// Append implements [holdout.Auditor]: it stages a copy of r. The record is appended to the decision chain in this
+// transaction by Update, after the state is written and verified and right before commit, so it commits or rolls
+// back with the state. The returned Entry is zero because the entry is sealed at commit.
+func (t *holdoutWriteTx) Append(_ context.Context, r audit.Record) (audit.Entry, error) {
+	t.staged = append(t.staged, r.Clone())
+	return audit.Entry{}, nil
 }
 
 // auditAppendErr sanitizes a failure of the in-transaction audit append: the driver's error can quote statement
@@ -285,7 +286,7 @@ func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn f
 		return err
 	}
 	before, st := loaded.Clone(), loaded.Clone()
-	wtx := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{ctx: ctx, tx: tx, suite: suite}, b: b}
+	wtx := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{ctx: ctx, tx: tx, suite: suite}}
 	ferr := fn(&st, wtx)
 	if wtx.sticky != nil {
 		return wtx.sticky
@@ -293,9 +294,21 @@ func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn f
 	if ferr != nil {
 		return ferr
 	}
-	err = storeHoldoutState(ctx, tx, suite, &before, &st)
+	wrote, err := storeHoldoutState(ctx, tx, suite, &before, &st)
 	if err != nil {
 		return err
+	}
+	if !wrote && !wtx.wroteFiles && len(wtx.staged) == 0 {
+		// Nothing to store: return without committing, so the deferred rollback undoes the suite row inserted above
+		// and a refused call leaves none. The insert and the row lock stay, because they serialize writers across
+		// processes, including on a suite that has no row yet.
+		return nil
+	}
+	if b.beforeChainAppend != nil {
+		b.beforeChainAppend(ctx)
+	}
+	if aerr := appendStaged(ctx, tx, b.s.now, wtx.staged); aerr != nil {
+		return aerr
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return holdoutErr("holdout commit", err)
@@ -304,24 +317,47 @@ func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn f
 	return nil
 }
 
+// appendStaged appends the staged records to the decision chain in tx, in order. A failure is [holdout.ErrAudit]
+// with the sanitized cause.
+func appendStaged(ctx context.Context, tx pgx.Tx, now func() time.Time, staged []audit.Record) error {
+	if len(staged) == 0 {
+		return nil
+	}
+	l, err := audit.New(txChain{id: store.ChainDecision, tx: tx}, now)
+	if err != nil {
+		return fmt.Errorf("%w: %w", holdout.ErrAudit, auditAppendErr(err))
+	}
+	for i := range staged {
+		if _, err = l.Append(ctx, staged[i]); err != nil {
+			return fmt.Errorf("%w: %w", holdout.ErrAudit, auditAppendErr(err))
+		}
+	}
+	return nil
+}
+
 // storeHoldoutState checks the state a function produced and writes what changed. The checks come first, so a state
 // that cannot be stored faithfully or that rewrites history reaches no statement. After the writes the suite is read
-// back and must equal the state asked for.
-func storeHoldoutState(ctx context.Context, tx pgx.Tx, suite holdout.SuiteID, before, st *holdout.State) error {
+// back and must equal the state asked for. wrote reports whether any statement ran.
+func storeHoldoutState(ctx context.Context, tx pgx.Tx, suite holdout.SuiteID, before, st *holdout.State) (bool, error) {
 	if err := holdout.CheckStorable(suite, st); err != nil {
-		return err
+		return false, err
 	}
 	if err := holdout.CheckAppendOnly(before, st); err != nil {
-		return err
+		return false, err
 	}
-	if err := writeHoldoutDiff(ctx, tx, suite, before, st); err != nil {
-		return err
+	n, err := writeHoldoutDiff(ctx, tx, suite, before, st)
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		// Same transaction, row locked, nothing written: a reload would read what was loaded.
+		return false, holdoutVerify(st, before)
 	}
 	reload, err := loadHoldout(ctx, tx, suite)
 	if err != nil {
-		return err
+		return true, err
 	}
-	return holdoutVerify(st, &reload)
+	return true, holdoutVerify(st, &reload)
 }
 
 // View implements [holdout.Backend]. It reads one REPEATABLE READ snapshot, so the state and every lookup in fn agree.
