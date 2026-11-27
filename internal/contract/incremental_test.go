@@ -338,7 +338,7 @@ func TestChangedDirs(t *testing.T) { // CON-13
 
 // goldenTrustDigest pins the canonical encoding of testBaseline and
 // testDefaults. A change to it is a change to every stored trusted digest.
-const goldenTrustDigest = "a0cef4c1b2aaffb0738300ef58af748f63969b1ac28681f295699053e03d3b58"
+const goldenTrustDigest = "859b84bb78fbc1ab6a8bdeea1ef99b976cb59996201b708f83a8f5124cca024c"
 
 func TestTrustDigest(t *testing.T) { // CON-13
 	t.Parallel()
@@ -360,6 +360,7 @@ func TestTrustDigest(t *testing.T) { // CON-13
 		"stale days":          func(_ *Baseline, d *Defaults) { d.SwitchStaleDays++ },
 		"abandoned days":      func(_ *Baseline, d *Defaults) { d.SwitchAbandonedDays++ },
 		"review budget lines": func(_ *Baseline, d *Defaults) { d.ReviewBudgetLines++ },
+		"train cadence":       func(_ *Baseline, d *Defaults) { d.TrainCadenceMinutes++ },
 	}
 	for name, mutate := range mutations {
 		b2, d2 := cloneBaseline(testBaseline()), testDefaults()

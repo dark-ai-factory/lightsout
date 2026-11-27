@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/pathglob"
 )
@@ -88,7 +89,16 @@ type Defaults struct {
 	SwitchStaleDays     int
 	SwitchAbandonedDays int
 	ReviewBudgetLines   int
+	// TrainCadenceMinutes is the default Union train interval (PIP-11). It is required: 30 to 10080. Only the root
+	// contract may override it.
+	TrainCadenceMinutes int
 }
+
+// Bounds of the train cadence in minutes: half an hour to a week (PIP-11).
+const (
+	MinTrainCadenceMinutes = 30
+	MaxTrainCadenceMinutes = 10080
+)
 
 // Policy is the immutable compiled form of a Set that passed relational
 // validation. It is safe for concurrent use.
@@ -279,7 +289,19 @@ func checkDefaults(d Defaults) error {
 			return fmt.Errorf("default %s must be at least 1, got %d", f.name, f.v)
 		}
 	}
+	if d.TrainCadenceMinutes < MinTrainCadenceMinutes || d.TrainCadenceMinutes > MaxTrainCadenceMinutes {
+		return fmt.Errorf("default TrainCadenceMinutes must be %d to %d, got %d", MinTrainCadenceMinutes, MaxTrainCadenceMinutes, d.TrainCadenceMinutes)
+	}
 	return nil
+}
+
+// TrainCadence is the interval between Union trains (PIP-11): the root contract's union.cadenceMinutes, or the
+// install default. The factory never reads a cadence from a non-root contract: validation rejects one.
+func (p *Policy) TrainCadence() Valued[time.Duration] {
+	if l, ok := p.tree.levels[""]; ok && l.cadence != nil {
+		return Valued[time.Duration]{Value: time.Duration(*l.cadence) * time.Minute, Source: l.file}
+	}
+	return Valued[time.Duration]{Value: time.Duration(p.defaults.TrainCadenceMinutes) * time.Minute, Source: SourceInstallDefault}
 }
 
 func cloneBaseline(b Baseline) Baseline {
@@ -319,6 +341,7 @@ type level struct {
 	hasGen    bool // generated declared, possibly empty
 	lightsOn  *bool
 	overrides Overrides
+	cadence   *int // union.cadenceMinutes; only the root may declare it
 
 	hasFixes         bool // fixes.unflagged declared, possibly empty
 	unflagged        []FixClass

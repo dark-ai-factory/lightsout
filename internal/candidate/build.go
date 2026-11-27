@@ -167,45 +167,77 @@ func Build(ctx context.Context, trees TreeReader, verifier ArtifactVerifier, in 
 	if err := checkInput(trees, verifier, in); err != nil {
 		return Manifest{}, err
 	}
-	var rs reasons
-	m := Manifest{forge: in.Forge, repo: in.Repo, source: in.Source, artifact: in.ArtifactDigest}
-
-	if len(in.Policy.Conflicts) > 0 {
-		rs.add(CodePolicyConflict, "", fmt.Sprintf("%d conflicts", len(in.Policy.Conflicts)))
-	} else {
-		m.policy = PolicyPin{Revision: in.Policy.Revision, InstallRevision: in.Policy.InstallRevision, UnionGates: pinObligations(in.Policy)}
-	}
-
-	prov, err := verify(ctx, verifier, ArtifactClaim{Forge: in.Forge, Repo: in.Repo, Source: in.Source, Digest: in.ArtifactDigest}, &rs)
+	b, err := prepare(ctx, trees, verifier, in)
 	if err != nil {
 		return Manifest{}, err
 	}
-	m.prov = prov
+	return b.manifest(in.Proposal)
+}
+
+// builder is what every manifest of one source, artifact and policy shares: the verified provenance, the policy
+// pin and the detected switches. [BuildMatrix] builds each leg from one builder, so the tree is read and the
+// artifact verified once.
+type builder struct {
+	in   Input
+	base Manifest
+	set  switches.Set
+	// rs are the reasons that hold for every manifest of the builder: a policy conflict, a denied artifact and
+	// flag problems.
+	rs reasons
+	// flagsOK is false when the switch set has problems, so no value can be resolved.
+	flagsOK bool
+}
+
+// prepare is the part of [Build] that does not depend on the proposal. The input has been checked.
+func prepare(ctx context.Context, trees TreeReader, verifier ArtifactVerifier, in Input) (*builder, error) {
+	b := &builder{in: in, base: Manifest{forge: in.Forge, repo: in.Repo, source: in.Source, artifact: in.ArtifactDigest}}
+
+	if len(in.Policy.Conflicts) > 0 {
+		b.rs.add(CodePolicyConflict, "", fmt.Sprintf("%d conflicts", len(in.Policy.Conflicts)))
+	} else {
+		b.base.policy = PolicyPin{Revision: in.Policy.Revision, InstallRevision: in.Policy.InstallRevision, UnionGates: pinObligations(in.Policy)}
+	}
+
+	prov, err := verify(ctx, verifier, ArtifactClaim{Forge: in.Forge, Repo: in.Repo, Source: in.Source, Digest: in.ArtifactDigest}, &b.rs)
+	if err != nil {
+		return nil, err
+	}
+	b.base.prov = prov
 
 	tree, err := trees.Tree(ctx, in.Repo, in.Source)
 	if err != nil {
-		return Manifest{}, fmt.Errorf("read source tree: %w", err)
+		return nil, fmt.Errorf("read source tree: %w", err)
 	}
-	set, err := switches.Detect(ctx, tree, switches.DefaultLimits())
+	b.set, err = switches.Detect(ctx, tree, switches.DefaultLimits())
 	if err != nil {
-		return Manifest{}, fmt.Errorf("detect switches: %w", err)
+		return nil, fmt.Errorf("detect switches: %w", err)
 	}
 	// Opaque entries are not rejected: the ID pins Source, so a submodule bump changes it. Flags behind a gitlink
 	// are a documented limit of the switches scan.
-	if len(set.Problems) > 0 {
-		rs.add(CodeFlagProblems, "", fmt.Sprintf("%d problems", len(set.Problems)))
-	} else {
-		if m.flagSet, err = set.Digest(); err != nil {
-			return Manifest{}, fmt.Errorf("digest switch set: %w", err)
-		}
-		var res resolved
-		if res, err = resolve(set, in.Proposal, &rs); err != nil {
+	if len(b.set.Problems) > 0 {
+		b.rs.add(CodeFlagProblems, "", fmt.Sprintf("%d problems", len(b.set.Problems)))
+		return b, nil
+	}
+	if b.base.flagSet, err = b.set.Digest(); err != nil {
+		return nil, fmt.Errorf("digest switch set: %w", err)
+	}
+	b.flagsOK = true
+	return b, nil
+}
+
+// manifest resolves the proposal against the builder's switches and seals the manifest, or returns the reasons it
+// must be rejected. The shared reasons come first, so every manifest of the builder reports them.
+func (b *builder) manifest(proposal map[string]string) (Manifest, error) {
+	rs := slices.Clone(b.rs)
+	m := b.base
+	if b.flagsOK {
+		res, err := resolve(b.set, proposal, &rs)
+		if err != nil {
 			return Manifest{}, err
 		}
 		m.defaults, m.flags = res.defaults, res.flags
-		m.deps = checkDependencies(set, res, in.Dependencies, &rs)
+		m.deps = checkDependencies(b.set, res, b.in.Dependencies, &rs)
 	}
-
 	if rerr := rs.err(); rerr != nil {
 		return Manifest{}, rerr
 	}

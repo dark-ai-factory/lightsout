@@ -60,7 +60,7 @@ func validateActor(r Record) error {
 
 func validateSubject(r Record) error {
 	switch r.Subject.Kind {
-	case SubjectChange, SubjectIssue, SubjectRepo:
+	case SubjectChange, SubjectIssue, SubjectRepo, SubjectTrain:
 		if r.Subject.Repo == "" {
 			return invalid("subject.repo", "required for %s subjects", r.Subject.Kind)
 		}
@@ -89,7 +89,7 @@ func validateAction(r Record) error {
 		if r.Actor.Kind == ActorHuman {
 			return invalid("actor.kind", "%s must be performed by an agent or the factory", r.Action)
 		}
-		if r.Subject.Kind == SubjectInstall {
+		if r.Subject.Kind == SubjectInstall || r.Subject.Kind == SubjectTrain {
 			return invalid("subject.kind", "%s must name a change or issue", r.Action)
 		}
 	case ActionAdmin:
@@ -120,7 +120,7 @@ func requireAgentScope(r Record) error {
 	if r.Actor.Kind != ActorAgent {
 		return invalid("actor.kind", "%s must be performed by an agent", r.Action)
 	}
-	if r.Subject.Kind == SubjectInstall {
+	if r.Subject.Kind == SubjectInstall || r.Subject.Kind == SubjectTrain {
 		return invalid("subject.kind", "%s must name a change or issue", r.Action)
 	}
 	return nil

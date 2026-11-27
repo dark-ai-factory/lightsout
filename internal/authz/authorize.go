@@ -509,6 +509,8 @@ func recordableSubject(s audit.Subject) bool {
 		return s.Repo != "" && s.ID != ""
 	case audit.SubjectInstall:
 		return s.Repo == "" && s.ID != ""
+	case audit.SubjectTrain:
+		return false // no operation is authorized against a Union train
 	}
 	return false
 }

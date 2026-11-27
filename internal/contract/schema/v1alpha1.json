@@ -145,6 +145,19 @@
         }
       }
     },
+    "union": {
+      "description": "Union settings: only the repository's root contract may set them (PIP-11).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cadenceMinutes": {
+          "description": "Train interval in minutes. Only the repository's root contract may set it (PIP-11).",
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 10080
+        }
+      }
+    },
     "overrides": {
       "description": "Override fields: the lowest level that sets one wins (CON-9).",
       "type": "object",

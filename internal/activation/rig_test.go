@@ -288,7 +288,7 @@ func baseline() contract.Baseline {
 }
 
 func defaults() contract.Defaults {
-	return contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400}
+	return contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400, TrainCadenceMinutes: 1440}
 }
 
 func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {

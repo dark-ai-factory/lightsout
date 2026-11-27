@@ -402,6 +402,12 @@ func (r *rig) now() time.Time { return r.clock.Now().UTC() }
 // bundle that carries the canary, a plan that is complete and handed off, and the scheduler and runner on top.
 func newRig(t *testing.T) *rig {
 	t.Helper()
+	return newRigWith(t, nil)
+}
+
+// newRigWith is newRig with the scheduler's dependencies edited before it is built.
+func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
+	t.Helper()
 	r := &rig{t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}}
 	var err error
 	if r.st, err = memstore.New(r.clock.Now); err != nil {
@@ -453,10 +459,14 @@ func newRig(t *testing.T) *rig {
 		Forge: forgeName, FactoryActorID: r.fg.FactoryActor().ID, BuildVersion: "test-build", Repairs: installRepairs(t),
 		MaxAttempts: 3, PollEvery: time.Minute, HaltRecheck: 30 * time.Second,
 	}
-	r.svc, err = acceptance.New(acceptance.Deps{
+	deps := acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: r.plans, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
 		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: now, Logger: log,
-	}, r.cfg)
+	}
+	if mut != nil {
+		mut(&deps)
+	}
+	r.svc, err = acceptance.New(deps, r.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

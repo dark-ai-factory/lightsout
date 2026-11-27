@@ -1264,3 +1264,43 @@ func TestAppend_PrivilegedReadAndRepoSubject(t *testing.T) { // SEC-2, #25
 		}
 	}
 }
+
+func TestAppend_TrainSubject(t *testing.T) { // PIP-11
+	t.Parallel()
+	factory := func() Record {
+		r := agentRec()
+		r.Actor = Actor{Kind: ActorFactory, ID: "lightsout-union"}
+		r.TemplateVersion = "factory@1.2.3"
+		r.Action = ActionStateTransition
+		r.Target = "running"
+		r.Subject = Subject{Kind: SubjectTrain, Repo: "github:99", ID: "t:abc:1"}
+		return r
+	}
+	if _, err := newMemLog(t).Append(t.Context(), factory()); err != nil {
+		t.Fatalf("a factory state transition on a train was rejected: %v", err)
+	}
+	tests := map[string]struct {
+		mut   func(*Record)
+		field string
+	}{
+		"no repo": {func(r *Record) { r.Subject.Repo = "" }, "subject.repo"},
+		"no id":   {func(r *Record) { r.Subject.ID = "" }, "subject.id"},
+		"a tool call on a train": {func(r *Record) {
+			r.Actor = Actor{Kind: ActorAgent, ID: "a"}
+			r.Action = ActionToolCall
+		}, "subject.kind"},
+		"a model call on a train": {func(r *Record) {
+			r.Actor = Actor{Kind: ActorAgent, ID: "a"}
+			r.Action = ActionModelCall
+		}, "subject.kind"},
+		"a repo write on a train": {func(r *Record) { r.Action = ActionRepoWrite }, "subject.kind"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := factory()
+			tt.mut(&r)
+			assertInvalid(t, r, tt.field)
+		})
+	}
+}

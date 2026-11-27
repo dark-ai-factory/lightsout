@@ -57,7 +57,7 @@ func testBaseline() Baseline {
 }
 
 func testDefaults() Defaults {
-	return Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400}
+	return Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400, TrainCadenceMinutes: 1440}
 }
 
 func compileSet(t *testing.T, contracts ...tc) (*Policy, error) {

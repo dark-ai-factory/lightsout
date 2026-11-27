@@ -92,6 +92,7 @@ func build(doc *document) (*Config, []Problem) {
 		SwitchStaleDays:     doc.ContractDefaults.SwitchStaleDays,
 		SwitchAbandonedDays: doc.ContractDefaults.SwitchAbandonedDays,
 		ReviewBudgetLines:   doc.ContractDefaults.ReviewBudgetLines,
+		TrainCadenceMinutes: orDefault(doc.ContractDefaults.TrainCadenceMinutes, DefaultTrainCadenceMinutes),
 	}
 	if len(c.problems) == 0 {
 		cfg.checkWithContract(c)
@@ -242,6 +243,11 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 	}
 	cfg.checkBudgets(c, doc)
 	cfg.checkHalt(c, doc)
+	checkContractDefaults(c, doc)
+}
+
+// checkContractDefaults checks the install-wide defaults that contracts override (CON-9, PIP-11).
+func checkContractDefaults(c *collector, doc *document) {
 	d := doc.ContractDefaults
 	for _, f := range []struct {
 		name string
@@ -250,6 +256,10 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 		if f.v < 1 {
 			c.addf(CodeInvalid, at("contractDefaults", f.name), "must be at least 1, got %d", f.v)
 		}
+	}
+	if m := orDefault(d.TrainCadenceMinutes, DefaultTrainCadenceMinutes); m < contract.MinTrainCadenceMinutes || m > contract.MaxTrainCadenceMinutes {
+		c.addf(CodeInvalid, at("contractDefaults", "trainCadenceMinutes"), "must be %d to %d, got %d",
+			contract.MinTrainCadenceMinutes, contract.MaxTrainCadenceMinutes, m)
 	}
 }
 

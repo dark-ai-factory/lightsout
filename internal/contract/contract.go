@@ -35,6 +35,7 @@ type Contract struct {
 	Provenance Provenance `json:"provenance,omitzero"`
 	LightsOn   *bool      `json:"lightsOn,omitempty"` // nil = not declared
 	Overrides  Overrides  `json:"overrides"`
+	Union      Union      `json:"union,omitzero"`
 	Fixes      Fixes      `json:"fixes,omitzero"`
 
 	// digest is the SHA-256 of the contract's canonical JSON, set by the Parser
@@ -43,6 +44,12 @@ type Contract struct {
 	// changes the JSON, so a mutated or hand-built contract is validated again.
 	digest   [sha256.Size]byte
 	digested bool
+}
+
+// Union holds the Union settings of a contract. Only the root contract may declare them (PIP-11).
+type Union struct {
+	// CadenceMinutes is the train interval in minutes. nil = absent.
+	CadenceMinutes *int `json:"cadenceMinutes,omitempty"`
 }
 
 // Fixes is the owner's authority over unflagged fixes (INT-10, INT-17).

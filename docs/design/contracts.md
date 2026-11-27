@@ -79,6 +79,8 @@ agents:
 provenance:
   trailers: [Reviewed-by]       # NFR-6: extra trailers beyond Assisted-by, at most 8
 lightsOn: false
+union:
+  cadenceMinutes: 1440           # PIP-11: root contract only; 30 to 10080
 overrides:
   switchStaleDays: 45
   switchAbandonedDays: 30
@@ -92,9 +94,29 @@ plus `workflowRevision`, a full 40- or 64-hex commit ID, because PIP-2 requires 
 without a schema change.
 
 Fields the PRD needs from contracts in later work items (INT-10 switch requirement, INT-17 fix authorizations,
-PIP-11 root-only train cadence, PIP-13 oracle inputs and nondeterminism) are added by
+PIP-13 oracle inputs and nondeterminism) are added by
 those items. v1alpha1 is an alpha version, so additions are backward compatible. Until a field exists, the
 operation that needs it is blocked; it is never assumed.
+
+### Union settings (PIP-11)
+
+`union.cadenceMinutes` is the interval between Union trains, an integer from 30 to 10080. It is a **root-only** field
+(`RuleRootOnly`): a contract below the root that declares `union` is a problem (`root-only`, "union.cadenceMinutes is only
+allowed in the root contract"), so a change under a service cannot slow or speed the repository's trains. There is no merging
+down the tree: `Policy.TrainCadence()` is the root file's value (its source is the root file) or the install default
+(`install.contractDefaults.trainCadenceMinutes`, default 1440, "one train per working day", source `install default`).
+`contract.Defaults.TrainCadenceMinutes` is required (30 to 10080) and contract applies no default of its own: the install config
+supplies it. The trust digest covers it and `validatorVersion` is 5. `factory contract explain` prints `trainCadenceMinutes` with its
+source.
+
+`Policy.UnionEffective()` is the effective Union policy of the whole repository, for a train (PIP-5, CON-2). It merges the Union
+obligations of the baseline's stack and of every compiled contract's stack with the code `Resolve` uses (`mergeObligations`,
+`stageConflicts("union", ...)`), and walks no paths, so it has no path limit. Union obligations depend only on the stack of
+contracts (the `overrides` do not touch them), so each stack is included once. It fills `Revision`, `InstallRevision`, `UnionGates`
+and `Conflicts`, and leaves `VerifyGates` and `Oracles` empty: a train has no Verify stage, so Verify pins in sibling directories
+never conflict there. Two siblings that pin the same Union gate at different revisions **do** conflict in it (conservatively: a
+train may carry a change under either), which blocks the train until the contracts agree. `candidate.Build` reads only those four
+fields. The result is a superset of `Resolve(paths).UnionGates` for any set of paths (`TestUnionEffective_SupersetOfResolve`).
 
 ## Merge rules (CON-12)
 

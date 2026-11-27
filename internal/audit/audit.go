@@ -85,6 +85,10 @@ const (
 	// SubjectRepo is one branch of a repository: Repo is the repository and ID is the branch (WI-18, the ruleset
 	// auditor's reads of branch rules).
 	SubjectRepo SubjectKind = "repo"
+	// SubjectTrain is one Union train (PIP-11): Repo is the repository and ID is the train ID. Only state
+	// transitions and decisions are about a train: an agent never calls a tool in one and nothing writes a repo in
+	// its name.
+	SubjectTrain SubjectKind = "train"
 )
 
 // Subject is what an action was about.

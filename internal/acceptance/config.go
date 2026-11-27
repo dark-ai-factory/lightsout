@@ -55,8 +55,10 @@ type Deps struct {
 	Pager       Pager
 	Halt        Halt
 	Repos       RepoSource
-	Clock       func() time.Time
-	Logger      *slog.Logger
+	// PassObservers are told, in the pass transaction, of each feature that passed for good. They are optional.
+	PassObservers []PassObserver
+	Clock         func() time.Time
+	Logger        *slog.Logger
 }
 
 // Service is the acceptance scheduler. It is safe for concurrent use.

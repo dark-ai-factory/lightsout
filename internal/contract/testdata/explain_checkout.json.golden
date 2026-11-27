@@ -45,6 +45,10 @@
     "value": 250,
     "source": "src/.factory.yaml"
   },
+  "trainCadenceMinutes": {
+    "value": 1440,
+    "source": "install default"
+  },
   "verifyGates": [
     {
       "name": "build",

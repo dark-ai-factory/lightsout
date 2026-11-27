@@ -69,7 +69,7 @@ func TestParse_Valid(t *testing.T) { // AGT-5, INT-15, PIP-15, REC-3, COST-2, CO
 	if diff := cmp.Diff(wantQuotas, cfg.Quotas()); diff != "" {
 		t.Errorf("Quotas (-want +got):\n%s", diff)
 	}
-	if got, want := cfg.Defaults(), (contract.Defaults{SwitchStaleDays: 30, SwitchAbandonedDays: 30, ReviewBudgetLines: 300}); got != want {
+	if got, want := cfg.Defaults(), (contract.Defaults{SwitchStaleDays: 30, SwitchAbandonedDays: 30, ReviewBudgetLines: 300, TrainCadenceMinutes: 1440}); got != want {
 		t.Errorf("Defaults = %+v, want %+v", got, want)
 	}
 

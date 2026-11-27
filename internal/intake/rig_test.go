@@ -228,7 +228,7 @@ func (p *policies) set(t *testing.T, generation int, contracts ...contractAt) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol, err := contract.Compile(set, testBaseline(), contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400})
+	pol, err := contract.Compile(set, testBaseline(), contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400, TrainCadenceMinutes: 1440})
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

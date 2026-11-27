@@ -18,6 +18,9 @@ var (
 	ErrInvalidInput = errors.New("candidate: invalid input")
 	// ErrUnverifiedArtifact is what an [ArtifactVerifier] wraps when it denies the source-to-digest mapping.
 	ErrUnverifiedArtifact = errors.New("candidate: artifact is not verified for its source")
+	// ErrInvalidEnvelope means an [Envelope] is not exactly what [Manifest.Envelope] produced: it was damaged or
+	// altered, and nothing may be judged on it.
+	ErrInvalidEnvelope = errors.New("candidate: invalid envelope")
 )
 
 // Code classifies a [Reason].

@@ -74,6 +74,9 @@ type EventsDeps struct {
 	// Acceptance re-reads feature acceptance subjects (WI-24, PIP-3). It is optional: nil keeps the placeholder that
 	// settles those re-reads without reading anything.
 	Acceptance AcceptanceRereader
+	// Union re-reads a repository's Union schedule and trains (WI-26, PIP-11). It is optional: nil keeps the
+	// placeholder that settles those re-reads without reading anything.
+	Union TrainRereader
 }
 
 // Events handles webhook hints and the durable per-subject re-reads they coalesce into (NFR-5).
@@ -419,6 +422,11 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		if act, aerr = e.rereadAcceptance(ctx, key); aerr != nil {
 			return Outcome{}, fail(aerr)
 		}
+	case subjectTrain:
+		var terr error
+		if act, terr = e.rereadTrain(ctx, key); terr != nil {
+			return Outcome{}, fail(terr)
+		}
 	case subjectPR, subjectVerify, subjectRuleset, "check-run", "check-suite", "job", "run", "merge-group", "ref":
 		var verr error
 		if act, verr = e.rereadVerify(ctx, key); verr != nil {
@@ -492,6 +500,28 @@ func (e *Events) rereadAcceptance(ctx context.Context, key store.SubjectKey) (fu
 		return noAction, nil
 	}
 	act, err := e.d.Acceptance.RereadAcceptance(ctx, forge.RepoID(key.Repo), number)
+	if err != nil {
+		return nil, err
+	}
+	if act == nil {
+		act = noAction
+	}
+	return act, nil
+}
+
+// rereadTrain re-reads a repository's Union schedule. With none configured the re-read is recorded as handled, and so
+// is one whose ID is not the repository's train subject. Like every re-read but a comment's, it runs under the halt
+// fence (see fenceAct).
+func (e *Events) rereadTrain(ctx context.Context, key store.SubjectKey) (func(context.Context, store.Txn) error, error) {
+	if e.d.Union == nil {
+		e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
+		return noAction, nil
+	}
+	if key.ID != trainSubjectID {
+		e.d.Logger.DebugContext(ctx, "train_reread_legacy_key")
+		return noAction, nil
+	}
+	act, err := e.d.Union.RereadTrain(ctx, forge.RepoID(key.Repo))
 	if err != nil {
 		return nil, err
 	}

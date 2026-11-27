@@ -12,6 +12,7 @@ fixSwitchRequired: false (sources: none)
 switchStaleDays: 20 (source: ".factory.yaml")
 switchAbandonedDays: 60 (source: "src/.factory.yaml")
 reviewBudgetLines: 250 (source: "src/.factory.yaml")
+trainCadenceMinutes: 1440 (source: "install default")
 verify gate: name="build" producer="github-app:1" workflow="7" check="build" revision="a4ac7e7ccc7544f12d78ba75fd84289a903511f3" mandatory=true owner="contract" sources: ".factory.yaml"
 verify gate: name="pay" producer="github-app:1" workflow="7" check="pay" revision="a4ac7e7ccc7544f12d78ba75fd84289a903511f3" mandatory=true owner="contract" sources: "src/checkout/.factory.yaml"
 verify gate: name="secret-scan" producer="github-app:1" workflow="900" check="secret-scan" revision="a4ac7e7ccc7544f12d78ba75fd84289a903511f3" mandatory=true owner="factory" sources: "factory baseline"

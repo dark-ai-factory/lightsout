@@ -19,7 +19,9 @@ const (
 
 // PRD defaults, used when a field is absent (AGT-5, INT-15, PIP-15, REC-3, COST-7).
 const (
-	DefaultReviewRounds            = 3
+	DefaultReviewRounds = 3
+	// DefaultTrainCadenceMinutes is the default Union train interval: one train per working day (PIP-11).
+	DefaultTrainCadenceMinutes     = 1440
 	DefaultReplans                 = 3
 	DefaultAcceptanceRepairs       = 3
 	DefaultInverseRetries          = 3
@@ -241,9 +243,10 @@ type document struct {
 	Budgets          Budgets `json:"budgets"`
 	Halt             *Halt   `json:"halt"`
 	ContractDefaults struct {
-		SwitchStaleDays     int `json:"switchStaleDays"`
-		SwitchAbandonedDays int `json:"switchAbandonedDays"`
-		ReviewBudgetLines   int `json:"reviewBudgetLines"`
+		SwitchStaleDays     int  `json:"switchStaleDays"`
+		SwitchAbandonedDays int  `json:"switchAbandonedDays"`
+		ReviewBudgetLines   int  `json:"reviewBudgetLines"`
+		TrainCadenceMinutes *int `json:"trainCadenceMinutes"`
 	} `json:"contractDefaults"`
 	Baseline struct {
 		Verify    []installGate `json:"verify"`

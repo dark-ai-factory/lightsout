@@ -13,8 +13,23 @@ import (
 	"github.com/elliott-davis/lightsout/internal/contract"
 )
 
+func conclusionOf(passed bool) Conclusion {
+	if passed {
+		return ConclusionSuccess
+	}
+	return ConclusionFailure
+}
+
+// resultFor is a well-formed result of a gate of m: it ran exactly what the manifest pins.
+func resultFor(m Manifest, g contract.GateRef, attempt int, c Conclusion) Result {
+	return Result{
+		Manifest: m.ID(), Gate: g, Attempt: attempt, Conclusion: c, Source: m.Source(), Artifact: m.ArtifactDigest(),
+		Configuration: m.Configuration(), Evidence: "run-" + g.CheckID,
+	}
+}
+
 func res(m Manifest, check, rev string, attempt int, passed bool) Result {
-	return Result{Manifest: m.ID(), Gate: gateRef(check, rev), Attempt: attempt, Passed: passed, Evidence: "run-" + check}
+	return resultFor(m, gateRef(check, rev), attempt, conclusionOf(passed))
 }
 
 // passAll passes every mandatory gate of baseEff at attempt 1.
@@ -101,10 +116,10 @@ func TestQualify_ResultForReplacedManifestDoesNotQualify(t *testing.T) { // PIP-
 func TestQualify_ForeignGateRevisionDoesNotCount(t *testing.T) { // PIP-14, SEC-11
 	t.Parallel()
 	m := newFixture(t).mustBuild(t)
-	otherRev := Result{Manifest: m.ID(), Gate: gateRef("unit", sha(9)), Attempt: 1, Passed: true, Evidence: "x"}
+	otherRev := resultFor(m, gateRef("unit", sha(9)), 1, ConclusionSuccess)
 	otherProducer := gateRef("e2e", sha(13))
 	otherProducer.ProducerID = "app-evil"
-	foreign := Result{Manifest: m.ID(), Gate: otherProducer, Attempt: 1, Passed: true, Evidence: "x"}
+	foreign := resultFor(m, otherProducer, 1, ConclusionSuccess)
 	q := Qualify(m, baseEff(), []Result{otherRev, foreign})
 	wantVerdict(t, q, VerdictPending, "")
 	if q.Foreign != 2 || len(q.Missing) != 2 {
@@ -112,7 +127,7 @@ func TestQualify_ForeignGateRevisionDoesNotCount(t *testing.T) { // PIP-14, SEC-
 	}
 	// A foreign failure does not block either: it is not this gate's result.
 	foreignFail := otherRev
-	foreignFail.Passed = false
+	foreignFail.Conclusion = ConclusionFailure
 	rs := append(passAll(m), foreignFail)
 	wantVerdict(t, Qualify(m, baseEff(), rs), VerdictQualified, "")
 }
@@ -129,7 +144,7 @@ func TestQualify_PolicyMismatchIsError(t *testing.T) { // PIP-14
 		reason  string
 	}{
 		{"nil policy", m, nil, good, ReasonPolicyMismatch},
-		{"zero manifest with forged result", Manifest{}, effOf("", "", union("unit", "", true)), []Result{{Manifest: "", Gate: gateRef("unit", ""), Attempt: 1, Passed: true, Evidence: "x"}}, ReasonInvalidManifest},
+		{"zero manifest with forged result", Manifest{}, effOf("", "", union("unit", "", true)), []Result{{Manifest: "", Gate: gateRef("unit", ""), Attempt: 1, Conclusion: ConclusionSuccess, Evidence: "x"}}, ReasonInvalidManifest},
 		{"other revision", m, effOf(sha(9), sha(11), baseEff().UnionGates...), good, ReasonPolicyMismatch},
 		{"other install revision", m, effOf(sha(10), sha(9), baseEff().UnionGates...), good, ReasonPolicyMismatch},
 		{"other union set", m, effOf(sha(10), sha(11), union("unit", sha(12), true)), good, ReasonPolicyMismatch},
@@ -239,7 +254,7 @@ func TestQualify_MalformedGateIsError(t *testing.T) { // PIP-14, SEC-11
 	for name, g := range map[string]contract.GateRef{"invalid utf-8": badCheck, "non-commit revision": badRev} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			q := Qualify(m, baseEff(), []Result{{Manifest: m.ID(), Gate: g, Attempt: 1, Passed: true, Evidence: "x"}})
+			q := Qualify(m, baseEff(), []Result{resultFor(m, g, 1, ConclusionSuccess)})
 			wantVerdict(t, q, VerdictError, ReasonMalformedResult)
 		})
 	}
@@ -259,7 +274,7 @@ func TestQualify_AdvisoryGateIsNotForeign(t *testing.T) { // SEC-11
 	)
 	m := f.mustBuild(t)
 	res := func(g contract.GateRef) []Result {
-		return []Result{{Manifest: m.ID(), Gate: g, Attempt: 1, Passed: true, Evidence: "x"}}
+		return []Result{resultFor(m, g, 1, ConclusionSuccess)}
 	}
 	q := Qualify(m, f.in.Policy, res(advisory))
 	if q.Foreign != 0 {
@@ -276,5 +291,131 @@ func TestQualify_AdvisoryGateIsNotForeign(t *testing.T) { // SEC-11
 	wantVerdict(t, q, VerdictPending, "")
 	if d := cmp.Diff([]contract.GateRef{mand}, q.Missing); d != "" {
 		t.Errorf("undeclared gate: Missing mismatch (-want +got):\n%s", d)
+	}
+}
+
+func TestQualify_NeutralSkippedCancelledDoNotPass(t *testing.T) { // PIP-2
+	t.Parallel()
+	m := newFixture(t).mustBuild(t)
+	for _, c := range []Conclusion{ConclusionNeutral, ConclusionSkipped, ConclusionCancelled, ConclusionTimedOut, ConclusionStale, ConclusionMismatch, ConclusionFailure} {
+		t.Run(string(c), func(t *testing.T) {
+			t.Parallel()
+			rs := []Result{resultFor(m, gateRef("unit", sha(12)), 1, c), res(m, "e2e", sha(13), 1, true)}
+			q := Qualify(m, baseEff(), rs)
+			wantVerdict(t, q, VerdictBlocked, ReasonFailingExactConfig)
+			// A later success at a newer attempt supersedes it (a retry).
+			rs = append(rs, res(m, "unit", sha(12), 2, true))
+			wantVerdict(t, Qualify(m, baseEff(), rs), VerdictQualified, "")
+		})
+	}
+}
+
+func TestConclusion_Retryable(t *testing.T) { // P6
+	t.Parallel()
+	want := map[Conclusion]bool{
+		ConclusionSuccess: false, ConclusionFailure: false, ConclusionNeutral: false, ConclusionSkipped: false,
+		ConclusionCancelled: true, ConclusionTimedOut: true, ConclusionStale: true, ConclusionMismatch: true,
+	}
+	for c, w := range want {
+		if !c.Valid() || c.Retryable() != w {
+			t.Errorf("%s: Valid = %t, Retryable = %t, want %t", c, c.Valid(), c.Retryable(), w)
+		}
+	}
+	if Conclusion("passed").Valid() || Conclusion("").Valid() {
+		t.Error("an unknown conclusion is valid")
+	}
+}
+
+func TestQualify_UnknownConclusionIsMalformed(t *testing.T) {
+	t.Parallel()
+	m := newFixture(t).mustBuild(t)
+	for _, c := range []Conclusion{"", "passed", "SUCCESS", "action_required"} {
+		bad := res(m, "unit", sha(12), 1, true)
+		bad.Conclusion = c
+		wantVerdict(t, Qualify(m, baseEff(), append(passAll(m), bad)), VerdictError, ReasonMalformedResult)
+	}
+}
+
+func TestQualify_WrongSHAWrongArtifactWrongLegNeverQualify(t *testing.T) { // PIP-5, PIP-14, CON-4
+	t.Parallel()
+	m := newFixture(t).mustBuild(t)
+	mut := map[string]func(*Result){
+		"wrong source":        func(r *Result) { r.Source = sha(7) },
+		"wrong artifact":      func(r *Result) { r.Artifact = digest2 },
+		"wrong configuration": func(r *Result) { r.Configuration = digest2 },
+	}
+	for name, fn := range mut {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rs := passAll(m)
+			for i := range rs {
+				rs[i].Conclusion = ConclusionSuccess
+				fn(&rs[i])
+			}
+			q := Qualify(m, baseEff(), rs)
+			wantVerdict(t, q, VerdictPending, "")
+			if q.Mismatched != len(rs) || len(q.Missing) != 2 {
+				t.Errorf("Mismatched = %d, Missing = %v", q.Mismatched, q.Missing)
+			}
+			// The mismatched success never hides a real failure either: it is ignored, not counted.
+			rs = append(rs, res(m, "unit", sha(12), 2, false), resultFor(m, gateRef("unit", sha(12)), 1, ConclusionFailure))
+			wantVerdict(t, Qualify(m, baseEff(), rs), VerdictBlocked, ReasonFailingExactConfig)
+		})
+	}
+}
+
+func TestQualify_NonContiguousAttemptsMalformed(t *testing.T) {
+	t.Parallel()
+	m := newFixture(t).mustBuild(t)
+	skipOne := []Result{res(m, "unit", sha(12), 2, true), res(m, "e2e", sha(13), 1, true)}
+	wantVerdict(t, Qualify(m, baseEff(), skipOne), VerdictError, ReasonMalformedResult)
+	gap := append(passAll(m), res(m, "unit", sha(12), 3, true))
+	wantVerdict(t, Qualify(m, baseEff(), gap), VerdictError, ReasonMalformedResult)
+	dup := append(passAll(m), res(m, "unit", sha(12), 1, true))
+	wantVerdict(t, Qualify(m, baseEff(), dup), VerdictQualified, "")
+}
+
+func TestQualify_MalformedResultForOtherManifestIsStale(t *testing.T) {
+	t.Parallel()
+	m := newFixture(t).mustBuild(t)
+	other := newFixture(t)
+	other.in.ArtifactDigest = digest2
+	n := other.mustBuild(t)
+	bad := res(n, "unit", sha(12), 0, true)
+	bad.Evidence = ""
+	bad.Conclusion = "bogus"
+	q := Qualify(m, baseEff(), append(passAll(m), bad))
+	wantVerdict(t, q, VerdictQualified, "")
+	if q.Stale != 1 {
+		t.Errorf("Stale = %d, want 1", q.Stale)
+	}
+}
+
+func TestQualify_MalformedManifestRefIsError(t *testing.T) {
+	t.Parallel()
+	m := newFixture(t).mustBuild(t)
+	for _, ref := range []string{"", "sha256:ABC", "sha256:" + strings.Repeat("A", 64), "md5:00", m.ID() + " "} {
+		bad := res(m, "unit", sha(12), 1, true)
+		bad.Manifest = ref
+		wantVerdict(t, Qualify(m, baseEff(), append(passAll(m), bad)), VerdictError, ReasonMalformedResult)
+	}
+}
+
+func TestManifest_ConfigurationIsSharedByEqualValues(t *testing.T) { // PIP-5
+	t.Parallel()
+	a := newFixture(t).mustBuild(t)
+	f := newFixture(t)
+	f.in.ArtifactDigest = digest2
+	b := f.mustBuild(t)
+	if a.Configuration() == "" || a.Configuration() != b.Configuration() {
+		t.Errorf("Configuration a = %q, b = %q, want equal and non-empty", a.Configuration(), b.Configuration())
+	}
+	g := newFixture(t)
+	g.in.Proposal = map[string]string{"featA": "on"}
+	if g.mustBuild(t).Configuration() == a.Configuration() {
+		t.Error("another flag value has the same configuration")
+	}
+	if (Manifest{}).Configuration() != "" {
+		t.Error("the zero manifest has a configuration")
 	}
 }

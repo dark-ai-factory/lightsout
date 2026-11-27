@@ -5,6 +5,8 @@ package candidate
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io/fs"
 	"slices"
 
@@ -170,3 +172,20 @@ func (m Manifest) Provenance() Provenance { return m.prov }
 
 // Canonical returns the bytes the ID hashes.
 func (m Manifest) Canonical() []byte { return slices.Clone(m.canonical) }
+
+const configurationDomain = "lightsout/candidate/configuration/v1\n"
+
+// Configuration is the identity of the switch values the manifest runs with: "sha256:" and the hex SHA-256 of the
+// domain-prefixed canonical JSON of [Manifest.Flags]. Manifests of the PIP-5 matrix that resolve the same values
+// share it, and a result for one configuration never counts for another. It is empty for the zero Manifest.
+func (m Manifest) Configuration() string {
+	if m.id == "" {
+		return ""
+	}
+	b, err := encodeJSON(canonicalFlags(m.flags))
+	if err != nil {
+		return "" // cannot happen: the values are plain strings; an empty identity never matches a result
+	}
+	sum := sha256.Sum256(append([]byte(configurationDomain), b...))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}

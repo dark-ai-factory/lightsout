@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
+
+	"github.com/elliott-davis/lightsout/internal/contract"
 )
 
 const canonicalFormat = "lightsout.candidate/v1"
@@ -125,6 +127,10 @@ func seal(m Manifest) (Manifest, error) {
 	sum := sha256.Sum256(b)
 	m.canonical, m.id = b, "sha256:"+hex.EncodeToString(sum[:])
 	return m, nil
+}
+
+func gateOf(g canonicalGate) contract.GateRef {
+	return contract.GateRef{ProducerID: g.ProducerID, WorkflowID: contract.WorkflowID(g.WorkflowID), WorkflowRevision: g.WorkflowRevision, CheckID: g.CheckID}
 }
 
 func canonicalFlags(in []FlagValue) []canonicalFlag {

@@ -30,7 +30,7 @@ func TestExportedAPI_Allowlist(t *testing.T) {
 		"ActionAdmin", "ActionDecision", "ActionLink", "ActionModelCall", "ActionPrivilegedRead", "ActionRepoWrite", "ActionStateTransition",
 		"ActionToolCall", "ActorAgent", "ActorExternal", "ActorFactory", "ActorHuman", "FormatVersion", "MaxAttrKeyBytes", "MaxAttrs",
 		"MaxLineBytes", "MaxReadLimit", "MaxRecordBytes", "MaxStringBytes", "SubjectChange", "SubjectInstall",
-		"SubjectIssue", "SubjectRepo", "VerdictDenied", "VerdictGranted",
+		"SubjectIssue", "SubjectRepo", "SubjectTrain", "VerdictDenied", "VerdictGranted",
 		// vars
 		"ErrBrokenChain", "ErrClosed", "ErrInsecureFile", "ErrInvalidRecord", "ErrLocked", "ErrStoreFailed",
 	}

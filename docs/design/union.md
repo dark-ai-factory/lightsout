@@ -1,0 +1,260 @@
+# Union scheduler (WI-26: PIP-5, PIP-11, FLG-3, COST-5)
+
+Status: accepted, 2026-11-27. Covers WI-26: PIP-5 (the configuration matrix), PIP-11 (cadence and skipping trains) and, for PIP-10,
+the overlap library only (overlap.md). It completes the handoffs of WI-25a (#88: the result model, `ManifestID`, the envelope and
+`Decode`, and the P6 retry cap), WI-17 (expand evidence and the assignment of the contract train), WI-24 (the `Qualification`
+consumer) and WI-35 (#116: the train's CI cost and its receipt).
+
+`internal/union` is the scheduler. The candidate package (candidate.md) builds and judges manifests and the matrix; this package
+decides **when** a train runs, **which** features it carries, dispatches the gates, reads their results, records the verdict, and
+answers the questions the other packages ask. It is built from `Service.RereadTrain`, which the loop calls (the `train` subject,
+`loop.TrainSubject`, ID `repo`), the pass observer, `Propose`, the expand and contract lookups, the queries and a poll task.
+
+## State machine
+
+```
+            nothing newly accepted               candidate not available
+   idle ----------------------------> skipped   ------> wait (no row)
+    | due                                        same inputs aborted before
+    |----------------------------------------->  ------> wait (no row)
+    | inputs rejected, not contained, or both phases
+    |----------------------------------------->  aborted (one row, one page)
+    | built
+    v
+ running --- policy moved, or results cannot be judged ---> aborted (the slot is given back)
+    | every configuration has its answer
+    v
+ qualified | blocked
+```
+
+A repository is **due** at `NextDue(LastSlot, Interval(cadence, lastRun), now)`. `Interval` is the cadence, or twice the last
+finished train's running time when that is longer (PIP-11). For an interval of a day or more, a due time on a weekend (UTC) rolls
+forward to the next Monday 00:00 UTC; below a day every day counts. A zero `LastSlot` is due now under the same calendar. A train that
+starts, or is skipped, takes the slot (`LastSlot = now`). An abort does not: a new train is tried again as soon as its inputs change.
+`LastRun` is set only when a train finishes **qualified or blocked**.
+
+When due, `RereadTrain`:
+
+1. re-reads each pending feature and each member of the head proposal with `Accepted.Qualification`. A terminal reason (no plan, not a
+   feature, issue closed, unverified merge) drops the entry; any other reason that is not "passed" leaves it out of this train with its
+   reason; a pass under another run makes it newly accepted again (and resets its carried count);
+2. skips the train, with a `skipped` row (`nothing-newly-accepted`), unless a newly accepted feature, a usable queued proposal or an
+   unresolved expand merge gives it work. Carried features alone never start a train, except when the queue is at `MaxPending`: a full
+   queue with a passed carried feature runs a train of its carried features, which qualifies them or moves them towards parking, so
+   the queue drains and the deferred passes can land (`TestTrain_PendingFullOfCarriedDrains`). A proposal member must be the issue whose
+   Acceptance passed: the head proposal's members are read with `Forge.GetIssue`, and one whose node is not the node of its number's issue
+   (or that is gone, or a pull request) drops the proposal for good, audited (`proposal-dropped`);
+3. picks the members: the proposal's first, then the passed entries, at most 64, **newly accepted entries before carried ones** (so a full
+   train leaves out a carried feature as `train-full`, never a newly accepted one), and reads their plans for the switch keys. A head
+   proposal one of whose members is left out as `no-switch-key` or `plan-mismatch` can never run: it is dropped for good
+   (`proposal-dropped`, reason `member-unusable`) so it does not hold up the queue; one left out as `train-full` waits. A plan that is
+   not the feature's own (its number or node differs) leaves the feature out (`plan-mismatch`). When no newly accepted feature, proposal
+   or merge is left, the train is skipped, not built empty. A feature left out as `no-switch-key` or `plan-mismatch` never becomes usable
+   by waiting: it is dropped from the queue, audited (`feature-dropped`, with the reason) and not paged, and a replan or a new Acceptance
+   run adds it again;
+4. asks `Candidates.TrainCandidate` for a commit that contains every acceptance candidate and every unresolved expand merge. None: wait,
+   with no row;
+5. reads the Union policy, computes the fingerprint of the inputs, and waits if it is the last aborted train's. The fingerprint is the
+   **original draft's**, the one this step compares: isolating features or consuming a proposal in step 7 does not change the
+   fingerprint the train row and a later abort store, so the same inputs are not drafted and aborted again at every poll;
+6. proves containment of every commit with `Ancestry` (`candidate-not-containing`) and the both-phases rule (`both-phases`);
+7. builds the matrix. A `*MatrixRejectError` isolates its culprit when it can, with at most two rebuilds: the features whose switch the
+   candidate lacks or cannot switch are left out (`switch-not-in-candidate`, `switch-not-switchable`) and the others run; a proposal the
+   candidate still rejects is consumed (a proposal that turns on a switch no member owns is such a rejection, `unaccepted-switch`; the train keeps its rejections and a `proposal-rejected` reason, the owner is paged once for
+   the proposal) and the train runs without it. Only a rejection that is not isolated aborts (`rejected`, or `unverified-artifact`); a
+   verifier or tree I/O error waits;
+8. puts the manifest rows and a `running` train row with no jobs, and wakes the train subject. It dispatches nothing and posts nothing in
+   that transaction: a job sent before the commit would be orphaned by a conflict. The next re-read dispatches attempt 1 of every
+   mandatory gate of every distinct manifest, with the same stable job keys, and posts the running receipt and label.
+
+A **running** train re-reads the policy first (a changed revision aborts it: `policy-changed`), then moves each (manifest, mandatory
+gate) pair one step: send attempt 1; read the result of an attempt that has none; record `timed-out` past `JobTimeout`; send the next
+attempt when the newest is retryable and fewer than `MaxAttempts` were made. It judges only when no job is in flight, with
+`QualifyMatrix`, and finishes the train as qualified or blocked: the proposal it used is consumed, the train joins the index of the last
+64, the receipts and labels follow and the cost is read. A qualified train qualifies a **feature** only if its **exact manifest** (the
+configuration the release will be, which the train qualified) fixes the feature's switch to the on variant, and its Acceptance, read
+again now, still passes under the same run for the issue with its node (PIP-5, PIP-14, SEC-10, FLG-3). So `SwitchQualification` always
+names a manifest that has the switch on, and `Qualified` is true of it. Those features leave the queue. The others are carried (or, when
+their Acceptance no longer stands, stay as they are for the next look) and are not union-qualified.
+
+A carried feature is **bounded** (P6): each finished train, qualified or blocked, that carries it under its current run without
+qualifying it adds one to its `finished` count (a feature whose Acceptance was lost does not count). At 2 it is **parked**: it leaves the
+queue in the same re-read, an audit record `feature-parked` (node, number, run, train) is appended and the owner is paged once
+(`union-page:feature-parked:<repohex>:<sha256 of the node>:<run>`, reason `union-feature-parked`). Its feature row keeps the last
+verdict, so its `SwitchQualification` and label stay blocked (or none). A new Acceptance run adds it again with a count of 0. So a
+feature whose switch breaks a gate when on blocks at most two trains, and does not block every train that would carry it
+(`TestTrain_CarriedCulpritParkedAfterTwoTrains`).
+
+## Rows, IDs and the byte budget
+
+All rows are `store.KindTrain` rows with `Row.Repo` the repository. With `repohex` the hex SHA-256 of the repository ID, every ID is at
+most 256 bytes whatever the repository is called (`TestIDs_FitLimitsForLongRepo`):
+
+| What | ID |
+| --- | --- |
+| Train ID (the cost ledger's and the audit log's) | `t:<repohex>:<seq>` (matches runrecord's train pattern) |
+| Schedule row | `sched:<repohex>` |
+| Train row | `train:<repohex>:<seq>` |
+| Manifest row | `manifest:<repohex>:<64 hex digits of the manifest ID>` |
+| Qualified-manifest row | `qual:<repohex>:<64 hex digits of the manifest ID>`: the exact manifest of a qualified train, written once, by the earliest |
+| Feature row | `feat:<repohex>:<hex SHA-256 of the node>`: the latest finished train that carried the feature, its verdict, run and whether it qualified it |
+
+Every row is strictly decoded (unknown fields and trailing data are errors). The **schedule row** holds `Seq` (every row written, skipped
+and aborted ones included), `Current`, `LastSlot`, `LastRun`, `LastAbort`, `After`, the pending features, the queued proposals, the
+expand merges (at most 256 unresolved, and the 128 newest resolved), the index of the last 64 finished trains and the contract
+assignments (the last 256). The index and the resolved merges are **caches**: `Qualified`, `SwitchQualification`, `ExpandEvidence` and
+`AssignContractTrain` read the durable `qual` and `feat` rows and the train row by sequence number when the index no longer holds a
+train, so a train 65 trains ago is still answered (`TestQuery_QualificationSurvives64Trains`). Its worst case with every list at its
+limit and every string at its longest is 931,397 bytes of the 1 MiB `store.MaxPayloadBytes` (`TestScheduleRow_FullRowFitsAPayload`, and
+the same with the admissible character that encodes longest), which is why the limits are what they are: 512 pending, 16 proposals of at
+most 16 members, 48 values, 16 dependencies and 96 bytes a string, 256 + 128 expand merges, 256 assignments and 64 features a train (the
+rest wait for the next train). Ids, switch keys, variants and dependency fields are printable ASCII without `<`, `>`, `&`, `"`, `\` and
+control characters, so JSON never escapes them and the budget counts one byte a character.
+The **train row** holds the features, the left-out features, the pinned candidate and policy, the legs, the manifests with their envelope
+digests, the rejections, the proposal, every job attempt and the failing configurations. A train that could outgrow its payload does not
+start (`too-many-jobs`: manifests times mandatory gates times attempts is at most 1024, and its worst case, with the failing list, leaves 64
+KiB free). The **manifest row** is the `candidate.Envelope`, immutable and put only if absent.
+
+**Every load of a train** reads its manifest rows, decodes them, checks each envelope digest against the train's, and rebuilds the matrix
+with `MatrixOf`. Any damage is `ErrCorrupt`, and the train is never judged on it (`TestTrain_EnvelopeTamperIsError`). A running, qualified
+or blocked row with no manifests, or without a release-defaults or an exact leg, is `ErrCorrupt` too, and `QualifyMatrix` of a matrix
+with no such manifest is an error, never qualified (`TestTrain_ZeroMatrixRowIsNeverQualified`).
+
+## Ports
+
+`Accepted` (`*acceptance.Service`), `Plans` (`*intake.Service`), `Candidates`, `Ancestry`, `Policies`, `Cadence`, `Dispatcher`, `Results`, `Halt`
+(`*halt.Gate`), `Forge`, `Costs` (`*cost.Meter`, optional), `Pager` (optional), `RepoSource`, `candidate.TreeReader` and
+`candidate.ArtifactVerifier`. `New` refuses a nil required dependency.
+
+- `Candidates.TrainCandidate(ctx, {Repo, Contains})`: the newest default-branch commit that contains every commit in `Contains` and has a
+  customer CI artifact; an error wrapping `ErrCandidateUnavailable` when there is none. What it returns is validated and containment is
+  proved again with `Ancestry`.
+- `Policies.UnionPolicy(ctx, repo)`: the **active trusted revision** (the repository's `KindRepo` row, through activation) together with
+  `Policy.UnionEffective()`. **Never the candidate's tree** (CON-2): a change under test must not choose the gates it is judged by.
+- `Cadence.TrainCadence(ctx, repo)`: `Policy.TrainCadence()`.
+- `Dispatcher.Dispatch(ctx, Job)` is idempotent by `Job.Key` (`union:<train>:<manifest>:<sha256 of the gate>:<attempt>`). A `Job` carries the
+  manifest, the legs that share it, the source, artifact and configuration it must run, the switch values and the gate.
+- `Results.Result(ctx, Job)` returns an `Execution{Gate, Source, Artifact, Configuration, Conclusion, Evidence, Jobs}` and whether there is
+  one yet. It is untrusted. An adapter binds a result to the run the factory itself dispatched (see WI-26b below).
+
+## Design rules
+
+1. **One writer of the schedule row per transaction.** Every writer (the observer, `Propose`, `AssignContractTrain`, `RereadTrain`)
+   reads the row and writes it back in a transaction that compares versions, and a loss is `ErrConflict`, which the loop retries.
+   Nothing is lost: four concurrent passes and a re-read racing on the row lose no feature (`pg_test.go`).
+2. **Effects come before the transaction function and are idempotent.** Dispatch, receipts, labels, pages and the cost record are all
+   idempotent (by `Job.Key`, by the receipt marker, by the label state, by the page key, by the ledger's job ID), so a re-read that fails
+   anywhere is simply run again (NFR-5).
+3. **The halt rule.** `guard()` calls `HaltedNow` before every dispatch, comment, label, page and cost record and defers with
+   `*loop.RetryError{Deferred: true, Err: loop.ErrHalted}`, which never counts as an attempt (SEC-6). The loop's fence guards the
+   transaction itself.
+4. **Audit last.** The transaction function re-gets and compares the rows, holds the active-policy row, puts the rows, and appends the
+   audit records last. The records are `ActionStateTransition` by `{factory, lightsout-union}` on a `SubjectTrain` with the build
+   version and the attributes `from`, `reason`, `candidate`, `artifact`, `policy_revision`, `install_revision`, `legs`, `features`,
+   `proposal`, `fingerprint`, for each manifest `manifest.N` and `envelope_digest.N`, and for each result `gate_check.N`, `attempt.N` and
+   `conclusion.N`. A result recorded as a mismatch has its own record (`union-result-mismatch`).
+5. **The verdict is held against the active policy.** A train starts and finishes only if the repository's `KindRepo` row is still at the
+   revision the train pinned (`GetForShare`, as verify holds it). A policy activation that commits first moves the revision and the
+   transaction is redone (SEC-10, CON-2). A running train whose policy view differs is aborted (`policy-changed`) and gives its slot back.
+6. **Union never writes acceptance rows.** It learns of a pass from `acceptance.PassObserver`, in the pass transaction, and re-reads each
+   feature's qualification fresh before every train (PIP-3). At `MaxPending` the observer returns `ErrPendingFull`, which wraps
+   `acceptance.ErrObserverDeferred`: the pass is deferred, nothing is written and nothing external is called. The page
+   (`union-page:pending-full:<repohex>:<epoch>`) is sent from `RereadTrain`, never from the observer.
+7. **A train is never judged on data it cannot verify.** See the load rule above.
+8. **Results are untrusted.** An execution whose gate, source, artifact or configuration differs from its job, whose conclusion is one
+   only the factory may record or is unknown, or whose evidence is not clean text, is recorded as `mismatch` with the factory's own
+   evidence and audited. So is an execution with a job of another repository (`job-repo`, never charged, COST-5), a success with no job
+   that is both live (not superseded) and successful, and one with a job whose `SupersededBy` names no other job of the execution (by
+   `JobID`, or `attempt:<n>` for a `RunAttempt` some job has) (`TestTrain_SuccessWithoutLiveJobIsNotPass`). `Qualify` also ignores a result for another source, artifact or configuration, so there are two walls (PIP-2,
+   PIP-5, CON-4). Only `success` passes: `neutral`, `skipped` and `cancelled` are no evidence.
+9. **Retries are infrastructure only, and capped (P6).** A `cancelled`, `timed-out`, `stale` or `mismatch` newest attempt is followed by the next
+   attempt while fewer than `MaxAttempts` (install `timers.sameGateFailures`) were made. A failure, neutral or skipped result is final. Every
+   attempt stays in the row and the receipt, and a recorded job is never read again. A job with no result past `JobTimeout` is recorded
+   `timed-out` (`factory-timeout`) and is an attempt like any other.
+10. **A train waits for its jobs.** It is judged only when no attempt is in flight, so the failing configurations and the attempts in the
+    receipt are complete.
+11. **An abort does not livelock (P6).** Every abort stores the fingerprint of the original draft's inputs (repository, candidate, artifact, policy revisions, the
+    members and their runs and keys, the expand merges and the proposal's content). The same fingerprint is not tried again: the train waits
+    and writes no row. Changed inputs are a new attempt, and every abort pages once (`union-page:aborted:<fingerprint>`).
+12. **A running train's abort gives the slot back and clears the running label.** The schedule's `LastSlot` returns to what it was before
+    the train; an abort never sets `LastRun`.
+13. **Proposals test a configuration nobody has.** `Propose` queues `{ref, members, values, dependencies}` FIFO, idempotent by ref and
+    capped, in its own transaction, with no external I/O, and audits it. The head proposal gives the train its exact configuration (an empty
+    set of values is the release defaults, not all-on). It is consumed when its train finishes qualified or blocked, or when the candidate
+    rejects it (step 7), even if that train then aborts. An abort for any other reason never consumes it. `Qualified(manifest)` is true only for the exact manifest of a qualified train, re-read and decoded from its row, so a
+    configuration no train ran as its exact one, one feature alone, say, is never qualified (PIP-5).
+14. **Expand before contract (PIP-9).** `AssignContractTrain` assigns the next sequence after every finished or running train, only when
+    the expand merge is contained in a qualified train; otherwise the merge is queued, the next train carries it, and the error is
+    `ErrExpandNotQualified` (also while the merge is in a running train). The assignment is idempotent by change, and is made again if its
+    train turned out to be skipped or aborted. A train that starts checks that an assignment for it names a strictly earlier, qualified
+    expand train, or aborts (`both-phases`). `ExpandEvidence` is the earliest **qualified** train that contains the merge.
+15. **Labels are per feature (FLG-3).** Each member issue carries exactly one of `lightsout:union-running`, `-qualified` or `-blocked`. A
+    blocked train labels every feature blocked; a qualified train labels `-qualified` only the features it qualified and clears the label
+    of the others, so the label always agrees with `SwitchQualification`. A skipped or newly aborted train sets no label. An aborted
+    running train gives each feature the label of its last finished verdict (read from its feature row: qualified, blocked, or none).
+16. **Receipts** are idempotent by the marker `<!-- lightsout:union:<train>:<event> -->`: skipped when a comment of the factory's own
+    account starts with the marker and equals the body (anyone may write a marker, so the author counts). They show the train, the verdict and
+    reason, the candidate and artifact, both policy revisions, the proposal (or "factory default: accepted switches on"), each leg's
+    manifest and verdict or "unsatisfiable" with codes, each feature with its release-default variant and Acceptance run (FLG-3), the failing configurations with their gates, every attempt, the rejection codes and
+    the per-train cost. Every repository-derived string goes through `markdown.Escape`, and the receipt is fitted to the comment limit.
+17. **Cost (COST-5).** The CI jobs behind each result are recorded with `Attribution{Repo, Train}` when the result is first read, which is the
+    only time it is read, unless the execution is of another gate, source, artifact or configuration, or has a job that ran on another commit than the manifest's source or in another repository (not this train's work), which is never
+    charged to it, and the ledger is idempotent by job, so a re-read that records the same result again counts nothing twice. Records
+    are never tagged with a feature: a train's cost is the train's. `Costs.Train` is read when the train finishes, for the receipt.
+    `CostRecorded` says the train's cost was recorded.
+
+## Queries
+
+`Qualified(repo, manifestID)`; `SwitchQualification(repo, node)` (the latest finished train that carried the feature: `union-qualified` with
+the Acceptance run and the exact manifest ID when that train qualified the feature, or `union-blocked`; none for a feature no train carried
+or one a qualified train carried but did not qualify); `TrainFeatures(repo, trainID)` (the sorted feature nodes: empty for a skipped
+train, and for an aborted one the features it carried, because they shared the CI cost it ran up, #120); `ExpandEvidence`; and `Task()`, the `union-poll` task, which wakes the train
+subject of each repository whose `After` has passed or that has no schedule row yet.
+
+## Deviations from the brief and decisions left open
+
+- **`FactoryActorID` is a required `Config` field.** A receipt is skipped only if the factory's own account wrote it.
+- **The cost is recorded when a result is read, not once at the finish,** because a recorded result is never read again and the executions are
+  too large to keep in the train row. `CostRecorded` is set at the finish.
+- **A job in the train row is `{manifest, gate, attempt, dispatchedAt, recorded{conclusion, evidence}, note}`,** not a stored
+  `candidate.Result`: the result is rebuilt from the manifest, which it always matches.
+- **A manifest row that exists is reused** when it decodes to the same ID, with its stored envelope digest recorded on the train, rather
+  than being an error when the provenance differs: the same artifact verified again is the same candidate (candidate.md), and an error
+  would wedge every later train over it. A row that does not decode is `ErrCorrupt`.
+- **Queue limits** `MaxPending` 512, `MaxProposals` 16 and `MaxExpand` 256 are maxima: `New` refuses more, because the schedule row is
+  proven to fit at them. A stored row is checked against these fixed maxima, not the configured values, so lowering a limit never makes a
+  row corrupt: a queue over the lowered limit simply counts as full.
+- **Train features record their on and off variants** (`on_variant`, `off_variant`) from the matrix at start, since a matrix rebuilt from
+  storage cannot name them. A feature is qualified only when the exact manifest of a qualified train fixes its switch to its on variant, with no guess; the
+  receipt says `default on` or `default off` by comparing the release default with those variants, and keeps the variant's name.
+- **A success that folds a non-success job** (a skipped, neutral, cancelled or failed job not superseded by a later attempt) is recorded
+  as a `conclusion` mismatch, never a pass (PIP-2), and so is a success with no live successful job.
+- **Proposal limits** are 16 members, 48 values, 16 dependencies and 96 bytes a string, and **a train carries at most 64 features**, to keep the
+  schedule row under the payload limit.
+- **A proposal with a member that has not passed waits** (the member is left out with its reason); one with a gone member is dropped.
+- **`Propose` does no authorization.** Who may propose is the proposal API's (below).
+
+## Residuals and owners
+
+- **The envelope digest is unkeyed.** It detects damage and a partial edit of a manifest row, not an attacker who can rewrite the manifest
+  row, the train row and the digest together. Closing that needs a key the store does not hold (a signature by the factory) and is not in v1.
+- **The calendar reading.** "Working days" is Monday to Friday in UTC for an interval of a day or more. WI-26c: the user confirms it (time
+  zone, holidays, a weekly interval's weekday).
+- **WI-26a**: PIP-10 plan-time and per-diff wiring of `internal/overlap`, and plan dependencies (the dependencies a proposal carries are
+  supplied by the caller today).
+- **WI-26b**: the production adapters (`Candidates`, `Results`, `Dispatcher`, `Policies` through activation plus `UnionEffective`, `Cadence`
+  through `Policy.TrainCadence`) and the serve wiring (the loop's `Union` and `Task`, `PassObservers`, `RequireDurable`). Two port
+  contracts bind the adapters: the cadence comes from the active trusted revision's policy, the same revision as `Policies`, never from the
+  candidate's tree (CON-2); and a result's gate, source and artifact come from forge-attested `JobExecution` provenance (producer app,
+  workflow commit, head SHA), with the conclusion folding every job's conclusion so that any skipped, neutral or cancelled job is not
+  success (PIP-2). The adapter also binds a result to the run **the factory itself dispatched**: a run ID returned at dispatch, or an
+  unguessable per-dispatch nonce, never the deterministic `Job.Key` alone (anyone who can start a workflow can guess a key); the run's
+  triggering actor must be the factory's app identity; each `JobExecution`'s producer, workflow path, workflow repository and workflow
+  commit must match the job's gate; and `Configuration` comes from the factory's own dispatched and served record. The scheduler checks
+  the rest (repository, commit, live successful job, supersession) and does not map producer or workflow identity itself.
+- The **proposal HTTP API**, OpenAPI first (chi strict server), with its authorization.
+- **WI-35e**: the even split of a train's CI cost across its features (a job shared by several features is split evenly, with the remainder
+  spread deterministically, zero-feature trains reported as train-only, and nothing written to the feature ledger). Trains expose their
+  feature set (`TrainFeatures`) for it (#120).
+- **WI-27**: recovery of a train after a lost store or a damaged row.
+- The user's decision on how COST-2 counts `merge_group` runs is #115: counted as in flight, as decided.

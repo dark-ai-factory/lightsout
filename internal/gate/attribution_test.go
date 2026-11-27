@@ -463,7 +463,7 @@ func TestEvaluate_RealContractEndToEnd(t *testing.T) { // CON-4, PIP-2
 		SecurityReviewer: "security-reviewer",
 		PRReviewer:       "pr-reviewer",
 		InstallRevision:  strings.Repeat("c", 40),
-	}, contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400})
+	}, contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400, TrainCadenceMinutes: 1440})
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

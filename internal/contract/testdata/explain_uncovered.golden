@@ -12,6 +12,7 @@ fixSwitchRequired: false (sources: none)
 switchStaleDays: 45 (source: "install default")
 switchAbandonedDays: 90 (source: "install default")
 reviewBudgetLines: 400 (source: "install default")
+trainCadenceMinutes: 1440 (source: "install default")
 verify gate: name="secret-scan" producer="github-app:1" workflow="900" check="secret-scan" revision="a4ac7e7ccc7544f12d78ba75fd84289a903511f3" mandatory=true owner="factory" sources: "factory baseline"
 union gate: name="smoke" producer="github-app:1" workflow="900" check="smoke" revision="a4ac7e7ccc7544f12d78ba75fd84289a903511f3" mandatory=true owner="factory" sources: "factory baseline"
 reviewer: "pr-reviewer" sources: "factory baseline"

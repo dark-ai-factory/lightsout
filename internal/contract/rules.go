@@ -21,6 +21,8 @@ const (
 	// RuleOverride marks a field where the lowest level that sets it wins, else
 	// the install default (CON-9).
 	RuleOverride RuleClass = "override"
+	// RuleRootOnly marks a field only the repository's root contract may set (PIP-11).
+	RuleRootOnly RuleClass = "root-only"
 )
 
 // String returns the class name.
@@ -50,5 +52,6 @@ func fieldRules() map[string]RuleClass {
 		"/overrides/switchStaleDays":     RuleOverride,
 		"/overrides/switchAbandonedDays": RuleOverride,
 		"/overrides/reviewBudgetLines":   RuleOverride,
+		"/union/cadenceMinutes":          RuleRootOnly,
 	}
 }

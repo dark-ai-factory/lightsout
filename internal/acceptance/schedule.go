@@ -18,6 +18,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/intake"
+	"github.com/elliott-davis/lightsout/internal/loop"
 	"github.com/elliott-davis/lightsout/internal/specplan"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -49,6 +50,8 @@ type pass struct {
 	audits []audit.Record
 	after  time.Time // when the feature needs another look; zero means the poll interval
 	remove bool      // take the feature out of the open set
+
+	observed *PassObservation // set by a pass for good: the observers are told in the transaction
 }
 
 // RereadAcceptance re-reads one feature's acceptance (PIP-3, PIP-15). It reads the issue, the plan, the merge ledger
@@ -812,6 +815,10 @@ func (p *pass) passed(ctx context.Context, res holdout.RunResult) error {
 		p.after = p.now()
 	} else {
 		p.remove = true
+		p.observed = &PassObservation{
+			Repo: p.repo, Node: p.node, Number: p.number, RunID: run.RunID, CandidateSHA: run.Record.CandidateSHA,
+			PlanRevision: p.view.Revision, IntentRevision: run.Record.IntentRevision,
+		}
 	}
 	return p.syncLabel(ctx)
 }
@@ -934,6 +941,9 @@ func (p *pass) finish() func(ctx context.Context, tx store.Txn) error {
 		if gerr := p.putOpen(ctx, tx, now); gerr != nil {
 			return gerr
 		}
+		if gerr := p.observe(ctx, tx); gerr != nil {
+			return gerr
+		}
 		for i := range p.audits {
 			if _, err = tx.Append(ctx, p.audits[i]); err != nil {
 				return fmt.Errorf("append acceptance record: %w", err)
@@ -941,6 +951,25 @@ func (p *pass) finish() func(ctx context.Context, tx store.Txn) error {
 		}
 		return nil
 	}
+}
+
+// observe tells the pass observers, after the feature and open-set rows and before the audit records. An error
+// rolls the transaction back. One that wraps [ErrObserverDeferred] defers the re-read without counting an attempt:
+// the feature stays as it was read, and the next re-read passes it again from the holdout store's final run.
+func (p *pass) observe(ctx context.Context, tx store.Txn) error {
+	if p.observed == nil {
+		return nil
+	}
+	for _, o := range p.s.d.PassObservers {
+		err := o.FeaturePassed(ctx, tx, *p.observed)
+		switch {
+		case errors.Is(err, ErrObserverDeferred):
+			return &loop.RetryError{After: p.s.cfg.PollEvery, Deferred: true, Err: err}
+		case err != nil:
+			return fmt.Errorf("observe the pass: %w", err)
+		}
+	}
+	return nil
 }
 
 // putOpen sets the feature's entry in the repository's open set, or removes it. The set is read again inside the

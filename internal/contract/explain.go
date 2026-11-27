@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf16"
 )
@@ -21,6 +22,8 @@ type Explanation struct {
 	// InstallRevision is the commit of the install config the baseline came from, empty if none.
 	InstallRevision string
 	Effective       PathPolicy
+	// TrainCadence is the repository's Union train interval and the file that set it (PIP-11).
+	TrainCadence Valued[time.Duration]
 }
 
 // Explain returns every effective value for path and the contract that set it.
@@ -31,7 +34,7 @@ func (p *Policy) Explain(path string) (Explanation, error) {
 	if err != nil {
 		return Explanation{}, err
 	}
-	return Explanation{Revision: p.revision, InstallRevision: p.base.InstallRevision, Effective: pp}, nil
+	return Explanation{Revision: p.revision, InstallRevision: p.base.InstallRevision, Effective: pp, TrainCadence: p.TrainCadence()}, nil
 }
 
 // quoted escapes untrusted text for one line of explain output: control,
@@ -74,6 +77,7 @@ func WriteExplanation(w io.Writer, e Explanation) error {
 	line("switchStaleDays: %d (source: %s)", pp.SwitchStaleDays.Value, quoted(pp.SwitchStaleDays.Source))
 	line("switchAbandonedDays: %d (source: %s)", pp.SwitchAbandonedDays.Value, quoted(pp.SwitchAbandonedDays.Source))
 	line("reviewBudgetLines: %d (source: %s)", pp.ReviewBudgetLines.Value, quoted(pp.ReviewBudgetLines.Source))
+	line("trainCadenceMinutes: %d (source: %s)", int(e.TrainCadence.Value/time.Minute), quoted(e.TrainCadence.Source))
 	for _, stage := range []struct {
 		name string
 		obs  []Obligation
@@ -176,6 +180,7 @@ type (
 		SwitchStaleDays     jsonValued[int]    `json:"switchStaleDays"`
 		SwitchAbandonedDays jsonValued[int]    `json:"switchAbandonedDays"`
 		ReviewBudgetLines   jsonValued[int]    `json:"reviewBudgetLines"`
+		TrainCadenceMinutes jsonValued[int]    `json:"trainCadenceMinutes"`
 		VerifyGates         []jsonGate         `json:"verifyGates"`
 		UnionGates          []jsonGate         `json:"unionGates"`
 		Oracles             []jsonOracle       `json:"oracles"`
@@ -218,6 +223,7 @@ func (e Explanation) MarshalJSON() ([]byte, error) {
 		SwitchStaleDays:     jsonValued[int](pp.SwitchStaleDays),
 		SwitchAbandonedDays: jsonValued[int](pp.SwitchAbandonedDays),
 		ReviewBudgetLines:   jsonValued[int](pp.ReviewBudgetLines),
+		TrainCadenceMinutes: jsonValued[int]{Value: int(e.TrainCadence.Value / time.Minute), Source: e.TrainCadence.Source},
 		VerifyGates:         []jsonGate{}, UnionGates: []jsonGate{}, Oracles: []jsonOracle{}, FixLevels: []jsonFixLevel{}, Reviewers: []jsonReviewer{},
 	}
 	for i := range pp.VerifyGates {

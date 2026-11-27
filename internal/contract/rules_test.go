@@ -104,6 +104,9 @@ func TestFieldRules_EveryRuleFieldParses(t *testing.T) { // CON-12
 		"/overrides/switchAbandonedDays": {"overrides:\n  switchAbandonedDays: 3\n", func(c *Contract) bool {
 			return c.Overrides.SwitchAbandonedDays != nil && *c.Overrides.SwitchAbandonedDays == 3
 		}},
+		"/union/cadenceMinutes": {"union:\n  cadenceMinutes: 60\n", func(c *Contract) bool {
+			return c.Union.CadenceMinutes != nil && *c.Union.CadenceMinutes == 60
+		}},
 		"/overrides/reviewBudgetLines": {"overrides:\n  reviewBudgetLines: 3\n", func(c *Contract) bool {
 			return c.Overrides.ReviewBudgetLines != nil && *c.Overrides.ReviewBudgetLines == 3
 		}},

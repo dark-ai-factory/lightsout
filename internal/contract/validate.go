@@ -138,6 +138,7 @@ func buildLevel(dir string, c *Contract) (*level, []Problem) {
 		v := *c.LightsOn
 		l.lightsOn = &v
 	}
+	l.cadence = copyPtr(c.Union.CadenceMinutes)
 	l.overrides = Overrides{
 		SwitchStaleDays:     copyPtr(c.Overrides.SwitchStaleDays),
 		SwitchAbandonedDays: copyPtr(c.Overrides.SwitchAbandonedDays),
@@ -402,6 +403,9 @@ func (p *Policy) validateLevel(c *collector, l *level, anc []*level) {
 	if prev, ok := p.tree.collide[l.dir]; ok {
 		v.addf(CodeConflict, nil, "directory %s is the same as %s once case, normalization and invisible characters are ignored",
 			quote(l.dir), quote(prev))
+	}
+	if l.cadence != nil && l.dir != "" {
+		v.addf(CodeRootOnly, []string{"union", "cadenceMinutes"}, "union.cadenceMinutes is only allowed in the root contract")
 	}
 	if len(anc) == 0 && !l.hasWrite {
 		v.addf(CodeMissingWritable, []string{fieldPaths, fieldWritable},

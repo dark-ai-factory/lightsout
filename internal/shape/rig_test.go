@@ -123,7 +123,7 @@ func baseline() contract.Baseline {
 }
 
 func defaults() contract.Defaults {
-	return contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400}
+	return contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400, TrainCadenceMinutes: 1440}
 }
 
 // rig is a fake forge with a baseline commit that is also the active policy revision.

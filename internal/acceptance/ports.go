@@ -5,6 +5,7 @@ package acceptance
 
 import (
 	"context"
+	"errors"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
@@ -55,6 +56,31 @@ type Candidate struct {
 	SHA                string
 	ArtifactDigest     string
 	SwitchConfigDigest string
+}
+
+// PassObservation says a feature's acceptance passed for good: the run is final, for the current plan and intent,
+// with no repair left to merge. It carries public pins only.
+type PassObservation struct {
+	Repo   forge.RepoID
+	Node   string
+	Number int
+	RunID  string
+	// CandidateSHA is the commit the run passed on.
+	CandidateSHA   string
+	PlanRevision   string
+	IntentRevision string
+}
+
+// ErrObserverDeferred is wrapped by a [PassObserver] error that means "not now, try again": the pass is not
+// committed, the loop defers the re-read without counting an attempt, and the next re-read commits the pass without
+// repeating its effects (WI-26).
+var ErrObserverDeferred = errors.New("acceptance: pass observer deferred")
+
+// PassObserver is told of a pass inside the transaction that records it, so what it keeps cannot disagree with the
+// feature row (PIP-3, PIP-11). It must do no external I/O and must be idempotent by (Node, RunID): a pass whose
+// transaction fails is observed again. An error rolls the transaction back.
+type PassObserver interface {
+	FeaturePassed(ctx context.Context, tx store.Txn, p PassObservation) error
 }
 
 // Candidates picks the candidate. Contract: SHA is a default-branch commit that contains every commit in Contains,

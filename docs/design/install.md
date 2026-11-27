@@ -57,7 +57,7 @@ budgets:                                  # COST-1: optional monthly budgets, by
   teams: [{ teamId: "github:team:9876", tokens: 50000000, gpuSeconds: 36000, ciMinutes: 6000 }]   # each value 1..1e15; at least one
 halt:                                     # SEC-6: optional in the schema, required by `factory serve`
   controlIssue: { repo: "123456789", number: 7 }   # the issue where admins post /lightsout halt and /lightsout resume
-contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300 }   # CON-9
+contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300, trainCadenceMinutes: 1440 }   # CON-9, PIP-11
 baseline:
   verify:
     - { purpose: secret-scan,     name: secret-scan, producerId: "…", workflowId: "…", workflowRevision: "<40-hex>", checkId: "…", mandatory: true }
@@ -264,6 +264,14 @@ name an unusable issue; problems carry the pointers `/halt/controlIssue/repo` an
 config only names the place: whether the issue exists and is not a pull request is the forge's to say, so `factory serve`
 refuses to start unless the control issue is configured, its repo is one of `--repository`, and it reads back as an issue
 (`halt.md`). The admins who may post there are the existing `admins` list, read at every execution.
+
+### Train cadence (WI-26, PIP-11)
+
+`contractDefaults.trainCadenceMinutes` is the default interval between Union trains: an integer from 30 to 10080, optional, **1440**
+("one train per working day") when absent. It is parsed as a `*int` and defaulted like `timers.reviewRounds`, then passed to
+`contract.Defaults.TrainCadenceMinutes` wherever `switchStaleDays` goes. A repository's root contract may override it
+(`union.cadenceMinutes`); see contracts.md. The schedule, the working-day calendar and the floor of twice the last run are in
+union.md.
 
 ### Open items
 

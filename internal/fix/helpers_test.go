@@ -86,7 +86,7 @@ func compile(t *testing.T, contracts ...tc) *contract.Policy {
 	pol, err := contract.Compile(set, contract.Baseline{
 		Verify: []contract.Gate{gate}, Reviewers: []string{"pr-reviewer", "security-reviewer"},
 		SecurityReviewer: "security-reviewer", PRReviewer: "pr-reviewer", KnownAgents: []string{"payments-specialist"},
-	}, contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400})
+	}, contract.Defaults{SwitchStaleDays: 45, SwitchAbandonedDays: 90, ReviewBudgetLines: 400, TrainCadenceMinutes: 1440})
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}

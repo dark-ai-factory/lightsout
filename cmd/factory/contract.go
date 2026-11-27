@@ -148,9 +148,13 @@ func (o *contractOptions) interimBaseline() contract.Baseline {
 	}
 }
 
+// interimTrainCadenceMinutes is the interim default train interval: one train per working day (PIP-11).
+const interimTrainCadenceMinutes = 1440
+
 func (o *contractOptions) interimDefaults() contract.Defaults {
 	return contract.Defaults{
 		SwitchStaleDays: o.staleDays, SwitchAbandonedDays: o.abandonedDays, ReviewBudgetLines: o.reviewBudgetLines,
+		TrainCadenceMinutes: interimTrainCadenceMinutes,
 	}
 }
 

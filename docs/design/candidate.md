@@ -27,7 +27,7 @@ invalid input, and a Union gate whose IDs are not clean text or whose workflow r
 The ID is `sha256:` and the hex SHA-256 of the canonical form: a fixed-order JSON struct (`format`, `forge`, `repo`, `source`,
 `artifact`, `policy`, `flagSet`, `releaseDefaults`, `flags`, `dependencies`) with sorted, non-nil slices.
 **Provenance is not in it.** Verifying the same artifact again, by another builder or with other evidence, must not mint a new
-candidate and orphan its results. WI-26 stores provenance beside the manifest in an integrity-checked envelope.
+candidate and orphan its results. The envelope stores provenance beside the manifest, under an integrity digest.
 
 ## The policy pin
 An `Effective` is scoped to the paths a change touches, so the same two revisions can resolve to different Union gates for another
@@ -65,17 +65,76 @@ fires), and so is an unknown required switch when the trigger is met. A trigger 
 vacuously satisfied. More than `MaxDependencies` is `too-many-dependencies`, and more than `MaxProposal` proposed values is
 `too-many-proposals`. Cross-service dependencies (PIP-10) are not covered.
 
-## Qualify
-1. A zero manifest, a nil or conflicting policy, or a policy that differs from the pin is an **error**, never a verdict.
-2. A malformed result (bad manifest reference, empty gate field, attempt below 1, empty, blank, long or control-character evidence)
-   is an **error**: a forged or truncated record fails loudly, even beside valid passes.
-3. A result for another manifest is counted as `Stale` and ignored.
-4. No mandatory Union gate: blocked.
-5. Per mandatory gate only results for the exact `GateRef` count. Results with the same check as a mandatory gate, from a gate the policy does not declare (mandatory or advisory), are
-   `Foreign` and never satisfy it. Only the **newest attempt** is judged, and **a failure beats a pass in the same attempt**.
-6. Any failing gate blocks; otherwise a gate with no pass is pending; otherwise qualified. Advisory gates never block.
+## Results and Qualify
+A `Result` is `{Manifest, Gate, Attempt, Conclusion, Source, Artifact, Configuration, Evidence}`. `Conclusion` is `success`,
+`failure`, `neutral`, `skipped`, `cancelled`, `timed-out`, `stale` or `mismatch`; the factory records the last three itself.
+`Retryable()` is true for `cancelled`, `timed-out`, `stale` and `mismatch`: the infrastructure failed, not the candidate (P6).
+`Manifest.Configuration()` is `sha256:` and the hex SHA-256 of `lightsout/candidate/configuration/v1\n` and the canonical JSON of
+`Flags()`: the identity of the switch values, shared by the legs of the matrix that resolve the same ones.
 
-This covers the exact proposed configuration only.
+1. A zero manifest, a nil or conflicting policy, or a policy that differs from the pin is an **error**, never a verdict.
+2. A result whose manifest reference is well formed (`sha256:` and 64 hex digits) and is not this manifest's is `Stale` and
+   skipped, **before** any other check: a result for another manifest never fails this one, however malformed it is.
+3. Any other malformed result (a bad manifest reference, gate, attempt below 1, unknown conclusion, a source that is not a commit,
+   an artifact or configuration that is not a `sha256:` reference, bad evidence) is an **error**: a forged or truncated record
+   fails loudly, even beside valid passes.
+4. For each gate the distinct attempts must be exactly 1 to the highest. A gap is malformed, so a deleted failure cannot hide.
+5. A result whose source, artifact or configuration differs from the manifest's is counted in `Mismatched` and ignored: a run
+   against another commit, another artifact or another leg never qualifies (PIP-5, PIP-14, CON-4).
+6. No mandatory Union gate: blocked.
+7. Per mandatory gate only results for the exact `GateRef` count. Results with the same check as a mandatory gate, from a gate the
+   policy does not declare (mandatory or advisory), are `Foreign` and never satisfy it. Only the **newest attempt** is judged,
+   **only `success` passes**, any other conclusion at that attempt fails the gate, and a failure beats a pass in the same attempt.
+8. Any failing gate blocks; otherwise a gate with no pass is pending; otherwise qualified. Advisory gates never block.
+
+Retries are the caller's: Qualify judges what was recorded. A retried gate shows every attempt, and only the newest decides.
+
+## The PIP-5 matrix
+`BuildMatrix(ctx, trees, verifier, MatrixInput{Input, Accepted, Exact})` builds four manifests from **one** read of the tree and
+**one** artifact verification (`Build` and `BuildMatrix` share an internal builder): the legs `release-defaults`, `all-on`, `all-off`
+and `exact`, in that order. `Input.Proposal` must be nil; `Accepted` (non-nil, distinct keys, possibly empty) are the keys of the
+accepted features' switches; `Exact` is the proposed configuration (`*Proposal{Values}`). **nil and empty are different**: a nil
+`Exact` is the factory default, the all-on configuration; a non-nil `Exact` with no values is the release defaults.
+
+- **Switchable.** An accepted key is set on and off by the variants of its first flagd definition: exactly one variant whose
+  *value* is JSON `true` and exactly one whose value is `false`. Variant names never decide (`enabled`/`disabled` and an inverted
+  `on: false` both work). Any other key is rejected with `not-switchable` (`unknown-flag` for a key the tree does not have), on
+  every leg that sets it.
+- **Only accepted switches may be turned on in `Exact`.** Every value of `Exact` for a key that is not in `Accepted` must be that key's
+  release default variant, the off variant of a boolean switch, or the variant a dependency of an accepted switch requires of it (its
+  prerequisite) when that dependency fires in the exact values: its accepted trigger switch has the variant it waits for there. A
+  dormant dependency never exempts a key. Any other value is a `*RejectError` on the exact leg with the code `unaccepted-switch` (PIP-3, PIP-5, SEC-11): a
+  proposal cannot qualify a switch no feature earned. A key or variant the tree lacks keeps its own code.
+- **`Matrix.SwitchVariants()`** returns the resolved on and off variant names of each accepted switch, for a matrix made by `BuildMatrix`;
+  a matrix rebuilt by `MatrixOf` has none.
+- **Prerequisite closure.** For the all-on and all-off legs, for each dependency whose trigger has the value it names in the leg
+  (the leg's value, else the release default when known), the switch it requires is set, repeatedly, each key at most once. A leg
+  that needs an accepted key at its other value, or one key at two values, is **unsatisfiable**: it gets no manifest, the matrix is
+  still built, and the codes `conflicts-with-accepted-switch` or `conflicts-with-prerequisite` say why.
+- **Rejection.** The legs share the dependencies and `checkDependencies` stays the authority. If release-defaults or exact is
+  rejected, or all-on or all-off is rejected for any reason but being unsatisfiable, the result is a `*MatrixRejectError{Legs}`
+  (`errors.As`). A default `Exact` whose all-on leg is unsatisfiable is built from the raw all-on values, so the broken dependency
+  rejects it. Infrastructure errors are returned wrapped.
+- **Shared IDs.** Legs with the same resolved values have the same manifest ID: the gates run once for them. `Matrix.Manifests()`
+  is distinct and sorted by ID, `LegsOf(id)` names the legs of one. `MatrixOf` rebuilds a matrix from storage and checks what
+  `BuildMatrix` guarantees (both required legs, each extreme built xor unsatisfiable, one forge, repo, source, artifact, policy,
+  flag set, release defaults and dependencies, and release-defaults' values equal to its release defaults).
+
+`QualifyMatrix(matrix, effective, results)` qualifies each distinct manifest once against the same results. The verdict is an error
+if any leg is an error, else blocked if any leg is blocked, else pending if any is pending, else qualified. An unsatisfiable leg is
+neither green nor pending. `Failing` lists each failing configuration with the legs that share it. Reasons: `failing-exact-configuration`
+(the exact manifest failed), `failing-configuration` (another did), `mixed-proposal-failed` (exact failed while all-on and all-off
+are both built and qualified: the proposed mix is what breaks), `unsatisfiable-extreme` (informational), `no-union-gates`. A matrix with no release-defaults or no exact manifest (a zero `Matrix`) is a `VerdictError` with `invalid-manifest`, never qualified (PIP-5).
+
+## Envelope (FLG-3)
+`Manifest.Envelope()` is `{format "lightsout.candidate.envelope/v1", id, canonical (std base64), provenance{forge, repo, source,
+digest, builder, evidence}, digest}`; the digest is `sha256:` and the hex SHA-256 of `lightsout/candidate/envelope/v1` and the ID, the
+canonical bytes and the six provenance fields, each preceded by its length as a uvarint. `Decode(Envelope)` returns
+`ErrInvalidEnvelope` unless the format, the base64 (exactly what the encoder writes), the ID against the bytes, the strict decoding
+of the canonical document (no unknown field, no trailing data, the right format, sorted and distinct lists), the re-sealing to the
+same bytes, the provenance against the manifest (and builder and evidence as clean text) and the digest all hold. A provenance
+change keeps the ID and changes the digest. The digest is **unkeyed**: it detects damage and a partial edit, not someone who can
+rewrite the whole row (union.md, residuals).
 
 ## Encoders
 Both the set digest and the canonical form use `json.Encoder` with HTML escaping off, so `<`, `>` and `&` appear literally and
@@ -83,9 +142,9 @@ cannot be confused with an escape. Object keys are sorted. Numbers are encoded a
 is deliberate and conservative. A variant's value digest is `sha256` of `lightsout/candidate/value/v1\n` and its JSON.
 
 ## Owned elsewhere
-- The production `ArtifactVerifier`: the user decides between GitHub artifact attestations and trusted CI check output.
-- Storage, `Decode` and the provenance integrity envelope: WI-26.
-- The PIP-5 matrix of other configurations and the P6 retry cap: WI-26.
-- Cross-service dependencies: PIP-10.
-- FLG-3 `switches.Qualification.ManifestID` holds `ID()`: WI-26.
+- The production `ArtifactVerifier`: the user chose the gate-of-record CI check output first, with GitHub attestations later as an
+  opt-in (#89).
+- Storage of manifests and trains, the P6 retry cap and the receipts: `internal/union` (WI-26, union.md).
+- Cross-service dependencies and the overlap checks: PIP-10 (`internal/overlap`, WI-26a).
+- FLG-3 `switches.Qualification.ManifestID` holds the exact manifest's `ID()`: `union.Service.SwitchQualification`.
 - Multi-instance forge identity (GHES): `Forge` is a kind token today, and `Repo` is only unique within one instance.

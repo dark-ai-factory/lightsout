@@ -153,6 +153,18 @@ artifact, switch_config, suite_revision, intent_revision, plan_revision, repairs
 acceptance subject in one transaction. `*intake.Service`, `*verify.Verifier`, `*holdout.Store` and `*halt.Gate` satisfy
 `Plans`, `Merges`, `Holdouts` and `Halt`.
 
+## Pass observers (WI-26, PIP-3, PIP-11)
+
+`Deps.PassObservers` (optional) are told, through `PassObserver.FeaturePassed(ctx, tx, PassObservation)`, of each feature that
+passed **for good**: only the `p.remove = true` branch of `passed()` records an observation, so a pass for an older plan or intent,
+a pass with a repair no run covers, a failure and a repair never do. `Finish` calls every observer after the feature row and the
+open-set row are put and **before** the audit records, in the same transaction, so what an observer keeps cannot disagree with the
+feature row. An observer error rolls the transaction back. An error that wraps `ErrObserverDeferred` becomes a
+`*loop.RetryError{Deferred: true}`: the item waits without counting an attempt, the feature row stays as it was read, and the next
+re-read finishes the pass again from the holdout store's final run. That does not run the holdout again or post a second receipt:
+the run was already dispatched and settled, and the receipt is idempotent by its marker (`TestPassObserver_DeferredDoesNotRerunHoldoutOrDuplicateReceipt`).
+An observer must do no external I/O and be idempotent by `(Node, RunID)`. Union is the one observer (union.md).
+
 ## The leak test (SEC-11)
 
 `TestLeak_FailedAcceptancePublishesNothingPrivate` plants a canary in the private file bytes, paths, entry names, private
@@ -172,5 +184,5 @@ and every job, repair request and page.
 - Owned elsewhere: **WI-24a** INT-7 (the requalification that clears `not-attested`); **WI-24b** the serve wiring
   (`RequireDurable`, `MergeObservers`, the loop's `Acceptance` and `Task`); **WI-24c** the production `Dispatcher` (a
   `halt.Fencer`), `Driver` and `Candidates`; **WI-20b** the `Pager`; **WI-31** and **WI-20n** the repair pull requests,
-  which are attributed to the feature and are not INT-15 replans; **WI-22a** the fix skip; **WI-26** `ManifestID`; and the
+  which are attributed to the feature and are not INT-15 replans; **WI-22a** the fix skip; **WI-26** `ManifestID` (done: union.md); and the
   PIP-1 Checks display.

@@ -52,6 +52,8 @@ const (
 	CodeMissingWritable Code = "missing-writable"
 	// CodeUnknownAgent marks an agents.verify entry that is not in the agent catalog (AGD-3).
 	CodeUnknownAgent Code = "unknown-agent"
+	// CodeRootOnly marks a field that only the root contract may set, declared in a child (PIP-11).
+	CodeRootOnly Code = "root-only"
 )
 
 // Problem is one validation finding.
