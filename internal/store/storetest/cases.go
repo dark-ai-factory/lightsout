@@ -864,6 +864,9 @@ func costNoticeRoundTrip(e *Env) { // COST-1
 func verifyRoundTrip(e *Env) { // PIP-2: a pull request row and a repo row of the verify orchestrator
 	kindRoundTrip(e, store.KindVerify, TestRepo+"/n7", TestRepo)
 	kindRoundTrip(e, store.KindVerify, TestRepo+"/repo", TestRepo)
+	kindRoundTrip(e, store.KindAcceptance, "f:I_kwDOabc", TestRepo) // PIP-3: feature state, merge ledger and open set
+	kindRoundTrip(e, store.KindAcceptance, "m:I_kwDOabc", TestRepo)
+	kindRoundTrip(e, store.KindAcceptance, "open:"+TestRepo, TestRepo)
 }
 
 const haltInstall = "halt-install-1"

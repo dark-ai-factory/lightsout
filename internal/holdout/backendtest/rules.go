@@ -78,6 +78,7 @@ func appendOnlyRecords(t *testing.T, b holdout.Backend, reopen func() holdout.Ba
 		{"outcome changed", func(st *holdout.State) {
 			attempt(st, 1).Outcome.Passed = true
 			attempt(st, 1).Outcome.FailedScenarios = nil
+			attempt(st, 1).Outcome.Symptoms = nil
 		}},
 		{"new revision born active", func(st *holdout.State) {
 			rec := fullState().Revisions[rev("0")]
@@ -105,7 +106,15 @@ func appendOnlyRecords(t *testing.T, b holdout.Backend, reopen func() holdout.Ba
 				Number: 3, Assignment: "asg-3", Opened: true, Session: "s-r3", ReportBy: attempt(st, 1).ReportBy, Abandoned: true,
 			})
 		}},
-		{"outcome scenarios changed", func(st *holdout.State) { attempt(st, 1).Outcome.FailedScenarios = []string{"SC-2"} }},
+		{"outcome symptom changed", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms[sc1] = holdout.SymptomTimeout }},
+		{"outcome symptom cleared", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms = nil }},
+		{"legacy outcome gains a symptom", func(st *holdout.State) {
+			st.Runs["run-legacy"].Attempts[0].Outcome.Symptoms = map[string]holdout.Symptom{sc1: holdout.SymptomError}
+		}},
+		{"outcome scenarios changed", func(st *holdout.State) {
+			attempt(st, 1).Outcome.FailedScenarios = []string{sc2}
+			attempt(st, 1).Outcome.Symptoms = map[string]holdout.Symptom{sc2: holdout.SymptomMismatch}
+		}},
 	}
 	for _, c := range cases {
 		err := b.Update(t.Context(), suiteA, func(st *holdout.State, _ holdout.WriteTx) error {
@@ -209,6 +218,14 @@ func unstorableState(t *testing.T, b holdout.Backend, reopen func() holdout.Back
 			a := attempt(st, 1)
 			a.Opened, a.Session, a.ReportBy = false, "", time.Time{}
 		}},
+		{"symptoms on a pass", func(st *holdout.State) {
+			st.Runs["run-pass"].Attempts[0].Outcome.Symptoms = map[string]holdout.Symptom{sc1: holdout.SymptomError}
+		}},
+		{"unknown symptom", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms[sc1] = "outside-the-vocabulary" }},
+		{"symptom for an unfailed scenario", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms["SC-9"] = holdout.SymptomError }},
+		{"partly covered failure", func(st *holdout.State) {
+			attempt(st, 1).Outcome.FailedScenarios = []string{sc1, sc2}
+		}},
 		{"time past year 9999", func(st *holdout.State) {
 			st.Revisions[rev("1")].ProposedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 		}},
@@ -264,7 +281,11 @@ func unstorableState(t *testing.T, b holdout.Backend, reopen func() holdout.Back
 		"run record assignment": func(st *holdout.State, v string) { st.Runs[run1].Record.Assignment = v },
 		"attempt assignment":    func(st *holdout.State, v string) { attempt(st, 1).Assignment = v },
 		"attempt session":       func(st *holdout.State, v string) { attempt(st, 1).Session = v },
-		"outcome scenario":      func(st *holdout.State, v string) { attempt(st, 1).Outcome.FailedScenarios = []string{v} },
+		"outcome symptom key": func(st *holdout.State, v string) {
+			attempt(st, 1).Outcome.FailedScenarios = []string{v}
+			attempt(st, 1).Outcome.Symptoms = map[string]holdout.Symptom{v: holdout.SymptomError}
+		},
+		"outcome scenario": func(st *holdout.State, v string) { attempt(st, 1).Outcome.FailedScenarios = []string{v} },
 	}
 	for name, fn := range strs {
 		for _, v := range badTexts() {

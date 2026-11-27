@@ -1,0 +1,134 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package acceptance
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/elliott-davis/lightsout/internal/loop"
+	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/verify"
+)
+
+// Defaults.
+const (
+	DefaultMaxAttempts = 3
+	DefaultPollEvery   = time.Minute
+	DefaultHaltRecheck = 30 * time.Second
+)
+
+// Config configures a [Service].
+type Config struct {
+	// Forge is the forge name, such as "github".
+	Forge string
+	// FactoryActorID is the forge ID of the factory's own account, whose comments are the receipts.
+	FactoryActorID string
+	// BuildVersion is the factory's build version, for the audit log (a factory actor needs one).
+	BuildVersion string
+	// Repairs is how many repairs a feature gets before it is blocked: install timers.acceptanceRepairs (PIP-15). It
+	// must be at least 1.
+	Repairs int
+	// MaxAttempts is how many attempts one run gets when its runner dies. Default 3.
+	MaxAttempts int
+	// PollEvery is how often the poll task looks at the open set, and how long a waiting feature waits. Default 1m.
+	PollEvery time.Duration
+	// HaltRecheck is how long a re-read deferred by a halt waits. Default 30s.
+	HaltRecheck time.Duration
+}
+
+// Deps are the scheduler's collaborators. All are required.
+type Deps struct {
+	Store       store.Store
+	Forge       Forge
+	Plans       Plans
+	Merges      Merges
+	Holdouts    Holdouts
+	Credentials Credentials
+	Candidates  Candidates
+	Dispatcher  Dispatcher
+	Repairs     Repairs
+	Pager       Pager
+	Halt        Halt
+	Repos       RepoSource
+	Clock       func() time.Time
+	Logger      *slog.Logger
+}
+
+// Service is the acceptance scheduler. It is safe for concurrent use.
+type Service struct {
+	d   Deps
+	cfg Config
+}
+
+var (
+	_ verify.MergeObserver    = (*Service)(nil)
+	_ loop.AcceptanceRereader = (*Service)(nil)
+)
+
+// New returns the scheduler.
+func New(d Deps, cfg Config) (*Service, error) {
+	switch {
+	case d.Store == nil:
+		return nil, errors.New("acceptance: nil store")
+	case d.Forge == nil:
+		return nil, errors.New("acceptance: nil forge")
+	case d.Plans == nil:
+		return nil, errors.New("acceptance: nil plans")
+	case d.Merges == nil:
+		return nil, errors.New("acceptance: nil merges")
+	case d.Holdouts == nil:
+		return nil, errors.New("acceptance: nil holdouts")
+	case d.Credentials == nil:
+		return nil, errors.New("acceptance: nil credentials")
+	case d.Candidates == nil:
+		return nil, errors.New("acceptance: nil candidates")
+	case d.Dispatcher == nil:
+		return nil, errors.New("acceptance: nil dispatcher")
+	case d.Repairs == nil:
+		return nil, errors.New("acceptance: nil repairs")
+	case d.Pager == nil:
+		return nil, errors.New("acceptance: nil pager")
+	case d.Halt == nil:
+		return nil, errors.New("acceptance: nil halt")
+	case d.Repos == nil:
+		return nil, errors.New("acceptance: nil repo source")
+	case d.Clock == nil:
+		return nil, errors.New("acceptance: nil clock")
+	case d.Logger == nil:
+		return nil, errors.New("acceptance: nil logger")
+	case cfg.Forge == "" || cfg.FactoryActorID == "" || cfg.BuildVersion == "":
+		return nil, errors.New("acceptance: a forge, a factory actor ID and a build version are required")
+	case cfg.Repairs < 1:
+		return nil, errors.New("acceptance: repairs must be at least 1")
+	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0:
+		return nil, errors.New("acceptance: negative configuration")
+	}
+	if cfg.MaxAttempts == 0 {
+		cfg.MaxAttempts = DefaultMaxAttempts
+	}
+	if cfg.PollEvery == 0 {
+		cfg.PollEvery = DefaultPollEvery
+	}
+	if cfg.HaltRecheck == 0 {
+		cfg.HaltRecheck = DefaultHaltRecheck
+	}
+	return &Service{d: d, cfg: cfg}, nil
+}
+
+// guard is the halt rule (SEC-6): called before every external write. While the installation is halted, or the state
+// cannot be read, it returns a deferral that does not count as an attempt, and the caller makes no further effect.
+func (s *Service) guard(ctx context.Context) error {
+	halted, err := s.d.Halt.HaltedNow(ctx)
+	if err != nil {
+		return &loop.RetryError{After: s.cfg.HaltRecheck, Deferred: true, Err: errors.Join(loop.ErrHalted, fmt.Errorf("read halt state: %w", err))}
+	}
+	if halted {
+		return &loop.RetryError{After: s.cfg.HaltRecheck, Deferred: true, Err: loop.ErrHalted}
+	}
+	return nil
+}

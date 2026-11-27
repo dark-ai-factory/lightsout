@@ -26,6 +26,7 @@ const (
 	repoID        = "github:1"
 	intent1       = "intent-1"
 	sc1           = "SC-1"
+	sc2           = "SC-2"
 	caseA2        = "case-a2"
 	run1          = "run-1"
 	mutated       = "mutated"
@@ -133,25 +134,52 @@ func fullState() holdout.State {
 				Attestation: &holdout.Attestation{Reviewer: reviewer, Disclosed: map[string]bool{caseA2: true}, At: at.Add(3 * time.Minute)},
 			},
 		},
-		Runs: map[string]*holdout.RunState{run1: {
-			Record: holdout.RunRecord{
-				RunID: run1, Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
-				CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
-				SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-1",
-			},
-			Attempts: []holdout.AttemptState{
-				{
-					Number: 1, Assignment: "asg-1", Session: "s-r1", ExpiresAt: at.Add(time.Hour), Opened: true,
-					ReportBy: at.Add(30 * time.Minute), Abandoned: true,
+		Runs: map[string]*holdout.RunState{
+			run1: {
+				Record: holdout.RunRecord{
+					RunID: run1, Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
+					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-1",
 				},
-				{
-					Number: 2, Assignment: "asg-2", Session: "s-r2", ExpiresAt: at.Add(2 * time.Hour), Opened: true,
-					ReportBy: at.Add(90 * time.Minute), Outcome: &holdout.Outcome{FailedScenarios: []string{sc1}},
+				Attempts: []holdout.AttemptState{
+					{
+						Number: 1, Assignment: "asg-1", Session: "s-r1", ExpiresAt: at.Add(time.Hour), Opened: true,
+						ReportBy: at.Add(30 * time.Minute), Abandoned: true,
+					},
+					{
+						Number: 2, Assignment: "asg-2", Session: "s-r2", ExpiresAt: at.Add(2 * time.Hour), Opened: true,
+						ReportBy: at.Add(90 * time.Minute), Outcome: &holdout.Outcome{
+							FailedScenarios: []string{sc1}, Symptoms: map[string]holdout.Symptom{sc1: holdout.SymptomMismatch},
+						},
+					},
 				},
 			},
-		}},
+			// A failure recorded before migration 0012 has no symptoms, and still loads (PIP-15).
+			"run-legacy": {
+				Record: holdout.RunRecord{
+					RunID: "run-legacy", Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
+					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-l1",
+				},
+				Attempts: []holdout.AttemptState{{
+					Number: 1, Assignment: "asg-l1", Session: "s-l1", ExpiresAt: at.Add(time.Hour), Opened: true,
+					ReportBy: at.Add(30 * time.Minute), Outcome: &holdout.Outcome{FailedScenarios: []string{sc1}, Symptoms: map[string]holdout.Symptom{}},
+				}},
+			},
+			"run-pass": {
+				Record: holdout.RunRecord{
+					RunID: "run-pass", Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
+					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-p1",
+				},
+				Attempts: []holdout.AttemptState{{
+					Number: 1, Assignment: "asg-p1", Session: "s-p1", ExpiresAt: at.Add(time.Hour), Opened: true,
+					ReportBy: at.Add(30 * time.Minute), Outcome: &holdout.Outcome{Passed: true},
+				}},
+			},
+		},
 		Disclosed:  map[string]bool{caseA2: true, "case-z": true},
-		LastReject: []string{sc1, "SC-2"},
+		LastReject: []string{sc1, sc2},
 	}
 }
 

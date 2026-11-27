@@ -153,10 +153,35 @@ type Grant struct {
 	ExpiresAt time.Time
 }
 
+// Symptom is the sanitized, public reason one scenario failed (PIP-15). It is a closed set: the runner picks one,
+// the code never sees more than this word, and nothing private can travel in it.
+type Symptom string
+
+// Symptoms.
+const (
+	SymptomMismatch    Symptom = "behavior-mismatch"
+	SymptomError       Symptom = "unexpected-error"
+	SymptomTimeout     Symptom = "timeout"
+	SymptomUnavailable Symptom = "candidate-unavailable"
+	SymptomNotRun      Symptom = "not-run"
+)
+
+// Valid reports whether s is one of the defined symptoms.
+func (s Symptom) Valid() bool {
+	switch s {
+	case SymptomMismatch, SymptomError, SymptomTimeout, SymptomUnavailable, SymptomNotRun:
+		return true
+	}
+	return false
+}
+
 // Outcome is the recorded result of one attempt. It holds public data only.
 type Outcome struct {
 	Passed          bool
 	FailedScenarios []string // public scenario IDs
+	// Symptoms is public data: one entry per failed scenario. It is empty only on a pass or on an outcome stored
+	// before migration 0012.
+	Symptoms map[string]Symptom
 }
 
 // Verdict is a scenario reviewer's decision.

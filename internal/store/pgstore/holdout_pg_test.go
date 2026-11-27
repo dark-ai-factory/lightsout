@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -325,7 +326,8 @@ func assertRerunSurvivesRestart(t *testing.T, e *hoEnv, second holdout.Revision)
 		if r1 == nil || r2 == nil || len(r1.Attempts) != 1 || len(r2.Attempts) != 1 {
 			return fmt.Errorf("runs after restart: %+v", st.Runs)
 		}
-		if o := r1.Attempts[0].Outcome; o == nil || !slices.Equal(o.FailedScenarios, []string{"SC-1"}) {
+		if o := r1.Attempts[0].Outcome; o == nil || !slices.Equal(o.FailedScenarios, []string{"SC-1"}) ||
+			o.Symptoms["SC-1"] != holdout.SymptomTimeout {
 			return fmt.Errorf("run-1 outcome lost: %+v", o)
 		}
 		if !r2.Attempts[0].Opened {
@@ -353,7 +355,9 @@ func TestHoldoutSurvivesRestart_PG(t *testing.T) { // INT-6, INT-9, NFR-4
 	if f, ok := rd.File("tests/a_test.go"); !ok || !strings.Contains(string(f.Bytes), privMarker) {
 		t.Fatal("the reader lost the private file")
 	}
-	if err = e.hs.RecordOutcome(ctx, "runner:asg-1", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); err != nil {
+	if err = e.hs.RecordOutcome(ctx, "runner:asg-1", "run-1", 1, holdout.Outcome{
+		FailedScenarios: []string{"SC-1"}, Symptoms: map[string]holdout.Symptom{"SC-1": holdout.SymptomTimeout},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -739,7 +743,7 @@ func seedHoldout(t *testing.T, st *pgstore.Store) {
 		func(s *holdout.State, _ holdout.WriteTx) error { // open, abandon and report
 			a := &s.Runs["run-s"].Attempts[0]
 			a.Opened, a.Session, a.ReportBy, a.Abandoned = true, "s3", at.Add(time.Hour), true
-			a.Outcome = &holdout.Outcome{FailedScenarios: []string{"SC-1"}}
+			a.Outcome = &holdout.Outcome{FailedScenarios: []string{"SC-1"}, Symptoms: map[string]holdout.Symptom{"SC-1": holdout.SymptomMismatch}}
 			return nil
 		},
 	}
@@ -755,6 +759,7 @@ var holdoutInsertOnly = map[string]string{
 	"holdout_revisions": "author_session", "holdout_reviews": "reason", "holdout_attestations": "seq",
 	"holdout_disclosures": "case_id", "holdout_runs": "assignment", "holdout_attempts": "number",
 	"holdout_redemptions": "session", "holdout_abandonments": "number", "holdout_outcomes": "passed",
+	"holdout_outcome_symptoms": "symptom",
 }
 
 func holdoutRewriteQueries() []string {
@@ -1284,5 +1289,88 @@ func TestHoldoutPoolSuppressesParameters_PG(t *testing.T) {
 	}
 	if got := show(e.st.WorkerPool()); got != "64B" {
 		t.Errorf("worker pool: log_parameter_max_length_on_error = %q, want the database setting 64B", got)
+	}
+}
+
+// holdoutSymptomRun grants, opens and records a failure with the symptoms on run-1 of suite 7.
+func holdoutSymptomRun(t *testing.T, e *hoEnv, symptoms map[string]holdout.Symptom) {
+	t.Helper()
+	rev := e.active(7, privMarker)
+	if _, err := e.grant(rev); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.open("run-1"); err != nil {
+		t.Fatal(err)
+	}
+	failed := slices.Sorted(maps.Keys(symptoms))
+	if err := e.hs.RecordOutcome(t.Context(), "runner:asg-1", "run-1", 1, holdout.Outcome{FailedScenarios: failed, Symptoms: symptoms}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *hoEnv) outcomeOfRun1() *holdout.Outcome {
+	e.t.Helper()
+	var got *holdout.Outcome
+	if err := e.st.Holdouts().View(e.t.Context(), hoSuite(7), func(st *holdout.State, _ holdout.ReadTx) error {
+		got = st.Runs["run-1"].Attempts[0].Outcome
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return got
+}
+
+// TestHoldoutSymptomsRoundTrip_PG: the public symptoms of an outcome are stored with it and read back across a restart
+// (PIP-15).
+func TestHoldoutSymptomsRoundTrip_PG(t *testing.T) { // PIP-15, NFR-4
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	want := map[string]holdout.Symptom{"SC-1": holdout.SymptomMismatch, "SC-2": holdout.SymptomNotRun}
+	holdoutSymptomRun(t, e, want)
+	e.restart()
+	if got := e.outcomeOfRun1(); got == nil || cmp.Diff(want, got.Symptoms) != "" {
+		t.Errorf("symptoms after restart = %+v, want %v", got, want)
+	}
+}
+
+// TestHoldoutLegacyOutcome_PG: an outcome stored before migration 0012 (no symptom rows) still loads, and a later
+// update of the suite still commits.
+func TestHoldoutLegacyOutcome_PG(t *testing.T) { // PIP-15, NFR-4
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	holdoutSymptomRun(t, e, map[string]holdout.Symptom{"SC-1": holdout.SymptomError})
+	// What a pre-0012 database holds: the outcome and no symptom rows.
+	oc := admin(t, e.owner)
+	mustExec(t, oc, `ALTER TABLE holdout_outcome_symptoms DISABLE TRIGGER USER`)
+	mustExec(t, oc, `DELETE FROM holdout_outcome_symptoms`)
+	mustExec(t, oc, `ALTER TABLE holdout_outcome_symptoms ENABLE ALWAYS TRIGGER holdout_outcome_symptoms_append_only_row`)
+	mustExec(t, oc, `ALTER TABLE holdout_outcome_symptoms ENABLE ALWAYS TRIGGER holdout_outcome_symptoms_append_only_stmt`)
+	e.restart()
+	got := e.outcomeOfRun1()
+	if got == nil || len(got.Symptoms) != 0 || !slices.Equal(got.FailedScenarios, []string{"SC-1"}) {
+		t.Fatalf("legacy outcome = %+v", got)
+	}
+	err := e.st.Holdouts().Update(t.Context(), hoSuite(7), func(st *holdout.State, _ holdout.WriteTx) error {
+		st.LastReject = []string{"SC-2"} // any legal change must still commit
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("update over a legacy outcome: %v", err)
+	}
+}
+
+// TestHoldoutSymptomsInsertOnly_PG: the symptom table is insert-only for the runtime role (NFR-4).
+func TestHoldoutSymptomsInsertOnly_PG(t *testing.T) { // PIP-15, NFR-4
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	holdoutSymptomRun(t, e, map[string]holdout.Symptom{"SC-1": holdout.SymptomTimeout})
+	rc := admin(t, e.runURL)
+	for _, q := range []string{
+		`UPDATE holdout_outcome_symptoms SET symptom = 'timeout'`, `DELETE FROM holdout_outcome_symptoms`,
+		`TRUNCATE holdout_outcome_symptoms`, `ALTER TABLE holdout_outcome_symptoms DISABLE TRIGGER USER`,
+	} {
+		if _, err := rc.Exec(t.Context(), q); err == nil {
+			t.Errorf("%s was accepted", q)
+		}
 	}
 }

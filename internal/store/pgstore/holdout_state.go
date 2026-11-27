@@ -371,7 +371,46 @@ ORDER BY a.run_id, a.number`, repo, issue)
 		}
 		run.Attempts = append(run.Attempts, at)
 	}
-	return holdoutErr("holdout load attempts", rows.Err())
+	if err := holdoutErr("holdout load attempts", rows.Err()); err != nil {
+		return err
+	}
+	rows.Close()
+	return loadSymptoms(ctx, q, st, repo, issue)
+}
+
+// loadSymptoms reads the public failure symptoms (migration 0012) into the outcomes loadAttempts built. An outcome
+// with no rows keeps an empty map: that is the legacy shape.
+func loadSymptoms(ctx context.Context, q queryer, st *holdout.State, repo string, issue int) error {
+	rows, err := q.Query(ctx, `
+SELECT y.run_id, y.number, y.scenario_id, y.symptom
+FROM holdout_outcome_symptoms y
+JOIN holdout_runs r ON r.run_id = y.run_id
+WHERE r.repo = $1 AND r.issue = $2`, repo, issue)
+	if err != nil {
+		return holdoutErr("holdout load symptoms", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var runID, scenario, symptom string
+		var number int
+		if err = rows.Scan(&runID, &number, &scenario, &symptom); err != nil {
+			return holdoutErr("holdout scan symptom", err)
+		}
+		run := st.Runs[runID]
+		if run == nil {
+			return errors.New("holdout: stored symptom has no outcome")
+		}
+		idx := slices.IndexFunc(run.Attempts, func(a holdout.AttemptState) bool { return a.Number == number })
+		if idx < 0 || run.Attempts[idx].Outcome == nil {
+			return errors.New("holdout: stored symptom has no outcome")
+		}
+		o := run.Attempts[idx].Outcome
+		if o.Symptoms == nil {
+			o.Symptoms = map[string]holdout.Symptom{}
+		}
+		o.Symptoms[scenario] = holdout.Symptom(symptom)
+	}
+	return holdoutErr("holdout load symptoms", rows.Err())
 }
 
 // nonNil makes a slice safe to bind to a NOT NULL array column.
@@ -547,6 +586,30 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 			}
 		}
 	}
+	w.symptoms(ctx, ids, before, st)
+}
+
+// symptoms writes the public symptoms of the outcomes that appeared, after the outcomes themselves, in the same write
+// step (migration 0012).
+func (w *diffWriter) symptoms(ctx context.Context, ids []string, before, st *holdout.State) {
+	for _, id := range ids {
+		for i := range st.Runs[id].Attempts {
+			cur := &st.Runs[id].Attempts[i]
+			if cur.Outcome == nil || appearedBefore(before, id, i) {
+				continue
+			}
+			for _, sc := range slices.Sorted(maps.Keys(cur.Outcome.Symptoms)) {
+				w.execRaw(ctx, `INSERT INTO holdout_outcome_symptoms (run_id, number, scenario_id, symptom) VALUES ($1, $2, $3, $4)`,
+					id, cur.Number, sc, string(cur.Outcome.Symptoms[sc]))
+			}
+		}
+	}
+}
+
+// appearedBefore says the attempt already had an outcome in before.
+func appearedBefore(before *holdout.State, id string, i int) bool {
+	r := before.Runs[id]
+	return r != nil && i < len(r.Attempts) && r.Attempts[i].Outcome != nil
 }
 
 func forgeRepo(s string) forge.RepoID { return forge.RepoID(s) }
@@ -584,6 +647,9 @@ func canonicalState(s *holdout.State) holdout.State {
 			a.ReportBy = a.ReportBy.UTC()
 			if a.Outcome != nil && len(a.Outcome.FailedScenarios) == 0 {
 				a.Outcome.FailedScenarios = nil
+			}
+			if a.Outcome != nil && len(a.Outcome.Symptoms) == 0 {
+				a.Outcome.Symptoms = nil
 			}
 		}
 	}

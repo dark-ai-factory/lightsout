@@ -140,6 +140,15 @@ constraint holdout_disclosures.holdout_disclosures_issue_check type=c validated=
 constraint holdout_disclosures.holdout_disclosures_pkey type=p validated=t def=PRIMARY KEY (repo, issue, case_id)
 constraint holdout_disclosures.holdout_disclosures_repo_issue_fkey type=f validated=t def=FOREIGN KEY (repo, issue) REFERENCES holdout_suites(repo, issue)
 index holdout_disclosures.holdout_disclosures_pkey valid=t def=CREATE UNIQUE INDEX holdout_disclosures_pkey ON holdout_disclosures USING btree (repo, issue, case_id)
+table holdout_outcome_symptoms relkind=r persistence=p am=heap
+column holdout_outcome_symptoms.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_outcome_symptoms.number type=integer notnull=t default= generated= identity= collation=
+column holdout_outcome_symptoms.scenario_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_outcome_symptoms.symptom type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+constraint holdout_outcome_symptoms.holdout_outcome_symptoms_pkey type=p validated=t def=PRIMARY KEY (run_id, number, scenario_id)
+constraint holdout_outcome_symptoms.holdout_outcome_symptoms_run_id_number_fkey type=f validated=t def=FOREIGN KEY (run_id, number) REFERENCES holdout_outcomes(run_id, number)
+constraint holdout_outcome_symptoms.holdout_outcome_symptoms_symptom_check type=c validated=t def=CHECK ((symptom ~ '^[a-z][a-z-]{0,39}$'::text))
+index holdout_outcome_symptoms.holdout_outcome_symptoms_pkey valid=t def=CREATE UNIQUE INDEX holdout_outcome_symptoms_pkey ON holdout_outcome_symptoms USING btree (run_id, number, scenario_id)
 table holdout_outcomes relkind=r persistence=p am=heap
 column holdout_outcomes.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 column holdout_outcomes.number type=integer notnull=t default= generated= identity= collation=
@@ -243,7 +252,7 @@ column state_rows.payload type=jsonb notnull=t default= generated= identity= col
 constraint state_rows.state_rows_approved_revision_check type=c validated=t def=CHECK (((approved_revision = ''::text) OR (approved_revision ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'::text)))
 constraint state_rows.state_rows_current_revision_check type=c validated=t def=CHECK (((current_revision = ''::text) OR (current_revision ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'::text)))
 constraint state_rows.state_rows_id_check type=c validated=t def=CHECK (((length(id) >= 1) AND (length(id) <= 256)))
-constraint state_rows.state_rows_kind_check type=c validated=t def=CHECK ((kind = ANY (ARRAY['issue'::text, 'change'::text, 'feature'::text, 'train'::text, 'repo'::text, 'switch'::text, 'quota'::text, 'ci-rate'::text, 'cost-notice'::text, 'halt'::text, 'verify'::text])))
+constraint state_rows.state_rows_kind_check type=c validated=t def=CHECK ((kind = ANY (ARRAY['issue'::text, 'change'::text, 'feature'::text, 'train'::text, 'repo'::text, 'switch'::text, 'quota'::text, 'ci-rate'::text, 'cost-notice'::text, 'halt'::text, 'verify'::text, 'acceptance'::text])))
 constraint state_rows.state_rows_payload_check type=c validated=t def=CHECK ((jsonb_typeof(payload) = 'object'::text))
 constraint state_rows.state_rows_pkey type=p validated=t def=PRIMARY KEY (kind, id)
 constraint state_rows.state_rows_repo_check type=c validated=t def=CHECK (((length(repo) >= 1) AND (length(repo) <= 256)))

@@ -512,7 +512,7 @@ func TestAbandonedAttemptNeverRecordsAfterAClockStep(t *testing.T) { // PIP-15, 
 		t.Fatal(err)
 	}
 	*e.now = t0.Add(29 * time.Minute) // the clock steps back before ReportBy
-	err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-1"}})
+	err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, failOut([]string{"SC-1"}))
 	if !errors.Is(err, holdout.ErrDenied) {
 		t.Fatalf("failure on an abandoned attempt after a clock step: %v, want ErrDenied", err)
 	}

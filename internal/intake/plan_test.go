@@ -1025,3 +1025,71 @@ func TestPullRequestPlan_OnlyBoundSameRepoFactoryBranches(t *testing.T) { // INT
 		t.Errorf("a stale binding: PullRequestPlan = %t, %v, want not a factory pull request", ok, err)
 	}
 }
+
+func TestPlanView_IntentCarriesApprovedScenarios(t *testing.T) { // PIP-15
+	t.Parallel()
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	v, err := r.svc.Plan(t.Context(), i.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Intent == nil || v.Intent.Revision == "" || len(v.Intent.Scenarios) != len(goodScenarios()) {
+		t.Fatalf("intent = %+v", v.Intent)
+	}
+	for k, want := range goodScenarios() {
+		got := v.Intent.Scenarios[k]
+		if got.ID != want.ID || len(got.Then) != len(want.Then) || got.Then[0] != want.Then[0] {
+			t.Errorf("scenario %d = %+v, want %+v", k, got, want)
+		}
+	}
+	// What a caller does to the view does not reach the row.
+	v.Intent.Scenarios[0].Then[0] = "changed"
+	again, _ := r.svc.Plan(t.Context(), i.NodeID)
+	if again.Intent.Scenarios[0].Then[0] != goodScenarios()[0].Then[0] {
+		t.Error("the view shares state with the row")
+	}
+	// An issue row that no longer stands behind the feature carries no intent.
+	r.tamperIssueApproved(i, strings.Repeat("0", 64))
+	if gone, _ := r.svc.Plan(t.Context(), i.NodeID); gone.Standing || gone.Intent != nil {
+		t.Errorf("not standing: standing=%v intent=%+v", gone.Standing, gone.Intent)
+	}
+}
+
+func TestPlanView_HandedOff(t *testing.T) { // PIP-3, INT-5
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		v    intake.PlanView
+		want bool
+	}{
+		{"no commit", intake.PlanView{Revision: "r2"}, false},
+		{"a stale commit", intake.PlanView{Revision: "r2", Committed: &intake.CommittedSpec{PlanRevision: "r1"}}, false},
+		{"the current commit", intake.PlanView{Revision: "r2", Committed: &intake.CommittedSpec{PlanRevision: "r2"}}, true},
+	} {
+		if got := tc.v.HandedOff(); got != tc.want {
+			t.Errorf("%s: HandedOff = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	if v, _ := r.svc.Plan(t.Context(), i.NodeID); v.HandedOff() {
+		t.Error("handed off before the hand-off")
+	}
+	r.eligible(i, head('a'))
+	if res, err := r.svc.Handoff(t.Context(), i.NodeID); err != nil || !res.Committed {
+		t.Fatalf("handoff: %+v %v", res, err)
+	}
+	if v, _ := r.svc.Plan(t.Context(), i.NodeID); !v.HandedOff() {
+		t.Error("not handed off after the hand-off")
+	}
+	r.replan(i, "more work is needed")
+	p := featurePlan()
+	p.PRs[1].Title = "A different header toggle"
+	if _, err := r.svc.SubmitPlan(t.Context(), r.planDraft(i, "dark-mode", p)); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r.svc.Plan(t.Context(), i.NodeID); v.HandedOff() {
+		t.Error("a new plan revision still counts as handed off by the old commit")
+	}
+}

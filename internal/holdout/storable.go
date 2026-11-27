@@ -5,6 +5,7 @@ package holdout
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -192,6 +193,27 @@ func (c *storableCheck) run(run *RunState) {
 		}
 		if a.Outcome != nil {
 			c.texts(a.Outcome.FailedScenarios)
+			c.symptoms(a.Outcome)
+		}
+	}
+}
+
+// symptoms checks an outcome's public symptoms (PIP-15). A pass has none. Every key is a failed scenario and every
+// value a defined symptom. A failure with no symptoms is the legacy shape and stays storable, so a suite with
+// failures recorded before migration 0012 can still be updated; a failure that names some but not all of its
+// failed scenarios is not.
+func (c *storableCheck) symptoms(o *Outcome) {
+	if len(o.Symptoms) == 0 {
+		return
+	}
+	if o.Passed || len(o.Symptoms) != len(o.FailedScenarios) {
+		c.fail("outcome symptoms")
+		return
+	}
+	for id, sy := range o.Symptoms {
+		if !sy.Valid() || !slices.Contains(o.FailedScenarios, id) {
+			c.fail("outcome symptoms")
+			return
 		}
 	}
 }

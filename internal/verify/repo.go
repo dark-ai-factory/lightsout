@@ -206,6 +206,41 @@ func (v *Verifier) newMerges(ctx context.Context, repo forge.RepoID, merges []fo
 	return out, nil
 }
 
+// MergeRecord is what the verify row holds of a merged pull request.
+type MergeRecord struct {
+	// Commit is the merged commit on the default branch.
+	Commit string
+	// At is when the forge merged it.
+	At time.Time
+	// HadPass says the factory had published its pass for the merged candidate.
+	HadPass bool
+}
+
+// MergedPullRequest reads the merge the verify row records for a pull request, in its own transaction. ok is false
+// when there is no row or the pull request is not recorded as merged. A malformed merge time is an error (PIP-3).
+func (v *Verifier) MergedPullRequest(ctx context.Context, repo forge.RepoID, number int) (rec MergeRecord, ok bool, err error) {
+	err = v.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		rec, ok = MergeRecord{}, false
+		st, row, gerr := getPR(ctx, tx, repo, number)
+		if gerr != nil {
+			return gerr
+		}
+		if row.ID == "" || st.Merged == nil {
+			return nil
+		}
+		at, perr := time.Parse(time.RFC3339Nano, st.Merged.At)
+		if perr != nil {
+			return fmt.Errorf("verify row %s: malformed merge time", row.ID)
+		}
+		rec, ok = MergeRecord{Commit: st.Merged.Commit, At: at.UTC(), HadPass: st.Merged.HadPass}, true
+		return nil
+	})
+	if err != nil {
+		return MergeRecord{}, false, fmt.Errorf("read merge of pull request %d: %w", number, err)
+	}
+	return rec, ok, nil
+}
+
 // observe reads what a merge needs before its transaction: the pull request, and whether the factory had published its
 // pass for the merged commit. st is the pull request's verify row.
 func (v *Verifier) observe(ctx context.Context, repo forge.RepoID, m forge.ObservedMerge, st *prState) (observedMerge, error) {
@@ -312,6 +347,12 @@ func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoI
 		if om.obs.Feature != "" && om.obs.FeatureNumber > 0 {
 			if werr := loop.WantReread(ctx, tx, loop.IssueSubject(v.cfg.Forge, repo, om.obs.FeatureNumber)); werr != nil {
 				errs = append(errs, fmt.Errorf("wake the feature issue: %w", werr))
+			}
+			// MergeObserved (in observe, before applyRepo) already woke acceptance and wrote its ledger, with HadPass
+			// taken from the forge's published check run. This is a second wake, in the transaction that records the
+			// merge, so a re-read that raced ahead of that row commit is woken again (PIP-3).
+			if werr := loop.WantReread(ctx, tx, loop.AcceptanceSubject(v.cfg.Forge, repo, om.obs.FeatureNumber)); werr != nil {
+				errs = append(errs, fmt.Errorf("wake the feature acceptance: %w", werr))
 			}
 		}
 	}

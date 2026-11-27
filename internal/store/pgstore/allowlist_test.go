@@ -584,7 +584,7 @@ func TestUpgradeFromFirstMigration_PG(t *testing.T) { // NFR-4
 	f.exec(t, `DELETE FROM schema_migrations WHERE version >= 2`)
 	f.exec(t, `DROP TABLE subject_sched`) // migration 3 created it
 	f.exec(t, `DROP TABLE cost_records`)  // migration 8 created it
-	f.exec(t, `DROP TABLE holdout_outcomes, holdout_abandonments, holdout_redemptions, holdout_attempts, holdout_runs,
+	f.exec(t, `DROP TABLE holdout_outcome_symptoms, holdout_outcomes, holdout_abandonments, holdout_redemptions, holdout_attempts, holdout_runs,
 		holdout_disclosures, holdout_attestations, holdout_reviews, holdout_revision_status, holdout_revisions,
 		holdout_blob_files, holdout_blob_sets, holdout_suites`) // migration 6 created them
 	for _, tbl := range []string{"audit_chain_heads", "audit_entries", "consumed_decisions", "deliveries"} {

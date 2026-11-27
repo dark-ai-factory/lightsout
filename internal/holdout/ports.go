@@ -200,6 +200,7 @@ func (s State) Clone() State {
 				if a.Outcome != nil {
 					o := *a.Outcome
 					o.FailedScenarios = slices.Clone(o.FailedScenarios)
+					o.Symptoms = maps.Clone(o.Symptoms)
 					a.Outcome = &o
 				}
 				rc.Attempts[i] = a

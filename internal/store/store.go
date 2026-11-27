@@ -100,6 +100,10 @@ const (
 	// request's head SHA as CurrentRevision. The repository row has ID "<repo>/repo" and the digest of the branch
 	// rules as CurrentRevision. Repo is the repository.
 	KindVerify Kind = "verify"
+	// KindAcceptance is the acceptance scheduler's state (WI-24, PIP-3). Repo is the repository for all three ID
+	// shapes: "f:<issue node ID>" is a feature's acceptance state, "m:<issue node ID>" is the feature's merge
+	// ledger and "open:<repo>" is the repository's open set.
+	KindAcceptance Kind = "acceptance"
 )
 
 // Version is a row's compare-and-swap counter. It starts at 1 when the row is created. It is distinct from the
@@ -139,7 +143,7 @@ type Row struct {
 // Validate checks the row's own invariants. The error wraps [ErrInvalid].
 func (r Row) Validate() error {
 	switch r.Kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify, KindAcceptance:
 	default:
 		return invalidf("row kind %q", string(r.Kind))
 	}
@@ -469,7 +473,7 @@ func ValidateKey(name, s string) error { return checkKey(name, s) }
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {
 	switch kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify, KindAcceptance:
 	default:
 		return invalidf("row kind %q", string(kind))
 	}

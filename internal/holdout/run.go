@@ -108,10 +108,22 @@ func attestationCovers(st *State, rec *RevisionRecord) bool {
 // Reader is a read-only view of one revision's private files, handed to the acceptance runner. It holds private
 // bytes and must stay outside the candidate's sandbox (WI-24).
 type Reader struct {
-	suite SuiteID
-	rev   Revision
-	files map[string]File
-	paths []string
+	suite    SuiteID
+	rev      Revision
+	files    map[string]File
+	paths    []string
+	bindings []Binding
+}
+
+// Bindings returns a deep copy of the revision's scenario bindings. The result is private: it holds private entry
+// and case IDs and must never be logged, rendered or sent anywhere the candidate can read.
+func (r *Reader) Bindings() []Binding {
+	out := make([]Binding, len(r.bindings))
+	for i, b := range r.bindings {
+		b.Private = slices.Clone(b.Private)
+		out[i] = b
+	}
+	return out
 }
 
 // Suite returns the suite the reader belongs to.
@@ -193,7 +205,7 @@ func (s *Store) Open(ctx context.Context, cred Credential, runID string, attempt
 		at.Opened = true
 		at.Session = w.Session
 		at.ReportBy = s.cfg.Clock().Add(s.cfg.MaxRunDuration)
-		rd = newReader(suite, rec.Revision, files)
+		rd = newReader(suite, rec.Revision, files, rec.Bundle.Scenarios)
 		return nil
 	})
 	if err != nil {
@@ -212,8 +224,12 @@ func intentReason(err error) string {
 	return reasonIntentFailed
 }
 
-func newReader(suite SuiteID, rev Revision, files []File) *Reader {
-	rd := &Reader{suite: suite, rev: rev, files: make(map[string]File, len(files))}
+func newReader(suite SuiteID, rev Revision, files []File, bindings []Binding) *Reader {
+	rd := &Reader{suite: suite, rev: rev, files: make(map[string]File, len(files)), bindings: make([]Binding, len(bindings))}
+	for i, b := range bindings {
+		b.Private = slices.Clone(b.Private)
+		rd.bindings[i] = b
+	}
 	for _, f := range files {
 		rd.files[f.Path] = f
 		rd.paths = append(rd.paths, f.Path)
@@ -252,7 +268,7 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 		case at.Number != len(run.Attempts) && out.Passed:
 			return reasonError(reasonFencedPass) // a fenced attempt may still report a failure, never a pass
 		}
-		failed, valid := cleanOutcome(out, rec.Bundle)
+		failed, symptoms, valid := cleanOutcome(out, rec.Bundle)
 		if !valid {
 			return reasonError(reasonOutcome)
 		}
@@ -261,7 +277,7 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 			"passed": strconv.FormatBool(out.Passed),
 		}
 		s.commitTx(buf, w, op, suite, attrs)
-		at.Outcome = &Outcome{Passed: out.Passed, FailedScenarios: failed}
+		at.Outcome = &Outcome{Passed: out.Passed, FailedScenarios: failed, Symptoms: symptoms}
 		if !out.Passed && rec.Status == StatusActive {
 			rec.Status = StatusFrozen
 		}
@@ -270,19 +286,34 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 }
 
 // cleanOutcome validates an outcome against the bundle's public scenario IDs and returns the sorted, de-duplicated
-// failed IDs.
-func cleanOutcome(o Outcome, b Bundle) ([]string, bool) {
-	if o.Passed && len(o.FailedScenarios) > 0 || len(o.FailedScenarios) > MaxScenarios {
-		return nil, false
+// failed IDs and a copy of the symptoms. A pass has no failed IDs and no symptoms. A failure names at least one
+// failed scenario and exactly one defined symptom for each, and no symptom for any other ID (PIP-15).
+func cleanOutcome(o Outcome, b Bundle) (failed []string, symptoms map[string]Symptom, ok bool) {
+	if o.Passed && (len(o.FailedScenarios) > 0 || len(o.Symptoms) > 0) || len(o.FailedScenarios) > MaxScenarios {
+		return nil, nil, false
 	}
-	failed := slices.Compact(slices.Sorted(slices.Values(o.FailedScenarios)))
+	failed = slices.Compact(slices.Sorted(slices.Values(o.FailedScenarios)))
 	ids := b.ScenarioIDs()
 	for _, id := range failed {
 		if !slices.Contains(ids, id) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
-	return failed, true
+	if o.Passed {
+		return failed, nil, true
+	}
+	if len(failed) == 0 || len(o.Symptoms) != len(failed) {
+		return nil, nil, false
+	}
+	symptoms = make(map[string]Symptom, len(failed))
+	for _, id := range failed {
+		sy, present := o.Symptoms[id]
+		if !present || !sy.Valid() {
+			return nil, nil, false
+		}
+		symptoms[id] = sy
+	}
+	return failed, symptoms, true
 }
 
 // runSuite resolves a run's suite after authorization with one index lookup that costs the same whether or not

@@ -1,0 +1,131 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package acceptance
+
+import (
+	"context"
+
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/intake"
+	"github.com/elliott-davis/lightsout/internal/loop"
+	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/verify"
+)
+
+// Plans reads the plan of a feature. *intake.Service is one.
+type Plans interface {
+	Plan(ctx context.Context, featureNode string) (intake.PlanView, error)
+}
+
+// Merges reads what verify recorded of a merged pull request. *verify.Verifier is one.
+type Merges interface {
+	MergedPullRequest(ctx context.Context, repo forge.RepoID, number int) (verify.MergeRecord, bool, error)
+}
+
+// Holdouts is the part of the holdout store the scheduler calls. *holdout.Store is one.
+type Holdouts interface {
+	Status(ctx context.Context, cred holdout.Credential, suite holdout.SuiteID) (holdout.SuiteStatus, error)
+	IssueGrant(ctx context.Context, cred holdout.Credential, rr holdout.RunRecord) (holdout.Grant, error)
+	RunResult(ctx context.Context, cred holdout.Credential, runID string) (holdout.RunResult, error)
+	SettleRun(ctx context.Context, cred holdout.Credential, runID string) (holdout.RunResult, error)
+}
+
+// Credentials issues the scheduler's credential for a repository.
+type Credentials interface {
+	SchedulerCredential(ctx context.Context, repo forge.RepoID) (holdout.Credential, error)
+}
+
+// RunnerCredentials issues the credential of one runner assignment.
+type RunnerCredentials interface {
+	RunnerCredential(ctx context.Context, repo forge.RepoID, assignment string) (holdout.Credential, error)
+}
+
+// CandidateRequest says what a candidate must contain.
+type CandidateRequest struct {
+	Repo forge.RepoID
+	// Contains are the merged commits the candidate must contain, sorted.
+	Contains  []string
+	SwitchKey string
+}
+
+// Candidate is the exact build to run Acceptance against.
+type Candidate struct {
+	SHA                string
+	ArtifactDigest     string
+	SwitchConfigDigest string
+}
+
+// Candidates picks the candidate. Contract: SHA is a default-branch commit that contains every commit in Contains,
+// with a verified artifact and the switch served on; prefer the earliest such commit. When there is none it returns an
+// error wrapping [ErrCandidateUnavailable]. The scheduler validates what it returns.
+type Candidates interface {
+	Candidate(ctx context.Context, req CandidateRequest) (Candidate, error)
+}
+
+// Dispatcher starts a runner for a job. It must be idempotent by (RunID, Attempt): the scheduler may dispatch an
+// attempt again after a crash. The production dispatcher is a halt.Fencer (WI-24c).
+type Dispatcher interface {
+	Dispatch(ctx context.Context, job Job) error
+}
+
+// Repairs asks for a repair of a failed feature. It must be idempotent by Key.
+type Repairs interface {
+	RequestRepair(ctx context.Context, req RepairRequest) error
+}
+
+// Pager pages the owner. It must be idempotent by Key.
+type Pager interface {
+	Page(ctx context.Context, p Page) error
+}
+
+// Halt reads the halt state. *halt.Gate is one.
+type Halt interface {
+	HaltedNow(ctx context.Context) (bool, error)
+}
+
+// Forge is what the scheduler reads from and writes to the forge: the feature issue, its receipts and its label.
+type Forge interface {
+	GetIssue(ctx context.Context, repo forge.RepoID, number int) (forge.Issue, error)
+	ListComments(ctx context.Context, repo forge.RepoID, issue int) ([]forge.Comment, error)
+	CreateComment(ctx context.Context, repo forge.RepoID, issue int, body string) (forge.Comment, error)
+	AddLabels(ctx context.Context, repo forge.RepoID, number int, labels ...string) error
+	RemoveLabel(ctx context.Context, repo forge.RepoID, number int, label string) error
+}
+
+// RepoSource lists the repositories the installation manages. A *loop.StaticScope is one.
+type RepoSource interface {
+	Repositories() []string
+}
+
+// RunnerStore is the part of the holdout store the runner calls. *holdout.Store is one.
+type RunnerStore interface {
+	Open(ctx context.Context, cred holdout.Credential, runID string, attempt int) (*holdout.Reader, error)
+	RecordOutcome(ctx context.Context, cred holdout.Credential, runID string, attempt int, out holdout.Outcome) error
+}
+
+// Driver runs the private tests for one attempt against the candidate and reports a verdict per scenario. It runs
+// outside the candidate's sandbox and sees private bindings and files through rd. A report holds scenario IDs, pass
+// flags and symptoms only; an error is never echoed (it may hold private text).
+type Driver interface {
+	Run(ctx context.Context, in DriverInput, rd *holdout.Reader) (Report, error)
+}
+
+// Waker wakes the scheduler after an outcome was recorded.
+type Waker interface {
+	Wake(ctx context.Context, repo forge.RepoID, issue int) error
+}
+
+// StoreWaker wakes the acceptance subject of an issue in the store, in one transaction.
+type StoreWaker struct {
+	Store store.Store
+	Forge string
+}
+
+// Wake asks for a re-read of the issue's acceptance.
+func (w StoreWaker) Wake(ctx context.Context, repo forge.RepoID, issue int) error {
+	return w.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		return loop.WantReread(ctx, tx, loop.AcceptanceSubject(w.Forge, repo, issue))
+	})
+}

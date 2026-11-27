@@ -1,0 +1,914 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package acceptance_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/authz"
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/forge/fake"
+	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
+	"github.com/elliott-davis/lightsout/internal/install"
+	"github.com/elliott-davis/lightsout/internal/intake"
+	"github.com/elliott-davis/lightsout/internal/loop"
+	"github.com/elliott-davis/lightsout/internal/specplan"
+	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/store/memstore"
+	"github.com/elliott-davis/lightsout/internal/store/storetest"
+	"github.com/elliott-davis/lightsout/internal/verify"
+)
+
+const (
+	forgeName = "github"
+	canary    = "CANARY-PRIVATE-7f3a"
+	intentV1  = "intent-1"
+	planR1    = "plan-r1"
+)
+
+var (
+	sha1 = strings.Repeat("a", 40)
+	sha2 = strings.Repeat("b", 40)
+	sha3 = strings.Repeat("c", 40)
+	sha4 = strings.Repeat("d", 40)
+)
+
+func goodScenarios() []specplan.Scenario {
+	return []specplan.Scenario{
+		{ID: "toggle", Title: "Toggle", Given: []string{"a user"}, When: []string{"they press it"}, Then: []string{"the page is dark"}},
+		{ID: "persist", Title: "Persist", Given: []string{"dark is on"}, When: []string{"they reload"}, Then: []string{"the page is still dark"}},
+	}
+}
+
+// ---- fakes ----
+
+// verifier maps credentials to workloads for the holdout store.
+type verifier struct{ repo forge.RepoID }
+
+func (v verifier) Verify(_ context.Context, c holdout.Credential) (holdout.Workload, error) {
+	if asg, ok := strings.CutPrefix(string(c), "runner:"); ok {
+		return holdout.Workload{Role: holdout.RoleAcceptanceRunner, Repo: v.repo, Principal: "runner", Session: "s-" + asg, Assignment: asg}, nil
+	}
+	if asg, ok := strings.CutPrefix(string(c), "coder-runner:"); ok { // a coder that borrowed a runner's assignment
+		return holdout.Workload{Role: "coder", Repo: v.repo, Principal: "coder", Session: "s-c-" + asg, Assignment: asg}, nil
+	}
+	switch c {
+	case "scheduler":
+		return holdout.Workload{Role: holdout.RoleAcceptanceScheduler, Repo: v.repo, Principal: "acceptance-scheduler", Session: "s-sch"}, nil
+	case "coder", "pr-reviewer":
+		return holdout.Workload{Role: holdout.Role(c), Repo: v.repo, Principal: string(c), Session: "s-" + string(c)}, nil
+	}
+	return holdout.Workload{}, errors.New("unverified")
+}
+
+type intents struct {
+	mu  sync.Mutex
+	st  holdout.IntentState
+	err error
+}
+
+func (i *intents) Current(context.Context, holdout.SuiteID) (holdout.IntentState, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.st, i.err
+}
+
+func (i *intents) set(st holdout.IntentState) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.st = st
+}
+
+// credentials issues the test credentials. coder makes RunnerCredential return a coder credential.
+type credentials struct{ coder atomic.Bool }
+
+func (*credentials) SchedulerCredential(context.Context, forge.RepoID) (holdout.Credential, error) {
+	return "scheduler", nil
+}
+
+func (c *credentials) RunnerCredential(_ context.Context, _ forge.RepoID, assignment string) (holdout.Credential, error) {
+	if c.coder.Load() {
+		return holdout.Credential("coder-runner:" + assignment), nil
+	}
+	return holdout.Credential("runner:" + assignment), nil
+}
+
+type fakePlans struct {
+	mu   sync.Mutex
+	view intake.PlanView
+	err  error
+}
+
+func (f *fakePlans) Plan(context.Context, string) (intake.PlanView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.view, f.err
+}
+
+func (f *fakePlans) edit(fn func(*intake.PlanView)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(&f.view)
+}
+
+type fakeMerges struct {
+	mu  sync.Mutex
+	by  map[int]verify.MergeRecord
+	err error
+}
+
+func (f *fakeMerges) MergedPullRequest(_ context.Context, _ forge.RepoID, n int) (verify.MergeRecord, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.by[n]
+	return rec, ok, f.err
+}
+
+type fakeCands struct {
+	mu     sync.Mutex
+	reqs   []acceptance.CandidateRequest
+	cand   acceptance.Candidate
+	err    error
+	onCall func()
+}
+
+func (f *fakeCands) Candidate(_ context.Context, req acceptance.CandidateRequest) (acceptance.Candidate, error) {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, req)
+	cand, err, hook := f.cand, f.err, f.onCall
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return cand, err
+}
+
+func (f *fakeCands) calls() []acceptance.CandidateRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.reqs)
+}
+
+func (f *fakeCands) set(c acceptance.Candidate, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cand, f.err = c, err
+}
+
+func candidateOf(sha string) acceptance.Candidate {
+	return acceptance.Candidate{SHA: sha, ArtifactDigest: "sha256:" + strings.Repeat("e", 64), SwitchConfigDigest: "sha256:" + strings.Repeat("f", 64)}
+}
+
+type fakeDispatcher struct {
+	mu   sync.Mutex
+	jobs []acceptance.Job
+	err  error
+}
+
+func (f *fakeDispatcher) Dispatch(_ context.Context, j acceptance.Job) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.jobs = append(f.jobs, j)
+	return f.err
+}
+
+func (f *fakeDispatcher) all() []acceptance.Job {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.jobs)
+}
+
+// unique is the distinct (run, attempt) pairs: what an idempotent dispatcher would have started.
+func (f *fakeDispatcher) unique() []acceptance.Job {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []acceptance.Job
+	for i := range f.jobs {
+		j := &f.jobs[i]
+		if !slices.ContainsFunc(out, func(o acceptance.Job) bool { return o.RunID == j.RunID && o.Attempt == j.Attempt }) {
+			out = append(out, *j)
+		}
+	}
+	return out
+}
+
+type fakeRepairs struct {
+	mu   sync.Mutex
+	reqs []acceptance.RepairRequest
+	err  error
+	hook func()
+}
+
+func (f *fakeRepairs) RequestRepair(_ context.Context, r acceptance.RepairRequest) error {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, r)
+	hook := f.hook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return f.err
+}
+
+func (f *fakeRepairs) all() []acceptance.RepairRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.reqs)
+}
+
+type fakePager struct {
+	mu    sync.Mutex
+	pages []acceptance.Page
+}
+
+func (f *fakePager) Page(_ context.Context, p acceptance.Page) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pages = append(f.pages, p)
+	return nil
+}
+
+func (f *fakePager) all() []acceptance.Page {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.pages)
+}
+
+type fakeHalt struct{ halted, unreadable atomic.Bool }
+
+func (h *fakeHalt) HaltedNow(context.Context) (bool, error) {
+	if h.unreadable.Load() {
+		return false, errors.New("the halt row cannot be read")
+	}
+	return h.halted.Load(), nil
+}
+
+// driverStep is one scripted call of the fake driver.
+type driverStep struct {
+	report acceptance.Report
+	err    error
+}
+
+type fakeDriver struct {
+	mu    sync.Mutex
+	steps []driverStep
+	calls int
+	saw   []acceptance.DriverInput
+}
+
+func (f *fakeDriver) Run(_ context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.saw = append(f.saw, in)
+	if len(rd.Paths()) == 0 {
+		return acceptance.Report{}, errors.New("the reader is empty")
+	}
+	if len(f.steps) == 0 {
+		return acceptance.Report{}, errors.New("no scripted step")
+	}
+	s := f.steps[0]
+	f.steps = f.steps[1:]
+	return s.report, s.err
+}
+
+func (f *fakeDriver) script(steps ...driverStep) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.steps = append(f.steps, steps...)
+}
+
+func allPass() driverStep {
+	return driverStep{report: acceptance.Report{Scenarios: []acceptance.ScenarioReport{{ScenarioID: "persist", Passed: true}, {ScenarioID: "toggle", Passed: true}}}}
+}
+
+func failing(ids ...string) driverStep {
+	var rep acceptance.Report
+	for _, id := range []string{"persist", "toggle"} {
+		if slices.Contains(ids, id) {
+			rep.Scenarios = append(rep.Scenarios, acceptance.ScenarioReport{ScenarioID: id, Symptom: holdout.SymptomMismatch})
+		} else {
+			rep.Scenarios = append(rep.Scenarios, acceptance.ScenarioReport{ScenarioID: id, Passed: true})
+		}
+	}
+	return driverStep{report: rep}
+}
+
+// countingHoldouts counts the calls that write, and forwards to the real store.
+type countingHoldouts struct {
+	acceptance.Holdouts
+	grants, settles, results atomic.Int64
+	// afterGrant, when set, runs after each IssueGrant (a halt that flips between the grant and the dispatch).
+	afterGrant func()
+	// tamper, when set, edits each RunResult the store returns, as a store that answered for another run would.
+	tamper func(*holdout.RunResult)
+}
+
+func (c *countingHoldouts) IssueGrant(ctx context.Context, cred holdout.Credential, rr holdout.RunRecord) (holdout.Grant, error) {
+	c.grants.Add(1)
+	g, err := c.Holdouts.IssueGrant(ctx, cred, rr)
+	if c.afterGrant != nil {
+		c.afterGrant()
+	}
+	return g, err
+}
+
+func (c *countingHoldouts) SettleRun(ctx context.Context, cred holdout.Credential, id string) (holdout.RunResult, error) {
+	c.settles.Add(1)
+	return c.Holdouts.SettleRun(ctx, cred, id)
+}
+
+func (c *countingHoldouts) RunResult(ctx context.Context, cred holdout.Credential, id string) (holdout.RunResult, error) {
+	c.results.Add(1)
+	res, err := c.Holdouts.RunResult(ctx, cred, id)
+	if err == nil && c.tamper != nil {
+		c.tamper(&res)
+	}
+	return res, err
+}
+
+// countingForge counts the writes to the forge.
+type countingForge struct {
+	*fake.Forge
+	comments, adds, removes atomic.Int64
+}
+
+func (c *countingForge) CreateComment(ctx context.Context, repo forge.RepoID, issue int, body string) (forge.Comment, error) {
+	c.comments.Add(1)
+	return c.Forge.CreateComment(ctx, repo, issue, body)
+}
+
+func (c *countingForge) AddLabels(ctx context.Context, repo forge.RepoID, n int, labels ...string) error {
+	c.adds.Add(1)
+	return c.Forge.AddLabels(ctx, repo, n, labels...)
+}
+
+func (c *countingForge) RemoveLabel(ctx context.Context, repo forge.RepoID, n int, label string) error {
+	c.removes.Add(1)
+	return c.Forge.RemoveLabel(ctx, repo, n, label)
+}
+
+// ---- the rig ----
+
+type rig struct {
+	t       *testing.T
+	clock   *storetest.Clock
+	st      store.Store
+	fg      *countingForge
+	repo    forge.RepoID
+	issue   forge.Issue
+	suite   holdout.SuiteID
+	ho      *holdout.Store
+	hc      *countingHoldouts
+	intents *intents
+	creds   *credentials
+	plans   *fakePlans
+	merges  *fakeMerges
+	cands   *fakeCands
+	disp    *fakeDispatcher
+	repairs *fakeRepairs
+	pager   *fakePager
+	halt    *fakeHalt
+	driver  *fakeDriver
+	svc     *acceptance.Service
+	runner  *acceptance.Runner
+	logs    *bytes.Buffer
+	cfg     acceptance.Config
+	rev     holdout.Revision
+	audit   *audit.Log
+
+	eventSeq int
+}
+
+func (r *rig) now() time.Time { return r.clock.Now().UTC() }
+
+// newRig builds the whole world: a store, a forge with a feature issue, a real holdout store with an approved
+// bundle that carries the canary, a plan that is complete and handed off, and the scheduler and runner on top.
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	r := &rig{t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}}
+	var err error
+	if r.st, err = memstore.New(r.clock.Now); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.st.Close() })
+	now := r.now
+	r.fg = &countingForge{Forge: fake.New(now)}
+	ctx := t.Context()
+	if r.repo, err = r.fg.AddRepo(ctx, "app", false); err != nil {
+		t.Fatal(err)
+	}
+	author, err := r.fg.AddActor(ctx, "alice", forge.ActorUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.issue, err = r.fg.AddIssue(ctx, r.repo, author, "Dark mode", "please"); err != nil {
+		t.Fatal(err)
+	}
+	r.suite = holdout.SuiteID{Repo: r.repo, Issue: r.issue.Number}
+
+	r.audit, err = audit.New(r.st.Denials(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.intents = &intents{st: holdout.IntentState{Approved: intentV1, ScenarioIDs: []string{"persist", "toggle"}}}
+	r.ho, err = holdout.New(holdout.Config{
+		Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.repo}, r.suite}, Intents: r.intents, Audit: r.audit, Clock: now,
+		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.hc = &countingHoldouts{Holdouts: r.ho}
+	r.rev = r.approve(holdout.Bundle{})
+
+	r.creds = &credentials{}
+	r.plans = &fakePlans{view: r.planView()}
+	r.merges = &fakeMerges{by: map[int]verify.MergeRecord{}}
+	r.cands = &fakeCands{cand: candidateOf(sha3)}
+	r.disp = &fakeDispatcher{}
+	r.repairs = &fakeRepairs{}
+	r.pager = &fakePager{}
+	r.halt = &fakeHalt{}
+	r.driver = &fakeDriver{}
+	log := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	r.cfg = acceptance.Config{
+		Forge: forgeName, FactoryActorID: r.fg.FactoryActor().ID, BuildVersion: "test-build", Repairs: installRepairs(t),
+		MaxAttempts: 3, PollEvery: time.Minute, HaltRecheck: 30 * time.Second,
+	}
+	r.svc, err = acceptance.New(acceptance.Deps{
+		Store: r.st, Forge: r.fg, Plans: r.plans, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
+		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: now, Logger: log,
+	}, r.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.runner, err = acceptance.NewRunner(acceptance.RunnerDeps{
+		Store: r.ho, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}, Credentials: r.creds, Logger: log,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+type staticRepos []string
+
+func (s staticRepos) Repositories() []string { return s }
+
+// qeVerifier adds the QE and the scenario reviewer of the suite to the verifier.
+type qeVerifier struct {
+	verifier
+	suite holdout.SuiteID
+}
+
+func (v qeVerifier) Verify(ctx context.Context, c holdout.Credential) (holdout.Workload, error) {
+	switch c {
+	case "qe":
+		return holdout.Workload{Role: holdout.RoleQE, Repo: v.repo, Assignment: v.suite.Assignment(), Principal: "qe-agent", Session: "s-qe"}, nil
+	case "reviewer":
+		return holdout.Workload{Role: holdout.RoleScenarioReviewer, Repo: v.repo, Assignment: v.suite.Assignment(), Principal: "rev-agent", Session: "s-rev"}, nil
+	}
+	return v.verifier.Verify(ctx, c)
+}
+
+// installRepairs reads the repair limit the way production does: from a parsed install config whose timers set a
+// non-default acceptanceRepairs (2).
+func installRepairs(t *testing.T) int {
+	t.Helper()
+	raw, err := os.ReadFile("../install/testdata/valid.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := install.Parse([]byte(strings.Replace(string(raw), "  sameGateFailures: 3\n", "  sameGateFailures: 3\n  acceptanceRepairs: 2\n", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := cfg.Timers().AcceptanceRepairs; n != 2 {
+		t.Fatalf("repairs = %d", n)
+	}
+	return cfg.Timers().AcceptanceRepairs
+}
+
+// bundle is a QE bundle whose private bytes, case IDs and entry names carry the canary.
+func (r *rig) bundle(parent holdout.Revision, intent string, corr *holdout.Correction) holdout.Bundle {
+	return holdout.Bundle{
+		Suite: r.suite, Parent: parent, IntentRevision: intent, Correction: corr,
+		Scenarios: []holdout.Binding{
+			{ScenarioID: "toggle", Layer: "go-integration", Entry: "entry-" + canary + "-a", Private: []string{"priv-" + canary + "-a1"}},
+			{ScenarioID: "persist", Layer: "go-integration", Entry: "entry-" + canary + "-b", Private: []string{"priv-" + canary + "-b1"}},
+		},
+		Files: []holdout.File{
+			{Path: "tests/" + canary + "_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package t // " + canary + " " + string(parent))},
+			{Path: "fixtures/" + canary + ".json", Mode: 0o644, Kind: holdout.KindFixture, Bytes: []byte(`{"k":"` + canary + `"}`)},
+		},
+	}
+}
+
+// approve proposes the bundle (the first revision when b is zero) and has the reviewer approve it.
+func (r *rig) approve(b holdout.Bundle) holdout.Revision {
+	r.t.Helper()
+	if b.Suite == (holdout.SuiteID{}) {
+		b = r.bundle("", intentV1, nil)
+	}
+	rev, err := r.ho.Propose(r.t.Context(), "qe", b)
+	if err != nil {
+		r.t.Fatalf("propose: %v", err)
+	}
+	r.review(rev, b.IntentRevision)
+	return rev
+}
+
+func (r *rig) review(rev holdout.Revision, intent string) {
+	r.t.Helper()
+	_, err := r.ho.Review(r.t.Context(), "reviewer", holdout.ReviewRequest{Suite: r.suite, Revision: rev, IntentRevision: intent, Verdict: holdout.VerdictApprove})
+	if err != nil {
+		r.t.Fatalf("review: %v", err)
+	}
+}
+
+// planView is a feature plan that is planned, complete with two pull requests, bound, handed off and approved.
+func (r *rig) planView() intake.PlanView {
+	return intake.PlanView{
+		Node: r.issue.NodeID, Number: r.issue.Number, State: "planned", Key: "dark-mode", Kind: intake.TypeFeature, Revision: planR1,
+		Plan:      &specplan.Plan{Kind: "feature", Key: "dark-mode", Issue: r.issue.Number, Complete: true, PRs: []specplan.PR{{ID: "a"}, {ID: "b"}}},
+		Bindings:  []intake.Binding{{PR: "a", Change: "chg-a", Number: 101}, {PR: "b", Change: "chg-b", Number: 102}},
+		Committed: &intake.CommittedSpec{PlanRevision: planR1, SHA: sha1, Ref: "refs/lightsout/spec/dark-mode"},
+		Standing:  true,
+		Intent:    &intake.ApprovedIntent{Revision: intentV1, Scenarios: goodScenarios()},
+	}
+}
+
+// ---- driving ----
+
+// mergePR records the merge of a pull request of the plan (or a repair) as verify would, and tells the scheduler.
+func (r *rig) mergePR(pr int, planPR, commit string, hadPass bool) {
+	r.t.Helper()
+	at := r.now()
+	r.merges.mu.Lock()
+	r.merges.by[pr] = verify.MergeRecord{Commit: commit, At: at, HadPass: hadPass}
+	r.merges.mu.Unlock()
+	r.observe(pr, planPR, commit, hadPass)
+}
+
+// observe is verify telling the scheduler of a merge of a feature's pull request.
+func (r *rig) observe(pr int, planPR, commit string, hadPass bool) {
+	r.t.Helper()
+	err := r.svc.MergeObserved(r.t.Context(), r.repo, verify.MergeObservation{
+		Merge:   forge.ObservedMerge{Repo: r.repo, PR: pr, MergedCommit: commit, At: r.now()},
+		Feature: r.issue.NodeID, FeatureNumber: r.issue.Number, PlanPR: planPR, HadPass: hadPass,
+	})
+	if err != nil {
+		r.t.Fatalf("MergeObserved: %v", err)
+	}
+}
+
+// mergeAll merges both plan pull requests with a pass.
+func (r *rig) mergeAll() {
+	r.t.Helper()
+	r.mergePR(101, "a", sha1, true)
+	r.mergePR(102, "b", sha2, true)
+}
+
+// fn is one re-read: it returns the function the loop would run, without running it.
+func (r *rig) fn() (func(context.Context, store.Txn) error, error) {
+	return r.svc.RereadAcceptance(r.t.Context(), r.repo, r.issue.Number)
+}
+
+// apply runs the function in a store transaction, as the loop does.
+func (r *rig) apply(fn func(context.Context, store.Txn) error) error {
+	if fn == nil {
+		return nil
+	}
+	return r.st.Tx(r.t.Context(), fn)
+}
+
+// reread is a re-read and its transaction.
+func (r *rig) reread() error {
+	r.t.Helper()
+	fn, err := r.fn()
+	if err != nil {
+		return err
+	}
+	return r.apply(fn)
+}
+
+func (r *rig) mustReread() {
+	r.t.Helper()
+	if err := r.reread(); err != nil {
+		r.t.Fatalf("reread: %v", err)
+	}
+}
+
+// runLatest runs the runner for the latest dispatched job.
+func (r *rig) runLatest() error {
+	r.t.Helper()
+	jobs := r.disp.all()
+	if len(jobs) == 0 {
+		r.t.Fatal("no job was dispatched")
+	}
+	return r.runner.Run(r.t.Context(), jobs[len(jobs)-1])
+}
+
+// finishRun runs the runner with the scripted driver and re-reads.
+func (r *rig) finishRun(step driverStep) {
+	r.t.Helper()
+	r.driver.script(step)
+	if err := r.runLatest(); err != nil {
+		r.t.Fatalf("runner: %v", err)
+	}
+	r.mustReread()
+}
+
+// rowView is the part of the feature row the tests read.
+type rowView struct {
+	V          int      `json:"v"`
+	State      string   `json:"state"`
+	WaitReason string   `json:"wait_reason"`
+	Seq        int      `json:"seq"`
+	Repairs    int      `json:"repairs"`
+	Refunded   []string `json:"refunded"`
+	Pinned     string   `json:"pinned"`
+	Passed     string   `json:"passed_plan_revision"`
+	Current    *struct {
+		RunID      string   `json:"run_id"`
+		Basis      string   `json:"basis"`
+		Verdict    string   `json:"verdict"`
+		Attempt    int      `json:"attempt"`
+		Charged    bool     `json:"charged"`
+		Dispatched bool     `json:"dispatched"`
+		Contains   []string `json:"contains"`
+		Record     struct {
+			SuiteRevision      string `json:"suite_revision"`
+			IntentRevision     string `json:"intent_revision"`
+			CandidateSHA       string `json:"candidate_sha"`
+			ArtifactDigest     string `json:"artifact_digest"`
+			SwitchConfigDigest string `json:"switch_config_digest"`
+		} `json:"record"`
+		Results []struct {
+			ScenarioID string `json:"scenario"`
+			Passed     bool   `json:"passed"`
+			Symptom    string `json:"symptom"`
+		} `json:"results"`
+	} `json:"current"`
+	History []json.RawMessage `json:"history"`
+}
+
+func (r *rig) rowRaw(id string) (store.Row, bool) {
+	r.t.Helper()
+	var row store.Row
+	err := r.st.Tx(r.t.Context(), func(ctx context.Context, tx store.Txn) error {
+		var gerr error
+		row, gerr = tx.Get(ctx, store.KindAcceptance, id)
+		return gerr
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Row{}, false
+	}
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return row, true
+}
+
+func (r *rig) row() rowView {
+	r.t.Helper()
+	raw, ok := r.rowRaw("f:" + r.issue.NodeID)
+	if !ok {
+		return rowView{}
+	}
+	var v rowView
+	if err := json.Unmarshal(raw.Payload, &v); err != nil {
+		r.t.Fatal(err)
+	}
+	return v
+}
+
+func (r *rig) wantState(state string) rowView {
+	r.t.Helper()
+	v := r.row()
+	if v.State != state {
+		r.t.Fatalf("state = %q (wait %q), want %q", v.State, v.WaitReason, state)
+	}
+	return v
+}
+
+// labels returns the acceptance labels of the issue.
+func (r *rig) labels() []string {
+	r.t.Helper()
+	i, err := r.fg.GetIssue(r.t.Context(), r.repo, r.issue.Number)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var out []string
+	for _, l := range i.Labels {
+		if strings.HasPrefix(l, "lightsout:acceptance-") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (r *rig) comments() []forge.Comment {
+	r.t.Helper()
+	cs, err := r.fg.ListComments(r.t.Context(), r.repo, r.issue.Number)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return cs
+}
+
+// decisions is the decision chain, and denials the denial chain (where the holdout store writes).
+func (r *rig) decisions() []audit.Entry {
+	r.t.Helper()
+	es, err := r.st.Decisions().Read(r.t.Context(), 1, 10000)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return es
+}
+
+func (r *rig) denials() []audit.Entry {
+	r.t.Helper()
+	es, err := r.st.Denials().Read(r.t.Context(), 1, 10000)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return es
+}
+
+func (r *rig) acceptanceAudit(target string) []audit.Entry {
+	var out []audit.Entry
+	es := r.decisions()
+	for i := range es {
+		if e := &es[i]; e.Actor.ID == "lightsout-acceptance" && (target == "" || e.Target == target) {
+			out = append(out, *e)
+		}
+	}
+	return out
+}
+
+func (r *rig) openSet() []int {
+	r.t.Helper()
+	raw, ok := r.rowRaw("open:" + string(r.repo))
+	if !ok {
+		return nil
+	}
+	var o struct {
+		Entries []struct {
+			Number int    `json:"number"`
+			After  string `json:"after"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(raw.Payload, &o); err != nil {
+		r.t.Fatal(err)
+	}
+	var out []int
+	for _, e := range o.Entries {
+		out = append(out, e.Number)
+	}
+	return out
+}
+
+func (r *rig) openAfter(number int) (time.Time, bool) {
+	r.t.Helper()
+	raw, ok := r.rowRaw("open:" + string(r.repo))
+	if !ok {
+		return time.Time{}, false
+	}
+	var o struct {
+		Entries []struct {
+			Number int    `json:"number"`
+			After  string `json:"after"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(raw.Payload, &o); err != nil {
+		r.t.Fatal(err)
+	}
+	for _, e := range o.Entries {
+		if e.Number == number {
+			t, err := time.Parse(time.RFC3339Nano, e.After)
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// startedRun merges everything and re-reads until the first run is dispatched.
+func (r *rig) startedRun() rowView {
+	r.t.Helper()
+	r.mergeAll()
+	r.mustReread()
+	return r.wantState("running")
+}
+
+func mustContain(t *testing.T, what, hay, needle string) {
+	t.Helper()
+	if !strings.Contains(hay, needle) {
+		t.Errorf("%s does not contain %q:\n%s", what, needle, hay)
+	}
+}
+
+func mustNotContain(t *testing.T, what, hay, needle string) {
+	t.Helper()
+	if strings.Contains(hay, needle) {
+		t.Errorf("%s contains %q", what, needle)
+	}
+}
+
+// mergeOfNoFeature is a merge observation of a pull request that belongs to no feature.
+func mergeOfNoFeature(pr int, commit string) verify.MergeObservation {
+	return verify.MergeObservation{Merge: forge.ObservedMerge{PR: pr, MergedCommit: commit}, HadPass: true}
+}
+
+func mergeOfFeature(r *rig, pr int, commit string) verify.MergeObservation {
+	return verify.MergeObservation{
+		Merge:   forge.ObservedMerge{Repo: r.repo, PR: pr, MergedCommit: commit, At: r.now()},
+		Feature: r.issue.NodeID, FeatureNumber: r.issue.Number, PlanPR: "a", HadPass: true,
+	}
+}
+
+func mergeRecordOf(commit string, at time.Time) verify.MergeRecord {
+	return verify.MergeRecord{Commit: commit, At: at, HadPass: true}
+}
+
+// noAuthz is an authorizer that refuses everything: the event path under test carries no command.
+type noAuthz struct{}
+
+func (noAuthz) Authorize(context.Context, authz.Tx, authz.Decision, authz.Target) (authz.Grant, error) {
+	return authz.Grant{}, errors.New("no commands in this rig")
+}
+
+// issuesEvent delivers an "issues" webhook hint for the feature issue to a real loop with the scheduler as its
+// acceptance re-reader, and runs the loop until nothing is ready: the path a close or a reopen takes in production.
+func (r *rig) issuesEvent() {
+	r.t.Helper()
+	log := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	const installation = "inst-1"
+	scope, err := loop.NewStaticScope(forgeName, []string{installation}, []string{string(r.repo)})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	router, err := loop.NewRouter(loop.RouterDeps{Authz: noAuthz{}, Reader: r.fg, Now: r.now, Logger: log}, loop.RouterConfig{Forge: forgeName})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	ev, err := loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: scope, Reader: r.fg, Commands: router, Logger: log, Acceptance: r.svc},
+		loop.EventsConfig{Forge: forgeName, InstallationID: installation})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	lp, err := loop.New(loop.Deps{
+		Store: r.st, Now: r.now, Logger: log, Handlers: ev.Handlers(),
+		Sleep:  func(context.Context, time.Duration) error { return nil },
+		Jitter: func() float64 { return 0 },
+	}, loop.Config{Owner: "w1", MaxAttempts: 3, BackoffBase: time.Second, BackoffMax: time.Second})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.eventSeq++
+	hint := forge.EventHint{
+		Event: "issues", Action: "reopened", InstallationID: installation, RepositoryID: string(r.repo),
+		Subject: forge.EventSubject{ID: "9000", Number: strconv.Itoa(r.issue.Number)},
+	}
+	name := "d" + strconv.Itoa(r.eventSeq)
+	payload, err := json.Marshal(map[string]any{"v": 1, "forge": forgeName, "delivery_id": name, "hint": hint})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.st.Tx(r.t.Context(), func(ctx context.Context, tx store.Txn) error {
+		return tx.Enqueue(ctx, store.WorkItem{Key: "delivery/" + forgeName + "/sha256-" + name, Kind: "forge-event", Payload: payload})
+	}); err != nil {
+		r.t.Fatal(err)
+	}
+	for range 50 {
+		n, err := lp.Step(r.t.Context())
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		if n == 0 {
+			return
+		}
+	}
+	r.t.Fatal("the loop did not settle")
+}

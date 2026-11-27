@@ -338,7 +338,7 @@ func TestLifecycle(t *testing.T) { // INT-6, INT-7, INT-9, PIP-15
 	if _, err := e.store.Open(e.ctx(), "runner-b", "run-2", g2.Attempt); err != nil {
 		t.Fatal(err)
 	}
-	fail := holdout.Outcome{FailedScenarios: []string{"SC-1"}}
+	fail := failOut([]string{"SC-1"})
 	if err := e.store.RecordOutcome(e.ctx(), "runner-b", "run-2", 1, fail); err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +542,7 @@ func TestFencedAttempts(t *testing.T) { // INT-6, SEC-11
 	if _, err := e.store.Open(e.ctx(), "runner-b", "run-1", 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), "runner-b", "run-1", 2, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), "runner-b", "run-1", 2, failOut([]string{"SC-1"})); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.store.RecordOutcome(e.ctx(), "runner-b", "run-1", 2, holdout.Outcome{Passed: true}); !errors.Is(err, holdout.ErrDenied) {
@@ -791,7 +791,7 @@ func TestFreezeAndCorrection(t *testing.T) { // INT-9, PIP-15
 	if _, err := e.store.Open(e.ctx(), "runner-a", "run-1", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-2"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, failOut([]string{"SC-2"})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -820,7 +820,7 @@ func TestFreezeAndCorrection(t *testing.T) { // INT-9, PIP-15
 	if _, err := e.store.Open(e.ctx(), "runner:asg-9", "run-foreign", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), "runner:asg-9", "run-foreign", 1, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), "runner:asg-9", "run-foreign", 1, failOut([]string{"SC-1"})); err != nil {
 		t.Fatal(err)
 	}
 	for name, failedRun := range map[string]string{"another suite's run": "run-foreign", "unknown run": "run-none"} {
@@ -872,7 +872,7 @@ func TestFrozenStaysFrozenAfterIntentChange(t *testing.T) { // INT-9, PIP-15
 	if _, err := e.store.Open(e.ctx(), "runner-a", "run-1", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, failOut([]string{"SC-1"})); err != nil {
 		t.Fatal(err)
 	}
 	e.intents.set(approved(intentV2))

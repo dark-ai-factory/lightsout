@@ -340,3 +340,36 @@ conflicting parts of the WI-21a section.
 
 Residual: a suite's own writes still reload the whole suite, so one large suite slows only its own writers. Capping
 revisions and metadata is a follow-up (WI-21k).
+
+## Revisions for WI-24 (2026-11-27)
+WI-24 adds what Acceptance needs of the store (PIP-3, PIP-15, SEC-11). They add to the WI-21d text.
+
+1. **`Outcome.Symptoms`.** An outcome carries one public symptom per failed scenario, from the closed set
+   `behavior-mismatch`, `unexpected-error`, `timeout`, `candidate-unavailable` and `not-run` (`holdout.Symptom`). A pass
+   has none. `RecordOutcome` refuses (`ErrDenied`, reason `bad-outcome`) a pass with symptoms, a symptom outside the set,
+   a symptom for a scenario that did not fail, and a failure that does not name exactly one symptom per failed scenario.
+2. **A failure names at least one failed scenario.** `{Passed: false, FailedScenarios: nil}` is now the `bad-outcome`
+   denial: a failure that says nothing is not evidence.
+3. **The legacy rule.** An outcome stored before migration 0012 is a failure with failed IDs and no symptoms. It loads
+   with an empty map. `CheckStorable` allows a failure with an empty map (so a suite with pre-0012 failures never wedges
+   on `Update`) and refuses a partly covered one. `CheckAppendOnly` treats a changed symptom as an outcome change
+   (`ErrConflict`).
+4. **`Reader.Bindings()`** returns a deep copy of the revision's scenario bindings, so the runner can check a driver's
+   report against the bound scenarios. The result is private (entry and case IDs) and must never be logged.
+5. **`RunResult` and `SettleRun`** (scheduler only, uniform `ErrDenied` for every other role before any backend read; an
+   unknown run or another repo's run is `ErrNotFound`, audited as a denial with the install-level subject).
+   `RunResult` is the public view of a run: the pins `IssueGrant` stored, the bound scenario IDs, each attempt's timing and
+   state, `FailedScenarios` (sorted union over every recorded failure) and `Symptoms` (from the lowest-numbered failing
+   attempt per ID). **Finality** is computed from persisted state only: a run is final when an attempt recorded a failure,
+   or the current (last) attempt recorded a pass and every other opened attempt has an outcome or is abandoned. A fenced
+   attempt that never opened never blocks, because `Open` is current-only. `Passed` is final with no recorded failure.
+   `Settleable` says an opened, unrecorded, unabandoned attempt is at or past `ReportBy` by the store clock.
+   `SettleRun` marks exactly those attempts of the run abandoned (an `abandoned` audit entry each, like
+   `abandonedOrBlocked`, and a `settle-run` entry) and returns the result computed after. A pass whose fenced attempt is
+   still inside `ReportBy` is not final, so only `SettleRun` after the deadline lets it count, and after it that
+   attempt's `RecordOutcome` is refused `late` whatever the caller's clock says (a stepped-back clock cannot land a
+   failure on a pass that qualified a feature).
+6. **Migration 0012** creates the insert-only `holdout_outcome_symptoms` (run, attempt, scenario, symptom), with the
+   append-only triggers (`ENABLE ALWAYS`) and `SELECT`/`INSERT` grants of 0006. There is no `CHECK` on the symptom's
+   values (the vocabulary is Go's); the shape check only keeps free text out of the column. Symptom rows are written in
+   the same step as their outcome; a load without them gives an empty map.

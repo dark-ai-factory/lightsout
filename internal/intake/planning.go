@@ -445,6 +445,15 @@ type PlanView struct {
 	// only when it is the one the feature row names. WI-18 re-derives the authorization from it at merge, against the
 	// contract then in force, and never from anything cached.
 	Fix *FixView
+	// Intent is the approved scenarios of a feature (PIP-15): the revision and the public scenarios the acceptance
+	// holdout suite is bound to. It is set only for a feature that stands, and holds public data only.
+	Intent *ApprovedIntent
+}
+
+// ApprovedIntent is a copy of the approved scenario revision of a feature.
+type ApprovedIntent struct {
+	Revision  string
+	Scenarios []specplan.Scenario
 }
 
 // FixView is a copy of the recorded fix of a fix.
@@ -467,6 +476,12 @@ type CommittedSpec struct {
 	PlanRevision string
 	SHA          string
 	Ref          string
+}
+
+// HandedOff says the spec of the current plan revision was committed (INT-5): the committed record names the revision
+// the plan is at now, so a stale commit never counts.
+func (v PlanView) HandedOff() bool {
+	return v.Committed != nil && v.Committed.PlanRevision == v.Revision
 }
 
 // AcceptanceReady says the acceptance of the feature may start: the plan stands, is planned (a pending replan puts
@@ -521,6 +536,13 @@ func (s *Service) Plan(ctx context.Context, featureNode string) (PlanView, error
 		}
 		if f.Committed != nil {
 			out.Committed = &CommittedSpec{PlanRevision: f.Committed.PlanRevision, SHA: f.Committed.SHA, Ref: f.Committed.Ref}
+		}
+		if a := st.Scenarios; out.Standing && f.Kind == TypeFeature && a != nil && a.Approved != nil {
+			sc := make([]specplan.Scenario, len(a.Approved.Scenarios))
+			for i, x := range a.Approved.Scenarios {
+				sc[i] = cloneScenario(x)
+			}
+			out.Intent = &ApprovedIntent{Revision: a.Approved.Revision, Scenarios: sc}
 		}
 		return nil
 	})

@@ -351,6 +351,19 @@ A deduplicated delivery (receipts are keyed by body digest) must never lose a re
 `KindHalt` (migration `0009_halt_kind.sql`, additive) is the installation's halt state: ID and Repo are both the install ID
 (`Row.Validate` requires it, like `KindRepo`). The payload is the halt package's (`halt.md`).
 
+### Row kind `acceptance` (WI-24)
+
+`KindAcceptance` (migration `0011_acceptance_kind.sql`, additive) is the acceptance scheduler's state (PIP-3). Repo is
+the repository for all three ID shapes:
+
+- `f:<issue node ID>`: a feature's acceptance state (state, repair budget, the run in flight, the last eight runs);
+- `m:<issue node ID>`: the feature's merge ledger (at most 64 merges, each with its Verify pass flag);
+- `open:<repo>`: the repository's open set, the features whose acceptance needs another look and when (at most 256).
+
+The payloads are versioned JSON decoded strictly (`docs/design/acceptance.md`). The loop routes `{acceptance, n<number>}`
+subjects to `EventsDeps.Acceptance` the way it routes issue subjects, under the same halt fence (SEC-6): with none
+wired the re-read is a recorded placeholder, and a non-canonical ID is recorded as handled without being read.
+
 ### HTTP serving and lifecycle (`internal/server`)
 
 - `server.New` builds the `http.Server` for WI-10b's handler with `ReadHeaderTimeout` (5 s), `ReadTimeout`, `WriteTimeout` (30 s), `IdleTimeout` (60 s) and `MaxHeaderBytes` (64 KiB) set by default. The ingest handler bounds body size and concurrency but not slow clients.

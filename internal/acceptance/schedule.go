@@ -1,0 +1,982 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package acceptance
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/intake"
+	"github.com/elliott-davis/lightsout/internal/specplan"
+	"github.com/elliott-davis/lightsout/internal/store"
+)
+
+// pass is one re-read of one feature. Its external effects all come before the function it returns, and every one of
+// them is idempotent, so a pass that fails at any point is simply run again (NFR-5).
+type pass struct {
+	s      *Service
+	repo   forge.RepoID
+	number int
+	issue  forge.Issue
+	view   intake.PlanView
+	node   string
+
+	held   heldRow
+	row    featureRow
+	before []byte // the row as read, encoded
+	ledger ledgerRow
+
+	merged    map[string]bool
+	offenders []int
+	contains  []string
+	ready     bool
+
+	cred     holdout.Credential
+	haveCred bool
+	status   *holdout.SuiteStatus
+
+	audits []audit.Record
+	after  time.Time // when the feature needs another look; zero means the poll interval
+	remove bool      // take the feature out of the open set
+}
+
+// RereadAcceptance re-reads one feature's acceptance (PIP-3, PIP-15). It reads the issue, the plan, the merge ledger
+// and what verify recorded, starts, polls or finishes a run, and returns the function that records the result in the
+// loop's transaction.
+func (s *Service) RereadAcceptance(ctx context.Context, repo forge.RepoID, number int) (func(ctx context.Context, tx store.Txn) error, error) {
+	issue, err := s.d.Forge.GetIssue(ctx, repo, number)
+	if errors.Is(err, forge.ErrNotFound) {
+		return s.dropFromOpen(repo, number), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get issue: %w", err)
+	}
+	if issue.IsPullRequest || issue.NodeID == "" {
+		return s.dropFromOpen(repo, number), nil
+	}
+	p := &pass{s: s, repo: repo, number: number, issue: issue, node: issue.NodeID, merged: map[string]bool{}}
+	if err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error { return p.load(ctx, tx) }); err != nil {
+		return nil, err
+	}
+	if err := p.run(ctx); err != nil {
+		return nil, err
+	}
+	return p.finish(), nil
+}
+
+// dropFromOpen is the function of a re-read of a number that is no feature (deleted, transferred away, or a pull
+// request): it takes the number out of the repository's open set and writes no feature row, so the poll stops waking it.
+func (s *Service) dropFromOpen(repo forge.RepoID, number int) func(ctx context.Context, tx store.Txn) error {
+	p := &pass{s: s, repo: repo, number: number, remove: true}
+	now := p.now()
+	return func(ctx context.Context, tx store.Txn) error { return p.putOpen(ctx, tx, now) }
+}
+
+func (p *pass) load(ctx context.Context, tx store.Txn) error {
+	var err error
+	if p.held, err = getRow(ctx, tx, featureRowID(p.node)); err != nil {
+		return err
+	}
+	if p.row, err = decodeFeature(p.held, p.repo, p.node, p.number); err != nil {
+		return err
+	}
+	lheld, err := getRow(ctx, tx, ledgerRowID(p.node))
+	if err != nil {
+		return err
+	}
+	if p.ledger, err = decodeLedger(lheld); err != nil {
+		return err
+	}
+	p.before, err = json.Marshal(p.row)
+	return err
+}
+
+// now is the scheduler's clock in UTC.
+func (p *pass) now() time.Time { return p.s.d.Clock().UTC() }
+
+func (p *pass) credential(ctx context.Context) (holdout.Credential, error) {
+	if !p.haveCred {
+		c, err := p.s.d.Credentials.SchedulerCredential(ctx, p.repo)
+		if err != nil {
+			return "", fmt.Errorf("scheduler credential: %w", err)
+		}
+		p.cred, p.haveCred = c, true
+	}
+	return p.cred, nil
+}
+
+func (p *pass) suite() holdout.SuiteID { return holdout.SuiteID{Repo: p.repo, Issue: p.number} }
+
+func (p *pass) suiteStatus(ctx context.Context) (holdout.SuiteStatus, error) {
+	if p.status != nil {
+		return *p.status, nil
+	}
+	cred, err := p.credential(ctx)
+	if err != nil {
+		return holdout.SuiteStatus{}, err
+	}
+	st, err := p.s.d.Holdouts.Status(ctx, cred, p.suite())
+	if err != nil {
+		return holdout.SuiteStatus{}, fmt.Errorf("read suite status: %w", err)
+	}
+	p.status = &st
+	return st, nil
+}
+
+// run is steps 1 to 4: what state the feature is in and what to do about it.
+func (p *pass) run(ctx context.Context) error {
+	if p.issue.State == forge.IssueClosed {
+		// A closed issue stops here: no run, no repair, no page (PIP-15). Reopening it wakes the acceptance subject again: the issues event wakes it beside the issue's own.
+		if p.held.exists && p.row.State != stateBlocked && p.row.WaitReason != waitClosed {
+			p.row.WaitReason = waitClosed
+		}
+		p.remove = true
+		return nil
+	}
+	if p.row.WaitReason == waitClosed {
+		p.row.WaitReason = ""
+	}
+	view, err := p.s.d.Plans.Plan(ctx, p.node)
+	if errors.Is(err, intake.ErrStaleDraft) {
+		p.remove = true
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read plan: %w", err)
+	}
+	p.view = view
+	if view.Kind != intake.TypeFeature {
+		// A fix or a task is never run or qualified here (WI-22a).
+		p.remove = true
+		return nil
+	}
+	p.row.SwitchKey = view.Key
+	if err := p.readMerges(ctx); err != nil {
+		return err
+	}
+	p.ready = view.AcceptanceReady(p.merged) && view.HandedOff() && view.Intent != nil
+	if p.ledger.Overflow {
+		return p.blockLedgerFull(ctx)
+	}
+	// A recorded offender stays one whatever the fresh facts say: a replan that rebinds the pull request does not excuse it.
+	p.offenders = unionInts(p.offenders, p.row.Offenders)
+	if len(p.offenders) > 0 {
+		return p.blockMergedWithoutPass(ctx)
+	}
+	p.resetOnIntentChange()
+	return p.dispatch(ctx)
+}
+
+// readMerges is step 2: what verify recorded for each plan pull request and what the ledger holds.
+func (p *pass) readMerges(ctx context.Context) error {
+	f, err := mergeFactsOf(ctx, p.s.d.Merges, p.repo, p.view, p.ledger)
+	if err != nil {
+		return err
+	}
+	p.merged, p.offenders, p.contains = f.merged, f.offenders, f.contains
+	return nil
+}
+
+// mergeFacts is what verify recorded about the feature's merges: for each bound plan pull request that merged, whether
+// it had a Verify pass; the pull requests (plan or ledger) that merged without one; and the sorted commits that merged
+// with one. The scheduler and Qualification both derive it here, from the same sources (PIP-3).
+type mergeFacts struct {
+	merged    map[string]bool
+	offenders []int
+	contains  []string
+}
+
+func mergeFactsOf(ctx context.Context, merges Merges, repo forge.RepoID, view intake.PlanView, ledger ledgerRow) (mergeFacts, error) {
+	f := mergeFacts{merged: map[string]bool{}}
+	commits := map[string]bool{}
+	bad := map[int]bool{}
+	for _, b := range view.Bindings {
+		rec, ok, err := merges.MergedPullRequest(ctx, repo, b.Number)
+		if err != nil {
+			return mergeFacts{}, fmt.Errorf("read the merge of a plan pull request: %w", err)
+		}
+		if !ok {
+			continue
+		}
+		f.merged[b.PR] = rec.HadPass
+		if rec.HadPass {
+			commits[rec.Commit] = true
+		} else {
+			bad[b.Number] = true
+		}
+	}
+	for _, e := range ledger.Entries {
+		if e.HadPass {
+			commits[e.Commit] = true
+		} else {
+			bad[e.PR] = true
+		}
+	}
+	for n := range bad {
+		f.offenders = append(f.offenders, n)
+	}
+	slices.Sort(f.offenders)
+	for c := range commits {
+		f.contains = append(f.contains, c)
+	}
+	slices.Sort(f.contains)
+	return f, nil
+}
+
+func (p *pass) blockLedgerFull(ctx context.Context) error {
+	if p.row.State == stateBlocked && p.row.WaitReason == waitLedgerFull {
+		p.remove = true
+		return p.s.setLabel(ctx, p.repo, p.issue, p.row.State)
+	}
+	from := p.row.State
+	p.row.State, p.row.WaitReason = stateBlocked, waitLedgerFull
+	// The block is first set here, so the owner is paged once: nothing else would tell them the feature stopped.
+	key := "acceptance-page:ledger-full:" + p.node
+	if !slices.Contains(p.row.Paged, key) {
+		if err := p.s.guard(ctx); err != nil {
+			return err
+		}
+		pg := Page{Key: key, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonLedgerFull}
+		if err := p.s.d.Pager.Page(ctx, pg); err != nil {
+			return fmt.Errorf("page the owner: %w", err)
+		}
+		p.row.Paged = append(p.row.Paged, key)
+		if n := len(p.row.Paged) - maxPaged; n > 0 {
+			p.row.Paged = slices.Clone(p.row.Paged[n:])
+		}
+	}
+	if err := p.s.postReceipt(ctx, p.repo, p.number, p.node, "ledger-full", renderWait(waitLedgerFull, nil)); err != nil {
+		return err
+	}
+	p.record(from, "merge-ledger-full", p.row.Current, nil)
+	p.remove = true
+	return p.s.setLabel(ctx, p.repo, p.issue, p.row.State)
+}
+
+// blockMergedWithoutPass: a pull request of the plan, or one attributed to the feature, merged without a Verify pass.
+// No run starts and the owner is paged once per offender. The block is terminal in v1: a new plan revision does not
+// excuse the merge (PIP-3, SEC-10), and the owner's way out is a follow-up. A stronger block that is already there
+// (repair cap, runner unavailable, ledger full) keeps its reason, and the offenders are recorded beside it, so nothing
+// can return the feature to repairing or running.
+func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
+	r := &p.row
+	terminal := r.State == stateBlocked && (r.WaitReason == waitRepairCap || r.WaitReason == waitRunnerGone || r.WaitReason == waitLedgerFull)
+	changed := !slices.Equal(r.Offenders, p.offenders) || !terminal && (r.State != stateBlocked || r.WaitReason != waitMergedNoPass)
+	for _, n := range p.offenders {
+		key := "acceptance-page:merged-without-pass:" + p.node + ":" + strconv.Itoa(n)
+		if slices.Contains(r.Paged, key) {
+			continue
+		}
+		if err := p.s.guard(ctx); err != nil {
+			return err
+		}
+		pg := Page{Key: key, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonMergedWithoutPass}
+		if err := p.s.d.Pager.Page(ctx, pg); err != nil {
+			return fmt.Errorf("page the owner: %w", err)
+		}
+		r.Paged = append(r.Paged, key)
+		if n := len(r.Paged) - maxPaged; n > 0 {
+			r.Paged = slices.Clone(r.Paged[n:])
+		}
+	}
+	if changed {
+		parts := make([]string, len(p.offenders))
+		for i, n := range p.offenders {
+			parts[i] = strconv.Itoa(n)
+		}
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.node, "merged-without-pass-"+strings.Join(parts, "-"), renderMergedWithoutPass(p.offenders)); err != nil {
+			return err
+		}
+		from := r.State
+		r.Offenders = slices.Clone(p.offenders)
+		if !terminal {
+			r.State, r.WaitReason = stateBlocked, waitMergedNoPass
+		}
+		p.record(from, "merged-without-pass", r.Current, nil)
+	}
+	if err := p.s.setLabel(ctx, p.repo, p.issue, r.State); err != nil {
+		return err
+	}
+	p.remove = true
+	return nil
+}
+
+// resetOnIntentChange is step 3: when the approved scenarios changed, what was learned about the old ones does not
+// carry over. The budget, the refunds and the frozen suite revision start again; the history stays.
+func (p *pass) resetOnIntentChange() {
+	r := &p.row
+	if p.view.Intent == nil || r.IntentRevision == "" || r.IntentRevision == p.view.Intent.Revision {
+		return
+	}
+	from := r.State
+	r.archive()
+	r.Repairs, r.Refunded, r.Pinned = 0, nil, ""
+	r.State, r.WaitReason, r.IntentRevision, r.PassedPlanRevision = stateWaiting, "", "", ""
+	p.record(from, basisIntentChanged, nil, nil)
+}
+
+// dispatch is step 4: the case the feature is in.
+func (p *pass) dispatch(ctx context.Context) error {
+	r := &p.row
+	switch {
+	case r.Current == nil || r.Current.Verdict == verdictPassed && r.PassedPlanRevision != p.view.Revision:
+		basis := basisInitial
+		if r.Current != nil {
+			basis = basisPlanChange
+		}
+		return p.startOrWait(ctx, basis)
+	case r.Current.Verdict == verdictAbandoned:
+		// The run's suite revision was superseded while its attempts died: it never finishes, so a new one starts.
+		return p.startOrWait(ctx, basisSuperseded)
+	case r.Current.Verdict == verdictPassed && p.hasNewRepair(r.Current):
+		// A feature merge with a Verify pass that the passed candidate does not contain voids the pass (PIP-3).
+		return p.startOrWait(ctx, basisFeatureMerge)
+	case r.Current.Verdict == verdictRunning && r.State == stateBlocked:
+		// Blocked with the run undecided (no runner reported): nothing more to do until the owner acts.
+		p.remove = true
+		return p.syncLabel(ctx)
+	case r.Current.Verdict == verdictRunning:
+		return p.poll(ctx)
+	case r.Current.Verdict == verdictFailed:
+		return p.afterFailure(ctx)
+	}
+	// Passed at the current plan revision: nothing to do (e).
+	p.remove = true
+	return p.syncLabel(ctx)
+}
+
+// startOrWait starts a run when the plan is ready and says why not otherwise.
+func (p *pass) startOrWait(ctx context.Context, basis string) error {
+	if !p.ready {
+		return p.wait(ctx, waitNotReady, nil)
+	}
+	return p.start(ctx, basis)
+}
+
+// afterFailure is cases (c) and (d): a failed run, waiting for a repair that merged through Verify (repairing only) or
+// for a corrected suite (both).
+func (p *pass) afterFailure(ctx context.Context) error {
+	r := &p.row
+	run := r.Current
+	if r.State == stateBlocked && r.Pinned == "" {
+		p.remove = true
+		return p.syncLabel(ctx)
+	}
+	if !p.ready {
+		if r.State == stateBlocked {
+			p.remove = true // no correction can start: a blocked feature leaves the open set
+			return p.syncLabel(ctx)
+		}
+		p.after = p.now().Add(p.s.cfg.PollEvery)
+		return p.syncLabel(ctx)
+	}
+	st, err := p.suiteStatus(ctx)
+	if err != nil {
+		return err
+	}
+	correction := r.Pinned != "" && st.Head != r.Pinned && st.Eligible && p.view.Intent.Revision == run.Record.IntentRevision
+	repair := r.State == stateRepairing && p.hasNewRepair(run)
+	switch {
+	case correction:
+		return p.start(ctx, basisSuiteCorrection)
+	case r.State == stateRepairing && r.Pinned != "" && st.Head != r.Pinned && !st.Eligible:
+		// A correction is proposed and not reviewed yet: no run starts.
+		return p.wait(ctx, waitSuiteNotElig, st.Blocking)
+	case repair:
+		basis := basisRepair
+		if p.view.Revision != run.PlanRevision {
+			basis = basisPlanChange // a replan during the repair: the rerun is a plan change
+		}
+		return p.start(ctx, basis)
+	}
+	if r.State == stateBlocked {
+		p.remove = true
+	} else {
+		r.WaitReason = waitAwaitingRepair
+		p.after = p.now().Add(p.s.cfg.PollEvery)
+	}
+	return p.syncLabel(ctx)
+}
+
+// hasNewRepair says a merge with a Verify pass is attributed to the feature that the failed run did not contain: a
+// repair merged through Verify. A merge with no feature never gets here (PIP-15).
+func (p *pass) hasNewRepair(run *runRow) bool {
+	for _, c := range p.contains {
+		if !slices.Contains(run.Contains, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// wait records why the feature cannot move yet. The state changes to waiting only when no run is in the way.
+func (p *pass) wait(ctx context.Context, reason string, blocking []string) error {
+	r := &p.row
+	changed := r.WaitReason != reason
+	from := r.State
+	if r.State != stateBlocked {
+		r.WaitReason = reason
+	}
+	if r.Current == nil || r.Current.Verdict == verdictPassed || r.Current.Verdict == verdictAbandoned {
+		r.State = stateWaiting
+	}
+	p.after = p.now().Add(p.s.cfg.PollEvery)
+	if changed && reason != waitNotReady {
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.node, "wait-"+reason, renderWait(reason, blocking)); err != nil {
+			return err
+		}
+	}
+	if changed && from != r.State {
+		p.record(from, "waiting", r.Current, map[string]string{"wait_reason": reason})
+	}
+	return p.syncLabel(ctx)
+}
+
+func (p *pass) syncLabel(ctx context.Context) error {
+	if !p.held.exists && p.rowUnchanged() {
+		return nil // nothing was ever decided: no label either
+	}
+	return p.s.setLabel(ctx, p.repo, p.issue, p.row.State)
+}
+
+func (p *pass) rowUnchanged() bool {
+	now, err := json.Marshal(p.row)
+	return err == nil && bytes.Equal(now, p.before)
+}
+
+// grantWait maps the holdout store's refusal of a grant to a wait reason.
+func grantWait(err error) (string, bool) {
+	switch {
+	case errors.Is(err, holdout.ErrNotAttested):
+		return waitNotAttested, true
+	case errors.Is(err, holdout.ErrStaleIntent), errors.Is(err, holdout.ErrIntentPending):
+		return waitIntent, true
+	case errors.Is(err, holdout.ErrState):
+		return waitSuiteNotElig, true
+	}
+	return "", false
+}
+
+func validSHA(s string) bool {
+	return (len(s) == 40 || len(s) == 64) && isLowerHex(s)
+}
+
+func validDigest(s string) bool {
+	h, ok := strings.CutPrefix(s, "sha256:")
+	return ok && len(h) == 64 && isLowerHex(h)
+}
+
+func isLowerHex(s string) bool {
+	for i := range len(s) {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// start is step 5: pick the run ID, find the run if a crash already granted it, and otherwise pick the candidate, issue
+// the grant and dispatch the runner.
+func (p *pass) start(ctx context.Context, basis string) error {
+	r := &p.row
+	if p.view.Intent == nil {
+		return p.wait(ctx, waitNotReady, nil) // fail closed: nothing below may dereference a missing intent
+	}
+	st, err := p.suiteStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if !st.Eligible {
+		return p.wait(ctx, waitSuiteNotElig, st.Blocking)
+	}
+	cred, err := p.credential(ctx)
+	if err != nil {
+		return err
+	}
+	seq := r.Seq + 1
+	runID := runIDOf(p.node, p.view.Revision, st.Head, seq, p.contains)
+	res, err := p.s.d.Holdouts.RunResult(ctx, cred, runID)
+	var run runRow
+	var adopted *holdout.RunResult
+	switch {
+	case errors.Is(err, holdout.ErrNotFound):
+		run, err = p.grant(ctx, basis, runID, st)
+		if err != nil || run.RunID == "" {
+			return err // a wait, or a failure
+		}
+	case err != nil:
+		return fmt.Errorf("read the run: %w", err)
+	default:
+		// The run exists: a crash came after the grant. Adopt it; never ask for another candidate or grant.
+		if len(res.Attempts) == 0 {
+			return errors.New("acceptance: a run with no attempts")
+		}
+		adopted = &res
+		run = p.adopt(basis, &res)
+	}
+	if err := p.dispatchJob(ctx, &run, adopted); err != nil {
+		return err
+	}
+	from := r.State
+	// An INT-9 rerun links to the run it corrects. Only public IDs are kept: the correction's reason is private.
+	var corrects, replaced string
+	var extra map[string]string
+	if basis == basisSuiteCorrection && r.Current != nil {
+		corrects, replaced = r.Current.RunID, string(r.Current.Record.SuiteRevision)
+		extra = map[string]string{"corrects_run": corrects, "replaced_revision": replaced}
+	}
+	if basis == basisSuiteCorrection && r.Current != nil && r.Current.Charged && !slices.Contains(r.Refunded, r.Current.RunID) {
+		r.Repairs = max(r.Repairs-1, 0)
+		r.Refunded = append(r.Refunded, r.Current.RunID)
+		if n := len(r.Refunded) - maxRefunds; n > 0 {
+			r.Refunded = slices.Clone(r.Refunded[n:])
+		}
+	}
+	r.archive()
+	r.Seq = seq
+	r.Current = &run
+	r.State, r.WaitReason = stateRunning, ""
+	r.IntentRevision = p.view.Intent.Revision
+	p.record(from, basis, r.Current, extra)
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "running", renderRunning(r.Current, false, corrects, replaced)); err != nil {
+		return err
+	}
+	if adopted != nil && adopted.Final {
+		return p.finalize(ctx, *adopted)
+	}
+	p.after = p.afterOf(run.ExpiresAt, adopted)
+	return p.syncLabel(ctx)
+}
+
+// grant picks the candidate and issues attempt 1. A zero run with a nil error means the feature waits.
+func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteStatus) (runRow, error) {
+	if p.view.Intent == nil {
+		return runRow{}, p.wait(ctx, waitNotReady, nil)
+	}
+	cred, err := p.credential(ctx)
+	if err != nil {
+		return runRow{}, err
+	}
+	cand, err := p.s.d.Candidates.Candidate(ctx, CandidateRequest{Repo: p.repo, Contains: slices.Clone(p.contains), SwitchKey: p.view.Key})
+	if errors.Is(err, ErrCandidateUnavailable) {
+		return runRow{}, p.wait(ctx, waitCandidate, nil)
+	}
+	if err != nil {
+		return runRow{}, fmt.Errorf("pick the candidate: %w", err)
+	}
+	if !validSHA(cand.SHA) || !validDigest(cand.ArtifactDigest) || !validDigest(cand.SwitchConfigDigest) {
+		return runRow{}, ErrBadCandidate
+	}
+	if gerr := p.s.guard(ctx); gerr != nil {
+		return runRow{}, gerr
+	}
+	rr := holdout.RunRecord{
+		RunID: runID, Suite: p.suite(), SuiteRevision: st.Head, IntentRevision: p.view.Intent.Revision,
+		CandidateSHA: cand.SHA, ArtifactDigest: cand.ArtifactDigest, SwitchConfigDigest: cand.SwitchConfigDigest,
+		Assignment: assignmentOf(runID, 1),
+	}
+	g, err := p.s.d.Holdouts.IssueGrant(ctx, cred, rr)
+	if reason, ok := grantWait(err); ok {
+		return runRow{}, p.wait(ctx, reason, nil)
+	}
+	if err != nil {
+		return runRow{}, fmt.Errorf("issue the grant: %w", err)
+	}
+	return runRow{
+		RunID: runID, Basis: basis, Record: recordRowOf(rr), PlanRevision: p.view.Revision, Contains: slices.Clone(p.contains),
+		Attempt: g.Attempt, Assignment: rr.Assignment, ExpiresAt: g.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		Verdict: verdictRunning,
+	}, nil
+}
+
+// adopt builds the row's run from a run the holdout store already holds.
+func (p *pass) adopt(basis string, res *holdout.RunResult) runRow {
+	run := runRow{
+		RunID: res.Record.RunID, Basis: basis, Record: recordRowOf(res.Record), PlanRevision: p.view.Revision,
+		Contains: slices.Clone(p.contains), Verdict: verdictRunning,
+	}
+	if n := len(res.Attempts); n > 0 {
+		a := res.Attempts[n-1]
+		run.Attempt, run.Assignment, run.ExpiresAt = a.Number, a.Assignment, a.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	return run
+}
+
+// dispatchJob hands the current attempt to a runner. An adopted attempt that was opened or recorded is not sent
+// again (the dispatcher is idempotent anyway).
+func (p *pass) dispatchJob(ctx context.Context, run *runRow, adopted *holdout.RunResult) error {
+	if adopted != nil {
+		a := adopted.Attempts[len(adopted.Attempts)-1]
+		if a.Opened || a.Recorded || adopted.Final {
+			run.Dispatched = true
+			return nil
+		}
+	}
+	if err := p.s.guard(ctx); err != nil {
+		return err
+	}
+	if err := p.s.d.Dispatcher.Dispatch(ctx, p.jobOf(run)); err != nil {
+		return fmt.Errorf("dispatch the runner: %w", err)
+	}
+	run.Dispatched = true
+	return nil
+}
+
+func (p *pass) jobOf(run *runRow) Job {
+	return Job{
+		RunID: run.RunID, Attempt: run.Attempt, Assignment: run.Assignment, Repo: p.repo, Issue: p.number,
+		SwitchKey: p.view.Key, CandidateSHA: run.Record.CandidateSHA, ArtifactDigest: run.Record.ArtifactDigest,
+		SwitchConfigDigest: run.Record.SwitchConfigDigest,
+	}
+}
+
+// afterOf is when a running run needs a look: an unopened attempt when its grant expires, an opened one when its report
+// deadline passes.
+func (p *pass) afterOf(expires string, res *holdout.RunResult) time.Time {
+	if res != nil && len(res.Attempts) > 0 {
+		if a := res.Attempts[len(res.Attempts)-1]; a.Opened && !a.ReportBy.IsZero() {
+			return a.ReportBy
+		}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, expires); err == nil {
+		return t
+	}
+	return p.now().Add(p.s.cfg.PollEvery)
+}
+
+// poll is step 6 for a run in flight.
+func (p *pass) poll(ctx context.Context) error {
+	run := p.row.Current
+	cred, err := p.credential(ctx)
+	if err != nil {
+		return err
+	}
+	res, err := p.s.d.Holdouts.RunResult(ctx, cred, run.RunID)
+	if err != nil {
+		return fmt.Errorf("read the run: %w", err)
+	}
+	if res.Settleable {
+		if gerr := p.s.guard(ctx); gerr != nil {
+			return gerr
+		}
+		if res, err = p.s.d.Holdouts.SettleRun(ctx, cred, run.RunID); err != nil {
+			return fmt.Errorf("settle the run: %w", err)
+		}
+	}
+	return p.advance(ctx, res)
+}
+
+// advance applies a run result to a run in flight.
+func (p *pass) advance(ctx context.Context, res holdout.RunResult) error {
+	if res.Final {
+		return p.finalize(ctx, res)
+	}
+	run := p.row.Current
+	if len(res.Attempts) == 0 {
+		return errors.New("acceptance: a run with no attempts")
+	}
+	cur := res.Attempts[len(res.Attempts)-1]
+	now := p.now()
+	dead := !cur.Opened && !now.Before(cur.ExpiresAt) || cur.Opened && !cur.Recorded && !now.Before(cur.ReportBy)
+	if dead {
+		return p.retryOrBlock(ctx, res)
+	}
+	if cur.Number != run.Attempt || !cur.Opened && !cur.Recorded && !run.Dispatched {
+		// An earlier pass granted this attempt and failed before it recorded the row: finish that retry (PIP-15, P6).
+		return p.beginAttempt(ctx, run, cur, &res)
+	}
+	run.Attempt, run.Assignment, run.ExpiresAt = cur.Number, cur.Assignment, cur.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	if cur.Opened && !cur.ReportBy.IsZero() {
+		p.after = cur.ReportBy
+	} else {
+		p.after = cur.ExpiresAt
+	}
+	p.row.WaitReason = ""
+	return p.syncLabel(ctx)
+}
+
+// retryOrBlock: the current attempt is dead (never opened before its grant lapsed, or opened and never reported before
+// its deadline). The run gets another attempt until MaxAttempts, and then the owner is paged. The attempt count is the
+// holdout store's, never the row's: a grant that an earlier pass made and did not record is counted (PIP-15).
+func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
+	r := &p.row
+	run := r.Current
+	from := r.State
+	last := res.Attempts[len(res.Attempts)-1].Number
+	if last < p.s.cfg.MaxAttempts {
+		next := last + 1
+		cred, err := p.credential(ctx)
+		if err != nil {
+			return err
+		}
+		if gerr := p.s.guard(ctx); gerr != nil {
+			return gerr
+		}
+		rr := res.Record
+		rr.Assignment = assignmentOf(run.RunID, next)
+		g, err := p.s.d.Holdouts.IssueGrant(ctx, cred, rr)
+		if errors.Is(err, holdout.ErrState) || errors.Is(err, holdout.ErrNotFound) {
+			// The run's pinned suite revision is no longer usable (a successor superseded it): no attempt can ever
+			// run it, so the run is abandoned and a new one starts on the current head (PIP-3, P6).
+			run.Verdict = verdictAbandoned
+			p.record(from, "run-abandoned", run, nil)
+			return p.startOrWait(ctx, basisSuperseded)
+		}
+		if reason, ok := grantWait(err); ok {
+			return p.wait(ctx, reason, nil)
+		}
+		if err != nil {
+			return fmt.Errorf("issue the grant of the next attempt: %w", err)
+		}
+		att := holdout.AttemptResult{Number: g.Attempt, Assignment: rr.Assignment, ExpiresAt: g.ExpiresAt}
+		return p.beginAttempt(ctx, run, att, nil)
+	}
+	if err := p.s.guard(ctx); err != nil {
+		return err
+	}
+	run.Attempt = last
+	pg := Page{Key: "acceptance-page:runner-unavailable:" + run.RunID, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonRunnerUnavailable, RunRef: run.RunID}
+	if err := p.s.d.Pager.Page(ctx, pg); err != nil {
+		return fmt.Errorf("page the owner: %w", err)
+	}
+	r.State, r.WaitReason = stateBlocked, waitRunnerGone
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderRunnerGone(run, run.Attempt)); err != nil {
+		return err
+	}
+	p.record(from, "runner-unavailable", run, nil)
+	p.remove = true
+	return p.syncLabel(ctx)
+}
+
+// beginAttempt finishes a retry: the row takes the attempt the holdout store holds, the runner is sent it, and the
+// receipt, the audit record and the label follow. A fresh grant calls it with no result; a pass that finds an attempt
+// an earlier pass granted and did not record calls it with the result, so an attempt already opened is not sent
+// again. Every effect is idempotent by run and attempt.
+func (p *pass) beginAttempt(ctx context.Context, run *runRow, att holdout.AttemptResult, adopted *holdout.RunResult) error {
+	r := &p.row
+	from := r.State
+	run.Attempt, run.Assignment, run.ExpiresAt = att.Number, att.Assignment, att.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	run.Dispatched = false
+	if err := p.dispatchJob(ctx, run, adopted); err != nil {
+		return err
+	}
+	r.State, r.WaitReason = stateRetrying, ""
+	if att.Opened && !att.ReportBy.IsZero() {
+		p.after = att.ReportBy
+	} else {
+		p.after = att.ExpiresAt
+	}
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "retry-"+strconv.Itoa(att.Number), renderRunning(run, true, "", "")); err != nil {
+		return err
+	}
+	p.record(from, "runner-retry", run, nil)
+	return p.syncLabel(ctx)
+}
+
+// finalize records the final result of a run. The verdict is fixed here and never revised from a later read.
+func (p *pass) finalize(ctx context.Context, res holdout.RunResult) error {
+	if res.Passed {
+		return p.passed(ctx, res)
+	}
+	return p.failed(ctx, res)
+}
+
+func (p *pass) passed(ctx context.Context, res holdout.RunResult) error {
+	r := &p.row
+	run := r.Current
+	from := r.State
+	run.Verdict = verdictPassed
+	run.Results = run.Results[:0:0]
+	for _, id := range res.Scenarios {
+		run.Results = append(run.Results, ScenarioResult{ScenarioID: id, Passed: true})
+	}
+	r.State, r.WaitReason, r.PassedPlanRevision = statePassed, "", run.PlanRevision
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "passed", renderPassed(run)); err != nil {
+		return err
+	}
+	p.record(from, "passed", run, nil)
+	if run.PlanRevision != p.view.Revision || p.view.Intent == nil || run.Record.IntentRevision != p.view.Intent.Revision || p.hasNewRepair(run) {
+		// The pass is for an older plan, or a repair merged while it ran: the feature stays in the open set and the
+		// next look runs the plan change or the rerun.
+		p.after = p.now()
+	} else {
+		p.remove = true
+	}
+	return p.syncLabel(ctx)
+}
+
+func (p *pass) failed(ctx context.Context, res holdout.RunResult) error {
+	r := &p.row
+	run := r.Current
+	from := r.State
+	failed := res.FailedScenarios
+	if len(failed) == 0 {
+		failed = res.Scenarios // a legacy failure names none: every scenario counts as failed
+	}
+	run.Verdict = verdictFailed
+	run.Results = run.Results[:0:0]
+	for _, id := range res.Scenarios {
+		x := ScenarioResult{ScenarioID: id, Passed: !slices.Contains(failed, id)}
+		if !x.Passed {
+			x.Symptom = res.Symptoms[id]
+			if len(res.FailedScenarios) == 0 {
+				x.Symptom = holdout.SymptomNotRun
+			}
+		}
+		run.Results = append(run.Results, x)
+	}
+	r.Pinned = res.Revision
+	var scenarios []specplan.Scenario
+	if p.view.Intent != nil {
+		scenarios = p.view.Intent.Scenarios
+	}
+	fbs := feedbackFor(run.RunID, run.Results, scenarios)
+	attrs := map[string]string{"failed": strings.Join(failed, ",")}
+	if r.Repairs < p.s.cfg.Repairs {
+		if err := p.s.guard(ctx); err != nil {
+			return err
+		}
+		req := RepairRequest{
+			Key: "acceptance-repair:" + run.RunID, Repo: p.repo, Issue: p.number, Feature: p.node, Round: r.Repairs + 1,
+			RunRef: run.RunID, Failures: fbs,
+		}
+		if err := p.s.d.Repairs.RequestRepair(ctx, req); err != nil {
+			return fmt.Errorf("request the repair: %w", err)
+		}
+		r.Repairs++
+		run.Charged = true
+		r.State, r.WaitReason = stateRepairing, waitAwaitingRepair
+		if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "failed", renderFailed(run, fbs, r.Repairs, p.s.cfg.Repairs)); err != nil {
+			return err
+		}
+		attrs["repairs"] = strconv.Itoa(r.Repairs)
+		p.record(from, "failed", run, attrs)
+		p.after = p.now().Add(p.s.cfg.PollEvery)
+		return p.syncLabel(ctx)
+	}
+	if err := p.s.guard(ctx); err != nil {
+		return err
+	}
+	pg := Page{Key: "acceptance-page:" + run.RunID, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonRepairCap, RunRef: run.RunID}
+	if err := p.s.d.Pager.Page(ctx, pg); err != nil {
+		return fmt.Errorf("page the owner: %w", err)
+	}
+	r.State, r.WaitReason = stateBlocked, waitRepairCap
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderBlocked(run, fbs, p.s.cfg.Repairs)); err != nil {
+		return err
+	}
+	attrs["repairs"] = strconv.Itoa(r.Repairs)
+	p.record(from, "blocked", run, attrs)
+	p.remove = true
+	return p.syncLabel(ctx)
+}
+
+// record buffers a state-transition audit record for the feature (AGT-6). It holds public data only.
+func (p *pass) record(from, basis string, run *runRow, extra map[string]string) {
+	attrs := map[string]string{
+		"from": from, "basis": basis, "plan_revision": p.view.Revision, "repairs": strconv.Itoa(p.row.Repairs),
+	}
+	if p.view.Intent != nil {
+		attrs["intent_revision"] = p.view.Intent.Revision
+	}
+	if run != nil {
+		attrs["run_id"] = run.RunID
+		attrs["attempt"] = strconv.Itoa(run.Attempt)
+		attrs["candidate"] = run.Record.CandidateSHA
+		attrs["artifact"] = run.Record.ArtifactDigest
+		attrs["switch_config"] = run.Record.SwitchConfigDigest
+		attrs["suite_revision"] = string(run.Record.SuiteRevision)
+		attrs["intent_revision"] = run.Record.IntentRevision
+	}
+	for k, v := range extra {
+		attrs[k] = v
+	}
+	p.audits = append(p.audits, audit.Record{
+		Actor:           audit.Actor{Kind: audit.ActorFactory, ID: "lightsout-acceptance"},
+		TemplateVersion: p.s.cfg.BuildVersion,
+		Subject:         audit.Subject{Kind: audit.SubjectIssue, Repo: string(p.repo), ID: p.node},
+		Action:          audit.ActionStateTransition,
+		Target:          p.row.State,
+		Outcome:         "ok",
+		Attrs:           attrs,
+	})
+}
+
+// finish returns the function the loop runs in its transaction: the compare-and-swap of the feature row, the open set,
+// and the audit records, in that order.
+func (p *pass) finish() func(ctx context.Context, tx store.Txn) error {
+	now := p.now()
+	return func(ctx context.Context, tx store.Txn) error {
+		held, err := getRow(ctx, tx, featureRowID(p.node))
+		if err != nil {
+			return err
+		}
+		if held.version() != p.held.version() {
+			return fmt.Errorf("%w: the acceptance row moved since it was read", store.ErrConflict)
+		}
+		if !p.rowUnchanged() {
+			p.row.V = payloadVersion
+			if gerr := putRow(ctx, tx, featureRowID(p.node), p.repo, p.row, held); gerr != nil {
+				return gerr
+			}
+		}
+		if gerr := p.putOpen(ctx, tx, now); gerr != nil {
+			return gerr
+		}
+		for i := range p.audits {
+			if _, err = tx.Append(ctx, p.audits[i]); err != nil {
+				return fmt.Errorf("append acceptance record: %w", err)
+			}
+		}
+		return nil
+	}
+}
+
+// putOpen sets the feature's entry in the repository's open set, or removes it. The set is read again inside the
+// transaction: merges add to it concurrently.
+func (p *pass) putOpen(ctx context.Context, tx store.Txn, now time.Time) error {
+	held, err := getRow(ctx, tx, openRowID(p.repo))
+	if err != nil {
+		return err
+	}
+	open, err := decodeOpen(held)
+	if err != nil {
+		return err
+	}
+	prev := slices.Clone(open.Entries)
+	if p.remove {
+		open.remove(p.number)
+	} else {
+		after := p.after
+		if after.IsZero() {
+			after = now.Add(p.s.cfg.PollEvery)
+		}
+		if !open.set(p.number, after) {
+			p.s.d.Logger.WarnContext(ctx, "acceptance_open_set_full")
+			return nil
+		}
+	}
+	if slices.Equal(prev, open.Entries) {
+		return nil
+	}
+	open.V = payloadVersion
+	return putRow(ctx, tx, openRowID(p.repo), p.repo, open, held)
+}
+
+// unionInts is the sorted union of two sets of numbers.
+func unionInts(a, b []int) []int {
+	u := slices.Concat(a, b)
+	slices.Sort(u)
+	return slices.Compact(u)
+}

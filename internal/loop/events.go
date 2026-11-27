@@ -20,6 +20,9 @@ import (
 	"github.com/elliott-davis/lightsout/internal/store"
 )
 
+// eventIssues is the forge event name of an issue's lifecycle.
+const eventIssues = "issues"
+
 // Work kinds this package handles. KindForgeEvent is what webhook ingest enqueues.
 const (
 	KindForgeEvent = api.WorkKind
@@ -68,6 +71,9 @@ type EventsDeps struct {
 	// Verify re-reads pull requests and the repository for the verify orchestrator (WI-18). It is optional: nil keeps
 	// the placeholder that settles those re-reads without reading anything.
 	Verify VerifyRereader
+	// Acceptance re-reads feature acceptance subjects (WI-24, PIP-3). It is optional: nil keeps the placeholder that
+	// settles those re-reads without reading anything.
+	Acceptance AcceptanceRereader
 }
 
 // Events handles webhook hints and the durable per-subject re-reads they coalesce into (NFR-5).
@@ -192,9 +198,22 @@ func (e *Events) handleEvent(ctx context.Context, item store.WorkItem) (Outcome,
 			pr = &k
 		}
 	}
+	// An issue event also wakes the issue's acceptance subject, so a close or reopen reaches the scheduler (PIP-3).
+	var acc *store.SubjectKey
+	if e.d.Acceptance != nil && p.Hint.Event == eventIssues {
+		if n, ok := canonicalNumber(p.Hint.Subject.Number); ok {
+			k := AcceptanceSubject(p.Forge, forge.RepoID(p.Hint.RepositoryID), n)
+			acc = &k
+		}
+	}
 	return Apply(func(ctx context.Context, tx store.Txn) error {
 		if pr != nil {
 			if err := e.want(ctx, tx, *pr); err != nil {
+				return err
+			}
+		}
+		if acc != nil {
+			if err := e.want(ctx, tx, *acc); err != nil {
 				return err
 			}
 		}
@@ -226,7 +245,7 @@ func (e *Events) checkScope(ctx context.Context, installation string, repos ...s
 func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
 	typ, ok := map[string]string{
 		"issue_comment":             subjectComment,
-		"issues":                    "issue",
+		eventIssues:                 "issue",
 		"sub_issues":                "sub-issue", // a placeholder: sub-issue re-reads are WI-19d
 		"pull_request":              "pr",
 		"pull_request_review":       "review",
@@ -252,7 +271,7 @@ func subjectKey(forgeName string, h forge.EventHint) (store.SubjectKey, error) {
 	s := h.Subject
 	var id string
 	switch {
-	case h.Event == "issues" && issueNumber(s.Number):
+	case h.Event == eventIssues && issueNumber(s.Number):
 		id = "n" + s.Number
 	case s.Ref != "" && (h.Event == "push" || h.Event == "merge_group"):
 		sum := sha256.Sum256([]byte(s.Ref)) // a ref can be long and holds characters a key must not
@@ -391,22 +410,14 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 			return Outcome{}, fail(cerr)
 		}
 	case subjectIssue:
-		if e.d.Issues == nil {
-			e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
-			break
-		}
-		number, ok := issueNumberOf(key.ID)
-		if !ok {
-			// A legacy key (a database ID from before intake, or a placeholder): there is nothing to read by it.
-			e.d.Logger.DebugContext(ctx, "issue_reread_legacy_key")
-			break
-		}
 		var ierr error
-		if act, ierr = e.d.Issues.RereadIssue(ctx, forge.RepoID(key.Repo), number); ierr != nil {
+		if act, ierr = e.rereadIssue(ctx, key); ierr != nil {
 			return Outcome{}, fail(ierr)
 		}
-		if act == nil {
-			act = noAction
+	case subjectAcceptance:
+		var aerr error
+		if act, aerr = e.rereadAcceptance(ctx, key); aerr != nil {
+			return Outcome{}, fail(aerr)
 		}
 	case subjectPR, subjectVerify, subjectRuleset, "check-run", "check-suite", "job", "run", "merge-group", "ref":
 		var verr error
@@ -443,6 +454,51 @@ func (e *Events) handleReread(ctx context.Context, item store.WorkItem) (out Out
 		return act(ctx, tx)
 	}
 	return Apply(guarded(apply)).WithFallback(guarded(settle)), nil
+}
+
+// rereadIssue re-reads an issue for the intake state machine. With none configured the re-read is recorded as handled
+// without reading it, and so is one whose ID is not a canonical issue number (a legacy key).
+func (e *Events) rereadIssue(ctx context.Context, key store.SubjectKey) (func(context.Context, store.Txn) error, error) {
+	if e.d.Issues == nil {
+		e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
+		return noAction, nil
+	}
+	number, ok := issueNumberOf(key.ID)
+	if !ok {
+		// A legacy key (a database ID from before intake, or a placeholder): there is nothing to read by it.
+		e.d.Logger.DebugContext(ctx, "issue_reread_legacy_key")
+		return noAction, nil
+	}
+	act, err := e.d.Issues.RereadIssue(ctx, forge.RepoID(key.Repo), number)
+	if err != nil {
+		return nil, err
+	}
+	if act == nil {
+		act = noAction
+	}
+	return act, nil
+}
+
+// rereadAcceptance re-reads a feature's acceptance for the acceptance scheduler. With none configured the re-read is
+// recorded as handled, as before, and so is one whose ID is not a canonical issue number.
+func (e *Events) rereadAcceptance(ctx context.Context, key store.SubjectKey) (func(context.Context, store.Txn) error, error) {
+	if e.d.Acceptance == nil {
+		e.d.Logger.DebugContext(ctx, "reread_not_implemented", "subject_type", key.Type)
+		return noAction, nil
+	}
+	number, ok := issueNumberOf(key.ID) // "n<number>", the same form as an issue's
+	if !ok {
+		e.d.Logger.DebugContext(ctx, "acceptance_reread_legacy_key")
+		return noAction, nil
+	}
+	act, err := e.d.Acceptance.RereadAcceptance(ctx, forge.RepoID(key.Repo), number)
+	if err != nil {
+		return nil, err
+	}
+	if act == nil {
+		act = noAction
+	}
+	return act, nil
 }
 
 // rereadVerify re-reads a pull request or a repository for the verify orchestrator. With none configured the re-read is

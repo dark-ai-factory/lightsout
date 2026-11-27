@@ -5,6 +5,7 @@ package holdout
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 )
@@ -128,7 +129,8 @@ func checkRunAppendOnly(old, cur *RunState) error {
 		case o.Abandoned && !c.Abandoned:
 			return appendOnlyf("attempt abandonment cleared")
 		case o.Outcome != nil && (c.Outcome == nil || o.Outcome.Passed != c.Outcome.Passed ||
-			!slices.Equal(o.Outcome.FailedScenarios, c.Outcome.FailedScenarios)):
+			!slices.Equal(o.Outcome.FailedScenarios, c.Outcome.FailedScenarios) ||
+			!maps.Equal(o.Outcome.Symptoms, c.Outcome.Symptoms)):
 			return appendOnlyf("attempt outcome changed or cleared")
 		}
 	}

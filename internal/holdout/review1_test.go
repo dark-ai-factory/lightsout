@@ -24,7 +24,7 @@ func (e *env) failRun(rev holdout.Revision, runID, asg string, cred holdout.Cred
 	if _, err := e.store.Open(e.ctx(), cred, runID, g.Attempt); err != nil {
 		e.t.Fatalf("open: %v", err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), cred, runID, g.Attempt, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), cred, runID, g.Attempt, failOut([]string{"SC-1"})); err != nil {
 		e.t.Fatalf("record: %v", err)
 	}
 }
@@ -99,7 +99,7 @@ func TestFreezeBypass_FailureAfterSupersedeAttempt(t *testing.T) { // INT-9, PIP
 	if err := e.review("reviewer", b, intentV1); !errors.Is(err, holdout.ErrState) {
 		t.Fatalf("approve while an attempt is in flight: %v, want ErrState", err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, failOut([]string{"SC-1"})); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.review("reviewer", b, intentV1); !errors.Is(err, holdout.ErrFrozen) {
@@ -163,7 +163,7 @@ func TestFencedAttemptMayStillReportAFailure(t *testing.T) { // INT-9, PIP-15
 	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{Passed: true}); !errors.Is(err, holdout.ErrDenied) {
 		t.Fatalf("fenced pass: %v", err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, failOut([]string{"SC-1"})); err != nil {
 		t.Fatalf("fenced failure: %v", err)
 	}
 	if err := e.review("reviewer", next, intentV1); !errors.Is(err, holdout.ErrFrozen) {
@@ -187,7 +187,7 @@ func TestLateOutcomeRefused(t *testing.T) { // PIP-15
 		t.Fatal(err)
 	}
 	*e.now = e.now.Add(30 * time.Minute) // exactly the report deadline
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-1"}}); !errors.Is(err, holdout.ErrDenied) {
+	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, failOut([]string{"SC-1"})); !errors.Is(err, holdout.ErrDenied) {
 		t.Fatalf("late failure: %v", err)
 	}
 	if !strings.Contains(e.auditText(), "late") {
@@ -389,7 +389,7 @@ func TestNoReplacementAttemptAfterAnOutcome(t *testing.T) { // INT-7, PIP-15
 	t.Parallel()
 	for name, out := range map[string]holdout.Outcome{
 		"pass": {Passed: true},
-		"fail": {FailedScenarios: []string{"SC-1"}},
+		"fail": failOut([]string{"SC-1"}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -751,7 +751,7 @@ func TestOutcomeBounds(t *testing.T) { // PIP-15
 	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: big}); !errors.Is(err, holdout.ErrDenied) {
 		t.Fatalf("huge list: %v", err)
 	}
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{FailedScenarios: []string{"SC-2", "SC-1", "SC-2"}}); err != nil {
+	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, failOut([]string{"SC-2", "SC-1", "SC-2"})); err != nil {
 		t.Fatal(err)
 	}
 	_ = e.backend.View(e.ctx(), suite, func(st *holdout.State, _ holdout.ReadTx) error {

@@ -253,6 +253,7 @@ type rigOpts struct {
 	changes  []loop.ChangeVerb
 	issues   loop.IssueRereader  // enables the issue re-read
 	verify   loop.VerifyRereader // enables the pull request and repository re-reads
+	accept   loop.AcceptanceRereader
 	iverbs   []loop.IssueVerb
 	second   bool // a second repository, with an issue, that is also in scope
 	fence    loop.Fence
@@ -334,7 +335,7 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.events, err = loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues, Verify: o.verify, Fence: o.fence},
+	r.events, err = loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues, Verify: o.verify, Acceptance: o.accept, Fence: o.fence},
 		loop.EventsConfig{Forge: forgeName, InstallationID: installation, FenceRecheck: o.recheck})
 	if err != nil {
 		t.Fatal(err)
