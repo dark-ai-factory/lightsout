@@ -641,3 +641,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Fixing one budget can break another.** Serializing packages fixed the connection budget and blew the time budget. Shard the slowest package (pgstore), or give each package its own database server, so both budgets hold.
 - **Ephemeral resources need a reaper.** Test containers started by agents outlive the agents. Label every container the factory starts with its run ID, and reap them when the run ends.
 - **A fallback that shares an outage is no fallback.** The stuck-implementor fallback and the outside reviewer were the same provider, and it was rate-limited. Fallbacks need provider diversity, or a clear "wait for reset" path.
+
+## 47. Catch-up reviews used up the quota the live run needed
+
+**What happened.**
+- **The setup.** Codex's weekly limit reset on 2026-11-28 at 16:14. The dispatcher resumed WI-31 right away. In the same minute it also started two owed catch-up reviews (WI-26 and WI-37) at high effort, in the background.
+- **What went wrong.** All three share one Codex account. In under an hour WI-31's round-2 Codex review hit a new short-window usage limit ("retry at 9:18 PM"). The catch-ups had finished, but the live run's review that counts went in with `ran=false`. So the outage of the last few days repeated itself within an hour of the reset.
+
+**Product implication.**
+- **Reviewer quota is one pool, so schedule it (AGT-5, COST-1).** Backlog work and catch-up work draw on the same provider limits. The control loop should budget them, giving the in-flight gate priority over catch-up work.
+- **A provider has more than one limit.** Clearing the weekly limit doesn't clear the shorter windows. A scheduler that tracks only the long reset will overrun the short one. Record each limit the provider reports, and pace work against the tightest one.
+- **Catch-up work is deferrable, so mark it that way.** A missed review should be queued at low priority behind live gates, not fired the moment the tool returns.
