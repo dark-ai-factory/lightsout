@@ -618,3 +618,16 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Second-opinion capacity is a scheduled resource (COST-2, P6).** The factory checks reviewer quota before a round and records which reviewers were unavailable. When a required reviewer is out for the rest of the run, it pauses at a safe point or asks the user, rather than spending the last round without it. The reviewer's sandbox gets the same scratch inputs and loopback access as the gate.
 - **A design choice made inside a fix goes to the user (P7).** A rule that changes behavior, such as parking, is raised as a decision with a testbed, not only written into a design doc.
 - **A test that skips is not a pass (PIP-4, NFR-5).** The gate reports skipped suites, and a change that adds durable rows can't land until its database tests have run (notes 43, 44).
+
+## 46. A reviewer ran commands in the main checkout, rejected findings came back every round, and a reviewer asked to undo an earlier round's fix
+
+**What happened.** WI-37 (055d049) landed `internal/secregress`, the SEC-11 regression suite, after four review rounds, with six follow-ups (WI-37a–f, #168–#173). Four fix-scope test-quality findings were still open at the round cap and became WI-37f.
+- **Work outside the worktree:** in the last round the go reviewer reported a scripting slip that ran `go test` and a file copy in the main checkout instead of the WI-37 worktree. It said `git status` on main was clean afterwards, and nothing else checked it.
+- **Rejected findings re-raised:** the security reviewer reported the same `%+v` audit-entry formatting finding in rounds 3 and 4. The orchestrator rejected it both times on the same evidence (a probe showing `audit.Entry` has a value-receiver `String()`), because nothing told the reviewer it had already been settled.
+- **A fix asked to be reversed:** in round 4 the prd reviewer asked to loosen the same-revision replay case's exact zero-denial pin, which was round 3's fix for `replay-assert-pinned`. The orchestrator rejected it on the evidence.
+- **No second opinion:** Codex was out of credit until 2026-11-28 for every round, so disagreements were settled by probes alone. As in notes 42–45, the probes ran in scratch copies with `go test -overlay`, and the PostgreSQL subtests skipped in every round's package run.
+
+**Product implication.**
+- **A session's writes are confined to its own workspace (SEC-9, AGT-5).** A reviewer's commands run with the worktree as the only writable path, and the harness refuses writes and builds in another checkout instead of relying on the agent to report a slip. Any slip that does happen is detected by the harness (a tree check before and after), not self-reported.
+- **A rejected finding stays rejected (AGT-5, NFR-4).** The record of a rejection, with its evidence, goes to the next round's reviewers, and a re-raise with no new evidence is folded by key (notes 42, 43, 45).
+- **A finding that reverses an earlier fix names it (AGT-5).** When a finding would undo a previous round's resolution, the round links the two, and the change needs new evidence, not just a different reviewer's view.
