@@ -500,6 +500,9 @@ any whose dependencies aren't done.
 | WI-26c | Confirm the train calendar and the PIP-11 readings (user decision) ([#165](https://github.com/elliott-davis/lightsout/issues/165)) | PIP-11 | WI-26 | todo |
 | WI-26d | Union fixes left at the round cap: bystander parking, pending wedge, supersession, retryable failures, overlap cost ([#166](https://github.com/elliott-davis/lightsout/issues/166)) | PIP-5, PIP-11, PIP-10, PIP-2, P6, SEC-11 | WI-26 | todo |
 | WI-26e | Train CI cost completeness and skip-row growth ([#167](https://github.com/elliott-davis/lightsout/issues/167)) | COST-5, PIP-11 | WI-26 | todo |
+| WI-26f | Union queue liveness and qualification fairness: rejected proposal head, isolation slots, defined-on switches, oversized aborts ([#174](https://github.com/elliott-davis/lightsout/issues/174)) | PIP-5, PIP-11 | WI-26 | todo |
+| WI-26g | Train cadence clock: shortened cadence and the weekend rule for overdue trains ([#175](https://github.com/elliott-davis/lightsout/issues/175)) | PIP-11 | WI-26 | todo |
+| WI-26h | Durable PIP-9 lookups: expand evidence, contract assignments and train-bound manifest reads ([#176](https://github.com/elliott-davis/lightsout/issues/176)) | PIP-9, PIP-5, NFR-4 | WI-26 | todo |
 | WI-27 | Recovery and line stop | REC-1, REC-2, REC-3, REC-4 | WI-26 | todo |
 
 - **WI-24** Runs only on a complete plan with every PR merged through Verify. It records the candidate SHA, artifact
