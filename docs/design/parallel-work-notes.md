@@ -684,3 +684,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **Long gates belong to the orchestrator, not to an agent turn (PIP-4, NFR-5).** "Run it in the background" doesn't help an agent that can't wait for a completion event. The factory should run gates as jobs it owns, bind each result to the exact tree hash it checked, and let the commit step consume that bound result. The commit step re-runs a gate only when the tree changed.
 - **A gate result is evidence keyed by content (NFR-4).** A tree-hash match is what made it safe to reuse the dispatcher's result. Record gate results with the tree or commit hash they cover, so that a stale result can never pass for a fresh one.
+
+## 51. A wait loop that waited on itself, and a doc fix that corrected one of two contradicting comments
+
+**What happened.** WI-27 (1cdd9c1) landed train recovery and the line stop in `internal/union` after the full review rounds, with four follow-ups (WI-27a–d, #189–#192). Five fix-scope findings were still open at the round cap.
+- **A wait that never ended:** while `make test-postgres` ran, an agent started background loops of the form `until ! pgrep -f "make test-postgres"`. `pgrep -f` matches full command lines, and the loop's own command line contained the pattern, so it matched itself and never exited. The agent killed the loops (exit 144) and read the test log directly. Nothing was lost, but the wait gave no signal about the job it was meant to watch.
+- **Half a fix:** a finding said the `Page` and `StopDetail` doc comments in `ports.go` both claimed "public IDs and fixed codes only" while carrying repository-derived text. The fix round corrected `StopDetail` and left `Page`, one line above, unchanged. The last round caught it, and it became a follow-up (`stopdetail-contract-repo-text`).
+- **No second opinion again:** Codex was at its usage limit for the last rounds (notes 45–49), so disputes were settled by re-running the reviewers' scratch tests.
+
+**Product implication.**
+- **Wait on a handle, not on a name (PIP-4, NFR-5).** An agent that waits for a job should wait on the job's ID, PID or completion event, which the orchestrator owns (note 50), never on a process-name pattern that its own wait can match. A wait with no handle should be refused by the harness or replaced with a bounded poll of the job's recorded status.
+- **A finding names every site, and the re-review checks every site (AGT-5).** When a finding describes a contradiction between two places, the factory records each location as part of the finding and the re-review checks each one, so a fix that resolves one site is reported as partial, not closed.
