@@ -695,3 +695,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **Wait on a handle, not on a name (PIP-4, NFR-5).** An agent that waits for a job should wait on the job's ID, PID or completion event, which the orchestrator owns (note 50), never on a process-name pattern that its own wait can match. A wait with no handle should be refused by the harness or replaced with a bounded poll of the job's recorded status.
 - **A finding names every site, and the re-review checks every site (AGT-5).** When a finding describes a contradiction between two places, the factory records each location as part of the finding and the re-review checks each one, so a fix that resolves one site is reported as partial, not closed.
+
+## 52. Follow-ups named in round reports never reached the final list, and one finding came back under a second key
+
+**What happened.** WI-12g (2b59871) landed the merge queue writes in `internal/forge/github` after three review rounds, with three follow-ups (WI-12ga–gc, #193–#195). Three fix-scope findings were still open at the round cap and became WI-12gb.
+- **Dropped follow-ups:** the round-2 report named two new follow-ups, `queue-token-agent-fence` (prd) and `foreign-queue-escalation` (sec). Neither appeared in the follow-up list handed to the recording step, which carried only the keys the last round's findings used. The recorder found them by reading the round reports and filed them into WI-12ga and WI-12gc.
+- **One finding, two keys:** in round 3 the security reviewer re-raised the retarget race that round 1 had already deferred as `enqueue-base-fence-preventive`, and it was recorded again as `foreign-entry-cleanup-unreliable`. The orchestrator noted that it should be folded in, but both keys reached recording as separate items.
+- **A design-doc follow-up with no row, again:** `docs/design/github.md` said "the preventive base fence is a follow-up (before WI-19a)" from round 1, but the backlog had no entry for it until recording (notes 43 and 48).
+- **No second opinion at the end:** Codex hit its usage limit in rounds 3 and 4 (notes 45–51), so the last round's Codex coverage is still owed.
+
+**Product implication.**
+- **A follow-up exists from the moment a round names it (AGT-5).** The factory should keep follow-ups as records on the change, appended by each round, not as text in a round's report that a later round must repeat. The recording step reads that record, so a follow-up named once in round 2 cannot be dropped by round 3's summary.
+- **A re-raised finding is linked, not re-keyed (AGT-5).** When a reviewer's finding matches a deferred one by location and mechanism, the factory attaches it to the existing record as new evidence, so the tracker gets one item with every site instead of two that a human must merge.
