@@ -160,6 +160,8 @@ func RouteFor(rules RulesMode, sw *switches.Comparison, contractLightsOn, declar
 	if rules == RulesLightsOn || contractLightsOn || declared || (sw != nil && sw.Verdict == switches.VerdictNeedsAuthorization) {
 		return RouteLightsOn
 	}
+	// RulesAdvisory takes the dark route: the rules hold apart from the requirement, so the verdict is the one the dark
+	// route gives, and nothing gates on it.
 	return RouteDark
 }
 
@@ -225,6 +227,8 @@ func (d *deciding) rules() bool {
 	case RulesDark:
 		d.stage(StageRules, Pass, d.in.Rules.Reasons...)
 	case RulesLightsOn:
+		d.stage(StageRules, Pass, d.in.Rules.Reasons...)
+	case RulesAdvisory:
 		d.stage(StageRules, Pass, d.in.Rules.Reasons...)
 	case RulesRefused:
 		d.stage(StageRules, Blocked, d.in.Rules.Reasons...)

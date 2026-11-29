@@ -16,6 +16,7 @@ import (
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -46,6 +47,9 @@ Runs the control plane against GitHub: the webhook receiver, the event loop and 
 The flags are not a stable interface until WI-40.
 
 Every file flag names a file the operator controls. Secrets are read from files, never from flags.
+
+--store memory is for development: it needs --listen on a loopback IP (127.0.0.1:PORT or [::1]:PORT).
+The install config's verify.advisoryRepos must all be --repository IDs.
 `
 
 const (
@@ -197,6 +201,8 @@ func (o *serveOptions) problem() string {
 		return "at least one --repository is required"
 	case o.listen == "":
 		return "--listen must not be empty"
+	case o.store == storeMemory && !loopbackListen(o.listen):
+		return "--store memory needs --listen on a loopback IP address, such as 127.0.0.1:8787 or [::1]:8787: the memory store is for development and its audit chain does not survive a restart"
 	}
 	for _, r := range o.repositories {
 		if !positiveDecimal.MatchString(r) {
@@ -223,6 +229,17 @@ func (o *serveOptions) problem() string {
 		}
 	}
 	return ""
+}
+
+// loopbackListen reports whether addr is host:port with a host that is a loopback IP literal. The empty host (all
+// interfaces), 0.0.0.0, :: and names, "localhost" included, are not.
+func loopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
 
 // readSecretFile reads a file the operator named, at most [maxSecretFile] bytes. An error names the file, never its
@@ -348,6 +365,21 @@ func buildServe(ctx context.Context, o serveOptions, env serveEnv) (*serveApp, e
 	}
 	if !slices.Contains([]string(o.repositories), ctl.Repo) {
 		return nil, fmt.Errorf("halt.controlIssue.repo %q (SEC-6) is not one of the --repository IDs", ctl.Repo)
+	}
+	// An advisory repository is one the install config says needs no required check yet (verify.advisoryRepos): it must be
+	// one the factory serves, or the declaration would silently do nothing, and a typo would hide it (SEC-2).
+	for _, r := range cfg.AdvisoryRepos() {
+		if !slices.Contains([]string(o.repositories), r) {
+			return nil, fmt.Errorf("verify.advisoryRepos names repository %q (SEC-2), which is not one of the --repository IDs", r)
+		}
+	}
+	// Advisory mode is only safe when the auditor shows the bypass list; without it the install is refused anyway, so
+	// refuse the start instead of running a mode that cannot take effect (SEC-2, SEC-11).
+	if len(cfg.AdvisoryRepos()) > 0 && !o.auditorConfigured() {
+		return nil, errors.New("verify.advisoryRepos needs the ruleset auditor (SEC-2, SEC-11): set --github-auditor-app-id, --github-auditor-installation-id and --github-auditor-private-key-file")
+	}
+	if adv := cfg.AdvisoryRepos(); len(adv) > 0 {
+		env.Logger.WarnContext(ctx, "verify_advisory_repos", "repositories", adv)
 	}
 	installationID, err := strconv.ParseInt(inst.ID, 10, 64)
 	if err != nil || installationID <= 0 || strconv.FormatInt(installationID, 10) != inst.ID {

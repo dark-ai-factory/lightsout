@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The merge queue's required checks must report on the merge group commit, or its entries time out.
+  merge_group:
 
 permissions:
   contents: read
@@ -110,15 +112,27 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # A queued dogfood probe (testbeds/dogfood) carries this marker, so its merge group fails the required dco job
+      # and GitHub removes it from the queue instead of merging it.
+      - name: Refuse dogfood probe in merge group
+        if: github.event_name == 'merge_group'
+        run: |
+          if [ -e testbeds/dogfood/PROBE_DO_NOT_MERGE ]; then
+            echo "::error::testbeds/dogfood/PROBE_DO_NOT_MERGE is present: this is a dogfood probe and must not merge"
+            exit 1
+          fi
       - name: Check sign-off
         env:
           EVENT: ${{ github.event_name }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
         run: |
           if [ "$EVENT" = pull_request ]; then
             range="$PR_BASE..HEAD"
+          elif [ "$EVENT" = merge_group ]; then
+            range="$MG_BASE..HEAD"
           elif [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
             range="$SHA^!"
           else

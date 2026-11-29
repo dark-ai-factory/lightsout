@@ -1,0 +1,84 @@
+# The install config for the WI-40 dogfood run: `factory serve` against dark-ai-factory/lightsout (repository 1467020095).
+# It is read by testbeds/dogfood only and is not the shipped example. Every number below is a GitHub ID, not a name.
+apiVersion: factory/v1alpha1
+kind: Install
+installation: { id: "187156627", forge: github }   # the factory App's installation on dark-ai-factory/lightsout
+# Placeholder: no deployment is pinned in a dogfood run, so there is nothing to verify against (WI-29 is not wired into serve).
+deploymentManifest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+policyApprovers:
+  quorum: 1
+  members: [{ forge: github, id: "1130349" }]      # the owner
+admins:
+  - { forge: github, id: "1130349" }               # the owner: may post /lightsout halt and /lightsout resume
+halt:
+  controlIssue: { repo: "1467020095", number: 1 }  # setup prints the real issue number: put it here; run refuses to start unless it matches the ledger
+timers:
+  reviewRounds: 3
+  sameGateFailures: 3
+quotas:
+  defaultTeam: { agentSessions: 2, ciRuns: 4 }
+  ciRunsPerPRPerHour: 6
+verify:
+  # The owner's declaration that lightsout/verify is not a required check on this repository yet (WI-40). It stays
+  # advisory until the owner says otherwise.
+  advisoryRepos: ["1467020095"]
+contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300 }
+baseline:
+  verify:
+    # secret-scan names a CI job that does not exist yet: the gate fails closed until WI-40b adds it, so a verdict
+    # for a real candidate is blocked here and says so.
+    - purpose: secret-scan
+      name: secret-scan
+      producerId: "github-app:15368"
+      workflowId: "ci.yml"
+      workflowRevision: "341124186c2e2001710a92034133eb899a838464"
+      checkId: "secret-scan"
+      mandatory: true
+    - purpose: dependency-scan
+      name: vuln
+      producerId: "github-app:15368"
+      workflowId: "ci.yml"
+      workflowRevision: "341124186c2e2001710a92034133eb899a838464"
+      checkId: "vuln"
+      mandatory: true
+  union: []
+  reviewers: { pr: pr-reviewer, security: security-reviewer }
+  knownAgents: []
+  protected:
+    - ".github/workflows/**"
+    - ".github/actions/**"
+    - ".github/CODEOWNERS"
+    - "CODEOWNERS"
+    - "docs/CODEOWNERS"
+gateRegistry:
+  - { producerId: "github-app:15368", workflowId: "ci.yml", workflowRevision: "341124186c2e2001710a92034133eb899a838464", checkId: "secret-scan" }
+  - { producerId: "github-app:15368", workflowId: "ci.yml", workflowRevision: "341124186c2e2001710a92034133eb899a838464", checkId: "vuln" }
+# Role profiles, qualifier keys and digests are placeholders: no agent runs in a dogfood run (WI-40b and later wire the
+# real ones). They parse, they pin nothing real.
+qualifierKeys:
+  - { id: q1, key: "Jjh2D/UDuh57Hf+ms/+Az72RO1cca9+NuH+XkwJUMUQ=" }
+roles:
+  pr-reviewer:
+    profile:
+      template: { digest: "sha256:5555555555555555555555555555555555555555555555555555555555555555" }
+      runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      model: { name: "model-a", revision: "2026-10-01" }
+      endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
+      tools:
+        - { name: git, version: "2.47.0", permissions: ["repo:read"] }
+    egress: { hosts: ["models.internal:443"] }
+    gatewayCredentials:
+      - { name: model-key, host: "models.internal:443", operations: ["POST /v1/messages"] }
+    qualification: "sha256:064961cfa862f8f97b7faf20defa0799a7c954c26f18002a57caa483f0165ed7"
+  security-reviewer:
+    profile:
+      template: { digest: "sha256:6666666666666666666666666666666666666666666666666666666666666666" }
+      runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      model: { name: "model-a", revision: "2026-10-01" }
+      endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
+      tools:
+        - { name: git, version: "2.47.0", permissions: ["repo:read"] }
+    egress: { hosts: ["models.internal:443"] }
+    qualification: "sha256:2769a71945869fa7d5901c635d0186eff53a70e2bf6bb64943a3dfffab4a7780"

@@ -235,3 +235,84 @@ mutation the tool polls the raw ruleset with the write token for up to 15 s unti
 
 `tour` goes clean + attested, then adds an agent-reachable bypass (option 1 FAILs and names it, option 2 still passes: the
 drift is unseen), then removes a rule (option 2 notices), restores the original, and prints a states by options table.
+
+# Dogfood: factory serve against dark-ai-factory/lightsout (WI-40)
+
+`testbeds/dogfood` and `testbeds/cmd/dogfood` run a local `factory serve` against `dark-ai-factory/lightsout` itself
+(repository 1467020095, public, default branch `main`). The factory App is `dark-ai-factory-lightsout` (App 5978872,
+installation 187156627); the ruleset auditor is `dark-ai-factory-auditor` (App 5978899, installation 187156483). The
+factory App's webhook URL is a placeholder, so the tool pulls the App's deliveries from the App API
+(`GET /app/hook/deliveries`) and posts them to the local receiver. The goal: turn on a merge queue for `main` with
+`lightsout/verify` ADVISORY (not required), and see a hand-written pull request get the Verify verdict, "blocked, no
+active policy" on the merge-queue candidate, with the check saying why.
+
+## Runbook
+
+```sh
+cd testbeds
+go run ./cmd/dogfood -repo-root .. preflight   # read only: repository, rulesets, Apps, merge queue read, ci.yml; writes snapshot.json
+go run ./cmd/dogfood -repo-root .. setup       # control issue, then the merge-queue ruleset; put the issue number in dogfood/install.yaml
+go run ./cmd/dogfood -repo-root .. run         # build and start factory serve (memory store, 127.0.0.1:8787) and forward deliveries; -allow-dirty if install.yaml is not committed
+go run ./cmd/dogfood -repo-root .. probe       # in another terminal: a probe pull request, enqueued once, with captures
+go run ./cmd/dogfood -repo-root .. status      # the ledger, the live ruleset, open or queued probe pull requests
+go run ./cmd/dogfood -repo-root .. undo        # reverse the ledger, newest first
+go test ./... && go vet ./...                  # no network
+```
+
+State (ledger, snapshot, forwarder state, the built `factory`, `serve.log`) is in `~/.config/lightsout/dogfood/` (`-state`,
+mode 0700). Keys are in `~/.config/lightsout/` (`-keys`): `factory.pem`, `auditor.pem`, `webhook-secret`.
+
+`preflight` stops, before any change, when the factory App does not subscribe to `pull_request` or `merge_group`, when
+a ruleset or branch protection other than the tool's own already targets `main`, when merge commits are off, or when the
+factory App cannot read the merge queue (the owner action is "grant the factory App Merge queues: read": `factory serve`'s
+repository pass would otherwise refuse the whole install). A stop is reported with the owner action; the tool never
+changes App permissions or settings.
+
+## Boundaries
+
+- Development only. It is never the install path and never the factory harness (SEC-9): it loads this repository's own
+  tooling on purpose. It is in the `testbeds` module, which is outside the offline bill of materials (NFR-8).
+- What it reads: `factory.pem` (the App JWT and an in-memory installation token for the merge-queue read), `webhook-secret`
+  (to re-sign forwarded deliveries) and the path of `auditor.pem` (the JWT that proves the auditor installation, and the
+  path passed to `serve`). It never prints or writes a key, the secret or a token, and a capture holds response bodies only,
+  redacted of anything that looks like a token or a key. Captures go to `<state>/captures/<date>` by default (the state
+  directory is mode 0700; directories are created 0700 and files 0600), never into the repository; `-captures` overrides it.
+- Forwarding: the body is `json.Compact` of GitHub's payload and is never re-marshaled (the receiver keys receipts by the
+  body digest). The forwarder refuses a non-loopback target, forwards each GUID once, skips other installations and
+  repositories, stops on a 401 or 403 (wrong secret or scope), and retries a 5xx on the next pass.
+- Changes go through a guard that refuses any other repository and allows only: the ruleset named
+  `lightsout-dogfood-merge-queue` (deleted only by the ledger's ID), the control issue, refs under
+  `refs/heads/dogfood-probe/` (never `lightsout/`, which verify treats as a factory branch, and never `main`), pull
+  requests from a probe branch (enqueued and dequeued, only those), and verify labels that were not in the setup snapshot.
+  Every change is written to the ledger as "intended" before it is sent.
+- The probe's no-merge guard: the probe's commit adds `testbeds/dogfood/PROBE_DO_NOT_MERGE`, and the `dco` job in `ci.yml`
+  has a step, "Refuse dogfood probe in merge group", that fails when that file exists in a merge group. A queued probe's
+  merge group therefore fails the required `dco` job, so GitHub removes it from the queue, and a PR queued behind a probe
+  is regrouped. The probe refuses to run unless main's `ci.yml` has that step in the `dco` job and the live ruleset on
+  main requires `dco`. There is no override. Cleanup (dequeue, close, delete the ref) always runs, on a context that
+  survives cancellation.
+- The ruleset requires `lint`, `test`, `postgres`, `actionlint` and `dco` from GitHub Actions (15368). It leaves out `vuln`
+  (it needs the network, and a new CVE would block every merge) and `lightsout/verify`, which stays advisory until the
+  owner says otherwise. The repository admin role may bypass.
+
+## What advisory looks like on hand-written pull requests
+
+`lightsout/verify` is not required, so a failing `lightsout/verify` on the merge-queue candidate does not stop the merge.
+The factory never enqueues (`verify.advisoryRepos` makes the rules mode `advisory`). Every check ends with the line
+"lightsout/verify is not a required check on this branch (advisory: verify.advisoryRepos in the install config), so this
+verdict does not gate the merge." A failing, non-required `lightsout/verify` and a `lightsout:verify-blocked` label show
+on a pull request once it is queued, and a merge from the queue without a published pass is recorded as a
+`merge-without-verdict` breach with `rules_mode: advisory`, one per queue merge.
+
+## Changes made to dark-ai-factory/lightsout
+
+| Change | Value | How to undo |
+| --- | --- | --- |
+| Ruleset `lightsout-dogfood-merge-queue` (merge queue on `main`, five required checks) | not made in the WI-40 run: the preflight stopped (see below) | `dogfood undo`, or delete the ruleset by ID in Settings, Rules |
+| Control issue "Lightsout halt control (dogfood)" | not made | `dogfood undo` closes it |
+| `lightsout:verify-*` labels | none created | `dogfood undo` deletes the ones not in the snapshot |
+| Probe pull requests and `dogfood-probe/*` branches | none opened | the probe closes and deletes them itself; `dogfood undo` does too |
+
+The WI-40 live run stopped at `preflight`: the factory App does not subscribe to `merge_group`, and GitHub offers that event
+to an App only with the Merge queues permission, which the App does not have (see docs/design/github.md, "Confirmed live
+(WI-40, 2026-11-29)"). The owner has to grant the permission and subscribe the event; the tool changed nothing.

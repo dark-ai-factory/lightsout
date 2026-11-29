@@ -214,8 +214,8 @@ func (v *Verifier) verifyMember(ctx context.Context, w *work, pr *forge.PullRequ
 		if aerr := v.admission(ctx, w, pr, issue, rs, nil, groups, halted); aerr != nil {
 			return aerr
 		}
-		if !refused && !pr.Draft && !halted {
-			return v.maybeEnqueue(ctx, w.repo, pr, issue, &w.next)
+		if RulesMode(rs.RulesMode).enqueues() && !pr.Draft && !halted {
+			return v.maybeEnqueue(ctx, w, pr, issue, rs)
 		}
 		return nil
 	}
@@ -322,6 +322,12 @@ func (v *Verifier) admission(ctx context.Context, w *work, pr *forge.PullRequest
 		state, out, kind = admissionBlocked+":"+c.VerdictDigest, AdmissionOutput("Blocked", c.Reasons), admitFailure
 	default:
 		state, out, kind = admissionAdmitted, AdmissionOutput("Admitted", nil), admitAdmitted
+	}
+	if rs.RulesMode == string(RulesAdvisory) {
+		if !strings.Contains(out.Summary, advisoryNote) {
+			out.Summary += advisoryNote
+		}
+		state += admissionAdvisorySuffix
 	}
 	if st.Admission != state {
 		skip := (kind == admitAdmitted && halted) || (kind != admitFailure && isCandidate(groups, pr.HeadSHA))
@@ -463,6 +469,7 @@ func (st *prState) blockedHead(head, contentVersion string) *candidateState {
 
 // labelFor sets the one verify label from the state of the pull request.
 func (v *Verifier) labelFor(ctx context.Context, w *work, issue *forge.Issue, verdict *Verdict, admission string) error {
+	admission = strings.TrimSuffix(admission, admissionAdvisorySuffix)
 	label := labelAdmitted
 	switch {
 	case w.next.Merged != nil:
@@ -543,7 +550,8 @@ func (v *Verifier) setLabel(ctx context.Context, repo forge.RepoID, issue *forge
 // maybeEnqueue queues a factory pull request of a plan once the plan says it is ready (INT-14). It never queues a human
 // pull request, and it asks the forge to queue the exact head it read. A head whose candidate was blocked is not queued
 // again: a block stays until a push (PIP-1).
-func (v *Verifier) maybeEnqueue(ctx context.Context, repo forge.RepoID, pr *forge.PullRequest, issue *forge.Issue, st *prState) error {
+func (v *Verifier) maybeEnqueue(ctx context.Context, w *work, pr *forge.PullRequest, issue *forge.Issue, rs *repoState) error {
+	repo, st := w.repo, &w.next
 	if st.blockedHead(pr.HeadSHA, issue.ContentVersion) != nil {
 		return nil
 	}
@@ -587,6 +595,26 @@ func (v *Verifier) maybeEnqueue(ctx context.Context, repo forge.RepoID, pr *forg
 	if halted {
 		return nil
 	}
+	// The rules are read again just before the write, like the halt state: the row's mode may be stale, and the enqueue
+	// is only sound in a mode that enqueues and is the one the row holds (SEC-2, SEC-10). A move wakes the repository
+	// pass, which decides again.
+	info, err := v.d.Forge.GetRepo(ctx, repo)
+	if err != nil {
+		return fmt.Errorf("get repo: %w", err)
+	}
+	fresh, _, err := v.readRules(ctx, repo, info.DefaultBranch)
+	if err != nil {
+		return err
+	}
+	if !fresh.Mode.enqueues() || string(fresh.Mode) != rs.RulesMode || fresh.Digest != rs.RulesDigest {
+		w.wakeRepo = true
+		// A fresh mode that still enqueues means only the row is stale (the digest moved). The repository pass will
+		// refresh it, but nothing else wakes this pull request, so it would wait for an unrelated event.
+		if fresh.Mode.enqueues() {
+			w.wake = append(w.wake, w.pr)
+		}
+		return nil
+	}
 	if _, err = v.d.Forge.Enqueue(ctx, repo, pr.Number, pr.HeadSHA); err != nil && !errors.Is(err, forge.ErrConflict) {
 		return fmt.Errorf("enqueue pull request %d: %w", pr.Number, err)
 	}
@@ -622,12 +650,22 @@ func (v *Verifier) retrying(ctx context.Context, repo forge.RepoID, pr *forge.Pu
 	if cs := st.candidate(sha); cs != nil && cs.State != stateEvaluated && cs.State != stateWithdrawn {
 		return
 	}
-	if _, werr := v.writeCheck(ctx, repo, sha, forge.CheckInProgress, forge.ConclusionNone, AdmissionOutput("Retrying", []string{"retrying-transient-error"})); werr != nil {
+	if _, werr := v.writeCheck(ctx, repo, sha, forge.CheckInProgress, forge.ConclusionNone, retryingOutput(rs)); werr != nil {
 		v.d.Logger.WarnContext(ctx, "retrying_check_not_written")
 	}
 	if lerr := v.setLabel(ctx, repo, issue, labelRetrying); lerr != nil {
 		v.d.Logger.WarnContext(ctx, "retrying_label_not_written")
 	}
+}
+
+// retryingOutput is the Retrying check's output, with the advisory note in an advisory repository. The revoked output
+// does not carry it: revoke compares its summary for equality.
+func retryingOutput(rs *repoState) forge.CheckOutput {
+	out := AdmissionOutput("Retrying", []string{"retrying-transient-error"})
+	if rs.RulesMode == string(RulesAdvisory) {
+		out.Summary += advisoryNote
+	}
+	return out
 }
 
 // verifyInGroup is the verdict and the two-phase pass of a member of an active merge group.

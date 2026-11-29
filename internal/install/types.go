@@ -242,9 +242,12 @@ type document struct {
 		NoProgressIterations    *int `json:"noProgressIterations"`
 		SpendOverEstimateFactor *int `json:"spendOverEstimateFactor"`
 	} `json:"timers"`
-	Quotas           Quotas  `json:"quotas"`
-	Budgets          Budgets `json:"budgets"`
-	Halt             *Halt   `json:"halt"`
+	Quotas  Quotas  `json:"quotas"`
+	Budgets Budgets `json:"budgets"`
+	Halt    *Halt   `json:"halt"`
+	Verify  struct {
+		AdvisoryRepos []string `json:"advisoryRepos"`
+	} `json:"verify"`
 	ContractDefaults struct {
 		SwitchStaleDays     int  `json:"switchStaleDays"`
 		SwitchAbandonedDays int  `json:"switchAbandonedDays"`

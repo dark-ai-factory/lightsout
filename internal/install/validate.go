@@ -246,6 +246,7 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 	}
 	cfg.checkBudgets(c, doc)
 	cfg.checkHalt(c, doc)
+	cfg.advisoryRepos = slices.Clone(doc.Verify.AdvisoryRepos)
 	checkContractDefaults(c, doc)
 }
 

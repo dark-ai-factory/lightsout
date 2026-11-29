@@ -26,9 +26,18 @@ const (
 	// RulesLightsOn means the rules hold only as far as they are known: a ruleset's bypass list was not shown, so
 	// every merge needs a lights-on approval (CON-8, #25). It is still a working factory, just not dark.
 	RulesLightsOn RulesMode = "lights-on"
+	// RulesAdvisory means the rules hold except that lightsout/verify is not required at all, and the install config
+	// lists the repository (verify.advisoryRepos). The verdict is informational, the factory never enqueues, and every
+	// check says so.
+	RulesAdvisory RulesMode = "advisory"
 	// RulesRefused means the install is not safe: no pull request verifies, and every merge is blocked (SEC-2).
 	RulesRefused RulesMode = "refused"
 )
+
+// enqueues says whether the factory may put a pull request in the merge queue under the mode. It is an allowlist, so
+// advisory, refused and any mode this build does not know never enqueue: with the check not required, a factory
+// pull request would merge on CI alone (SEC-2).
+func (m RulesMode) enqueues() bool { return m == RulesDark || m == RulesLightsOn }
 
 // Rules reasons. A reason is a fixed word.
 const (
@@ -38,6 +47,7 @@ const (
 	ReasonMergeMethod          = "merge-method-not-merge"
 	ReasonGrouping             = "grouping-not-allgreen"
 	ReasonVerifyNotRequired    = "verify-check-not-pinned"
+	ReasonVerifyAdvisory       = "verify-check-advisory"
 	ReasonActivationRequired   = "activation-check-required"
 	ReasonRulesIncomplete      = "rules-incomplete"
 	ReasonAgentBypass          = "agent-reachable-bypass"
@@ -106,6 +116,19 @@ func RulesDigest(r forge.BranchRules) string {
 //   - Dark: otherwise. Human-only bypass (organization admins, the admin role) and admins not being held to the rules
 //     are listed as informational reasons.
 func CheckRules(r forge.BranchRules, factoryAppID string) RulesDecision {
+	return checkRules(r, factoryAppID, false)
+}
+
+// CheckRulesAdvisory is [CheckRules] for a repository the install config lists as advisory (verify.advisoryRepos). The
+// one difference: when lightsout/verify is not a required check at all, the rules are not refused for that alone. If
+// everything else holds and the bypass list was shown, the mode is [RulesAdvisory]. Every other refusal stays, and a
+// hidden bypass list refuses, because advisory is only safe with the auditor's view of who can bypass. A check that is
+// required but pinned to another App, or with no App, is still refused.
+func CheckRulesAdvisory(r forge.BranchRules, factoryAppID string) RulesDecision {
+	return checkRules(r, factoryAppID, true)
+}
+
+func checkRules(r forge.BranchRules, factoryAppID string, advisory bool) RulesDecision {
 	d := RulesDecision{Digest: RulesDigest(r)}
 	var refused, info []string
 	if len(r.RequiredChecks) == 0 && !r.MergeQueueRequired && len(r.Bypass) == 0 && len(r.BypassActors) == 0 {
@@ -123,7 +146,8 @@ func CheckRules(r forge.BranchRules, factoryAppID string) RulesDecision {
 	if r.MergeGrouping != forge.MergeGroupingAllGreen {
 		refused = append(refused, ReasonGrouping)
 	}
-	if factoryAppID == "" || !slices.Contains(r.RequiredChecks, forge.RequiredCheck{Context: CheckName, AppID: factoryAppID}) {
+	gap := advisory && factoryAppID != "" && !slices.ContainsFunc(r.RequiredChecks, func(c forge.RequiredCheck) bool { return c.Context == CheckName })
+	if !gap && (factoryAppID == "" || !slices.Contains(r.RequiredChecks, forge.RequiredCheck{Context: CheckName, AppID: factoryAppID})) {
 		refused = append(refused, ReasonVerifyNotRequired)
 	}
 	// A required check with no App is satisfied by a run of any source, including an agent's (PIP-2): the
@@ -146,7 +170,14 @@ func CheckRules(r forge.BranchRules, factoryAppID string) RulesDecision {
 		refused = append(refused, ReasonAppBypass)
 	}
 	if len(refused) > 0 {
+		if gap {
+			refused = append(refused, ReasonVerifyNotRequired)
+		}
 		d.Mode, d.Reasons = RulesRefused, refused
+		return d
+	}
+	if gap && r.BypassUnknown {
+		d.Mode, d.Reasons = RulesRefused, []string{ReasonVerifyNotRequired, ReasonListHidden}
 		return d
 	}
 	if slices.ContainsFunc(r.Bypass, func(b forge.BypassEntry) bool { return !b.AgentReachable() }) {
@@ -154,6 +185,10 @@ func CheckRules(r forge.BranchRules, factoryAppID string) RulesDecision {
 	}
 	if !r.EnforceAdmins && !r.BypassUnknown {
 		info = append(info, ReasonAdminsNotEnforced)
+	}
+	if gap {
+		d.Mode, d.Reasons = RulesAdvisory, append([]string{ReasonVerifyAdvisory}, info...)
+		return d
 	}
 	if r.BypassUnknown {
 		d.Mode, d.Reasons = RulesLightsOn, append([]string{ReasonListHidden, ReasonDirectPushUnverified}, info...)

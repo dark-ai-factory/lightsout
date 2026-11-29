@@ -345,6 +345,34 @@ here.
 - The real `gh-readonly-queue` ref names, for the fake.
 - Whether a later failing `lightsout/verify` on a locked group's candidate stops the merge (the halt window).
 
+### Confirmed live (WI-40, 2026-11-29)
+
+The WI-40 live run (testbeds/dogfood, against `dark-ai-factory/lightsout`) stopped at `preflight`, before any change to the
+repository. What the preflight did read, and what it could not:
+
+- **Stopped:** the factory App (5978872) subscribes to `branch_protection_configuration`, `branch_protection_rule`,
+  `check_run`, `check_suite`, `issues`, `issue_comment`, `merge_queue_entry`, `pull_request`, `pull_request_review`, `push`,
+  `repository_ruleset` and `workflow_run`, not to `merge_group`. GitHub offers `merge_group` to an App only with the Merge
+  queues permission, which the App does not have. Owner action: grant the factory App Merge queues (read, and the write
+  level the queue token needs) and subscribe it to `merge_group`. The tool does not change App settings.
+- **Confirmed:** the repository is org-owned, ID 1467020095, default branch `main`, merge commits allowed; no ruleset or branch
+  protection targets `main`; both installations exist for their Apps; the factory App's installation token can run
+  both reads of `factory serve`'s repository pass, `mergeGroupsQuery` (`mergeQueue(branch:$b){entries(first:100){...}}`) and
+  `observedMergesQuery` (`pullRequests(states:MERGED,baseRefName:$b,...)`), copied verbatim from
+  `internal/forge/github/queue.go` with `$b` set to `main`, without a GraphQL error while the repository has no merge
+  queue. Those reads are the ones serve makes, so serve does not need the grant to start.
+  Whether it still works with a queue present was not tested (no queue exists).
+- **Not reachable** (nothing was queued, so there is no capture): the `mergeQueueEntry` and `enqueuePullRequest` error and
+  answer shapes (including the `expectedHeadOid` mismatch and the already-queued errors), the `baseCommit` chaining and
+  parent order of `headCommit`, the real `gh-readonly-queue` ref names, whether a later failing `lightsout/verify` stops a
+  locked group's candidate, and `mergedBy` for a queue merge (no queue merge happened).
+- **Not reachable by design:** the read-versus-write token matrix (`merge_queues` grants), because the tool never changes
+  App permissions; the org ruleset case, because the tool may not create one; `lightsout/verify` as a required check,
+  because it is advisory until the owner says so.
+- **Backlog items** (#135 / WI-18m, WI-18v/y, WI-18ac, WI-12gc): not reachable in this run. Each needs a queued candidate
+  with a lightsout/verify run on it, or a queue merge. Re-run `dogfood preflight`, `setup`, `run` and `probe` after the
+  owner action above and fill this section in.
+
 ### Jobs (PIP-2, CON-4, SEC-11)
 
 `ListJobExecutions` lists the Actions jobs of every run at the commit (`head_sha`), across all attempts
@@ -446,7 +474,7 @@ WI-40.
 | --- | --- |
 | `--listen` | address, default `:8080` |
 | `--install`, `--install-revision` | install config and the commit it is at (both required). Its forge must be `github`, and its installation ID must be a positive decimal number: it is the GitHub installation ID, with no flag of its own |
-| `--store postgres\|memory` | default `postgres`. `memory` logs a loud development-only warning and keeps nothing, so it refuses to start (before any GitHub call) when `--checkpoint-dir` already holds a checkpoint for either chain: it needs an empty directory every start |
+| `--store postgres\|memory` | default `postgres`. `memory` logs a loud development-only warning and keeps nothing, so it refuses to start (before any GitHub call) when `--checkpoint-dir` already holds a checkpoint for either chain: it needs an empty directory every start, and it needs `--listen` on a loopback IP literal (the default `:8080` is refused) |
 | `--postgres-url-file` | required for postgres. At most 64 KiB, trimmed. Never logged |
 | `--checkpoint-dir` | required, must exist |
 | `--bootstrap` | allow chains that have entries but no checkpoint (a deliberate first-run action). It applies only to the startup verify: the baseline checkpoint is written at startup, and later checkpoints never re-baseline |

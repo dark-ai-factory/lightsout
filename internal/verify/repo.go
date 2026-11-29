@@ -24,6 +24,7 @@ const watchSkew = time.Minute
 // Audit targets and outcomes of the verifier's own records.
 const (
 	targetMergeWithoutVerdict = "merge-without-verdict"
+	targetRulesMode           = "rules-mode"
 	targetBlocked             = "verify-blocked"
 	targetIntent              = "verify-pass-intent"
 	targetPublished           = "verify-published"
@@ -145,7 +146,7 @@ func (v *Verifier) RereadRepo(ctx context.Context, repo forge.RepoID) (func(ctx 
 		}
 	}
 	return func(ctx context.Context, tx store.Txn) error {
-		return v.applyRepo(ctx, tx, repo, decision, required, groups, fresh, groupsKnown, mergesKnown, now, cutoff)
+		return v.applyRepo(ctx, tx, repo, branch, decision, required, groups, fresh, groupsKnown, mergesKnown, now, cutoff)
 	}, nil
 }
 
@@ -167,7 +168,7 @@ func (v *Verifier) readRules(ctx context.Context, repo forge.RepoID, branch stri
 	for _, c := range rules.RequiredChecks {
 		checks = append(checks, checkRef{Context: c.Context, AppID: c.AppID})
 	}
-	return CheckRules(rules, v.cfg.FactoryAppID), checks, nil
+	return checkRules(rules, v.cfg.FactoryAppID, v.advisory[repo]), checks, nil
 }
 
 // newMerges finds the merges no row records yet, reads whether the factory had published its pass for each, and tells
@@ -307,7 +308,7 @@ func publishTitle() string { return Render(Verdict{Disposition: Pass}).Title }
 
 // applyRepo is the repository pass's transaction. Subjects are woken before any row is written, so every transaction
 // takes the subject's lock before the row's.
-func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoID, rules RulesDecision, required []checkRef, groups []forge.MergeGroup, fresh []observedMerge, groupsKnown, mergesKnown bool, now, cutoff time.Time) error {
+func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoID, branch string, rules RulesDecision, required []checkRef, groups []forge.MergeGroup, fresh []observedMerge, groupsKnown, mergesKnown bool, now, cutoff time.Time) error {
 	prev, prevRow, err := getRepoState(ctx, tx, repo)
 	if err != nil {
 		return err
@@ -362,15 +363,32 @@ func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoI
 	if perr := putRepoState(ctx, tx, repo, &next, prevRow); perr != nil {
 		return perr
 	}
+	if rerr := v.recordRulesMode(ctx, tx, repo, branch, prev.RulesMode, next.RulesMode); rerr != nil {
+		return rerr
+	}
 	for _, pr := range ejected {
 		if eerr := v.recordEjected(ctx, tx, repo, pr); eerr != nil {
 			return eerr
 		}
 	}
 	for i := range fresh {
-		if merr := v.recordMerge(ctx, tx, repo, &fresh[i], now); merr != nil {
+		if merr := v.recordMerge(ctx, tx, repo, &fresh[i], now, prev.RulesMode, next.RulesMode); merr != nil {
 			return merr
 		}
+	}
+	return nil
+}
+
+// recordRulesMode audits a move of the rules mode into or out of advisory: the merge queue's gate changed, so the log
+// says so. Other moves are not recorded here.
+func (v *Verifier) recordRulesMode(ctx context.Context, tx store.Txn, repo forge.RepoID, branch, prev, next string) error {
+	advisory := string(RulesAdvisory)
+	if prev == next || (prev != advisory && next != advisory) {
+		return nil
+	}
+	sub := audit.Subject{Kind: audit.SubjectRepo, Repo: string(repo), ID: branch}
+	if _, err := tx.Append(ctx, v.transition(sub, targetRulesMode, next, map[string]string{"prev_mode": prev})); err != nil {
+		return fmt.Errorf("append rules-mode record: %w", err)
 	}
 	return nil
 }
@@ -472,7 +490,7 @@ func (v *Verifier) recordEjected(ctx context.Context, tx store.Txn, repo forge.R
 
 // recordMerge records a merge in the pull request's row, and the breach when the factory had published no pass for the
 // merged candidate (SEC-2): a merge the verdict did not allow.
-func (v *Verifier) recordMerge(ctx context.Context, tx store.Txn, repo forge.RepoID, om *observedMerge, now time.Time) error {
+func (v *Verifier) recordMerge(ctx context.Context, tx store.Txn, repo forge.RepoID, om *observedMerge, now time.Time, prevMode, nextMode string) error {
 	st, row, err := getPR(ctx, tx, repo, om.merge.PR)
 	if err != nil {
 		return err
@@ -494,6 +512,7 @@ func (v *Verifier) recordMerge(ctx context.Context, tx store.Txn, repo forge.Rep
 		return nil
 	}
 	attrs := map[string]string{
+		"prev_mode": prevMode, "rules_mode": nextMode,
 		"pr": strconv.Itoa(om.merge.PR), attrHead: om.merge.HeadSHA, "merged_commit": om.merge.MergedCommit,
 		"merged_by": om.merge.MergedBy.Forge + ":" + om.merge.MergedBy.ID, "observed_at": now.Format(time.RFC3339Nano),
 	}

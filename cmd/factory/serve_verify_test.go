@@ -797,3 +797,131 @@ func TestServe_GoodRulesStillBlockOnUnwiredStages_PIP2(t *testing.T) {
 		}
 	}
 }
+
+func TestServe_AdvisoryCandidateBlockedNoActivePolicy(t *testing.T) { // PIP-1, INTG-1, SEC-2
+	t.Parallel()
+	r := newServeRig(t)
+	r.withAuditor()
+	r.editInstall(func(doc string) string {
+		return strings.Replace(doc, "contractDefaults:", `verify: { advisoryRepos: ["7"] }`+"\ncontractDefaults:", 1)
+	})
+	r.gh.mu.Lock()
+	r.gh.rules, r.gh.queued = merge77Rules, queuedCandidate // a merge queue, and lightsout/verify not required
+	r.gh.mu.Unlock()
+	run := r.start(listen(t))
+	r.warmAndOpen(run)
+	eventually(t, "the verdict on the candidate", func() bool { return len(r.gh.runsOn(queuedCandidate)) > 0 })
+	mode, reasons := repoRowMode(t, run.app.st)
+	if mode != "advisory" {
+		t.Fatalf("setup: rules = %s %v, want advisory", mode, reasons)
+	}
+	runs := r.gh.runsOn(queuedCandidate)
+	last := runs[len(runs)-1]
+	out, _ := last["output"].(map[string]any)
+	text := fmt.Sprint(out["summary"])
+	if last["conclusion"] != "failure" || !strings.Contains(text, "no-active-policy") || !strings.Contains(text, "this verdict does not gate the merge") {
+		t.Fatalf("check = %v, want a failure naming no-active-policy and carrying the advisory note:\n%s", last, text)
+	}
+	for _, c := range runs {
+		if c["conclusion"] == "success" {
+			t.Errorf("a success was written on the candidate: %v", c)
+		}
+	}
+	// serve wires noPlans until WI-19a, so no pull request here is a factory pull request and nothing would enqueue
+	// under any mode: this loop is not the coverage. The enqueue gate is covered by TestVerify_AdvisoryNeverEnqueues
+	// (with a control that does enqueue) and TestRulesMode_Enqueues.
+	for _, q := range r.gh.graphqlSeen() {
+		if strings.Contains(q.Query, "enqueuePullRequest") {
+			t.Errorf("an enqueue request reached GitHub: %q", q.Query)
+		}
+	}
+}
+
+func TestServe_AdvisoryWithoutAuditorRefusesStart(t *testing.T) { // SEC-2, SEC-11
+	t.Parallel()
+	r := newServeRig(t) // no auditor flags
+	r.editInstall(func(doc string) string {
+		return strings.Replace(doc, "contractDefaults:", `verify: { advisoryRepos: ["7"] }`+"\ncontractDefaults:", 1)
+	})
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err == nil {
+		_ = app.close()
+		t.Fatal("buildServe succeeded with an advisory repository and no ruleset auditor")
+	}
+	if !strings.Contains(err.Error(), "--github-auditor-") || !strings.Contains(err.Error(), "verify.advisoryRepos") {
+		t.Errorf("error %q does not name verify.advisoryRepos and the --github-auditor-* flags", err)
+	}
+}
+
+func TestServe_AdvisoryRepoMustBeInScope(t *testing.T) { // SEC-2
+	t.Parallel()
+	r := newServeRig(t)
+	r.editInstall(func(doc string) string {
+		return strings.Replace(doc, "contractDefaults:", `verify: { advisoryRepos: ["9"] }`+"\ncontractDefaults:", 1)
+	})
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err == nil {
+		_ = app.close()
+		t.Fatal("buildServe succeeded with an advisory repository that is not served")
+	}
+	if !strings.Contains(err.Error(), "verify.advisoryRepos") || !strings.Contains(err.Error(), "--repository") {
+		t.Errorf("error %q does not name verify.advisoryRepos and --repository", err)
+	}
+}
+
+func TestServe_AdvisoryWiredIntoVerify(t *testing.T) { // SEC-2
+	t.Parallel()
+	for name, advisory := range map[string]bool{"listed": true, "not listed": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newServeRig(t)
+			r.withAuditor()
+			if advisory {
+				r.editInstall(func(doc string) string {
+					return strings.Replace(doc, "contractDefaults:", `verify: { advisoryRepos: ["7"] }`+"\ncontractDefaults:", 1)
+				})
+			}
+			r.gh.mu.Lock()
+			r.gh.rules = merge77Rules // a merge queue, and lightsout/verify not required
+			r.gh.mu.Unlock()
+			run := r.start(listen(t))
+			r.deliver(run, "push", `{"installation":{"id":42},"repository":{"id":7},"ref":"refs/heads/main","after":"`+prBaseSHA+`"}`)
+			eventually(t, "the repository pass", func() bool { return repoRowExists(t, run.app.st) })
+			mode, reasons := repoRowMode(t, run.app.st)
+			want := "refused"
+			if advisory {
+				want = "advisory"
+			}
+			if mode != want {
+				t.Errorf("rules = %s %v, want %s", mode, reasons, want)
+			}
+			if advisory && !strings.Contains(r.logs.String(), "verify_advisory_repos") {
+				t.Error("serve did not log verify_advisory_repos")
+			}
+		})
+	}
+}
+
+func TestServe_MemoryStoreNeedsLoopbackListen(t *testing.T) { // WI-12l memory-store-dev-guard
+	t.Parallel()
+	for _, listen := range []string{":8080", "0.0.0.0:8787", "[::]:8787", "localhost:8787", "8787", ""} {
+		r := newServeRig(t)
+		r.opts.listen = listen
+		if msg := r.opts.problem(); msg == "" {
+			t.Errorf("--listen %q was accepted with the memory store", listen)
+		}
+	}
+	for _, listen := range []string{"127.0.0.1:0", "[::1]:0"} {
+		r := newServeRig(t)
+		r.opts.listen = listen
+		if msg := r.opts.problem(); msg != "" {
+			t.Errorf("--listen %q was refused: %s", listen, msg)
+		}
+	}
+	// PostgreSQL keeps the audit chain, so it may listen anywhere.
+	r := newServeRig(t)
+	r.opts.store, r.opts.postgresURLFile, r.opts.listen = storePostgres, "pg-url", ":8080"
+	if msg := r.opts.problem(); msg != "" {
+		t.Errorf("--store postgres with --listen :8080 was refused: %s", msg)
+	}
+}

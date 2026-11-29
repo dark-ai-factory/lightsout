@@ -31,6 +31,7 @@ type Config struct {
 	quotas           Quotas
 	budgets          Budgets
 	controlIssue     *ControlIssue
+	advisoryRepos    []string
 	contractDefaults contract.Defaults
 
 	baseline struct {
@@ -218,6 +219,10 @@ func (c *Config) Budgets() Budgets {
 	}
 	return out
 }
+
+// AdvisoryRepos returns the repositories (numeric IDs) the owner declared lightsout/verify is not yet a required check
+// on (SEC-2, WI-40). It is a copy.
+func (c *Config) AdvisoryRepos() []string { return slices.Clone(c.advisoryRepos) }
 
 // ControlIssue returns the issue where admins post `/lightsout halt` and `/lightsout resume` (SEC-6), and false if
 // the config names none. The result is a copy.

@@ -214,6 +214,19 @@
       ],
       "description": "Optional installation halt settings (SEC-6). controlIssue is the issue where admins post /lightsout halt or /lightsout resume."
     },
+    "verify": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "advisoryRepos": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 256,
+          "items": { "type": "string", "pattern": "^[1-9][0-9]{0,18}$" }
+        }
+      },
+      "description": "Optional verify settings. advisoryRepos lists numeric repository IDs on which lightsout/verify is not yet a required check: the owner's declaration that the verdict is advisory there."
+    },
     "contractDefaults": {
       "type": "object",
       "additionalProperties": false,

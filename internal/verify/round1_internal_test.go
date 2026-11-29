@@ -125,3 +125,12 @@ func TestCheckState_QueuedRerunIsPending(t *testing.T) { // PIP-2
 		}
 	}
 }
+
+func TestRulesMode_Enqueues(t *testing.T) { // SEC-2
+	t.Parallel()
+	for mode, want := range map[RulesMode]bool{RulesDark: true, RulesLightsOn: true, RulesAdvisory: false, RulesRefused: false, "bogus": false, "": false} {
+		if got := mode.enqueues(); got != want {
+			t.Errorf("%q.enqueues() = %v, want %v", mode, got, want)
+		}
+	}
+}

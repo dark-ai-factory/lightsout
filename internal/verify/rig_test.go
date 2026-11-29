@@ -281,6 +281,40 @@ type flakyForge struct {
 	runCalls   int
 }
 
+// flakyRules reads the branch rules from the forge fake, and fails them on demand: err, when set, is what every read
+// answers. reads counts the calls, so a test can tell that a read was made.
+type flakyRules struct {
+	inner interface {
+		BranchRules(context.Context, forge.RepoID, string) (forge.BranchRules, error)
+	}
+	mu    sync.Mutex
+	reads int
+	err   error
+}
+
+func (f *flakyRules) BranchRules(ctx context.Context, repo forge.RepoID, branch string) (forge.BranchRules, error) {
+	f.mu.Lock()
+	f.reads++
+	err := f.err
+	f.mu.Unlock()
+	if err != nil {
+		return forge.BranchRules{}, err
+	}
+	return f.inner.BranchRules(ctx, repo, branch)
+}
+
+func (f *flakyRules) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
+func (f *flakyRules) readCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
+}
+
 // forgeCalls is the number of MergeGroups and ListCheckRuns calls so far.
 func (f *flakyForge) forgeCalls() int {
 	f.mu.Lock()
@@ -530,6 +564,7 @@ type rig struct {
 	noGate  bool     // queue leaves the gates unrun
 	msg     string   // the commit message of a factory pull request, when set
 	gates   []string // the baseline verify gates, default secret-scan
+	rules   *flakyRules
 }
 
 type rigOpts struct {
@@ -540,6 +575,7 @@ type rigOpts struct {
 	skipRepoRow bool
 	watchFrom   bool     // the factory started at the rig's first instant
 	extraRepos  []string // repositories the revocation task sweeps after the rig's own
+	advisory    []string // verify.advisoryRepos: "self" is the rig's own repository
 }
 
 func goodRulesFor(appID string) forge.BranchRules {
@@ -566,6 +602,7 @@ func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {
 	r := &rig{t: t, clock: clock, st: mk(t, clock.Now), changes: map[int]map[string]string{}}
 	r.fg = fake.New(now)
 	r.flaky = &flakyForge{Forge: r.fg, shortHead: map[string]bool{}}
+	r.rules = &flakyRules{inner: r.fg}
 	var err error
 	if r.repo, err = r.fg.AddRepo(ctx, "app", false); err != nil {
 		t.Fatal(err)
@@ -593,6 +630,13 @@ func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {
 	if o.rules != nil {
 		o.rules(&rules)
 	}
+	var advisory []forge.RepoID
+	for _, a := range o.advisory {
+		if a == "self" {
+			a = string(r.repo)
+		}
+		advisory = append(advisory, forge.RepoID(a))
+	}
 	if err = r.fg.SetBranchRules(ctx, r.repo, "main", rules); err != nil {
 		t.Fatal(err)
 	}
@@ -612,12 +656,12 @@ func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {
 		t.Fatal(err)
 	}
 	r.v, err = verify.New(verify.Deps{
-		Store: r.st, Forge: r.flaky, Rules: r.fg, Policy: r.pol, Install: r.inst, Plans: r.plans, Proposals: r.props, Reviews: r.reviews,
+		Store: r.st, Forge: r.flaky, Rules: r.rules, Policy: r.pol, Install: r.inst, Plans: r.plans, Proposals: r.props, Reviews: r.reviews,
 		Identities: r.fg, Denials: r.denials, Halt: r.halt, Repos: repoList(r.repo, o.extraRepos), MergeObservers: []verify.MergeObserver{r.rec},
 		RunObservers: []verify.RunObserver{r.rec}, Clock: now, Logger: slog.New(slog.DiscardHandler),
 	}, verify.Config{
 		Forge: forgeName, FactoryAppID: r.fg.FactoryAppID(), FactoryActorID: "wl-factory", TemplateVersion: buildVer,
-		RulesAudited: !o.unaudited, WatchFrom: watchFrom, Authz: authz.Config{Forge: forgeName, InstallID: installID},
+		RulesAudited: !o.unaudited, AdvisoryRepos: advisory, WatchFrom: watchFrom, Authz: authz.Config{Forge: forgeName, InstallID: installID},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -41,11 +41,14 @@ const (
 
 // Admission states of the check on a pull request head.
 const (
-	admissionNone     = ""
-	admissionRefused  = "refused"
-	admissionDraft    = "draft"
-	admissionBlocked  = "blocked"
-	admissionAdmitted = "admitted"
+	// admissionAdvisorySuffix marks the admission of an advisory repository, so a move into or out of advisory changes the
+	// state and the check is rewritten with or without the advisory note (PIP-1).
+	admissionAdvisorySuffix = "+advisory"
+	admissionNone           = ""
+	admissionRefused        = "refused"
+	admissionDraft          = "draft"
+	admissionBlocked        = "blocked"
+	admissionAdmitted       = "admitted"
 )
 
 // pendingApproval is a checked approval comment kept as evidence until the intent authorizes it (SEC-10).

@@ -4,6 +4,8 @@
 package install_test
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -50,6 +52,52 @@ func TestParse_HaltControlIssue(t *testing.T) { // SEC-6
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			wantProblem(t, withHalt(t, c.block), c.code, c.field)
+		})
+	}
+}
+
+func TestParse_VerifyAdvisoryRepos(t *testing.T) { // RUN-1, SEC-2
+	t.Parallel()
+	withVerify := func(t *testing.T, block string) string {
+		t.Helper()
+		return replaceOnce(t, validYAML(t), "contractDefaults:", block+"\ncontractDefaults:")
+	}
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+		cfg := mustParse(t, withVerify(t, `verify: { advisoryRepos: ["7", "1467020095"] }`))
+		got := cfg.AdvisoryRepos()
+		if diff := cmp.Diff([]string{"7", "1467020095"}, got); diff != "" {
+			t.Fatalf("AdvisoryRepos (-want +got):\n%s", diff)
+		}
+		got[0] = "mutated"
+		if cfg.AdvisoryRepos()[0] != "7" {
+			t.Fatal("AdvisoryRepos returned shared storage")
+		}
+	})
+	t.Run("absent means empty", func(t *testing.T) {
+		t.Parallel()
+		if got := mustParse(t, validYAML(t)).AdvisoryRepos(); len(got) != 0 {
+			t.Fatalf("AdvisoryRepos = %v, want empty", got)
+		}
+	})
+	many := make([]string, 257)
+	for i := range many {
+		many[i] = `"` + strconv.Itoa(i+1) + `"`
+	}
+	for name, c := range map[string]struct {
+		block string
+		code  install.Code
+		field string
+	}{
+		"duplicates":    {`verify: { advisoryRepos: ["7", "7"] }`, install.CodeSchema, "/verify/advisoryRepos"},
+		"non-numeric":   {`verify: { advisoryRepos: ["org/repo"] }`, install.CodeSchema, "/verify/advisoryRepos/0"},
+		"zero":          {`verify: { advisoryRepos: ["0"] }`, install.CodeSchema, "/verify/advisoryRepos/0"},
+		"unknown field": {`verify: { advisoryRepos: ["7"], extra: 1 }`, install.CodeUnknownField, "/verify/extra"},
+		"257 items":     {`verify: { advisoryRepos: [` + strings.Join(many, ",") + `] }`, install.CodeSchema, "/verify/advisoryRepos"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			wantProblem(t, withVerify(t, c.block), c.code, c.field)
 		})
 	}
 }

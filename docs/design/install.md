@@ -57,6 +57,8 @@ budgets:                                  # COST-1: optional monthly budgets, by
   teams: [{ teamId: "github:team:9876", tokens: 50000000, gpuSeconds: 36000, ciMinutes: 6000 }]   # each value 1..1e15; at least one
 halt:                                     # SEC-6: optional in the schema, required by `factory serve`
   controlIssue: { repo: "123456789", number: 7 }   # the issue where admins post /lightsout halt and /lightsout resume
+verify:                                   # optional: the owner's declaration that lightsout/verify is not yet a required check
+  advisoryRepos: ["123456789"]            # numeric repo IDs; the verify rules mode is advisory there (verify.md)
 contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300, trainCadenceMinutes: 1440 }   # CON-9, PIP-11
 baseline:
   verify:
@@ -264,6 +266,16 @@ name an unusable issue; problems carry the pointers `/halt/controlIssue/repo` an
 config only names the place: whether the issue exists and is not a pull request is the forge's to say, so `factory serve`
 refuses to start unless the control issue is configured, its repo is one of `--repository`, and it reads back as an issue
 (`halt.md`). The admins who may post there are the existing `admins` list, read at every execution.
+
+### Advisory repositories (WI-40, SEC-2)
+
+`verify` is an optional, closed top-level object whose one member, `advisoryRepos`, is a list of at most 256 unique
+numeric repository IDs (`^[1-9][0-9]{0,18}$`). `Config.AdvisoryRepos()` returns a copy, empty when the section is absent.
+It is the owner's declaration that `lightsout/verify` is not a required check on those repositories yet. It relaxes
+exactly one rule of the install check: the missing requirement for the factory's check no longer refuses the install,
+and the repository runs in the `advisory` rules mode (verify.md). Every other refusal stays, a repository that is not
+listed is unaffected, and `factory serve` refuses to start when a listed repository is not one of its `--repository`
+values.
 
 ### Train cadence (WI-26, PIP-11)
 

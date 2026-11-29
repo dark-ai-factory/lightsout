@@ -24,6 +24,10 @@ const (
 const lightsOnRisk = "\nThe branch rules' bypass list was not shown to the factory, so a push that bypasses the merge queue " +
 	"is not ruled out, and every merge needs an owner's lights-on approval of the exact head.\n"
 
+// advisoryNote is the fixed line every check of an advisory repository carries: the verdict does not gate the merge.
+const advisoryNote = "\nlightsout/verify is not a required check on this branch (advisory: verify.advisoryRepos in the install config), " +
+	"so this verdict does not gate the merge.\n"
+
 // Render is the check output of a verdict (PIP-1): the disposition and the stage by stage reasons, as the pull request
 // shows them. Every string that came from the forge, a plan, a pull request or a repository is escaped, and each field
 // is bounded, with a line saying how many items were left out.
@@ -35,6 +39,9 @@ func Render(v Verdict) forge.CheckOutput {
 	}
 	if slices.ContainsFunc(v.Stages, func(s Stage) bool { return slices.Contains(s.Reasons, ReasonListHidden) }) {
 		summary = append(summary, lightsOnRisk)
+	}
+	if v.Rules.Mode == RulesAdvisory {
+		summary = append(summary, advisoryNote)
 	}
 	for _, s := range v.Stages {
 		line := fmt.Sprintf("- %s: %s", markdown.Code(s.ID, 64), markdown.Escape(string(s.Disposition), 32))

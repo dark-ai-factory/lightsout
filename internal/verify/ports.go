@@ -207,6 +207,9 @@ type Config struct {
 	// are shown. Without it the factory treats every bypass list as unknown, whatever the reader showed, and every merge
 	// needs lights-on.
 	RulesAudited bool
+	// AdvisoryRepos are the repositories the install config lists as advisory (verify.advisoryRepos): the install check
+	// does not refuse them for lightsout/verify not being a required check, and the rules mode is [RulesAdvisory].
+	AdvisoryRepos []forge.RepoID
 	// WatchFrom is when the factory started. The first watch cutoff of a repository is no later than it (less a skew
 	// margin), so a merge that landed while the factory was starting is not taken for history (SEC-2). Zero means the
 	// start of the first pass.
@@ -250,6 +253,8 @@ type Verifier struct {
 	d   Deps
 	// rules reads the branch rules, auditing each read when the reader is the ruleset auditor.
 	rules RulesReader
+	// advisory is [Config.AdvisoryRepos] as a set.
+	advisory map[forge.RepoID]bool
 	// grammar parses an approval comment again, as the router does.
 	grammar *loop.Grammar
 	// revokePace paces [Verifier.RevokeHalted]. The mutex is never held across store or forge I/O.
@@ -305,7 +310,10 @@ func New(d Deps, cfg Config) (*Verifier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("verify: command grammar: %w", err)
 	}
-	v := &Verifier{cfg: cfg, d: d, rules: d.Rules, grammar: g}
+	v := &Verifier{cfg: cfg, d: d, rules: d.Rules, grammar: g, advisory: map[forge.RepoID]bool{}}
+	for _, r := range cfg.AdvisoryRepos {
+		v.advisory[r] = true
+	}
 	if cfg.RulesAudited {
 		v.rules = &AuditedRules{store: d.Store, inner: d.Rules, actor: cfg.FactoryActorID, template: cfg.TemplateVersion}
 	}

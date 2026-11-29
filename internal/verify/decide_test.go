@@ -626,3 +626,19 @@ func TestDecide_TargetsCompleteOnlyWhenEveryTargetStageAnswered(t *testing.T) { 
 		})
 	}
 }
+
+func TestDecide_AdvisoryRulesStagePasses(t *testing.T) { // PIP-1
+	t.Parallel()
+	in := good()
+	in.Rules = verify.RulesDecision{Mode: verify.RulesAdvisory, Reasons: []string{verify.ReasonVerifyAdvisory}, Digest: strings.Repeat("d", 64)}
+	v := verify.Decide(in)
+	if s := stage(t, v, verify.StageRules); s.Disposition != verify.Pass || !hasReason(v, verify.StageRules, verify.ReasonVerifyAdvisory) {
+		t.Fatalf("rules stage = %+v, want a pass with %s", s, verify.ReasonVerifyAdvisory)
+	}
+	if v.Route != verify.RouteDark {
+		t.Fatalf("route = %s, want dark", v.Route)
+	}
+	if got := verify.Render(v).Summary; !strings.Contains(got, "not a required check on this branch") {
+		t.Fatalf("summary lacks the advisory note:\n%s", got)
+	}
+}

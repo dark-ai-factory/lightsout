@@ -212,13 +212,17 @@ func newVerifier(ctx context.Context, o *serveOptions, env serveEnv, w *wiring, 
 	if err != nil {
 		return nil, fmt.Errorf("activator: %w", err)
 	}
+	advisory := make([]forge.RepoID, 0, len(w.cfg.AdvisoryRepos()))
+	for _, id := range w.cfg.AdvisoryRepos() {
+		advisory = append(advisory, forge.RepoID(id))
+	}
 	v, err := verify.New(verify.Deps{
 		Store: w.st, Forge: verifyForge{Client: gc.reader, writer: gc.writer, queue: gc.queue}, Rules: rules, Policy: act, Proposals: act,
 		Install: staticInstall{cfg: w.cfg}, Plans: noPlans{}, Reviews: noReviews{}, Identities: gc.reader, Denials: parts.audit,
 		Halt: parts.gate, Repos: parts.scope, Clock: env.Now, Logger: env.Logger,
 	}, verify.Config{
 		Forge: githubForgeName, FactoryAppID: gc.appID, FactoryActorID: gc.botID, TemplateVersion: version.String(),
-		RulesAudited: audited, WatchFrom: w.startedAt, Authz: w.cfg.AuthzConfig(),
+		RulesAudited: audited, AdvisoryRepos: advisory, WatchFrom: w.startedAt, Authz: w.cfg.AuthzConfig(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("verify: %w", err)
