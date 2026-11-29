@@ -13,3 +13,14 @@ func GetOnlyTransport(inner http.RoundTripper) http.RoundTripper { return getOnl
 
 // AuditorHTTPClient exposes the HTTP client the auditor's API client sends through, so tests can try a write.
 func AuditorHTTPClient(a *RulesAuditor) *http.Client { return a.admin.http }
+
+// The queue writer's documents and transport, for tests that try to send something else through it.
+const (
+	EnqueueMutation = enqueueMutation
+	DequeueMutation = dequeueMutation
+)
+
+// MutationOnlyTransport exposes the queue writer's transport to tests.
+func MutationOnlyTransport(inner http.RoundTripper, path string) http.RoundTripper {
+	return mutationOnly{inner: inner, path: path}
+}

@@ -123,10 +123,19 @@ func ReadPermissions() map[string]string {
 
 // WritePermissions are the permissions of the write token, and nothing else. metadata is read-only and always
 // present. issues:write covers issue and pull request conversation comments and labels, and checks:write covers
-// check runs. pull_requests is absent until an operation needs it, contents is absent until the branch and merge
-// work (WI-12g, WI-12h) names its own specs, and workflows is never granted (SEC-3).
+// check runs. pull_requests is absent until an operation needs it, contents is absent until the branch work
+// (WI-12h) names its own spec, the merge queue has its own token ([QueuePermissions]), and workflows is never
+// granted (SEC-3).
 func WritePermissions() map[string]string {
 	return map[string]string{permMetadata: levelRead, permIssues: levelWrite, "checks": levelWrite}
+}
+
+// QueuePermissions are the permissions of the merge-queue token (WI-12g): metadata:read, pull_requests:read and
+// merge_queues:write. This token is for the enqueuePullRequest and dequeuePullRequest mutations only. contents:write
+// is absent because it would let the token push to every branch the rules leave unprotected (SEC-2, SEC-3).
+// workflows is never granted. The exact set is confirmed in WI-40.
+func QueuePermissions() map[string]string {
+	return map[string]string{permMetadata: levelRead, "pull_requests": levelRead, "merge_queues": levelWrite}
 }
 
 const (

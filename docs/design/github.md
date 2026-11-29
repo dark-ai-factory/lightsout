@@ -199,8 +199,8 @@ pinned integration ID (`""` when unpinned, including classic `app_id: -1`). `Mer
 
 ### Merge queue reads (WI-18a, PIP-2)
 
-`MergeGroups` and `ObservedMerges` are the read half of WI-12g (`queue.go`, both GraphQL). `Enqueue`, `Dequeue` and
-`QueueEntries`, and their write token, stay with WI-12g.
+`MergeGroups`, `ObservedMerges` and `QueueEntries` are the read half of the merge queue (`queue.go`, all GraphQL).
+`Enqueue` and `Dequeue`, with their own token, are WI-12g's `QueueWriter` (see "Merge queue writes").
 
 - **`MergeGroups`.** `GetRepo` gives the owner, name and default branch, then one query reads
   `repository.mergeQueue(branch).entries(first: 100)` with each entry's `position`, `state`, `pullRequest`
@@ -260,8 +260,84 @@ The auditor is a separate GitHub App, installation and key, wired by `--github-a
   wakes the repository's verify subject; an organization-level one carries no repository and is refused as
   `ErrMissingScope` until WI-18t fans it out.
 
+### Merge queue writes (WI-12g, INTG-1)
+
+`QueueWriter` (`queue_write.go`) is the adapter's `forge.MergeQueue`. `QueueEntries`, `MergeGroups` and
+`ObservedMerges` delegate to the read client, so the queue token reaches GitHub only in the two mutations. The token's
+least privilege supports SEC-2 and SEC-3 for the factory's own token. Their agent and reviewer clauses are not addressed
+here.
+
+- **Token.** `QueuePermissions()` is `metadata: read`, `pull_requests: read`, `merge_queues: write`. It is for the
+  `enqueuePullRequest` and `dequeuePullRequest` mutations only. `contents: write` is absent because it would let the
+  token push to every branch the rules leave unprotected (SEC-2, SEC-3), and `workflows` is never granted. The exact
+  set is confirmed in WI-40.
+- **Lazy mint.** `connectGitHub` builds the queue token source but does not mint it at startup: `Enqueue` has no
+  reachable caller until WI-19a and the grant set awaits WI-40, so a startup mint would stop a start that nothing needs.
+  When WI-19a wires `Enqueue`, add `"queue"` to the startup mint loop. A missing `merge_queues` grant then fails the
+  first `Enqueue`, not the start.
+- **Mutation-only transport.** The writer's HTTP client sends a request only if it is a POST to the GraphQL path whose
+  body (at most 64 KiB) is the enqueue or the dequeue document, with variables exactly `{id, h}` (`h` a
+  full lowercase SHA) or `{id}`, all strings. The body is scanned token by token: a duplicate key, a key that differs
+  from an allowed one only by case, an unknown key or trailing data is refused. What is sent is a fresh encoding of the
+  checked values, never the bytes read. Anything else is `ErrQueueWriterScope`, with nothing sent. Values travel
+  as variables and are never interpolated into a document. This guards against a mistake in this package's code. It is
+  not a compromise boundary: a compromise of the process holds the key (WI-18r).
+- **`Enqueue` algorithm.**
+  1. A malformed head (not 40 or 64 lowercase hex) or `pr <= 0` is `ErrInvalid`, with no request.
+  2. The pre-read (`GetRepo` for the owner and name only, then one query for the repository's `defaultBranchRef`
+     and the pull request's node ID, state, draft flag, base, head and queue entry through the read token, so the
+     base and the default branch come from one snapshot; a null or empty `defaultBranchRef` is `ErrIncomplete`). An unknown pull request is `ErrNotFound`. A pull request that is not open, is a
+     draft, whose base is not the default branch or whose head is not the expected one is `ErrConflict` with no
+     mutation (unless it is already queued on a foreign base, see below), because a read positively showed it. Verify swallows `ErrConflict` at `Enqueue`, so nothing else
+     returns it. A pull request already queued at that head returns its entry with no mutation.
+  3. The mutation carries `expectedHeadOid`, so GitHub refuses a head that moved after the pre-read: a
+     compare-and-swap.
+  4. The answer must name the same pull request number, repository ID and head, and its entry must be in a known state
+     (`AWAITING_CHECKS`, `LOCKED`, `MERGEABLE`, `QUEUED` or `UNMERGEABLE` with a merge commit that has a full SHA, or no merge commit and state `QUEUED`). Any other is `ErrIncomplete` with no
+     read-back. An answer naming another base is the retarget race below.
+  5. Only an ambiguous outcome (a transport error, a 5xx, a deadline, a 408, null data or a null entry with no GraphQL
+     error, or a GraphQL error below the mutation's root) is read back: queued at the expected head on the default branch is success, a read that shows a conflict
+     is `ErrConflict`, anything else returns the original, retryable error. A read-back that shows the pull request
+     merged is `ErrIncomplete`, never `ErrConflict`: the enqueue may have caused the merge. A read-back that is rate
+     limited keeps the `RateLimitError` visible next to the original error.
+  6. An explicit refusal (a typed GraphQL error at the root or a 4xx other than 408) is never turned into success, even if the read-back shows the
+     pull request queued. The read-back only decides whether it is `ErrConflict`. Otherwise the kind is the mapped one:
+     `FORBIDDEN` is `ErrForbidden`, `NOT_FOUND` is `ErrNotFound` and any other type is `ErrInvalid`. A read-back that
+     fails is appended as text (`read-back failed: <type>`), never joined, so the result is not `ErrConflict`.
+  7. GitHub's error message text and the token never enter an error or a log: only a known GraphQL error type name (`NOT_FOUND`, `FORBIDDEN`, `RATE_LIMITED`, `UNPROCESSABLE`, `INTERNAL`), or "other", does.
+     A failure to mint the queue token is a fatal error naming only its kind (rate limit, forbidden or incomplete), with no read-back.
+- **Residual retarget race.** GitHub has no expected-base input. A retarget between the pre-read and the mutation is
+  not refused by GitHub: the pull request may be queued on the other branch. Whenever a read shows the pull request
+  queued while its base is not the default branch (the pre-read, the ambiguous read-back, the read after a refusal), and
+  when the mutation's own answer names a foreign base, `Enqueue` returns `ForeignQueueError`, which unwraps to
+  `ErrIncomplete` and never to `ErrConflict` (an entry may exist). Only in the last case, where the answer shows the
+  factory queued it there, `Enqueue` first sends one best-effort `dequeuePullRequest` with the queue token and ignores
+  its outcome except to log it. A pre-existing foreign entry, a refusal and an ambiguous read-back get no dequeue:
+  nothing shows the factory queued it. `ErrConflict` from `Enqueue` means no queue entry was caused, and a request-level
+  409 on a read is `ErrIncomplete`, because `ErrConflict` comes only from a validated read. The preventive base fence is
+  a follow-up (before WI-19a).
+- **`Dequeue`.** The pre-read says unknown (`ErrNotFound`), queued on a branch other than the default one
+  (`ForeignQueueError`, `ErrIncomplete`) or not queued (`ErrInvalid`) with no mutation. The mutation is
+  sent once and never retried. An ambiguous outcome is read back: out of the queue is success, still queued returns the
+  original error. A refusal is read back once and is never success: a known pull request that is not queued is
+  `ErrInvalid`, an unknown one `ErrNotFound`, otherwise the refusal is returned. No caller wires `Dequeue`: whether a halt dequeues pull requests from GitHub's merge queue is the
+  owner's open decision #145 (WI-18u).
+- **`QueueEntries`.** It lists the default branch's queue (state `QUEUED` with no merge commit is `QueueQueued`, a built
+  entry is `QueueInGroup`), sorted by pull request, and refuses what `MergeGroups` refuses. GitHub's list holds no
+  removed or merged entries, so absent means "no active entry observed". Consumers treat absent, removed and merged
+  alike, and a merge is proved by the pull request's state and `ObservedMerges`, never by the list. It shares
+  `MergeGroups`'s chain checks (two entries sharing a merge commit, or an entry based on a non-previous candidate, are
+  `ErrIncomplete`).
+
 ### To confirm live (WI-40)
 
+- The `merge_queues` permission's name and level, and that the queue token needs nothing more.
+- A disposable-repository matrix, varying one grant at a time (and repeated on the qualified GHES version): the writer
+  enqueues, the reader observes, the writer dequeues, and the reader is denied both writes.
+- Whether the read token can read `mergeQueueEntry` without `merge_queues: read`.
+- The error types for an `expectedHeadOid` mismatch and for an already-queued pull request.
+- The answer shapes of both mutations.
+- A live push and a live retarget between the pre-read and the mutation.
 - The `mergeQueue` entries' `baseCommit` chaining and the parent order of `headCommit`.
 - Whether the read token can read `mergeQueue`.
 - What `mergedBy` is for a queue merge.
@@ -335,8 +411,8 @@ The auditor is a separate GitHub App, installation and key, wired by `--github-a
   (it reads the issue after a 404 to tell them apart).
 - **`WritePermissions()`**: `metadata: read`, `issues: write`, `checks: write`. `issues: write` covers conversation
   comments on issues and pull requests and labels. `checks: write` covers check runs. `pull_requests` is absent until
-  an operation needs it. `contents` is absent until WI-12g and WI-12h bring their own specs. `workflows` is never
-  granted (SEC-3). Reading and writing use two token sources, so a read-only token is never one that can write.
+  an operation needs it. `contents` is absent until WI-12h brings its own spec, and the merge queue has its own token
+  (`QueuePermissions`, see "Merge queue writes"). `workflows` is never granted (SEC-3). Reading and writing use two token sources, so a read-only token is never one that can write.
 - **Stricter mint validation.** Besides refusing a grant that was not requested or is higher than requested, the
   answer must hold every requested permission at exactly the requested level, else the error names the permission
   (never the token). A downgraded or missing grant stops startup instead of failing at the first write.
@@ -354,7 +430,6 @@ The auditor is a separate GitHub App, installation and key, wired by `--github-a
 | Item | Goes to |
 | --- | --- |
 | Keyed `CreateIssue`, `UpdateIssueBody`, `SetIssueType`, `AddSubIssue`, the idempotency marker and the `forge.IssueWriter` compile-time assertion. Needs lookup-only recovery and durable create intent first. | WI-12j |
-| `MergeQueue` | WI-12g |
 | `BranchPusher` | WI-12h |
 | The harness public key (WI-16) and the artifact reads (`lightsout-oracle-report` and `.sig`), which need a read interface in `internal/forge` | WI-12i |
 
@@ -389,8 +464,9 @@ and the clients built, then the scope, audit log, authorizer, the halt service, 
 auditor, when configured) and the router (halt verbs only: the verify and activation verbs wait for WI-36c, #123, and
 WI-19 adds issue verbs), event handlers, loop and HTTP handler. The loop's tasks include `verify-revoke-halted`. Only
 then does `server.Run` verify the audit chains against the checkpoints, and only after that does it listen. The write
-client posts the halt notices and verify's check runs and labels. Verify's queue writes (`Enqueue`, `QueueEntries`) answer
-an error until WI-12g.
+client posts the halt notices and verify's check runs and labels. Verify's `QueueEntries` reads through the read client
+and its `Enqueue` goes to the `QueueWriter`, whose token is minted on first use (see "Merge queue writes"). `Dequeue` is
+not exposed.
 
 ## Plan for 12c
 

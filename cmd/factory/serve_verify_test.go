@@ -91,7 +91,7 @@ func (f *fakeGitHub) verifyRoutes(mux *http.ServeMux) {
 		f.mu.Lock()
 		showEmpty := f.emptyBypassToAll
 		f.mu.Unlock()
-		if showEmpty || r.Header.Get("Authorization") == "Bearer "+installationToken(len(github.AuditorPermissions())) {
+		if showEmpty || r.Header.Get("Authorization") == "Bearer "+installationToken(github.AuditorPermissions()) {
 			fmt.Fprintf(w, `{"id":%s,"enforcement":"active","bypass_actors":[]}`, r.PathValue("n"))
 			return
 		}
@@ -247,7 +247,7 @@ func TestServe_VerifyWritesAdmissionCheckWithWriterToken_PIP2(t *testing.T) {
 	if runs[0]["conclusion"] != "failure" || !strings.Contains(fmt.Sprint(out["title"]), "Install rules refused") {
 		t.Errorf("check = %v, want a failure naming the refused install rules", runs[0])
 	}
-	writeTok := "Bearer " + installationToken(len(github.WritePermissions()))
+	writeTok := "Bearer " + installationToken(github.WritePermissions())
 	n := 0
 	for _, q := range r.gh.allSeen() {
 		if q.Method == http.MethodPost && (q.Path == "/repositories/7/check-runs" || strings.HasSuffix(q.Path, "/labels")) {
@@ -340,8 +340,8 @@ func TestServe_AuditorTokenUsedOnlyForRulesetGETs_SEC2(t *testing.T) {
 	run := r.start(listen(t))
 	r.warmAndOpen(run)
 	r.stop(run)
-	auditorTok := "Bearer " + installationToken(len(github.AuditorPermissions()))
-	if auditorTok == "Bearer "+installationToken(len(github.WritePermissions())) || auditorTok == "Bearer "+installationToken(len(github.ReadPermissions())) {
+	auditorTok := "Bearer " + installationToken(github.AuditorPermissions())
+	if auditorTok == "Bearer "+installationToken(github.WritePermissions()) || auditorTok == "Bearer "+installationToken(github.ReadPermissions()) {
 		t.Fatal("the token sets give the same token: this test cannot tell them apart")
 	}
 	rulesetGETs, branchGETs := 0, 0
@@ -746,7 +746,7 @@ func TestServe_RevokeHaltedTaskRevokesPublishedPass_SEC6(t *testing.T) {
 	if err = task.Run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	writeTok := "Bearer " + installationToken(len(github.WritePermissions()))
+	writeTok := "Bearer " + installationToken(github.WritePermissions())
 	var found bool
 	for _, q := range r.gh.requestsSeen() {
 		if q.Method == http.MethodPost && q.Path == "/repositories/7/check-runs" {

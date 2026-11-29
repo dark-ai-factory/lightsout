@@ -70,6 +70,10 @@ type fakeGitHub struct {
 	emptyBypassToAll bool
 	// commentBody, when set, is the body of every issue comment the fake serves.
 	commentBody string
+	// gqlSeen is every GraphQL request with the token it carried. enqueued is set once the fake accepted an
+	// enqueue mutation for pull request 9.
+	gqlSeen  []gqlRequest
+	enqueued bool
 	// queued, when set, is the merge commit of the one queue entry (pull request 9) the fake's merge queue shows.
 	queued string
 	rules  string
@@ -81,6 +85,9 @@ type fakeGitHub struct {
 	runs   []map[string]any
 	labels map[int][]string
 }
+
+// gqlRequest is a GraphQL request the fake received.
+type gqlRequest struct{ Query, Auth, ID, Head string }
 
 // fakeIssue is one issue of the fake GitHub: a pull request has the pull_request member and the PullRequest node type.
 type fakeIssue struct{ pr bool }
@@ -197,7 +204,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"token": installationToken(len(req.Permissions)), "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"token": installationToken(req.Permissions), "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 			"permissions": perms, "repository_selection": "selected", "repositories": repos,
 		})
 	})
@@ -218,10 +225,37 @@ func (f *fakeGitHub) graphql(w http.ResponseWriter, r *http.Request) {
 		Query     string `json:"query"`
 		Variables struct {
 			IDs []string `json:"ids"`
+			ID  string   `json:"id"`
+			H   string   `json:"h"`
+			Num int      `json:"num"`
 		} `json:"variables"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&in)
+	f.mu.Lock()
+	f.gqlSeen = append(f.gqlSeen, gqlRequest{Query: in.Query, Auth: r.Header.Get("Authorization"), ID: in.Variables.ID, Head: in.Variables.H})
+	f.mu.Unlock()
 	switch {
+	case strings.Contains(in.Query, "enqueuePullRequest"):
+		f.mu.Lock()
+		f.enqueued = true
+		f.mu.Unlock()
+		fmt.Fprintf(w, `{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"state":"QUEUED","headCommit":null,`+
+			`"pullRequest":{"number":9,"headRefOid":%q,"baseRefName":"main","repository":{"databaseId":7}}}}}}`, in.Variables.H)
+		return
+	case strings.Contains(in.Query, "pullRequest(number:"):
+		if in.Variables.Num != 9 {
+			_, _ = io.WriteString(w, `{"data":{"repository":{"databaseId":7,"pullRequest":null}},"errors":[{"type":"NOT_FOUND","path":["repository","pullRequest"]}]}`)
+			return
+		}
+		f.mu.Lock()
+		entry := "null"
+		if f.enqueued {
+			entry = `{"state":"QUEUED","headCommit":null}`
+		}
+		f.mu.Unlock()
+		fmt.Fprintf(w, `{"data":{"repository":{"databaseId":7,"defaultBranchRef":{"name":"main"},"pullRequest":{"id":"PR_9","number":9,"state":"OPEN","isDraft":false,`+
+			`"baseRefName":"main","headRefOid":%q,"mergeQueueEntry":%s}}}}`, prHeadSHA, entry)
+		return
 	case strings.Contains(in.Query, "mergeQueue"):
 		f.mu.Lock()
 		queued := f.queued
@@ -266,6 +300,12 @@ func (f *fakeGitHub) graphql(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
+func (f *fakeGitHub) graphqlSeen() []gqlRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.gqlSeen)
+}
+
 func (f *fakeGitHub) record(r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -284,9 +324,16 @@ func (f *fakeGitHub) appRequests() int {
 	return f.appHits
 }
 
-// installationToken is the token the fake hands for a set of n permissions. The write and read sets have different
-// sizes, so each gets a distinct token and a test can tell which one a request carried.
-func installationToken(n int) string { return "ghs_secret_installation_token_" + strconv.Itoa(n) }
+// installationToken is the token the fake hands for a permission set. It is derived from the sorted k=v pairs, so
+// every distinct set gets a distinct token and a test can tell which one a request carried.
+func installationToken(perms map[string]string) string {
+	pairs := make([]string, 0, len(perms))
+	for k, v := range perms {
+		pairs = append(pairs, k+"="+v)
+	}
+	slices.Sort(pairs)
+	return "ghs_secret_installation_token_" + strings.Join(pairs, ",")
+}
 
 func (f *fakeGitHub) tokenRequests() []tokenBody {
 	f.mu.Lock()
@@ -573,6 +620,111 @@ func TestServe_WriteTokenRequestPermissionsExact_SEC3(t *testing.T) {
 	}
 }
 
+// forge is the forge verify sees, built from the app's clients.
+func (a *serveApp) forge() verifyForge {
+	return verifyForge{Client: a.reader, writer: a.writer, queue: a.queue}
+}
+
+func TestServe_QueueTokenMintedOnFirstEnqueue_SEC3(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	if n := len(r.gh.tokenRequests()); n != 2 {
+		t.Fatalf("%d token requests at start, want the read and write ones only", n)
+	}
+	if _, err = app.forge().Enqueue(t.Context(), "7", 9, prHeadSHA); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	reqs := r.gh.tokenRequests()
+	if len(reqs) != 3 {
+		t.Fatalf("%d token requests after the first Enqueue, want exactly one more", len(reqs))
+	}
+	if diff := cmp.Diff(github.QueuePermissions(), reqs[2].Permissions); diff != "" {
+		t.Errorf("the queue token's permissions (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]int64{7, 8}, reqs[2].RepositoryIDs); diff != "" {
+		t.Errorf("the queue token's repositories (-want +got):\n%s", diff)
+	}
+	if _, err = app.forge().Enqueue(t.Context(), "7", 9, prHeadSHA); err != nil {
+		t.Fatalf("second Enqueue: %v", err)
+	}
+	if n := len(r.gh.tokenRequests()); n != 3 {
+		t.Errorf("%d token requests after the second Enqueue, want the queue token reused", n)
+	}
+}
+
+func TestServe_QueueGrantMissingFailsEnqueueNotStart_SEC3(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	r.gh.omitGrant = "merge_queues"
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatalf("buildServe with the queue grant missing: %v", err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	if _, err = app.forge().Enqueue(t.Context(), "7", 9, prHeadSHA); err == nil {
+		t.Fatal("Enqueue succeeded without the merge_queues grant")
+	}
+	if errors.Is(err, forge.ErrConflict) {
+		t.Fatalf("a missing grant is ErrConflict, which callers read as nothing to enqueue: %v", err)
+	}
+	for _, q := range r.gh.graphqlSeen() {
+		if strings.Contains(q.Query, "enqueuePullRequest") {
+			t.Errorf("a mutation was sent without a queue token: %+v", q)
+		}
+	}
+}
+
+func TestServe_VerifyEnqueueUsesQueueWriter_INTG1(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	vf := app.forge()
+	entries, err := vf.QueueEntries(t.Context(), "7")
+	if err != nil {
+		t.Fatalf("QueueEntries: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("QueueEntries = %v, want none", entries)
+	}
+	if n := len(r.gh.tokenRequests()); n != 2 {
+		t.Errorf("QueueEntries minted a token: %d requests, want the 2 of the start", n)
+	}
+	entry, err := vf.Enqueue(t.Context(), "7", 9, prHeadSHA)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if want := (forge.QueueEntry{Repo: "7", PR: 9, HeadSHA: prHeadSHA, State: forge.QueueQueued}); entry != want {
+		t.Errorf("entry = %+v, want %+v", entry, want)
+	}
+	queueTok := "Bearer " + installationToken(github.QueuePermissions())
+	readTok := "Bearer " + installationToken(github.ReadPermissions())
+	var mutations int
+	for _, q := range r.gh.graphqlSeen() {
+		if strings.Contains(q.Query, "enqueuePullRequest") {
+			mutations++
+			if q.Auth != queueTok || q.ID != "PR_9" || q.Head != prHeadSHA {
+				t.Errorf("mutation = %+v, want the queue token %q on PR_9 at %s", q, queueTok, prHeadSHA)
+			}
+			continue
+		}
+		if q.Auth != readTok {
+			t.Errorf("a read carried %q, want the read token", q.Auth)
+		}
+	}
+	if mutations != 1 {
+		t.Errorf("%d enqueue mutations, want 1", mutations)
+	}
+}
+
 // countingListener counts Accept calls, to prove that nothing ever served on it.
 type countingListener struct {
 	net.Listener
@@ -640,8 +792,8 @@ func TestServe_ReaderAndWriterTokensArePinned_SEC3(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = app.close() })
-	writeTok := "Bearer " + installationToken(len(github.WritePermissions()))
-	readTok := "Bearer " + installationToken(len(github.ReadPermissions()))
+	writeTok := "Bearer " + installationToken(github.WritePermissions())
+	readTok := "Bearer " + installationToken(github.ReadPermissions())
 	if writeTok == readTok {
 		t.Fatal("the read and write sets give the same token: this test cannot tell them apart")
 	}

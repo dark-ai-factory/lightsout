@@ -84,6 +84,9 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		{"CON-4_cannot_update_foreign_check_run", testUpdateForeignCheckRun},
 		{"INTG-1_enqueue_stale_head_conflicts", testEnqueueStale},
 		{"INTG-1_enqueue_refuses_merged_pull_request", testEnqueueMerged},
+		{"INTG-1_enqueue_already_queued_returns_its_entry", testEnqueueAlreadyQueued},
+		{"INTG-1_enqueue_malformed_head_is_invalid", testEnqueueMalformedHead},
+		{"INTG-1_dequeue_unqueued_is_invalid", testDequeueUnqueued},
 		{"INTG-1_push_to_queued_pull_request_removes_it", testPushRemovesFromQueue},
 		{"INTG-1_dequeue_grouped_pull_request_fails_group", testDequeue},
 		{"INTG-1_group_candidate_is_a_readable_commit", testGroupCandidate},
@@ -1436,6 +1439,75 @@ func (e *env) entry(pr int) forge.QueueEntry {
 	return forge.QueueEntry{}
 }
 
+// maybeEntry is the entry listed for pr, if any. A forge may omit removed and merged entries.
+func (e *env) maybeEntry(pr int) (forge.QueueEntry, bool) {
+	e.t.Helper()
+	for _, q := range try(e.h.QueueEntries(e.ctx(), e.repo)).get(e.t) {
+		if q.PR == pr {
+			return q, true
+		}
+	}
+	return forge.QueueEntry{}, false
+}
+
+// removedFromQueue passes when pr has no entry or its entry is removed (INTG-1).
+func (e *env) removedFromQueue(pr int) {
+	e.t.Helper()
+	if q, ok := e.maybeEntry(pr); ok && q.State != forge.QueueRemoved {
+		e.t.Fatalf("entry of PR %d = %+v, want absent or removed", pr, q)
+	}
+}
+
+// mergedOutOfQueue passes when pr has no entry or its entry is merged (INTG-1).
+func (e *env) mergedOutOfQueue(pr int) {
+	e.t.Helper()
+	if q, ok := e.maybeEntry(pr); ok && q.State != forge.QueueMerged {
+		e.t.Fatalf("entry of PR %d = %+v, want absent or merged", pr, q)
+	}
+}
+
+func testEnqueueAlreadyQueued(e *env) {
+	t := e.t
+	pr := e.openPR("feature")
+	try(e.h.Enqueue(e.ctx(), e.repo, pr.Number, pr.HeadSHA)).get(t)
+	again := try(e.h.Enqueue(e.ctx(), e.repo, pr.Number, pr.HeadSHA)).get(t)
+	// The entry's state may differ from the first call's (a forge can move it on), so only what is fixed is checked.
+	if again.PR != pr.Number || again.HeadSHA != pr.HeadSHA || (again.State != forge.QueueQueued && again.State != forge.QueueInGroup) {
+		t.Fatalf("second enqueue returned %+v, want PR %d at %s, queued or in a group", again, pr.Number, pr.HeadSHA)
+	}
+	// A forge's list may lag behind its writes, so at most one entry for the pull request is required.
+	n := 0
+	for _, qe := range try(e.h.QueueEntries(e.ctx(), e.repo)).get(t) {
+		if qe.PR == pr.Number {
+			n++
+		}
+	}
+	if n > 1 {
+		t.Fatalf("%d queue entries for the pull request after enqueueing twice, want at most 1", n)
+	}
+}
+
+func testEnqueueMalformedHead(e *env) {
+	t := e.t
+	pr := e.openPR("feature")
+	for _, sha := range []string{"", "abc", strings.ToUpper(pr.HeadSHA), pr.HeadSHA[:39], pr.HeadSHA + "0"} {
+		_, err := e.h.Enqueue(e.ctx(), e.repo, pr.Number, sha)
+		wantErr(t, err, forge.ErrInvalid)
+	}
+	_, err := e.h.Enqueue(e.ctx(), e.repo, 0, pr.HeadSHA)
+	wantErr(t, err, forge.ErrInvalid)
+	if n := len(try(e.h.QueueEntries(e.ctx(), e.repo)).get(t)); n != 0 {
+		t.Fatalf("a refused enqueue left %d queue entries", n)
+	}
+}
+
+func testDequeueUnqueued(e *env) {
+	t := e.t
+	pr := e.openPR("feature")
+	wantErr(t, e.h.Dequeue(e.ctx(), e.repo, pr.Number), forge.ErrInvalid)
+	wantErr(t, e.h.Dequeue(e.ctx(), e.repo, pr.Number+1000), forge.ErrNotFound)
+}
+
 func testEnqueueStale(e *env) {
 	t := e.t
 	pr := e.openPR("feature")
@@ -1471,9 +1543,7 @@ func testPushRemovesFromQueue(e *env) {
 	e.enqueue(pr)
 	y := e.commit(pr.HeadSHA, "newer", blob("feature.txt", "v2"))
 	check(t, e.h.SetRef(e.ctx(), e.repo, "refs/heads/feature", y))
-	if q := e.entry(pr.Number); q.State != forge.QueueRemoved {
-		t.Fatalf("entry after a push to the queued PR = %+v, want removed", q)
-	}
+	e.removedFromQueue(pr.Number)
 }
 
 func (e *env) groupState(sha string) forge.GroupState {
@@ -1502,9 +1572,7 @@ func testDequeue(e *env) {
 	e.enqueue(a, b)
 	g := try(qs.FormGroup(e.ctx(), e.repo, []int{a.Number, b.Number}, [][]gittree.Entry{tree("a"), tree("a", "b")})).get(t)
 	check(t, e.h.Dequeue(e.ctx(), e.repo, a.Number))
-	if q := e.entry(a.Number); q.State != forge.QueueRemoved {
-		t.Fatalf("dequeued entry = %+v", q)
-	}
+	e.removedFromQueue(a.Number)
 	if st := e.groupState(g.CandidateSHA); st == forge.GroupActive {
 		t.Fatal("the group stayed active after a member was dequeued")
 	}
@@ -1519,9 +1587,7 @@ func testDequeue(e *env) {
 	if st := e.groupState(g2.CandidateSHA); st == forge.GroupActive {
 		t.Fatal("the group stayed active after a member's head moved")
 	}
-	if q := e.entry(d.Number); q.State != forge.QueueRemoved {
-		t.Fatalf("pushed entry = %+v", q)
-	}
+	e.removedFromQueue(d.Number)
 	if q := e.entry(c.Number); q.State != forge.QueueQueued {
 		t.Fatalf("surviving member = %+v, want queued again", q)
 	}
@@ -1604,8 +1670,9 @@ func testEject(e *env) {
 	if e.groupState(g.CandidateSHA) == forge.GroupActive || e.groupState(ng.CandidateSHA) != forge.GroupActive {
 		t.Fatal("old group must fail and the new one be active")
 	}
-	if q := e.entry(b.Number); q.State != forge.QueueRemoved || q.HeadSHA != b.HeadSHA {
-		t.Fatalf("ejected entry = %+v, want removed at head %s", q, b.HeadSHA)
+	e.removedFromQueue(b.Number)
+	if q, ok := e.maybeEntry(b.Number); ok && q.HeadSHA != b.HeadSHA {
+		t.Fatalf("ejected entry = %+v, want head %s", q, b.HeadSHA)
 	}
 	if q := e.entry(a.Number); q.State != forge.QueueInGroup {
 		t.Fatalf("remaining entry = %+v, want in group", q)
@@ -1683,9 +1750,7 @@ func testRecordMergeSettlesGroup(e *env) {
 		if got := try(e.h.GetPullRequest(e.ctx(), e.repo, pr.Number)).get(t); got.State != forge.PRMerged {
 			t.Errorf("PR %d = %+v, want merged", pr.Number, got)
 		}
-		if q := e.entry(pr.Number); q.State != forge.QueueMerged {
-			t.Errorf("entry = %+v, want merged", q)
-		}
+		e.mergedOutOfQueue(pr.Number)
 	}
 	if n := len(try(e.h.ObservedMerges(e.ctx(), e.repo)).get(t)); n != 2 {
 		t.Fatalf("ObservedMerges = %d, want one per member", n)
@@ -1723,9 +1788,7 @@ func testRetarget(e *env) {
 	if pr := try(e.h.GetPullRequest(e.ctx(), e.repo, a.Number)).get(t); pr.BaseRef != "release" {
 		t.Fatalf("PR = %+v", pr)
 	}
-	if q := e.entry(a.Number); q.State != forge.QueueRemoved {
-		t.Fatalf("retargeted entry = %+v, want removed", q)
-	}
+	e.removedFromQueue(a.Number)
 	wantErr(t, qs.RetargetPullRequest(e.ctx(), e.repo, a.Number, "no-such-branch"), forge.ErrNotFound)
 }
 
@@ -1739,9 +1802,7 @@ func testQueueValidation(e *env) {
 	check(t, qs.SetPullRequestDraft(e.ctx(), e.repo, pr.Number, false))
 	e.enqueue(pr)
 	check(t, qs.ClosePullRequest(e.ctx(), e.repo, pr.Number))
-	if q := e.entry(pr.Number); q.State != forge.QueueRemoved {
-		t.Fatalf("closing a queued PR left %+v", q)
-	}
+	e.removedFromQueue(pr.Number)
 	_, err = e.h.Enqueue(e.ctx(), e.repo, pr.Number, pr.HeadSHA)
 	wantErr(t, err, forge.ErrConflict)
 	// Groups follow the pull requests' own base branch: members on different bases cannot share one.
@@ -1764,9 +1825,7 @@ func testObservedMerges(e *env) {
 	if len(ms) != 1 || ms[0].PR != pr.Number || ms[0].MergedCommit != merged || ms[0].MergedBy.ID != e.author.ID || ms[0].At.IsZero() {
 		t.Fatalf("ObservedMerges = %+v", ms)
 	}
-	if q := e.entry(pr.Number); q.State != forge.QueueMerged {
-		t.Fatalf("entry = %+v", q)
-	}
+	e.mergedOutOfQueue(pr.Number)
 }
 
 func testPushPolicy(e *env) {
@@ -2023,9 +2082,7 @@ func testPullRequestStateChanges(e *env) {
 	pr := e.openPR("feature")
 	e.enqueue(pr)
 	check(t, qs.SetPullRequestDraft(e.ctx(), e.repo, pr.Number, true))
-	if q := e.entry(pr.Number); q.State != forge.QueueRemoved {
-		t.Fatalf("converting a queued PR to a draft left %+v", q)
-	}
+	e.removedFromQueue(pr.Number)
 	check(t, qs.ClosePullRequest(e.ctx(), e.repo, pr.Number))
 	wantErr(t, qs.ClosePullRequest(e.ctx(), e.repo, pr.Number), forge.ErrConflict)
 	// A ref name must be a full one.

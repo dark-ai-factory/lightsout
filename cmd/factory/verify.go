@@ -25,19 +25,16 @@ import (
 // permRead is the read level of a GitHub permission.
 const permRead = "read"
 
-// errQueueUnwired is what verify's queue writes answer until WI-12g, which adds Enqueue and QueueEntries with their own
-// write token.
-var errQueueUnwired = errors.New("the merge queue writes are not wired (WI-12g)")
-
 // errProposalGatesUnwired is what the proposal gate evidence answers until WI-11b.
 var errProposalGatesUnwired = errors.New("the contract proposal gate evidence is not wired (WI-11b)")
 
-// verifyForge is the forge verify sees: every read goes to the read client and the three writes verify makes go to the
-// write client. The merge queue writes are not wired: WI-12g adds QueueEntries and Enqueue with their own write token,
-// and verify reaches them only for a factory pull request of a plan, which needs WI-19a.
+// verifyForge is the forge verify sees: every read (QueueEntries included) goes to the read client, the three writes
+// verify makes go to the write client and Enqueue goes to the queue writer, with its own token. Dequeue is not
+// exposed (decision #145). Verify reaches Enqueue only for a factory pull request of a plan, which needs WI-19a.
 type verifyForge struct {
 	*github.Client
 	writer *github.Client
+	queue  *github.QueueWriter
 }
 
 func (f verifyForge) CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge.CheckRunInput) (forge.CheckRun, error) {
@@ -52,12 +49,8 @@ func (f verifyForge) RemoveLabel(ctx context.Context, repo forge.RepoID, number 
 	return f.writer.RemoveLabel(ctx, repo, number, label)
 }
 
-func (verifyForge) QueueEntries(context.Context, forge.RepoID) ([]forge.QueueEntry, error) {
-	return nil, errQueueUnwired
-}
-
-func (verifyForge) Enqueue(context.Context, forge.RepoID, int, string) (forge.QueueEntry, error) {
-	return forge.QueueEntry{}, errQueueUnwired
+func (f verifyForge) Enqueue(ctx context.Context, repo forge.RepoID, pr int, expectedHeadSHA string) (forge.QueueEntry, error) {
+	return f.queue.Enqueue(ctx, repo, pr, expectedHeadSHA)
 }
 
 // refusedProposalGates answers that no gate evidence exists, so no contract proposal activates. The production CON-6
@@ -220,7 +213,7 @@ func newVerifier(ctx context.Context, o *serveOptions, env serveEnv, w *wiring, 
 		return nil, fmt.Errorf("activator: %w", err)
 	}
 	v, err := verify.New(verify.Deps{
-		Store: w.st, Forge: verifyForge{Client: gc.reader, writer: gc.writer}, Rules: rules, Policy: act, Proposals: act,
+		Store: w.st, Forge: verifyForge{Client: gc.reader, writer: gc.writer, queue: gc.queue}, Rules: rules, Policy: act, Proposals: act,
 		Install: staticInstall{cfg: w.cfg}, Plans: noPlans{}, Reviews: noReviews{}, Identities: gc.reader, Denials: parts.audit,
 		Halt: parts.gate, Repos: parts.scope, Clock: env.Now, Logger: env.Logger,
 	}, verify.Config{

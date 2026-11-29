@@ -99,7 +99,9 @@ type serveApp struct {
 	writer *github.Client
 	// reader holds the read token. Its write methods fail before any request (SEC-3).
 	reader *github.Client
-	st     store.Store
+	// queue is the merge queue: reads through the reader and Enqueue and Dequeue with the queue token.
+	queue *github.QueueWriter
+	st    store.Store
 	// tasks are the loop's periodic tasks.
 	tasks []loop.Task
 }
@@ -317,8 +319,8 @@ func redact(err error, secrets ...string) error {
 }
 
 // buildServe builds the control plane, in an order that opens the listener last: configuration, store, GitHub
-// credentials (both tokens are minted now, so a bad key, a missing grant or a wrong App ID stops the start), then the
-// loop and the HTTP surface. server.Run then verifies the audit chains before it listens.
+// credentials (the read and write tokens are minted now, so a bad key, a missing grant or a wrong App ID stops the
+// start; the merge-queue token is minted on its first use), then the loop and the HTTP surface. server.Run then verifies the audit chains before it listens.
 func buildServe(ctx context.Context, o serveOptions, env serveEnv) (*serveApp, error) {
 	startedAt := env.Now()
 	// (a) the install config, the secrets and the store.
@@ -435,16 +437,19 @@ type wiring struct {
 	startedAt time.Time
 }
 
-// githubClients are the two GitHub clients: the reader holds the read token and the writer the write token.
+// githubClients are the GitHub clients: the reader holds the read token, the writer the write token and the queue
+// writer the merge-queue token (it reads through the reader).
 type githubClients struct {
 	reader, writer *github.Client
+	queue          *github.QueueWriter
 	appID          string
 	// botID is the forge ID of the App's bot account: the author of every comment the factory posts.
 	botID string
 }
 
-// connectGitHub proves the credentials and builds both clients. It mints both tokens, so a bad key, a missing or
-// downgraded grant, a revoked installation or a wrong App ID stops the start here, before anything listens.
+// connectGitHub proves the credentials and builds the clients. It mints the read and write tokens, so a bad key, a
+// missing or downgraded grant, a revoked installation or a wrong App ID stops the start here, before anything
+// listens. The merge-queue token is not minted here (see below).
 func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*githubClients, error) {
 	ts, err := github.NewTokenSources(github.TokenConfig{
 		AppID: o.appID, Key: w.key, BaseURL: o.apiURL, HTTPClient: env.HTTPClient, Clock: env.Now, Logger: env.Logger,
@@ -467,6 +472,13 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	if err != nil {
 		return nil, err
 	}
+	queue, err := ts.Source(github.TokenSpec{InstallationID: w.installationID, RepoIDs: w.repos, Permissions: github.QueuePermissions()})
+	if err != nil {
+		return nil, err
+	}
+	// The queue token is minted on first use, not here: Enqueue has no reachable caller until WI-19a, and the grant
+	// set (merge_queues) awaits live confirmation in WI-40, so a startup mint would stop a start that nothing needs.
+	// Add "queue" to this loop when WI-19a wires Enqueue.
 	for name, src := range map[string]*github.TokenSource{permRead: read, "write": write} {
 		if _, err = src.Token(ctx); err != nil {
 			return nil, fmt.Errorf("mint the %s token: %w", name, err)
@@ -492,6 +504,11 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	c := &githubClients{appID: appIDText, reader: reader, botID: bot.ID}
 	// The write token has no contents grant, so the reader answers "does this commit exist" for a 422 on a check run.
 	if c.writer, err = mk(write, github.Factory{AppID: appIDText, BotID: bot.ID}, reader); err != nil {
+		return nil, err
+	}
+	if c.queue, err = github.NewQueueWriter(github.QueueWriterConfig{
+		BaseURL: o.apiURL, GraphQLURL: o.graphqlURL, Tokens: queue, Reader: reader, HTTPClient: env.HTTPClient, Clock: env.Now, Logger: env.Logger,
+	}); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -582,7 +599,7 @@ func wire(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*serve
 	if err != nil {
 		return nil, err
 	}
-	return &serveApp{srv: srv, writer: gc.writer, reader: gc.reader, st: w.st, tasks: tasks}, nil
+	return &serveApp{srv: srv, writer: gc.writer, reader: gc.reader, queue: gc.queue, st: w.st, tasks: tasks}, nil
 }
 
 // staticInstall serves the install config loaded at startup, as the halt service's source of the current config.

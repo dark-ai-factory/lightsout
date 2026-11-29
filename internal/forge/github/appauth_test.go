@@ -705,6 +705,23 @@ func TestUnauthorizedAnswerRefreshesTheToken(t *testing.T) { // SEC-10
 	}
 }
 
+func TestQueuePermissions_MergeQueuesOnly_SEC3(t *testing.T) {
+	t.Parallel()
+	got := github.QueuePermissions()
+	want := map[string]string{"metadata": "read", "pull_requests": "read", "merge_queues": "write"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("QueuePermissions mismatch (-want +got):\n%s", diff)
+	}
+	for _, never := range []string{"contents", "workflows", "issues", "checks"} {
+		if _, ok := got[never]; ok {
+			t.Errorf("the queue token asks for %s", never)
+		}
+	}
+	if got["merge_queues"] != "write" {
+		t.Errorf("merge_queues = %q, want write", got["merge_queues"])
+	}
+}
+
 func TestWritePermissions_ExactLeastPrivilege_SEC3(t *testing.T) {
 	t.Parallel()
 	want := map[string]string{"metadata": "read", "issues": "write", "checks": "write"}

@@ -338,3 +338,66 @@ func TestObservedMerges_NullOrMissingNodesIncomplete_SEC2(t *testing.T) {
 		}
 	})
 }
+
+func TestQueueEntries_StatesAndOrder_INTG1(t *testing.T) {
+	t.Parallel()
+	q := queueFixture(t, 1000, 3,
+		qEntry(2, "AWAITING_CHECKS", 9, qHead2, qMerge1, qMerge2, qMerge1, qHead2),
+		qEntry(3, "QUEUED", 12, qHead3, "", ""),
+		qEntry(1, "MERGEABLE", 7, qHead1, qBase, qMerge1, qBase, qHead1))
+	got, err := q.f.client().QueueEntries(t.Context(), repoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []forge.QueueEntry{
+		{Repo: repoID, PR: 7, HeadSHA: qHead1, State: forge.QueueInGroup},
+		{Repo: repoID, PR: 9, HeadSHA: qHead2, State: forge.QueueInGroup},
+		{Repo: repoID, PR: 12, HeadSHA: qHead3, State: forge.QueueQueued},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("entries (-want +got):\n%s", diff)
+	}
+
+	f := graphqlFixture(t, "main", `{"data":{"repository":{"databaseId":1000,"mergeQueue":null}}}`)
+	got, err = f.client().QueueEntries(t.Context(), repoID)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("QueueEntries with no queue = %#v, %v, want an empty non-nil list", got, err)
+	}
+}
+
+func TestQueueEntries_RefusesWhatMergeGroupsRefuses_PIP2(t *testing.T) {
+	t.Parallel()
+	good1 := qEntry(1, "AWAITING_CHECKS", 7, qHead1, qBase, qMerge1, qBase, qHead1)
+	tests := []struct {
+		name  string
+		dbID  int
+		total int
+		nodes []string
+	}{
+		{"parent 1 is not the head", 1000, 1, []string{qEntry(1, "AWAITING_CHECKS", 7, qHead1, qBase, qMerge1, qBase, qHead2)}},
+		{"null pull request", 1000, 1, []string{`{"position":1,"state":"QUEUED","pullRequest":null,"baseCommit":null,"headCommit":null}`}},
+		{"null head commit awaiting checks", 1000, 1, []string{qEntry(1, "AWAITING_CHECKS", 7, qHead1, qBase, "")}},
+		{"duplicate PR", 1000, 2, []string{good1, qEntry(2, "AWAITING_CHECKS", 7, qHead1, qMerge1, qMerge2, qMerge1, qHead1)}},
+		{"position zero", 1000, 1, []string{qEntry(0, "QUEUED", 7, qHead1, "", "")}},
+		{"total missing", 1000, -1, []string{good1}},
+		{"total over the cap", 1000, 101, []string{good1}},
+		{"database id mismatch", 999, 1, []string{good1}},
+		{"malformed head", 1000, 1, []string{qEntry(1, "QUEUED", 7, "ABC", "", "")}},
+		{"built entry in an unknown state", 1000, 1, []string{qEntry(1, "WEIRD", 7, qHead1, qBase, qMerge1, qBase, qHead1)}},
+		{"two entries share a merge commit", 1000, 2, []string{good1, qEntry(2, "AWAITING_CHECKS", 8, qHead2, qMerge1, qMerge1, qMerge1, qHead2)}},
+		{"an entry based on an earlier candidate that is not the previous one", 1000, 3, []string{
+			good1,
+			qEntry(2, "AWAITING_CHECKS", 8, qHead2, qMerge1, qMerge2, qMerge1, qHead2),
+			qEntry(3, "AWAITING_CHECKS", 9, qHead3, qMerge1, qMerge3, qMerge1, qHead3),
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := queueFixture(t, tc.dbID, tc.total, tc.nodes...)
+			if got, err := q.f.client().QueueEntries(t.Context(), repoID); !errors.Is(err, forge.ErrIncomplete) {
+				t.Fatalf("QueueEntries = %+v, %v, want ErrIncomplete", got, err)
+			}
+		})
+	}
+}

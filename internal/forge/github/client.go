@@ -40,9 +40,10 @@ const (
 	userAgent           = "lightsout-factory"
 )
 
-// Compile-time checks that Client implements the read capabilities and the check writer. The IssueWriter assertion
-// arrives with WI-12j (which adds CreateIssue, UpdateIssueBody, SetIssueType and AddSubIssue), MergeQueue with WI-12g
-// and BranchPusher with WI-12h.
+// Compile-time checks that Client implements the read capabilities and the check writer. Client is the read half of
+// the merge queue (QueueEntries, MergeGroups, ObservedMerges): [QueueWriter] is the [forge.MergeQueue], with its own
+// token for Enqueue and Dequeue. The IssueWriter assertion arrives with WI-12j (which adds CreateIssue,
+// UpdateIssueBody, SetIssueType and AddSubIssue) and BranchPusher with WI-12h.
 var (
 	_ forge.CheckWriter      = (*Client)(nil)
 	_ forge.IdentityReader   = (*Client)(nil)
@@ -301,10 +302,17 @@ func (t *authTransport) backingOff() bool {
 	return t.clock().Before(t.noRetryTo)
 }
 
+// tokenError is a failure to get the installation token. Its text can echo GitHub's answer, so a caller that
+// reports it names only its kind.
+type tokenError struct{ err error }
+
+func (e *tokenError) Error() string { return "installation token: " + e.err.Error() }
+func (e *tokenError) Unwrap() error { return e.err }
+
 func (t *authTransport) send(req *http.Request) (*http.Response, string, error) {
 	tok, err := t.tokens.Token(req.Context())
 	if err != nil {
-		return nil, "", fmt.Errorf("installation token: %w", err)
+		return nil, "", &tokenError{err: err}
 	}
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+tok)

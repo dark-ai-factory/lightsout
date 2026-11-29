@@ -118,7 +118,9 @@ A re-run of one matrix leg supersedes only that leg. The consumer rule is exactl
   - `HeadSHA` must be the full SHA of an existing commit, and a run has a conclusion exactly when it is completed.
   - Updating another app's run is ErrForbidden.
 - **MergeQueue:** `Enqueue(repo, pr, expectedHeadSHA)`, `Dequeue`, `QueueEntries`, `MergeGroups` and `ObservedMerges`. Enqueue alone never starts any stage.
-  - Enqueue needs an open PR whose head is the expected SHA, otherwise ErrConflict.
+  - Enqueue needs an open, non-draft PR on a queue the adapter serves whose head is the expected SHA, otherwise ErrConflict. An adapter with one queue (GitHub: the default branch) is ErrConflict for any other base, and an adapter with one queue per base (the fake) queues the PR on its base's queue. The suite cases `testQueueValidation` and `testGroupOnOtherBase` need a multi-queue harness (`QueueSetup`) and are left as they are. A PR a read shows queued on a branch the adapter does not serve is an `ErrIncomplete` error (GitHub: `ForeignQueueError`), never ErrConflict. A malformed SHA or `pr <= 0` is ErrInvalid, and a PR already queued at that head returns its entry.
+  - Dequeue of an unknown PR is ErrNotFound, and of a PR that is not in the queue (never queued, removed or merged) is ErrInvalid.
+  - `QueueEntries`: an absent entry means "no active entry observed". GitHub omits removed and merged entries and the fake keeps them as removed or merged, so consumers treat absent, removed and merged alike. A merge is proved by PR state and `ObservedMerges`.
   - A push to a queued PR removes it from the queue, and `Dequeue` of a grouped PR does the same. Either fails the group it was in, and the other members go back to queued, as on GitHub.
   - A group's candidates are real commits shaped like GitHub's: a chain of two-parent merges, where candidate i merges candidate i-1 (the base for the first member) with member i's head.
     Each has a `refs/heads/gh-readonly-queue/<base>/pr-<n>-<headsha>` ref, `Tree` and `Compare` work at each, and the group's `CandidateSHA` is the last member's.

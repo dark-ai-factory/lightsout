@@ -114,10 +114,31 @@ type CheckWriter interface {
 
 // MergeQueue reads and feeds the merge queue. Enqueue alone never starts any stage.
 type MergeQueue interface {
-	// Enqueue fails with ErrConflict unless the pull request is open and its head is expectedHeadSHA. A push to a
-	// queued pull request removes it from the queue.
+	// Enqueue fails with ErrConflict unless the pull request is open, not a draft, is on a queue it can join and its
+	// head is expectedHeadSHA. ErrConflict means no queue entry was caused. A push to a queued pull request removes
+	// it from the queue.
+	//
+	// An adapter with one queue (GitHub: the default branch's) returns ErrConflict for a pull request whose base is
+	// not that branch. An adapter with one queue per base (the fake) queues it on its base's queue. When a read or
+	// the forge's own answer shows the pull request queued on a branch an adapter does not serve, the adapter
+	// returns an error that unwraps to ErrIncomplete and never ErrConflict (GitHub: ForeignQueueError), because an
+	// entry may exist.
+	//
+	// A malformed expectedHeadSHA (not 40 or 64 lowercase hex) or pr <= 0 is ErrInvalid. A pull request already
+	// queued at that head returns its entry. The forge refuses any other head, so a stale enqueue changes nothing. A
+	// pull request whose base is not a branch the adapter queues is ErrConflict. An ambiguous write (a lost reply, a 5xx) is
+	// resolved by reading back, and an explicit refusal is never turned into success: an adapter returns ErrConflict
+	// only when a read positively showed that the head moved or the pull request closed, became a draft or was
+	// retargeted, because callers treat ErrConflict as "nothing to enqueue".
 	Enqueue(ctx context.Context, repo RepoID, pr int, expectedHeadSHA string) (QueueEntry, error)
+	// Dequeue removes a pull request from the queue. An unknown pull request is ErrNotFound. A pull request that is
+	// not in the queue (never queued, removed or merged) is ErrInvalid, and a pull request queued on a branch the
+	// adapter does not serve is an ErrIncomplete error.
 	Dequeue(ctx context.Context, repo RepoID, pr int) error
+	// QueueEntries lists the active entries of the queue. An absent entry means "no active entry observed". A forge
+	// may omit removed and merged entries (GitHub does) or keep them as QueueRemoved or QueueMerged (the fake does),
+	// so a consumer treats absent, removed and merged alike. A merge is proved by the pull request's state and
+	// ObservedMerges, never by this list. On GitHub it lists the default branch's queue.
 	QueueEntries(ctx context.Context, repo RepoID) ([]QueueEntry, error)
 	MergeGroups(ctx context.Context, repo RepoID) ([]MergeGroup, error)
 	ObservedMerges(ctx context.Context, repo RepoID) ([]ObservedMerge, error)

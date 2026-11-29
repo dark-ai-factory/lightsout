@@ -92,7 +92,7 @@ func (c *Client) nodeMetas(ctx context.Context, ids []string) (map[string]*nodeM
 	out := make(map[string]*nodeMeta, len(ids))
 	for start := 0; start < len(ids); start += nodeBatch {
 		batch := ids[start:min(start+nodeBatch, len(ids))]
-		body, err := json.Marshal(map[string]any{"query": nodesQuery, "variables": map[string]any{"ids": batch}})
+		body, err := json.Marshal(map[string]any{gqlQueryKey: nodesQuery, gqlVariablesKey: map[string]any{"ids": batch}})
 		if err != nil {
 			return nil, fmt.Errorf("github: graphql: %w", err)
 		}
@@ -152,13 +152,13 @@ func urlErr(err error) error {
 // answer holds null at nodes[i], a deleted or invisible object.
 func (c *Client) checkGraphQLErrors(gr *graphqlResponse, resp *http.Response) error {
 	for _, e := range gr.Errors {
-		if e.Type == "RATE_LIMITED" {
+		if e.Type == gqlRateLimited {
 			return c.rateLimited("graphql", resp)
 		}
 	}
 	for _, e := range gr.Errors {
-		if e.Type != "NOT_FOUND" || !wholeNodeMissing(e.Path, gr.Data.Nodes) {
-			return fmt.Errorf("github: graphql: field error %q (%s): %w", e.Type, strings.Join(pathStrings(e.Path), "."), forge.ErrIncomplete)
+		if e.Type != gqlNotFound || !wholeNodeMissing(e.Path, gr.Data.Nodes) {
+			return fmt.Errorf("github: graphql: field error %q (%s): %w", gqlTypeLabel(e.Type), pathLabel(e.Path), forge.ErrIncomplete)
 		}
 	}
 	return nil
@@ -173,10 +173,37 @@ func wholeNodeMissing(path []any, nodes []*nodeMeta) bool {
 	return ok && float64(i) == idx && i >= 0 && i < len(nodes) && nodes[i] == nil
 }
 
-func pathStrings(p []any) []string {
-	out := make([]string, len(p))
+// pathLabel renders an error path without forge text: numbers as numbers, the field names this package queries as
+// themselves and every other element as "?" (SEC-1).
+func pathLabel(p []any) string {
+	const maxElems = 8
+	parts := make([]string, 0, min(len(p), maxElems))
 	for i, v := range p {
-		out[i] = fmt.Sprint(v)
+		if i == maxElems {
+			parts = append(parts, "...")
+			break
+		}
+		switch x := v.(type) {
+		case float64:
+			if x >= 0 && x < 1e6 && x == float64(int(x)) {
+				parts = append(parts, strconv.Itoa(int(x)))
+				continue
+			}
+			parts = append(parts, "?")
+		case string:
+			if knownPathField(x) {
+				parts = append(parts, x)
+			} else {
+				parts = append(parts, "?")
+			}
+		default:
+			parts = append(parts, "?")
+		}
 	}
-	return out
+	return strings.Join(parts, ".")
+}
+
+// knownPathField reports whether name is a field this package's queries select at the top of an answer.
+func knownPathField(name string) bool {
+	return name == "nodes"
 }

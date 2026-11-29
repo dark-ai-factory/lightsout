@@ -58,6 +58,9 @@ func (f *Forge) Enqueue(ctx context.Context, repo forge.RepoID, pr int, expected
 		return forge.QueueEntry{}, err
 	}
 	defer release()
+	if pr <= 0 || !fullSHA.MatchString(expectedHeadSHA) {
+		return forge.QueueEntry{}, fmt.Errorf("enqueue %s#%d at %q: %w", repo, pr, expectedHeadSHA, forge.ErrInvalid)
+	}
 	r, err := f.repo(repo)
 	if err != nil {
 		return forge.QueueEntry{}, err
@@ -80,8 +83,9 @@ func (f *Forge) Enqueue(ctx context.Context, repo forge.RepoID, pr int, expected
 	return *e, nil
 }
 
-// Dequeue implements [forge.MergeQueue]. Dequeueing a grouped pull request removes it and fails its group, and
-// dequeueing an entry that is already removed or merged is ErrInvalid.
+// Dequeue implements [forge.MergeQueue]. Dequeueing a grouped pull request removes it and fails its group. An
+// unknown pull request is ErrNotFound, and one with no entry or an entry that is already removed or merged is
+// ErrInvalid.
 func (f *Forge) Dequeue(ctx context.Context, repo forge.RepoID, pr int) error {
 	release, err := f.acquire(ctx)
 	if err != nil {
@@ -92,9 +96,12 @@ func (f *Forge) Dequeue(ctx context.Context, repo forge.RepoID, pr int) error {
 	if err != nil {
 		return err
 	}
+	if _, ok := r.prs[pr]; !ok {
+		return fmt.Errorf("pull request %s#%d: %w", repo, pr, forge.ErrNotFound)
+	}
 	e, ok := r.queue[pr]
 	if !ok {
-		return fmt.Errorf("queue entry %s#%d: %w", repo, pr, forge.ErrNotFound)
+		return fmt.Errorf("pull request %s#%d is not in the queue: %w", repo, pr, forge.ErrInvalid)
 	}
 	if e.State == forge.QueueRemoved || e.State == forge.QueueMerged {
 		return fmt.Errorf("queue entry %s#%d is already %s: %w", repo, pr, e.State, forge.ErrInvalid)
