@@ -439,6 +439,10 @@ leaving the control plane and on the `Pusher` having no merge method. Serialize 
   - how GitHub orders and applies the items of one `POST git/trees` when a file becomes a directory or the reverse (we
     send every delete before the writes, and the fake applies them in order, deleting a path and everything below it)
   - a two-client race on create and on update, including the identical commit, counting ref transitions
+  - which ruleset rules GitHub enforces on an `updateRefs` creation (a zero `beforeOid`), and whether a rule that blocks
+    only force pushes or deletions lets creation through (WI-12hb, `absent-ref-protection-precheck`)
+  - whether the commits and compare APIs resolve a commit that exists only in a fork of the repository (WI-12ha,
+    `parent-provenance-wi30`, `trusted-base-not-reachable-from-default`)
 
 ### Confirmed live (WI-40, 2026-11-29)
 
