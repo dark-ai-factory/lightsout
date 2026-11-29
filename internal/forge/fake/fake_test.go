@@ -215,3 +215,89 @@ func TestPushPolicyComparesBytesNotSHAs(t *testing.T) { // SEC-3
 		}
 	})
 }
+
+// A link failure keeps the issue and its key, so a retry finds the issue and links it (INTG-1).
+func TestCreateIssueLinkFailureKeepsIssueAndKey(t *testing.T) { // INTG-1
+	t.Parallel()
+	f := fake.New(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+	repo, err := f.AddRepo(t.Context(), "app", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := forge.NewIssue{Repo: repo, Title: "child", Parent: 99}
+	if _, err = f.CreateIssue(t.Context(), in, "child-key"); !errors.Is(err, forge.ErrNotFound) {
+		t.Fatalf("CreateIssue(missing parent) error = %v, want ErrNotFound", err)
+	}
+	got, ok, err := f.FindIssueByKey(t.Context(), repo, "child-key")
+	if err != nil || !ok {
+		t.Fatalf("FindIssueByKey = %+v, %v, %v, want the issue kept", got, ok, err)
+	}
+	parent, err := f.CreateIssue(t.Context(), forge.NewIssue{Repo: repo, Title: "parent"}, "parent-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Parent = parent.Number
+	linked, err := f.CreateIssue(t.Context(), in, "child-key")
+	if err != nil || linked.NodeID != got.NodeID {
+		t.Fatalf("retry = %+v, %v, want the same issue", linked, err)
+	}
+	if now, err := f.GetIssue(t.Context(), repo, got.Number); err != nil || now.Parent != parent.Number {
+		t.Fatalf("GetIssue = %+v, %v, want the retry to have linked it", now, err)
+	}
+}
+
+// A retry that finds its issue in another repo after a transfer, with a Parent, is an error and links nothing (INTG-1).
+func TestCreateIssueFoundTransferredWithParentIsNotLinked(t *testing.T) { // INTG-1
+	t.Parallel()
+	f := fake.New(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+	repo, err := f.AddRepo(t.Context(), "app", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.AddRepo(t.Context(), "other", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := f.CreateIssue(t.Context(), forge.NewIssue{Repo: repo, Title: "parent"}, "parent-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := f.CreateIssue(t.Context(), forge.NewIssue{Repo: repo, Title: "child"}, "child-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := f.TransferIssue(t.Context(), repo, child.Number, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.CreateIssue(t.Context(), forge.NewIssue{Repo: repo, Title: "child", Parent: parent.Number}, "child-key")
+	if !errors.Is(err, forge.ErrNotFound) {
+		t.Fatalf("CreateIssue(found, transferred, Parent) error = %v, want ErrNotFound", err)
+	}
+	subs, err := f.ListSubIssues(t.Context(), repo, parent.Number)
+	if err != nil || len(subs) != 0 {
+		t.Fatalf("ListSubIssues = %+v, %v, want nothing linked", subs, err)
+	}
+	if got, err := f.GetIssue(t.Context(), other, moved.Number); err != nil || got.Parent != 0 {
+		t.Fatalf("moved issue = %+v, %v, want it unlinked", got, err)
+	}
+}
+
+func TestSetIssueViaApp(t *testing.T) { // SEC-10
+	t.Parallel()
+	f := fake.New(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+	repo, err := f.AddRepo(t.Context(), "app", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i, err := f.CreateIssue(t.Context(), forge.NewIssue{Repo: repo, Title: "t"}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.SetIssueViaApp(t.Context(), repo, i.Number, "42"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.GetIssue(t.Context(), repo, i.Number); err != nil || got.ViaApp != "42" {
+		t.Fatalf("GetIssue = %+v, %v, want ViaApp 42", got, err)
+	}
+}

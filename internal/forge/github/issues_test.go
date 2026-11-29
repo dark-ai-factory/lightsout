@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,7 +55,7 @@ func TestGetIssueEditState(t *testing.T) { // SEC-10
 			}
 			want := forge.Issue{
 				Repo: repoID, Number: 7, NodeID: "I_7", Author: forge.Actor{Forge: "github", ID: "5", Login: "alice", Kind: forge.ActorUser},
-				Title: "t", Body: "b", Type: "Feature", Labels: []string{"bug", "type:feature"}, State: forge.IssueOpen, Parent: 3,
+				Title: "t", Body: "b", Type: "feature", Labels: []string{"bug", "type:feature"}, State: forge.IssueOpen, Parent: 3,
 				Edit: tt.want, TransferredFrom: tt.from,
 				Created: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Updated: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
 			}
@@ -239,5 +240,224 @@ func TestGraphQLFailuresAreNotPartialResults(t *testing.T) { // SEC-10, INTG-1
 				t.Fatalf("GetComment = %+v, %v, want an error matching %v and no comment", c, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestGetIssue_ContentVersion_EditRevertAndRename(t *testing.T) { // INTG-1 SEC-10
+	t.Parallel()
+	s, c := newSim(t)
+	n := s.add(simIssue{Body: "original"})
+	version := func() string {
+		t.Helper()
+		got, err := c.GetIssue(t.Context(), repoID, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.ContentVersion
+	}
+	v0 := version()
+	if v0 == "" || !strings.HasPrefix(v0, "gh1;") {
+		t.Fatalf("version of an unedited issue = %q, want a gh1 version", v0)
+	}
+	if v := version(); v != v0 {
+		t.Fatalf("two reads of an unchanged issue gave %q and %q", v0, v)
+	}
+	s.edit(n, "changed")
+	v1 := version()
+	s.edit(n, "original") // a revert to the first text
+	v2 := version()
+	if v1 == v0 || v2 == v0 || v2 == v1 {
+		t.Fatalf("versions %q, %q, %q: every edit, a revert included, must differ", v0, v1, v2)
+	}
+	s.rename(n, "a new title")
+	v3 := version()
+	if v3 == v2 {
+		t.Fatalf("a rename did not change the version %q", v3)
+	}
+	s.get(n).Labels = append(s.get(n).Labels, "area:x")
+	if v := version(); v != v3 {
+		t.Fatalf("a label change moved the version: %q -> %q", v3, v)
+	}
+	// A deleted revision brings the count and the IDs back to earlier values, but the text is new.
+	s.edit(n, "first")
+	vA := version()
+	s.get(n).Body = "text after the deletion" // a later edit whose revision was deleted: count, IDs and edit time are as at vA
+	if vB := version(); vB == vA || vB == "" {
+		t.Fatalf("a revision deleted and the text new: %q, want a version unlike %q", vB, vA)
+	}
+}
+
+func TestGetIssue_ContentVersion_NonAtomicJoin(t *testing.T) { // SEC-10
+	t.Parallel()
+	for name, tc := range map[string]func(m map[string]any){
+		"a body":  func(m map[string]any) { m["body"] = "pre-edit body" },
+		"a title": func(m map[string]any) { m["title"] = "pre-edit title" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, c := newSim(t)
+			n := s.add(simIssue{Body: "post-edit body"})
+			s.edit(n, "post-edit body")
+			// REST serves the text from before the edit, and GraphQL the text after it.
+			s.hook = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method != http.MethodGet || r.URL.EscapedPath() != repoAPI+"/issues/1" {
+					return false
+				}
+				m := s.get(n).json()
+				tc(m)
+				simJSON(w, 200, m)
+				return true
+			}
+			got, err := c.GetIssue(t.Context(), repoID, n)
+			if err != nil || got.ContentVersion != "" {
+				t.Fatalf("GetIssue = %q, %v, want no version", got.ContentVersion, err)
+			}
+		})
+	}
+	t.Run("a comment list", func(t *testing.T) {
+		t.Parallel()
+		f := newFixtureServer(t)
+		f.json(repoAPI+"/issues/7/comments", "["+commentA+"]")
+		f.graphql(`[` + commentNode("IC_101", "hello edited", "2026-02-01T00:00:00Z", "X1") + `]`)
+		got, err := f.client().ListComments(t.Context(), repoID, 7)
+		if err != nil || len(got) != 1 || got[0].ContentVersion != "" {
+			t.Fatalf("ListComments = %+v, %v, want no version", got, err)
+		}
+	})
+}
+
+func TestGetIssue_ContentVersion_MissingEvidence(t *testing.T) { // SEC-10
+	t.Parallel()
+	for name, fn := range map[string]func(m map[string]any){
+		"no first edits":     func(m map[string]any) { delete(m, "editsFirst") },
+		"null first edits":   func(m map[string]any) { m["editsFirst"] = nil },
+		"no last edits":      func(m map[string]any) { delete(m, "editsLast") },
+		"no renames":         func(m map[string]any) { delete(m, "issueRenames") },
+		"null renames":       func(m map[string]any) { m["issueRenames"] = nil },
+		"no total":           func(m map[string]any) { m["editsFirst"] = map[string]any{"nodes": []any{}} },
+		"a negative total":   func(m map[string]any) { m["editsFirst"] = map[string]any{"totalCount": -1, "nodes": []any{}} },
+		"edits with no node": func(m map[string]any) { m["editsFirst"] = map[string]any{"totalCount": 2, "nodes": []any{}} },
+		"edits with an empty id": func(m map[string]any) {
+			m["editsLast"] = map[string]any{"nodes": []any{map[string]string{"id": ""}}}
+			m["editsFirst"] = map[string]any{"totalCount": 1, "nodes": []any{map[string]string{"id": "E1"}}}
+		},
+		"no last edit time": func(m map[string]any) { delete(m, "lastEditedAt") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, c := newSim(t)
+			n := s.add(simIssue{Body: "b"})
+			s.edit(n, "b2")
+			s.rewriteNodes(fn)
+			got, err := c.GetIssue(t.Context(), repoID, n)
+			if err != nil || got.ContentVersion != "" {
+				t.Fatalf("GetIssue = %q, %v, want no version", got.ContentVersion, err)
+			}
+		})
+	}
+}
+
+func TestGetIssue_ContentVersion_PullRequestView(t *testing.T) { // INTG-1
+	t.Parallel()
+	s, c := newSim(t)
+	n := s.add(simIssue{PR: true, Body: "b"})
+	got, err := c.GetIssue(t.Context(), repoID, n)
+	if err != nil || !got.IsPullRequest || got.ContentVersion == "" {
+		t.Fatalf("GetIssue(PR) = %+v, %v, want a version", got, err)
+	}
+	s.rename(n, "new title")
+	if again, _ := c.GetIssue(t.Context(), repoID, n); again.ContentVersion == got.ContentVersion {
+		t.Fatalf("a rename of a pull request did not move the version %q", got.ContentVersion)
+	}
+}
+
+func commentNode(id, body, lastEdited, editID string) string {
+	edited := `null`
+	first := `{"totalCount":0,"nodes":[]}`
+	last := `{"nodes":[]}`
+	if lastEdited != "" {
+		edited = `"` + lastEdited + `"`
+		first = `{"totalCount":1,"nodes":[{"id":"` + editID + `"}]}`
+		last = `{"nodes":[{"id":"` + editID + `"}]}`
+	}
+	return `{"__typename":"IssueComment","id":"` + id + `","body":"` + body + `","lastEditedAt":` + edited + `,"editsFirst":` + first + `,"editsLast":` + last + `}`
+}
+
+func TestListComments_ContentVersion(t *testing.T) { // SEC-10
+	t.Parallel()
+	f := newFixtureServer(t)
+	f.json(repoAPI+"/issues/7/comments", "["+commentA+","+commentB+"]")
+	f.graphql(`[` + commentNode("IC_101", "hello", "", "") + `,` + commentNode("IC_102", "edited", "2026-02-01T00:00:00Z", "X1") + `]`)
+	got, err := f.client().ListComments(t.Context(), repoID, 7)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("ListComments = %+v, %v", got, err)
+	}
+	if got[0].ContentVersion == "" || got[1].ContentVersion == "" || got[0].ContentVersion == got[1].ContentVersion {
+		t.Fatalf("versions %q and %q, want two different versions", got[0].ContentVersion, got[1].ContentVersion)
+	}
+	// A revert: the same text again with one more edit differs from the first.
+	g := newFixtureServer(t)
+	g.json(repoAPI+"/issues/7/comments", "["+commentA+"]")
+	g.graphql(`[` + commentNode("IC_101", "hello", "2026-02-02T00:00:00Z", "X2") + `]`)
+	again, err := g.client().ListComments(t.Context(), repoID, 7)
+	if err != nil || again[0].ContentVersion == "" || again[0].ContentVersion == got[0].ContentVersion {
+		t.Fatalf("a reverted comment = %+v, %v, want a version unlike the original's", again, err)
+	}
+}
+
+func TestGetIssue_ViaApp(t *testing.T) { // SEC-10
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		i    simIssue
+		want string
+	}{
+		"present": {simIssue{ViaApp: 4242}, "4242"},
+		"absent":  {simIssue{}, ""},
+		"id 0":    {simIssue{ViaZero: true}, "invalid-app"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, c := newSim(t)
+			n := s.add(tc.i)
+			got, err := c.GetIssue(t.Context(), repoID, n)
+			if err != nil || got.ViaApp != tc.want {
+				t.Fatalf("GetIssue ViaApp = %q, %v, want %q", got.ViaApp, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetIssue_StripsKeyFooter(t *testing.T) { // INTG-1
+	t.Parallel()
+	s, c := newSim(t)
+	parent := s.add(simIssue{})
+	n := s.addBot("the body", key1)
+	s.get(n).Parent = apiRepo + "/issues/1"
+	// A marker that names another repo is stripped as well: the body the factory wrote is what readers see.
+	m := s.add(simIssue{UserID: 77, Login: botLogin, Kind: "Bot", Body: "foreign" + strings.ReplaceAll(marker("z"), ":1000:", ":2000:")})
+	got, err := c.GetIssue(t.Context(), repoID, n)
+	if err != nil || got.Body != "the body" {
+		t.Fatalf("GetIssue body = %q, %v", got.Body, err)
+	}
+	byNode, err := c.GetIssueByNodeID(t.Context(), got.NodeID)
+	if err != nil || byNode.Body != "the body" {
+		t.Fatalf("GetIssueByNodeID body = %q, %v", byNode.Body, err)
+	}
+	subs, err := c.ListSubIssues(t.Context(), repoID, parent)
+	if err != nil || len(subs) != 1 || subs[0].Body != "the body" {
+		t.Fatalf("ListSubIssues = %+v, %v", subs, err)
+	}
+	if other, err := c.GetIssue(t.Context(), repoID, m); err != nil || other.Body != "foreign" {
+		t.Fatalf("GetIssue(foreign marker) body = %q, %v", other.Body, err)
+	}
+}
+
+func TestGetIssue_NativeTypeLowercased(t *testing.T) { // INTG-1
+	t.Parallel()
+	s, c := newSim(t)
+	n := s.add(simIssue{Type: "Feature"})
+	got, err := c.GetIssue(t.Context(), repoID, n)
+	if err != nil || got.Type != "feature" {
+		t.Fatalf("GetIssue type = %q, %v, want feature", got.Type, err)
 	}
 }

@@ -1,0 +1,7 @@
+First.
+
+<!-- lightsout:issue-key:v1:1000:old-key -->
+
+Second.
+
+<!-- lightsout:issue-key:v1:1000:key-1 -->

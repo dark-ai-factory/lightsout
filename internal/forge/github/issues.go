@@ -15,6 +15,7 @@ import (
 )
 
 type issueDTO struct {
+	ID     int64    `json:"id"`
 	Number int      `json:"number"`
 	NodeID string   `json:"node_id"`
 	User   *userDTO `json:"user"`
@@ -33,21 +34,26 @@ type issueDTO struct {
 	// PullRequest is present when the issue is the issue view of a pull request.
 	PullRequest   *json.RawMessage `json:"pull_request"`
 	RepositoryURL string           `json:"repository_url"`
+	ViaApp        *appDTO          `json:"performed_via_github_app"`
 }
 
-// issue maps a REST issue. Edit and TransferredFrom come from the node's GraphQL answer: with none (nil) the edit
-// state is unknown. A parent in another repository is not supported in v1 and reads as no parent.
+// issue maps a REST issue. Edit, TransferredFrom and ContentVersion come from the node's GraphQL answer: with none
+// (nil) the edit state is unknown and there is no content version. The body is the text without the key marker the
+// factory appended, whatever repo the marker names. The type is lowercase, as the factory sets it. A parent in another repository is not supported in v1 and reads as no parent.
 func (d *issueDTO) issue(repo forge.RepoID, meta *nodeMeta) forge.Issue {
 	i := forge.Issue{
 		Repo: repo, Number: d.Number, NodeID: d.NodeID, Author: d.User.actor(), Title: d.Title,
 		State: issueState(d.State), Edit: meta.edit(), Created: d.Created, Updated: d.Updated,
-		TransferredFrom: meta.transferredFrom(), IsPullRequest: d.PullRequest != nil,
+		TransferredFrom: meta.transferredFrom(), IsPullRequest: d.PullRequest != nil, ViaApp: d.ViaApp.id(),
 	}
-	if d.Body != nil {
-		i.Body = *d.Body
+	raw := d.rawBody()
+	i.Body = raw
+	if body, _, _, ok := parseMarker(raw); ok {
+		i.Body = body
 	}
+	i.ContentVersion = meta.contentVersion(d.Title, raw)
 	if d.Type != nil {
-		i.Type = forge.IssueType(d.Type.Name)
+		i.Type = forge.IssueType(strings.ToLower(d.Type.Name))
 	}
 	for _, l := range d.Labels {
 		i.Labels = append(i.Labels, l.Name)
@@ -58,6 +64,14 @@ func (d *issueDTO) issue(repo forge.RepoID, meta *nodeMeta) forge.Issue {
 		}
 	}
 	return i
+}
+
+// rawBody is the body as GitHub holds it, with the marker if there is one. A null body is empty.
+func (d *issueDTO) rawBody() string {
+	if d.Body == nil {
+		return ""
+	}
+	return *d.Body
 }
 
 func issueState(s string) forge.IssueState {
@@ -84,32 +98,39 @@ func issueNumberPath(repo forge.RepoID, number int) (string, error) {
 // GetIssue implements [forge.IssueReader]. An issue transferred away answers with a redirect, which is
 // ErrNotFound here: the transferred issue is found by its node ID.
 func (c *Client) GetIssue(ctx context.Context, repo forge.RepoID, number int) (forge.Issue, error) {
+	_, _, issue, err := c.getJoined(ctx, repo, number)
+	return issue, err
+}
+
+// getJoined is [Client.GetIssue] that also returns the REST answer and the GraphQL node it was joined to, so that a
+// caller can check more of them than the [forge.Issue] shows.
+func (c *Client) getJoined(ctx context.Context, repo forge.RepoID, number int) (*issueDTO, *nodeMeta, forge.Issue, error) {
 	path, err := issueNumberPath(repo, number)
 	if err != nil {
-		return forge.Issue{}, err
+		return nil, nil, forge.Issue{}, err
 	}
 	var d issueDTO
 	if _, err = c.get(ctx, "get issue", path, nil, &d); err != nil {
-		return forge.Issue{}, err
+		return nil, nil, forge.Issue{}, err
 	}
 	if d.Number != number || d.NodeID == "" {
-		return forge.Issue{}, fmt.Errorf("github: get issue %d: malformed answer: %w", number, forge.ErrIncomplete)
+		return nil, nil, forge.Issue{}, fmt.Errorf("github: get issue %d: malformed answer: %w", number, forge.ErrIncomplete)
 	}
 	metas, err := c.nodeMetas(ctx, []string{d.NodeID})
 	if err != nil {
-		return forge.Issue{}, err
+		return nil, nil, forge.Issue{}, err
 	}
 	// The REST answer is joined to its GraphQL node, and the node must be the same object: without it there is
 	// no transfer history, and a node that is missing must not read as "never transferred".
-	wantType := "Issue"
+	wantType := typenameIssue
 	if d.PullRequest != nil {
 		wantType = "PullRequest"
 	}
 	m := metas[d.NodeID]
 	if m == nil || m.Typename != wantType || m.Repository == nil || strconv.FormatInt(m.Repository.DatabaseID, 10) != string(repo) || m.Number != number {
-		return forge.Issue{}, fmt.Errorf("github: get issue %d: its GraphQL node is missing or is another object: %w", number, forge.ErrIncomplete)
+		return nil, nil, forge.Issue{}, fmt.Errorf("github: get issue %d: its GraphQL node is missing or is another object: %w", number, forge.ErrIncomplete)
 	}
-	return d.issue(repo, m), nil
+	return &d, m, d.issue(repo, m), nil
 }
 
 // GetIssueByNodeID implements [forge.IssueReader]: the node ID survives a transfer, so the issue's current repo
@@ -123,7 +144,7 @@ func (c *Client) GetIssueByNodeID(ctx context.Context, nodeID string) (forge.Iss
 		return forge.Issue{}, err
 	}
 	m := metas[nodeID]
-	if m == nil || m.Typename != "Issue" || m.Repository == nil || m.Number <= 0 {
+	if m == nil || m.Typename != typenameIssue || m.Repository == nil || m.Number <= 0 {
 		return forge.Issue{}, fmt.Errorf("issue node %q: %w", nodeID, forge.ErrNotFound)
 	}
 	issue, err := c.GetIssue(ctx, forge.RepoID(strconv.FormatInt(m.Repository.DatabaseID, 10)), m.Number)
@@ -206,7 +227,7 @@ func (a *appDTO) id() string {
 func (d *commentDTO) comment(repo forge.RepoID, issue int, meta *nodeMeta) forge.Comment {
 	return forge.Comment{
 		ID: strconv.FormatInt(d.ID, 10), Repo: repo, Issue: issue, Author: d.User.actor(), Body: d.Body,
-		Created: d.Created, Edit: meta.edit(), ViaApp: d.ViaApp.id(),
+		Created: d.Created, Edit: meta.edit(), ViaApp: d.ViaApp.id(), ContentVersion: meta.commentVersion(d.Body),
 	}
 }
 

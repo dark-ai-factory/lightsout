@@ -164,14 +164,18 @@ type Issue struct {
 	Updated         time.Time
 	TransferredFrom RepoID // set when the issue was transferred, to the repo it came from
 	// IsPullRequest is true when the issue is the issue view of a pull request. GitHub numbers pull requests and
-	// issues together, and labels, types and comments work on both. Intake of ideas reads issues only, so it must
-	// refuse an Issue with IsPullRequest set.
+	// issues together, and labels and comments work on both, but issue types do not. Intake of ideas reads issues
+	// only, so it must refuse an Issue with IsPullRequest set.
 	IsPullRequest bool
+	// ViaApp is the stable ID of the GitHub App the issue was created through, or empty. Text a bot wrote on a
+	// person's behalf is not that person's word: a decision that depends on the author's intent must refuse an
+	// issue with ViaApp set, as for [Comment].ViaApp.
+	ViaApp string
 	// ContentVersion is opaque evidence of edits to the issue's title and body. It differs after every edit of either,
 	// including an edit that restores the earlier text, and it never changes for anything else (labels, type, state,
 	// sub-issues, comments), so what a reader decided from the text is stale exactly when it changed. Two reads that
 	// return the same value saw the same edits. The GitHub adapter supplies it from the edit history of the issue (for
-	// example the last body edit time and the title rename events); an empty value means the forge gave none.
+	// example the last body edit time and the title rename events); an empty value means the forge gave none. It is also empty when the forge's answers for one read disagree.
 	ContentVersion string
 }
 

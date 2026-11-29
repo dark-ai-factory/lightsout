@@ -493,6 +493,127 @@ repository. What the preflight did read, and what it could not:
 - `SupersededBy` is set on every older attempt of the same (run, rendered name) to the latest attempt's job ID. A
   single-leg rerun supersedes only that leg.
 
+## IssueWriter and key lookup (WI-12j)
+
+`Client` is a `forge.IssueWriter` and a `forge.IssueLocator`. Every write, and the key lookup, fails before any request
+when `Factory.BotID` is not numeric (SEC-10). `CreateIssue` and `FindIssueByKey` also need `Factory.BotLogin`, a login ending
+in `[bot]`. Authorship is decided by the numeric bot ID alone (SEC-10): the login is a list filter and a fail-closed
+consistency check, and grants nothing.
+
+### The key marker
+
+GitHub has no create-if-absent, so `CreateIssue` writes the key into the body it sends: a last line
+`<!-- lightsout:issue-key:v1:<repo ID>:<key> -->` after a blank line (`footer`). The repo ID is the repository the key was
+minted for, so an issue transferred in from another repo does not answer for a key of this one.
+
+- The grammar is **permanent**: `parseMarker` is pinned by hand-written fixtures in `testdata/issuekey`, which are
+  regenerated only with `-update`. A change needs a new version in the prefix, and v1 must stay readable.
+- `parseMarker` accepts the marker only as the last line after trailing whitespace is trimmed, with a repo ID matching
+  `^[1-9][0-9]{0,19}$` and a key that satisfies `forge.ValidIssueKey`. The separator is a blank line in LF or CRLF form. Two
+  markers: only the final one counts.
+- Readers strip the marker, whatever repo it names, so `Issue.Body` is the text the factory wrote. `hasMarkerText` refuses
+  caller text that contains the start of a marker, in any case.
+- A body is at most `forge.MaxIssueBodyBytes` (64512), which leaves room for the longest footer under GitHub's 65536
+  (`TestFooter_BodyHeadroom`). `UpdateIssueBody` keeps the footer of an issue of this repo and adds none to one without
+  (a removed footer is not restored).
+
+### The lookup
+
+`FindIssueByKey` and the lookup inside `CreateIssue` list the bot's issues and read the marker of each.
+
+- **botCheck first.** `GET /users/<login>` must answer the configured numeric ID and type `Bot`. The creator filter is by
+  login, and a wrong login makes GitHub list nothing, which would read as "absent". The check runs once per lookup, and
+  any failure of it is an error, never absent.
+- **Newest first.** `creator=<login>&state=all&sort=created&direction=desc`. Offset pages shift toward the front when an issue
+  is deleted during the scan, so the issues that matter most (recent creates) are on the first page and a deletion cannot make
+  the scan skip them (#28).
+- Only entries whose author ID is the bot's, that are not pull requests and whose marker names this repo and this key count.
+  Several matches are `ErrConflict` (the error names numbers only). A person who can write can paste a key into an issue of
+  their own, but never as the bot, so that issue is ignored.
+- **An edited body never answers for its key (SEC-10, SEC-11).** After the marker filter, each candidate's edit evidence is
+  read in one batched nodes query (`unedited`). A candidate counts only when `lastEditedAt` is null and the `userContentEdits`
+  total is 0; an edited one is skipped, so it is found under no key, neither the one it was made with nor one planted in it.
+  Evidence that is missing or unknown for a candidate is `ErrIncomplete`, never absent. Then 0 matches is absent, 1 is the
+  match and several are `ErrConflict`, so an edited copy of a key does not conflict with the original. `UpdateIssueBody` is an
+  edit too: after it, the issue no longer answers for its key. `CreateIssue`'s found path applies the same rule before it links
+  a parent.
+- Any error, including `ErrIncomplete` at `MaxPages`, is unknown, and `CreateIssue` returns it with no POST. **The MaxPages
+  cliff:** a repo where the bot has made more than `MaxPages` pages (default 50, 100 per page) of issues cannot be scanned,
+  and every keyed create then fails closed. The listing includes the bot's pull requests, which count toward `MaxPages`. Only an
+  identity change (a create or delete) on page 1 or the last page fails the scan with `ErrIncomplete`, and a retry reads
+  again; a label, comment, close or link on a listed issue does not. The operator action is
+  to raise `MaxPages`; the follow-up WI-12ja adds a `since` lower bound once intake keeps a child's first-send time.
+- `(zero, false, nil)` is authoritative only for creates older than the index's settle time: the caller treats an unresolved
+  create as pending for its settle window (intake's `CreateSettle`).
+- A found issue is returned as it is now; its labels and type are not repaired. With `Parent` the link is made under the
+  never-move rules. The returned issue is read through the full REST-and-GraphQL join, and its node ID must equal the
+  listing's.
+
+### Create, and the answer
+
+The POST body carries `body + footer`, the labels (plus `type:<t>` when the type is not native) and the native type's own
+name when the repo offers one. The answer must be the bot's own issue (ID, login, title and raw body as sent), else
+`ErrIncomplete`. Then, for this issue only, a dropped native type is set with a PATCH and verified, and dropped labels are
+added. A repair failure is returned after the issue exists, and the retry finds it (and does not repair).
+
+### Issue types
+
+`resolveType` reads `repository(owner,name){databaseId issueTypes(first:100){totalCount nodes{name isEnabled}}}` with the write
+token. The two outcomes are kept apart:
+
+- **unsupported**: `issueTypes` is null, `totalCount` is 0, or no enabled node equals the name (ignoring case). The label
+  `type:<t>` is used. So is the answer of a server that predates issue types, which is exactly an error list in which every
+  error is `extensions.code` `undefinedField` on `typeName` `Repository` and `fieldName` `issueTypes`, with no repository in the
+  data, for example `{"errors":[{"message":"Field 'issueTypes' doesn't exist on type 'Repository'","extensions":{"code":"undefinedField","typeName":"Repository","fieldName":"issueTypes"},"path":["query","repository","issueTypes"]}]}`.
+  A rate limit is checked first, and any other shape (another type or field, a mixed list, a non-null repository) is
+  inaccessible or unknown.
+- **inaccessible or unknown**: a 403, any field error, a repository ID that differs, a total above the nodes returned. The
+  error is returned, nothing is written, and it is never turned into the label fallback.
+
+`SetIssueType` is `ErrInvalid` on a pull request. On the label fallback, a native feature, task or bug type is cleared first
+(`PATCH {"type":null}`, and an answer that still shows a type is `ErrIncomplete` with no label added), so the two cannot
+disagree; another native type, such as Epic, is left alone. `ClearIssueType` clears a native type only when it is feature, task or bug,
+and removes only the labels `type:feature`, `type:task` and `type:bug` (by their exact current name). Types are lowercased on
+read.
+
+### Sub-issues never move
+
+`AddSubIssue` reads both issues, and refuses before any write: a pull request (`ErrInvalid`), another parent in any repo
+(`ErrConflict`), self (`ErrInvalid`, no request). The POST sends `replace_parent: false` and the child's database ID. The
+answers do not say why they refuse, and message text is never read, so the child is read again: after a 422 or 409, under this
+parent is success, under another is `ErrConflict`, otherwise the original error (`ErrInvalid` covers the forge's child-count and
+depth limits); after a 404 (both issues were just read) under this parent is success, otherwise `ErrUnsupported`, meaning the
+forge has no sub-issues here; after a success the child must be under the parent, else `ErrIncomplete`.
+
+### ContentVersion (SEC-10, INTG-1)
+
+`Issue.ContentVersion` and `Comment.ContentVersion` come from the nodes query, joined to the REST answer. The recipe is
+`gh1;<sha256 of title NUL body>;<edit count>;<first edit ID>;<last edit ID>;<lastEditedAt as sent>;<last rename ID>`:
+
+- The text is in it by hash because a deleted revision brings the count and the IDs back to earlier values.
+- The first and the last `userContentEdits` and their count tell a revert from the original, and the last rename event tells a
+  title change.
+- GraphQL's title and body must equal REST's byte for byte (the raw body, before the marker is stripped). If they differ, the
+  two answers were not one read (an edit between them), and the version is empty. The same for a missing or null edits or
+  renames connection, a missing `lastEditedAt`, a negative or absent total, and a total above 0 without a node ID.
+- `gh1` versions the recipe: a change to it gets `gh2`, so versions of two recipes never compare equal.
+- A batch is 40 nodes, because every node now carries its body: 40 maximal bodies fit the 16 MiB answer cap, and an
+  overflow is `ErrIncomplete`.
+
+`Issue.ViaApp` is `performed_via_github_app`'s ID: an object with no valid ID reads as `invalid-app`, so it still counts as made
+through an app.
+
+### Accepted risks
+
+- An edited body never answers for its key, whoever edited it (see the lookup), so an edit cannot redirect a key to text of
+  someone's choosing, and a copied key in an edited issue cannot make the lookup ambiguous. The residual risk is a person
+  editing a child whose create reply was lost, inside the settle window: the lookup then skips it, and a retry may create a
+  duplicate, like the appended-text case below.
+- Text appended after the footer by a person makes the marker not the last line, so the issue is not found by key (the
+  same outcome as a removed footer): a create may be repeated after the settle window.
+- The GHES version that first has `issueTypes` is not yet named (PRD profile B). Until it is, a GHES without it reads as
+  "unsupported" and uses labels.
+
 ## Known gaps and things 12c must verify against a live App
 
 - Whether the read token can read an organization ruleset through `rulesets/{id}?includes_parents=true` (org-ruleset permission), and the exact shape of the NOT_FOUND GraphQL error for a missing node.
@@ -510,6 +631,25 @@ repository. What the preflight did read, and what it could not:
   (`markdown.FitGroups`) measures bytes, which is never less than either, so what it produces fits whichever GitHub uses.
 - Whether `issues: write` alone is enough to comment on and label a pull request's conversation, or GitHub also wants
   `pull_requests: write`. Until a live App says so, `pull_requests` stays out of `WritePermissions`.
+- WI-12j live probes:
+  - `creator=<slug>[bot]` against App-created issues, and with a wrong login (does it list nothing, or everything?).
+  - `GET /users/<slug>[bot]`: the id and the type.
+  - `issueTypes` and `isEnabled` with the write token, and setting the type on create and on PATCH (does create keep a
+    `type` field, and does it drop labels?).
+  - `userContentEdits` ordering under `first:1` and `last:1`, and after a revision is deleted.
+  - REST and GraphQL title and body byte equality (CRLF bodies in particular).
+  - How GitHub's GraphQL JSON escapes bodies (`<`, U+2028, control and astral characters), with 40 maximal (65536
+    character) comments in one nodes query: the size of the answer against the 16 MiB cap (`nodeBatch`).
+  - The `sub_issues` 201, 404 and 422 shapes, and the child-count and depth limits.
+  - Labels dropped at create.
+  - The cost of one botCheck plus a full scan per keyed create.
+  - The GHES error shape for a missing field (`extensions.code`, `typeName` and `fieldName` on `undefinedField` for
+    `Repository.issueTypes`).
+  - Whether deleting every revision of a body resets `lastEditedAt` or the `userContentEdits` total (which would make an
+    edited issue read as original again).
+  - Whether `PATCH {"type":...}`, adding labels or adding a sub-issue sets `lastEditedAt` or adds a `userContentEdit` on the
+    issue (if so, a create whose later step failed would be invisible to its key).
+  - Whether a never-edited issue reports `userContentEdits` `totalCount` 0.
 - Whether an installation token answer lists organization-level grants (such as `members`) beside the repository
   ones. The mint check demands every requested permission at exactly the requested level and refuses any that was not
   requested, so an extra grant in the answer would stop startup.
@@ -556,7 +696,7 @@ repository. What the preflight did read, and what it could not:
 
 | Item | Goes to |
 | --- | --- |
-| Keyed `CreateIssue`, `UpdateIssueBody`, `SetIssueType`, `AddSubIssue`, the idempotency marker and the `forge.IssueWriter` compile-time assertion. Needs lookup-only recovery and durable create intent first. | WI-12j |
+| Keyed `CreateIssue`, `UpdateIssueBody`, `SetIssueType`, `AddSubIssue`, the idempotency marker and the `forge.IssueWriter` compile-time assertion. | landed in WI-12j (see "IssueWriter and key lookup") |
 | The harness public key (WI-16) and the artifact reads (`lightsout-oracle-report` and `.sig`), which need a read interface in `internal/forge` | WI-12i |
 
 The loop still has to serialize durable create intent per (repo, key), as the `CreateIssue` contract says. That is a

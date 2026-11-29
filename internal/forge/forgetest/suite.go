@@ -24,6 +24,7 @@ const (
 	firstFile     = "a.txt"
 	evilApp       = "evil-app"
 	featureBranch = "feature"
+	typeBug       = "bug"
 )
 
 // Run runs the conformance suite. newHarness must return a fresh, empty forge for each call. Each subtest names
@@ -40,7 +41,14 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		{"SEC-10_revoked_actor_unknown_non_member_and_cannot_push", testRevocation},
 		{"INTG-1_issue_by_node_ID_survives_transfer", testIssueTransfer},
 		{"INTG-1_create_issue_idempotent_on_key", testCreateIssueIdempotent},
-		{"INTG-1_sub_issues_idempotent_acyclic_and_moved", testSubIssues},
+		{"INTG-1_sub_issues_idempotent_acyclic_and_never_moved", testSubIssues},
+		{"INTG-1_create_issue_key_and_size_bounds", testCreateIssueBounds},
+		{"INTG-1_clear_issue_type_touches_only_classification", testClearIssueType},
+		{"SEC-10_update_issue_body_only_on_factory_issues", testUpdateIssueBodyFactoryOnly},
+		{"INTG-1_find_issue_by_key", testFindIssueByKey},
+		{"SEC-11_edited_issue_does_not_answer_for_its_key", testEditedIssueLosesKey},
+		{"SEC-1_marker_text_refused_in_bodies_and_pull_requests_have_no_issue_body", testMarkerTextAndPRBody},
+		{"INTG-1_create_issue_found_is_not_repaired", testCreateIssueFoundNotRepaired},
 		{"INTG-1_set_issue_type_native_or_label_fallback", testSetIssueType},
 		{"SEC-10_issue_edit_state_visible_on_reread", testIssueEditState},
 		{"SEC-10_comment_edit_visible_and_delete_is_not_found", testCommentEditState},
@@ -441,38 +449,210 @@ func testSubIssues(e *env) {
 	if subs := try(e.h.ListSubIssues(e.ctx(), e.repo, p1.Number)).get(t); len(subs) != 1 || subs[0].Number != child.Number {
 		t.Fatalf("ListSubIssues = %+v", subs)
 	}
-	// Re-parenting moves the link.
-	check(t, e.h.AddSubIssue(e.ctx(), e.repo, p2.Number, child.Number))
-	if subs := try(e.h.ListSubIssues(e.ctx(), e.repo, p1.Number)).get(t); len(subs) != 0 {
-		t.Fatalf("old parent still lists %+v", subs)
+	// A child is never moved: another parent is a conflict and nothing changes.
+	wantErr(t, e.h.AddSubIssue(e.ctx(), e.repo, p2.Number, child.Number), forge.ErrConflict)
+	if got := try(e.h.GetIssue(e.ctx(), e.repo, child.Number)).get(t); got.Parent != p1.Number {
+		t.Fatalf("child parent = %d after a refused move, want %d", got.Parent, p1.Number)
 	}
-	if subs := try(e.h.ListSubIssues(e.ctx(), e.repo, p2.Number)).get(t); len(subs) != 1 {
-		t.Fatalf("new parent lists %+v", subs)
+	if subs := try(e.h.ListSubIssues(e.ctx(), e.repo, p1.Number)).get(t); len(subs) != 1 || subs[0].Number != child.Number {
+		t.Fatalf("old parent lists %+v after a refused move", subs)
+	}
+	if subs := try(e.h.ListSubIssues(e.ctx(), e.repo, p2.Number)).get(t); len(subs) != 0 {
+		t.Fatalf("new parent lists %+v after a refused move", subs)
 	}
 	wantErr(t, e.h.AddSubIssue(e.ctx(), e.repo, child.Number, child.Number), forge.ErrInvalid)
-	wantErr(t, e.h.AddSubIssue(e.ctx(), e.repo, child.Number, p2.Number), forge.ErrInvalid) // cycle
+	wantErr(t, e.h.AddSubIssue(e.ctx(), e.repo, child.Number, p1.Number), forge.ErrInvalid) // cycle
 	wantErr(t, e.h.AddSubIssue(e.ctx(), e.repo, p2.Number, 9999), forge.ErrNotFound)
 	wantErr(t, e.h.AddSubIssue(e.ctx(), e.repo, 9999, p2.Number), forge.ErrNotFound)
 	// A transfer removes the links in both directions.
 	other := try(e.h.AddRepo(e.ctx(), "other", true)).get(t)
-	try(e.h.TransferIssue(e.ctx(), e.repo, p2.Number, other)).get(t)
+	try(e.h.TransferIssue(e.ctx(), e.repo, p1.Number, other)).get(t)
 	if got := try(e.h.GetIssue(e.ctx(), e.repo, child.Number)).get(t); got.Parent != 0 {
 		t.Fatalf("child of a transferred parent has Parent = %d", got.Parent)
+	}
+}
+
+func testCreateIssueBounds(e *env) {
+	t := e.t
+	for _, key := range []string{"", "Upper", "-lead", "has space", strings.Repeat("a", 129)} {
+		_, err := e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "t"}, key)
+		wantErr(t, err, forge.ErrInvalid)
+	}
+	_, err := e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: strings.Repeat("é", forge.MaxIssueTitleRunes+1)}, "long-title")
+	wantErr(t, err, forge.ErrInvalid)
+	_, err = e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo}, "no-title")
+	wantErr(t, err, forge.ErrInvalid)
+	ok := try(e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: strings.Repeat("é", forge.MaxIssueTitleRunes)}, "max-title")).get(t)
+	if ok.Number == 0 {
+		t.Fatal("a title of the maximal length was refused")
+	}
+	body := strings.Repeat("x", forge.MaxIssueBodyBytes)
+	made := try(e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "t", Body: body}, "max-body")).get(t)
+	if made.Body != body {
+		t.Fatalf("a body of exactly MaxIssueBodyBytes came back as %d bytes", len(made.Body))
+	}
+	_, err = e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "t", Body: body + "x"}, "big-body")
+	wantErr(t, err, forge.ErrTooLarge)
+	wantErr(t, e.h.UpdateIssueBody(e.ctx(), e.repo, made.Number, body+"x"), forge.ErrTooLarge)
+	check(t, e.h.UpdateIssueBody(e.ctx(), e.repo, made.Number, body))
+	// SEC-1: a body that is not valid UTF-8 is refused.
+	_, err = e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "t", Body: "x\xff"}, "bad-utf8")
+	wantErr(t, err, forge.ErrInvalid)
+	wantErr(t, e.h.UpdateIssueBody(e.ctx(), e.repo, made.Number, "x\xff"), forge.ErrInvalid)
+}
+
+func testClearIssueType(e *env) {
+	t := e.t
+	bodyLabels := func(repo forge.RepoID, number int) []string {
+		return try(e.h.GetIssue(e.ctx(), repo, number)).get(t).Labels
+	}
+	// A repo with native types: feature, task and bug (any case) are cleared, another type stays.
+	i := e.newIssue("native", "native-clear")
+	check(t, e.h.AddLabels(e.ctx(), e.repo, i.Number, "type:security", typeBug, "TYPE:Task"))
+	if mech := try(e.h.SetIssueType(e.ctx(), e.repo, i.Number, typeBug)).get(t); mech != forge.TypeNative {
+		t.Fatalf("mechanism = %v, want native", mech)
+	}
+	check(t, e.h.ClearIssueType(e.ctx(), e.repo, i.Number))
+	got := try(e.h.GetIssue(e.ctx(), e.repo, i.Number)).get(t)
+	if got.Type != "" {
+		t.Fatalf("type = %q after ClearIssueType", got.Type)
+	}
+	if diff := cmp.Diff([]string{"type:security", typeBug}, got.Labels); diff != "" {
+		t.Fatalf("labels (-want +got):\n%s", diff)
+	}
+	// With nothing left to clear, nothing is written.
+	again := try(e.h.GetIssue(e.ctx(), e.repo, i.Number)).get(t)
+	check(t, e.h.ClearIssueType(e.ctx(), e.repo, i.Number))
+	if after := try(e.h.GetIssue(e.ctx(), e.repo, i.Number)).get(t); !after.Updated.Equal(again.Updated) {
+		t.Fatalf("a clear that changed nothing moved Updated: %v -> %v", again.Updated, after.Updated)
+	}
+	// A type that is not a classification stays.
+	try(e.h.SetIssueType(e.ctx(), e.repo, i.Number, "epic")).get(t)
+	check(t, e.h.ClearIssueType(e.ctx(), e.repo, i.Number))
+	if got := try(e.h.GetIssue(e.ctx(), e.repo, i.Number)).get(t); got.Type != "epic" {
+		t.Fatalf("type = %q, want epic left alone", got.Type)
+	}
+	// A repo without native types: the labels go, an unrelated type label stays.
+	plain := try(e.h.AddRepo(e.ctx(), "plain-clear", false)).get(t)
+	p := try(e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: plain, Title: "label"}, "label-clear")).get(t)
+	check(t, e.h.AddLabels(e.ctx(), plain, p.Number, "type:security", typeBug))
+	if mech := try(e.h.SetIssueType(e.ctx(), plain, p.Number, "task")).get(t); mech != forge.TypeLabel {
+		t.Fatalf("mechanism = %v, want label", mech)
+	}
+	check(t, e.h.ClearIssueType(e.ctx(), plain, p.Number))
+	if diff := cmp.Diff([]string{"type:security", typeBug}, bodyLabels(plain, p.Number)); diff != "" {
+		t.Fatalf("labels (-want +got):\n%s", diff)
+	}
+	pr := e.openPR("feature")
+	wantErr(t, e.h.ClearIssueType(e.ctx(), e.repo, pr.Number), forge.ErrInvalid)
+}
+
+func testUpdateIssueBodyFactoryOnly(e *env) {
+	t := e.t
+	human := try(e.h.AddIssue(e.ctx(), e.repo, e.author, "from a human", "original")).get(t)
+	wantErr(t, e.h.UpdateIssueBody(e.ctx(), e.repo, human.Number, "overwritten"), forge.ErrForbidden)
+	if got := try(e.h.GetIssue(e.ctx(), e.repo, human.Number)).get(t); got.Body != "original" || got.Edit != forge.EditOriginal {
+		t.Fatalf("a refused update changed the issue: %+v", got)
+	}
+	own := e.newIssue("own", "own-body")
+	check(t, e.h.UpdateIssueBody(e.ctx(), e.repo, own.Number, "new body"))
+	if got := try(e.h.GetIssue(e.ctx(), e.repo, own.Number)).get(t); got.Body != "new body" {
+		t.Fatalf("body = %q", got.Body)
+	}
+}
+
+func testFindIssueByKey(e *env) {
+	t := e.t
+	loc := need[forge.IssueLocator](e)
+	_, ok, err := loc.FindIssueByKey(e.ctx(), e.repo, "never-created")
+	if err != nil || ok {
+		t.Fatalf("FindIssueByKey(unknown) = %v, %v, want absent", ok, err)
+	}
+	made := e.newIssue("found", "findable")
+	got, ok, err := loc.FindIssueByKey(e.ctx(), e.repo, "findable")
+	if err != nil || !ok || got.NodeID != made.NodeID || got.Number != made.Number {
+		t.Fatalf("FindIssueByKey = %+v, %v, %v, want %+v", got, ok, err, made)
+	}
+	_, _, err = loc.FindIssueByKey(e.ctx(), e.repo, "Bad Key")
+	wantErr(t, err, forge.ErrInvalid)
+	// Keys are per repo.
+	other := try(e.h.AddRepo(e.ctx(), "other-find", true)).get(t)
+	if _, ok, err = loc.FindIssueByKey(e.ctx(), other, "findable"); err != nil || ok {
+		t.Fatalf("FindIssueByKey in another repo = %v, %v, want absent", ok, err)
+	}
+	// A transferred issue is not followed.
+	try(e.h.TransferIssue(e.ctx(), e.repo, made.Number, other)).get(t)
+	if _, ok, err = loc.FindIssueByKey(e.ctx(), e.repo, "findable"); err != nil || ok {
+		t.Fatalf("FindIssueByKey after a transfer = %v, %v, want absent", ok, err)
+	}
+	if _, ok, err = loc.FindIssueByKey(e.ctx(), other, "findable"); err != nil || ok {
+		t.Fatalf("FindIssueByKey in the new repo = %v, %v, want absent", ok, err)
+	}
+}
+
+func testEditedIssueLosesKey(e *env) {
+	t := e.t
+	loc := need[forge.IssueLocator](e)
+	made := e.newIssue("keyed", "edited-key")
+	check(t, e.h.UpdateIssueBody(e.ctx(), e.repo, made.Number, "changed"))
+	if _, ok, err := loc.FindIssueByKey(e.ctx(), e.repo, "edited-key"); err != nil || ok {
+		t.Fatalf("FindIssueByKey after UpdateIssueBody = %v, %v, want (false, nil)", ok, err)
+	}
+	again := try(e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "keyed"}, "edited-key")).get(t)
+	if again.NodeID == made.NodeID {
+		t.Fatal("CreateIssue returned the edited issue for its key")
+	}
+	got, ok, err := loc.FindIssueByKey(e.ctx(), e.repo, "edited-key")
+	if err != nil || !ok || got.NodeID != again.NodeID {
+		t.Fatalf("FindIssueByKey = %+v, %v, %v, want the new issue", got, ok, err)
+	}
+}
+
+func testMarkerTextAndPRBody(e *env) {
+	t := e.t
+	loc := need[forge.IssueLocator](e)
+	const planted = "x <!-- LIGHTSOUT:issue-key:v1:1:k -->"
+	_, err := e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "t", Body: planted}, "planted")
+	wantErr(t, err, forge.ErrInvalid)
+	if _, found, ferr := loc.FindIssueByKey(e.ctx(), e.repo, "planted"); ferr != nil || found {
+		t.Fatalf("a refused create left an issue: %v, %v", found, ferr)
+	}
+	own := e.newIssue("own", "own-marker")
+	wantErr(t, e.h.UpdateIssueBody(e.ctx(), e.repo, own.Number, planted), forge.ErrInvalid)
+	if got := try(e.h.GetIssue(e.ctx(), e.repo, own.Number)).get(t); got.Body != own.Body || got.Edit != forge.EditOriginal {
+		t.Fatalf("a refused update changed the issue: %+v", got)
+	}
+	pr := e.openPR("feature")
+	wantErr(t, e.h.UpdateIssueBody(e.ctx(), e.repo, pr.Number, "new"), forge.ErrInvalid)
+}
+
+func testCreateIssueFoundNotRepaired(e *env) {
+	t := e.t
+	made := try(e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "t", Type: typeBug, Labels: []string{"area:x"}}, "no-repair")).get(t)
+	check(t, e.h.RemoveLabel(e.ctx(), e.repo, made.Number, "area:x"))
+	check(t, e.h.AddLabels(e.ctx(), e.repo, made.Number, "person-label"))
+	if _, err := e.h.SetIssueType(e.ctx(), e.repo, made.Number, "task"); err != nil {
+		t.Fatal(err)
+	}
+	want := try(e.h.GetIssue(e.ctx(), e.repo, made.Number)).get(t)
+	again := try(e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: e.repo, Title: "t", Type: typeBug, Labels: []string{"area:x"}}, "no-repair")).get(t)
+	if again.NodeID != made.NodeID || again.Type != want.Type || !slices.Equal(again.Labels, want.Labels) {
+		t.Fatalf("a retry repaired the issue: got %+v, want %+v", again, want)
 	}
 }
 
 func testSetIssueType(e *env) {
 	t := e.t
 	native := e.newIssue("native", "n")
-	if mech := try(e.h.SetIssueType(e.ctx(), e.repo, native.Number, "bug")).get(t); mech != forge.TypeNative {
+	if mech := try(e.h.SetIssueType(e.ctx(), e.repo, native.Number, typeBug)).get(t); mech != forge.TypeNative {
 		t.Fatalf("mechanism = %v, want native", mech)
 	}
-	if got := try(e.h.GetIssue(e.ctx(), e.repo, native.Number)).get(t); got.Type != "bug" {
+	if got := try(e.h.GetIssue(e.ctx(), e.repo, native.Number)).get(t); got.Type != typeBug {
 		t.Fatalf("type = %q", got.Type)
 	}
 	plain := try(e.h.AddRepo(e.ctx(), "plain", false)).get(t)
 	i := try(e.h.CreateIssue(e.ctx(), forge.NewIssue{Repo: plain, Title: "label"}, "l")).get(t)
-	if mech := try(e.h.SetIssueType(e.ctx(), plain, i.Number, "bug")).get(t); mech != forge.TypeLabel {
+	if mech := try(e.h.SetIssueType(e.ctx(), plain, i.Number, typeBug)).get(t); mech != forge.TypeLabel {
 		t.Fatalf("mechanism = %v, want label", mech)
 	}
 	got := try(e.h.GetIssue(e.ctx(), plain, i.Number)).get(t)
@@ -681,11 +861,12 @@ func testPullRequestIsAnIssue(e *env) {
 	t := e.t
 	pr := e.openPR("feature")
 	check(t, e.h.AddLabels(e.ctx(), e.repo, pr.Number, "needs-review"))
-	if mech := try(e.h.SetIssueType(e.ctx(), e.repo, pr.Number, "feature")).get(t); mech != forge.TypeNative {
-		t.Fatalf("mechanism = %v", mech)
-	}
+	// Labels and comments work on a pull request, issue types do not.
+	_, err := e.h.SetIssueType(e.ctx(), e.repo, pr.Number, "feature")
+	wantErr(t, err, forge.ErrInvalid)
+	wantErr(t, e.h.ClearIssueType(e.ctx(), e.repo, pr.Number), forge.ErrInvalid)
 	got := try(e.h.GetIssue(e.ctx(), e.repo, pr.Number)).get(t)
-	if got.Number != pr.Number || !slices.Contains(got.Labels, "needs-review") || got.Type != "feature" {
+	if got.Number != pr.Number || !slices.Contains(got.Labels, "needs-review") {
 		t.Fatalf("issue view of a pull request = %+v", got)
 	}
 	if !got.IsPullRequest {
@@ -695,7 +876,7 @@ func testPullRequestIsAnIssue(e *env) {
 		t.Fatal("an ordinary issue is flagged as a pull request")
 	}
 	other := try(e.h.AddRepo(e.ctx(), "other", true)).get(t)
-	_, err := e.h.TransferIssue(e.ctx(), e.repo, pr.Number, other)
+	_, err = e.h.TransferIssue(e.ctx(), e.repo, pr.Number, other)
 	wantErr(t, err, forge.ErrInvalid)
 	i := e.newIssue("same repo", "s")
 	_, err = e.h.TransferIssue(e.ctx(), e.repo, i.Number, e.repo)

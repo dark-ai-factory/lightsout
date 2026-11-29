@@ -1,0 +1,4 @@
+ok: true
+repo: "1000"
+key: "key-1"
+body: "First.\n\n<!-- lightsout:issue-key:v1:1000:old-key -->\n\nSecond."

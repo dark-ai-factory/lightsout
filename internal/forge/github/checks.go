@@ -15,6 +15,9 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 )
 
+// filterAll is the value of the check-run and jobs filter that includes every attempt, not only the latest.
+const filterAll = "all"
+
 type checkRunDTO struct {
 	ID         int64     `json:"id"`
 	Name       string    `json:"name"`
@@ -95,7 +98,7 @@ func (c *Client) checkRunDTOs(ctx context.Context, rp, sha string) ([]checkRunDT
 	if !isFullSHA(sha) {
 		return nil, fmt.Errorf("check runs need a full commit SHA, got %q: %w", sha, forge.ErrInvalid)
 	}
-	return pageAll(ctx, c, "list check runs", rp+"/commits/"+url.PathEscape(sha)+"/check-runs", url.Values{"filter": {"all"}},
+	return pageAll(ctx, c, "list check runs", rp+"/commits/"+url.PathEscape(sha)+"/check-runs", url.Values{"filter": {filterAll}},
 		func(r *checkRunsDTO) []checkRunDTO { return r.CheckRuns }, func(r *checkRunsDTO) int { return r.Total })
 }
 
@@ -194,7 +197,7 @@ func (c *Client) ListJobExecutions(ctx context.Context, repo forge.RepoID, sha s
 		if run.HeadSHA != sha || run.Repository == nil || strconv.FormatInt(run.Repository.ID, 10) != string(repo) {
 			continue // another commit or repository: not evidence about this one
 		}
-		jobs, err := pageAll(ctx, c, "list jobs", rp+"/actions/runs/"+strconv.FormatInt(run.ID, 10)+"/jobs", url.Values{"filter": {"all"}},
+		jobs, err := pageAll(ctx, c, "list jobs", rp+"/actions/runs/"+strconv.FormatInt(run.ID, 10)+"/jobs", url.Values{"filter": {filterAll}},
 			func(r *jobsDTO) []jobDTO { return r.Jobs }, func(r *jobsDTO) int { return r.Total })
 		if err != nil {
 			return nil, err

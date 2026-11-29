@@ -352,7 +352,7 @@ func TestBypassTypesThatClearEnforceAdmins(t *testing.T) { // SEC-5
 
 // ---- more coverage from the review ----
 
-func TestGraphQLBatchesOf100(t *testing.T) { // INTG-1
+func TestGraphQLNodesBatched(t *testing.T) { // INTG-1
 	t.Parallel()
 	f := newFixtureServer(t)
 	var items []string
@@ -381,8 +381,25 @@ func TestGraphQLBatchesOf100(t *testing.T) { // INTG-1
 		_, _ = w.Write([]byte(`{"data":{"nodes":[` + strings.Join(nodes, ",") + `]}}`))
 	})
 	got, err := f.client().ListComments(t.Context(), repoID, 3)
-	if err != nil || len(got) != 101 || len(sizes) != 2 || sizes[0] != 100 || sizes[1] != 1 {
+	if err != nil || len(got) != 101 || len(sizes) != 3 || sizes[0] != 40 || sizes[1] != 40 || sizes[2] != 21 {
 		t.Fatalf("ListComments = %d, %v; batches %v", len(got), err, sizes)
+	}
+}
+
+func TestGraphQLAnswerOverTheCapIsIncomplete(t *testing.T) { // INTG-1
+	t.Parallel()
+	const capBytes = 16 << 20 // graphqlMaxAnswer
+	f := newFixtureServer(t)
+	f.json(repoAPI+"/issues/3/comments", `[{"id":1,"node_id":"IC_1","user":`+userJSON+`,"body":"b","created_at":"2026-01-01T00:00:00Z","issue_url":"https://api.github.com/repos/o/r/issues/3"}]`)
+	f.on("/graphql", func(w http.ResponseWriter, _ *http.Request) {
+		// A valid-looking prefix, cut by the cap: it must never be parsed.
+		answer := `{"data":{"nodes":[]},"pad":"` + strings.Repeat("x", capBytes) + `"}`
+		_, _ = w.Write([]byte(answer[:capBytes+1]))
+	})
+	_, err := f.client().ListComments(t.Context(), repoID, 3)
+	isErr(t, err, forge.ErrIncomplete)
+	if !strings.Contains(err.Error(), "answer over") {
+		t.Fatalf("error = %v, want it to say the answer is over the cap", err)
 	}
 }
 

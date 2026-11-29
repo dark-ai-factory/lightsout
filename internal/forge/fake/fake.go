@@ -41,6 +41,7 @@ var (
 	_ forge.PermissionReader = (*Forge)(nil)
 	_ forge.IssueReader      = (*Forge)(nil)
 	_ forge.IssueWriter      = (*Forge)(nil)
+	_ forge.IssueLocator     = (*Forge)(nil)
 	_ forge.PRReader         = (*Forge)(nil)
 	_ forge.DiffReader       = (*Forge)(nil)
 	_ forge.CheckReader      = (*Forge)(nil)

@@ -122,3 +122,34 @@ func TestUnresolvedPushError(t *testing.T) { // SEC-2, COST-3
 		t.Fatalf("Error() = %q", msg)
 	}
 }
+
+func TestValidIssueKey(t *testing.T) { // INTG-1
+	t.Parallel()
+	tests := []struct {
+		name string
+		key  string
+		want bool
+	}{
+		{"empty", "", false},
+		{"lowercase", "abc", true},
+		{"uppercase", "Abc", false},
+		{"leading dash", "-abc", false},
+		{"leading dot", ".abc", false},
+		{"inner punctuation", "a.b_c-d", true},
+		{"128 characters", strings.Repeat("a", 128), true},
+		{"129 characters", strings.Repeat("a", 129), false},
+		{"split key", "lightsout-split-" + strings.Repeat("ab", 32) + "-1", true},
+		{"space", "a b", false},
+		{"unicode", "é", false},
+		{"newline", "a\nb", false},
+		{"colon", "a:b", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := forge.ValidIssueKey(tt.key); got != tt.want {
+				t.Fatalf("ValidIssueKey(%q) = %v, want %v", tt.key, got, tt.want)
+			}
+		})
+	}
+}

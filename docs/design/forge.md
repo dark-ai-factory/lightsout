@@ -88,17 +88,27 @@ A re-run of one matrix leg supersedes only that leg. The consumer rule is exactl
   - `ListComments` is complete or ErrIncomplete. A missing issue or PR is ErrNotFound.
   - `GetComment` re-reads edit state at execution time. A deleted comment is ErrNotFound and is omitted from `ListComments`, as on GitHub, so a deleted approval fails as not found. There is no deleted edit state.
   - An issue carries `Edit` too, so an approval in an issue body that was edited after the fact is visible. `UpdateIssueBody` by the factory sets it as well.
-- **IssueWriter:** `CreateIssue(..., idempotencyKey)`, `UpdateIssueBody`, `SetIssueType`, `AddLabels`, `RemoveLabel`, `CreateComment` and `AddSubIssue`.
+- **IssueWriter:** `CreateIssue(..., idempotencyKey)`, `UpdateIssueBody`, `SetIssueType`, `ClearIssueType`, `AddLabels`, `RemoveLabel`, `CreateComment` and `AddSubIssue`.
   - `CreateIssue` returns the existing issue when the key was already used, so a retry after an ambiguous write doesn't duplicate.
-    Keys are per repo and follow the issue across a transfer, so the retry returns it wherever it lives now. Callers check `Repo`.
-    A suite-passing adapter may instead return a new issue in the original repo after a transfer, because it emulates keys with a repo-scoped marker.
-  - `SetIssueType` falls back to a `type:<t>` label when the forge has no issue types, and reports which one it used. `CreateIssue` with a type does the same.
-  - A pull request is also an issue of the same number, so `GetIssue`, `AddLabels` and `SetIssueType` work on PR numbers, as in GitHub's issues API. Transferring a PR, or an issue to its own repo, is `ErrInvalid`.
+    - The key must satisfy `ValidIssueKey` (`^[a-z0-9][a-z0-9._-]{0,127}$`), else ErrInvalid. A title is 1 to `MaxIssueTitleRunes` (256) runes, else ErrInvalid. A body is at most `MaxIssueBodyBytes` (64512), else ErrTooLarge.
+    - An issue found by the key is returned as it is now, and its fields are not repaired. With `Parent` it is linked under `AddSubIssue`'s rules, also when found. A link failure is returned after the issue exists, and a retry finds it and links it.
+    - After a transfer an adapter may return the transferred issue (the fake does) or create a new issue in the original repo, because the GitHub adapter finds issues by a marker naming the repo they were made for.
+  - `UpdateIssueBody` works only on an issue the factory authored, else ErrForbidden, with the same body bound.
+  - `SetIssueType` falls back to a `type:<t>` label when the repo has no enabled native type of that name, and reports which one it used. `CreateIssue` with a type does the same. A failure to read the repo's types is returned, never turned into the fallback. A pull request is ErrInvalid.
+  - `ClearIssueType` clears the native type only when it is feature, task or bug (any case) and removes only the labels `type:feature`, `type:task` and `type:bug`. With nothing to change nothing is written. A pull request is ErrInvalid.
+  - A pull request is also an issue of the same number, so `GetIssue` and `AddLabels` work on PR numbers, as in GitHub's issues API, but issue types do not. Transferring a PR, or an issue to its own repo, is `ErrInvalid`.
   - Sub-issues:
-    - `AddSubIssue` is idempotent, moves a re-parented child, and rejects self-parenting and cycles with ErrInvalid.
-    - Unknown issues are ErrNotFound.
+    - `AddSubIssue` is idempotent when the child is already under the parent, and **never moves a child**: a child under another parent, in any repo, is ErrConflict and nothing changes.
+    - Self-parenting, cycles and the forge's child-count or depth limits are ErrInvalid. A missing issue is ErrNotFound. A forge without sub-issues is ErrUnsupported.
+    - ErrInvalid, ErrForbidden, ErrNotFound, ErrConflict and ErrUnsupported are permanent. A rate limit, ErrIncomplete or another error may clear on retry.
     - A transfer removes sub-issue links in both directions.
     - Cross-repo sub-issues are not supported in v1.
+- **IssueLocator:** `FindIssueByKey(repo, key)` returns only issues the factory's own account authored, that are in `repo` now, and whose key was minted for `repo`.
+  - `(zero, false, nil)` means every such issue was read and none carries the key. It is authoritative only for creates older than the forge's settle time, so a caller treats an unresolved create as pending for its settle window.
+  - Any error is unknown, and a caller never re-creates on an error. Several matches are ErrConflict.
+  - An issue transferred to another repo, or one whose key marker was removed or edited, is not found. The fake does not follow a transfer either.
+  - An issue whose body was edited after creation, by anyone including the factory (`UpdateIssueBody` too), does not answer for its key; `CreateIssue` creates a new issue in that case, and the fake rebinds the key.
+  - Bodies containing `forge.IssueKeyMarkerStem`, in any case, are `ErrInvalid` in `CreateIssue` and `UpdateIssueBody`, and `UpdateIssueBody` on a pull request is `ErrInvalid`.
 - **PRReader:** `GetPullRequest`, `ListReviews` (a missing PR is ErrNotFound) and `GetReview`, which re-reads at execution time.
   - `HeadSHA` follows the head branch. A review's `CommitSHA` is pinned to what was reviewed, so an approval at X and a push to Y leaves the PR at Y and the approval at X.
   - Opening a PR whose head and base share no history is `ErrInvalid`, as GitHub's 422 (a fork shares its source's history). A closed or merged PR no longer follows its branch.

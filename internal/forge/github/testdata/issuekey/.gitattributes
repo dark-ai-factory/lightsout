@@ -1,0 +1,3 @@
+# The fixtures hold CRLF on purpose: git must not normalize them.
+*.txt -text
+*.golden -text

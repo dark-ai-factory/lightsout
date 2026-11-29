@@ -155,9 +155,9 @@ them. It is called only for a command whose proposal is otherwise current, befor
 
 **Evidence.** A command is current only when the forge supplied `ContentVersion` for the issue and for every counted
 comment; without it a reverted edit can not be told from no edit, so the command is denied `stale` (audited), even
-when nothing differs in the digest. Planning and refinement need no evidence. WI-12j (the GitHub adapter) must supply
-both versions (the issue's from its edit history, each comment's likewise); until it does, intake grants nothing on
-GitHub.
+when nothing differs in the digest. Planning and refinement need no evidence. The GitHub adapter (WI-12j) supplies
+both versions (the issue's from its edit history and text, each comment's likewise, empty when the forge's answers for one
+read disagree), so a read that raced an edit is `stale` and is read again.
 
 On a grant the row moves (`classified`, or `splitting` with the kept children `ready`), `ApprovedRevision` is the
 revision, `CurrentRevision` is cleared, a decision receipt is recorded, and the transition is audited. A granted
@@ -304,9 +304,10 @@ transfers of children (the sub-issue links are removed by the forge; WI-19d).
    parent.
 
 When every kept child is `linked` or `link-conflict` the parent goes `splitting -> split`. The child's own webhook,
-if it arrives first, finds no row and a factory author, and does nothing. The GitHub implementation of
-`FindIssueByKey` (a lookup by the marker the adapter wrote) is WI-12j; the fake keeps keys per repository and follows
-transfers.
+if it arrives first, finds no row and a factory author, and does nothing. `FindIssueByKey` follows the
+`forge.IssueLocator` contract: it finds only issues of the factory's own account that are in the repository now, so a child
+transferred before it was identified is not found and may be created a second time. The GitHub implementation is a lookup by
+the marker the adapter wrote (`docs/design/github.md`); the fake keeps keys per repository and does not follow transfers.
 
 ## Subject keys and compatibility
 
@@ -367,5 +368,5 @@ Feature, on submit and when the policy moves.
 - **The switch of each split child (INT-11, FLG-1)** is minted by its own plan (`specplan.md`): every kept child is a
   feature of its own and gets a distinct switch ID, reserved as a `switch` row bound to the child's node
   (`TestPlan_SplitChildrenGetDistinctSwitches`).
-- **WI-12j** must supply `forge.Issue.ContentVersion` (for example from the issue's last body edit time and its title
-  rename events): intake digests it so an edit that is reverted before the factory looks still withdraws a proposal.
+- **WI-12j** (landed) supplies `forge.Issue.ContentVersion` (from the issue's edit history, text and title rename events):
+  intake digests it so an edit that is reverted before the factory looks still withdraws a proposal.

@@ -535,7 +535,7 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	}
 	c := &githubClients{appID: appIDText, reader: reader, botID: bot.ID}
 	// The write token has no contents grant, so the reader answers "does this commit exist" for a 422 on a check run.
-	if c.writer, err = mk(write, github.Factory{AppID: appIDText, BotID: bot.ID}, reader); err != nil {
+	if c.writer, err = mk(write, github.Factory{AppID: appIDText, BotID: bot.ID, BotLogin: bot.Login}, reader); err != nil {
 		return nil, err
 	}
 	if c.queue, err = github.NewQueueWriter(github.QueueWriterConfig{

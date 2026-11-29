@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
 )
@@ -140,9 +141,44 @@ func (f *Forge) registerIssue(r *repoRec, n int, author forge.Actor, title, body
 	return i
 }
 
-// CreateIssue implements [forge.IssueWriter], idempotent on (repo, key). Keys are per repo and follow the issue
-// across a transfer, so a retry returns the issue wherever it lives now.
+// checkIssueInput applies the bounds every adapter must: a valid key, a title of 1 to MaxIssueTitleRunes runes and a body of
+// at most MaxIssueBodyBytes.
+func checkIssueInput(key, title, body string) error {
+	if !forge.ValidIssueKey(key) {
+		return fmt.Errorf("issue key %q: %w", key, forge.ErrInvalid)
+	}
+	if n := utf8.RuneCountInString(title); n < 1 || n > forge.MaxIssueTitleRunes || !utf8.ValidString(title) {
+		return fmt.Errorf("issue title of %d runes, want 1 to %d: %w", n, forge.MaxIssueTitleRunes, forge.ErrInvalid)
+	}
+	return checkBody(body)
+}
+
+// checkBody applies the bounds on a body: its size, and that it holds no issue key marker text, in any case.
+func checkBody(body string) error {
+	if !utf8.ValidString(body) {
+		return fmt.Errorf("issue body is not valid UTF-8: %w", forge.ErrInvalid)
+	}
+	if strings.Contains(strings.ToLower(body), forge.IssueKeyMarkerStem) {
+		return fmt.Errorf("issue body contains issue key marker text: %w", forge.ErrInvalid)
+	}
+	return checkBodySize(body)
+}
+
+func checkBodySize(body string) error {
+	if len(body) > forge.MaxIssueBodyBytes {
+		return fmt.Errorf("issue body of %d bytes, want at most %d: %w", len(body), forge.MaxIssueBodyBytes, forge.ErrTooLarge)
+	}
+	return nil
+}
+
+// CreateIssue implements [forge.IssueWriter], idempotent on (repo, key). A retry returns the issue as it is now, wherever it
+// lives (the fake follows a transfer here, which the contract allows), and repairs nothing. An issue whose body was edited
+// since is not returned: a new issue is created and the key moves to it. With Parent set the issue is linked
+// also when it was found, and a link failure keeps the issue and its key, so the retry finds it and links it.
 func (f *Forge) CreateIssue(ctx context.Context, in forge.NewIssue, key string) (forge.Issue, error) {
+	if err := checkIssueInput(key, in.Title, in.Body); err != nil {
+		return forge.Issue{}, err
+	}
 	release, err := f.acquire(ctx)
 	if err != nil {
 		return forge.Issue{}, err
@@ -152,33 +188,42 @@ func (f *Forge) CreateIssue(ctx context.Context, in forge.NewIssue, key string) 
 	if err != nil {
 		return forge.Issue{}, err
 	}
-	if key != "" {
-		if node, ok := r.keys[key]; ok {
-			return cloneIssue(f.issues[node]), nil
+	// An issue whose body was edited does not answer for its key: a new issue is made and takes the key over.
+	if node, ok := r.keys[key]; ok && f.issues[node].Edit == forge.EditOriginal {
+		i := f.issues[node]
+		if in.Parent != 0 {
+			// A transferred child is not in this repo, and its number here means nothing: as AddSubIssue says for a
+			// child that is not in the repo, it is not found. Never a success that links nothing.
+			if i.Repo != r.id {
+				return forge.Issue{}, fmt.Errorf("issue for key %q has moved to another repo, so it cannot be linked in %s: %w", key, r.id, forge.ErrNotFound)
+			}
+			if err := f.link(r, in.Parent, i.Number); err != nil {
+				return forge.Issue{}, err
+			}
 		}
+		return cloneIssue(i), nil
 	}
 	i := f.newIssue(r, f.factory, in.Title, in.Body)
 	i.Labels = slices.Clone(in.Labels)
 	if in.Type != "" {
 		r.setType(i, in.Type)
 	}
+	r.keys[key] = i.NodeID
 	if in.Parent != 0 {
 		if err := f.link(r, in.Parent, i.Number); err != nil {
-			delete(r.issues, i.Number)
-			delete(f.issues, i.NodeID)
 			return forge.Issue{}, err
 		}
-	}
-	if key != "" {
-		r.keys[key] = i.NodeID
 	}
 	return cloneIssue(i), nil
 }
 
-// FindIssueByKey returns the issue that CreateIssue made for the idempotency key in repo, wherever it lives now (a
-// transfer moves the issue and keeps the key), and false if no create used the key. The GitHub adapter's equivalent
-// is a lookup by the marker it wrote (WI-12j).
+// FindIssueByKey implements [forge.IssueLocator]: the issue that CreateIssue made for the key in repo, and false if no
+// create used the key, or the issue's body was edited since. A transfer is not followed: an issue that now lives in another repo is not found, as the GitHub
+// adapter, which finds issues by a marker naming the repo they were created for, cannot find it.
 func (f *Forge) FindIssueByKey(ctx context.Context, repo forge.RepoID, key string) (forge.Issue, bool, error) {
+	if !forge.ValidIssueKey(key) {
+		return forge.Issue{}, false, fmt.Errorf("issue key %q: %w", key, forge.ErrInvalid)
+	}
 	release, err := f.acquire(ctx)
 	if err != nil {
 		return forge.Issue{}, false, err
@@ -193,10 +238,11 @@ func (f *Forge) FindIssueByKey(ctx context.Context, repo forge.RepoID, key strin
 		return forge.Issue{}, false, nil
 	}
 	i := f.issues[node]
-	c := cloneIssue(i)
-	if ir, ok := f.repos[i.Repo]; ok {
-		_, c.IsPullRequest = ir.prs[i.Number]
+	if i.Repo != repo || i.Edit != forge.EditOriginal {
+		return forge.Issue{}, false, nil
 	}
+	c := cloneIssue(i)
+	_, c.IsPullRequest = r.prs[i.Number]
 	return c, true, nil
 }
 
@@ -275,23 +321,75 @@ func (f *Forge) mutate(ctx context.Context, repo forge.RepoID, number int, fn fu
 	return nil
 }
 
-// UpdateIssueBody implements [forge.IssueWriter]. The issue then reads as edited.
+// UpdateIssueBody implements [forge.IssueWriter]. Only an issue the factory authored can be changed, and the issue then
+// reads as edited and no longer answers for its key. A pull request is ErrInvalid.
 func (f *Forge) UpdateIssueBody(ctx context.Context, repo forge.RepoID, number int, body string) error {
-	return f.mutate(ctx, repo, number, func(_ *repoRec, i *forge.Issue) error {
+	if err := checkBody(body); err != nil {
+		return err
+	}
+	return f.mutate(ctx, repo, number, func(r *repoRec, i *forge.Issue) error {
+		if _, isPR := r.prs[number]; isPR {
+			return fmt.Errorf("%s#%d is a pull request, whose body is not an issue body: %w", repo, number, forge.ErrInvalid)
+		}
+		if i.Author.ID != f.factory.ID {
+			return fmt.Errorf("issue %s#%d was not authored by the factory: %w", i.Repo, i.Number, forge.ErrForbidden)
+		}
 		i.Body, i.Edit = body, forge.EditEdited
 		bumpContent(i)
 		return nil
 	})
 }
 
-// SetIssueType implements [forge.IssueWriter]. A repo without issue types gets a "type:<t>" label instead.
+// SetIssueType implements [forge.IssueWriter]. A repo without issue types gets a "type:<t>" label instead, and a pull
+// request has no type to set.
 func (f *Forge) SetIssueType(ctx context.Context, repo forge.RepoID, number int, t forge.IssueType) (forge.TypeMechanism, error) {
 	mech := forge.TypeMechanismUnknown
 	err := f.mutate(ctx, repo, number, func(r *repoRec, i *forge.Issue) error {
+		if _, isPR := r.prs[number]; isPR {
+			return fmt.Errorf("%s#%d is a pull request, which has no issue type: %w", repo, number, forge.ErrInvalid)
+		}
 		mech = r.setType(i, t)
 		return nil
 	})
 	return mech, err
+}
+
+// isClassification reports whether t names one of the three types the factory sets on an idea.
+func isClassification(t string) bool {
+	return strings.EqualFold(t, "feature") || strings.EqualFold(t, "task") || strings.EqualFold(t, "bug")
+}
+
+// ClearIssueType implements [forge.IssueWriter]: it clears a native type named feature, task or bug and removes those
+// three "type:" labels, case-insensitively, and nothing else. When nothing changes Updated does not move.
+func (f *Forge) ClearIssueType(ctx context.Context, repo forge.RepoID, number int) error {
+	release, err := f.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	r, err := f.repo(repo)
+	if err != nil {
+		return err
+	}
+	i, err := f.issue(r, number)
+	if err != nil {
+		return err
+	}
+	if _, isPR := r.prs[number]; isPR {
+		return fmt.Errorf("%s#%d is a pull request, which has no issue type: %w", repo, number, forge.ErrInvalid)
+	}
+	changed := false
+	if isClassification(string(i.Type)) {
+		i.Type, changed = "", true
+	}
+	before := len(i.Labels)
+	i.Labels = slices.DeleteFunc(i.Labels, func(l string) bool {
+		return hasPrefixFold(l, typeLabelPrefix) && isClassification(l[len(typeLabelPrefix):])
+	})
+	if changed || len(i.Labels) != before {
+		i.Updated = f.clock()
+	}
+	return nil
 }
 
 // AddLabels implements [forge.IssueWriter]. Adding a label twice keeps one.
@@ -314,8 +412,9 @@ func (f *Forge) RemoveLabel(ctx context.Context, repo forge.RepoID, number int, 
 	})
 }
 
-// link makes child a sub-issue of parent, moving it from any previous parent. The parent link is the issue's
-// Parent field, so there is nothing else to keep in step.
+// link makes child a sub-issue of parent. It never moves a child: one already under parent is left as it is, and one
+// under another parent is ErrConflict. The parent link is the issue's Parent field, so there is nothing else to keep in
+// step.
 func (f *Forge) link(r *repoRec, parent, child int) error {
 	c, err := f.issue(r, child)
 	if err != nil {
@@ -326,6 +425,12 @@ func (f *Forge) link(r *repoRec, parent, child int) error {
 	}
 	if parent == child {
 		return fmt.Errorf("issue %d cannot be its own parent: %w", parent, forge.ErrInvalid)
+	}
+	if c.Parent == parent {
+		return nil
+	}
+	if c.Parent != 0 {
+		return fmt.Errorf("issue %d is already under issue %d: %w", child, c.Parent, forge.ErrConflict)
 	}
 	for p, seen := parent, 0; p != 0; seen++ {
 		if p == child || seen > len(r.issues) {
@@ -341,8 +446,8 @@ func (f *Forge) link(r *repoRec, parent, child int) error {
 	return nil
 }
 
-// AddSubIssue implements [forge.IssueWriter]: idempotent, moves a re-parented child, rejects self-parenting and
-// cycles. Both issues must be in the same repo.
+// AddSubIssue implements [forge.IssueWriter]: idempotent, never moves a child, rejects self-parenting and cycles. Both
+// issues must be in the same repo.
 func (f *Forge) AddSubIssue(ctx context.Context, repo forge.RepoID, parent, child int) error {
 	release, err := f.acquire(ctx)
 	if err != nil {
@@ -596,6 +701,15 @@ func (f *Forge) SetCommentViaApp(ctx context.Context, repo forge.RepoID, id, app
 	}
 	c.ViaApp = appID
 	return nil
+}
+
+// SetIssueViaApp records that an issue was created through the GitHub App with the given stable ID, as GitHub reports in
+// performed_via_github_app. Reads then return it in [forge.Issue].ViaApp.
+func (f *Forge) SetIssueViaApp(ctx context.Context, repo forge.RepoID, number int, appID string) error {
+	return f.mutate(ctx, repo, number, func(_ *repoRec, i *forge.Issue) error {
+		i.ViaApp = appID
+		return nil
+	})
 }
 
 // SetCommentContentVersion sets the comment's ContentVersion, as a forge that gives no edit evidence would leave it

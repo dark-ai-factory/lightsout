@@ -56,21 +56,59 @@ type IssueWriter interface {
 	// After a transfer an adapter may return the transferred issue (callers check Repo) or create a new issue in the
 	// original repo, because it can only find a prior issue by a marker it wrote.
 	//
+	// The key must satisfy [ValidIssueKey], else ErrInvalid. The title is 1 to [MaxIssueTitleRunes] runes, else
+	// ErrInvalid, and the body is at most [MaxIssueBodyBytes], else ErrTooLarge. A body containing
+	// [IssueKeyMarkerStem], in any case, is ErrInvalid, and so is a body that is not valid UTF-8.
+	//
 	// An adapter alone cannot make this exactly-once. A forge has no create-if-absent, so "search, then create"
 	// races with a concurrent create or with a create whose reply was lost, and search indexes lag. The guarantee
 	// holds only if the control plane serializes durable intent per (original repo, idempotencyKey) and treats an
 	// unresolved create (a timeout, a 5xx or a canceled call) as blocked until a read-back finds the issue or proves
 	// its absence. The fake is strict and the conformance suite checks sequential retries only.
+	//
+	// An issue already created under key is returned as it is now; its fields are not repaired. An issue whose body was
+	// edited after creation, by anyone including the factory, does not answer for its key (see [IssueLocator]), so
+	// the found path applies the same rule and a new issue is created instead. With Parent set the
+	// issue is linked under AddSubIssue's rules, also when it was found. A link failure is returned after the issue
+	// exists, and a retry with the same key finds it and links it.
 	CreateIssue(ctx context.Context, in NewIssue, idempotencyKey string) (Issue, error)
+	// UpdateIssueBody replaces the body of an issue the factory authored; another author's issue is ErrForbidden. The
+	// same body bound as CreateIssue applies, and a body containing [IssueKeyMarkerStem] or one that is not valid UTF-8 is ErrInvalid. A pull request is
+	// ErrInvalid. After an update the issue no longer answers for its key in [IssueLocator.FindIssueByKey].
 	UpdateIssueBody(ctx context.Context, repo RepoID, number int, body string) error
-	// SetIssueType falls back to a "type:<t>" label when the repo has no issue types, and says which it used.
+	// SetIssueType is ErrInvalid on a pull request. It falls back to a "type:<t>" label when the repo offers no
+	// enabled native type of that name, and says which it used. On the fallback a native feature, task or bug type is
+	// cleared first, so the two do not disagree, and another native type is left alone. A failure to read the repo's
+	// types is returned, never turned into the fallback.
 	SetIssueType(ctx context.Context, repo RepoID, number int, t IssueType) (TypeMechanism, error)
+	// ClearIssueType clears the native type only when it is feature, task or bug (any case) and leaves another
+	// type alone. It removes only the labels type:feature, type:task and type:bug (any case). When nothing changes
+	// nothing is written. A pull request is ErrInvalid.
+	ClearIssueType(ctx context.Context, repo RepoID, number int) error
 	AddLabels(ctx context.Context, repo RepoID, number int, labels ...string) error
 	RemoveLabel(ctx context.Context, repo RepoID, number int, label string) error
 	CreateComment(ctx context.Context, repo RepoID, issue int, body string) (Comment, error)
-	// AddSubIssue is idempotent and moves the child if it had another parent. It rejects self-parenting and cycles
-	// with ErrInvalid. Both issues must be in the same repo.
+	// AddSubIssue is idempotent when the child is already under parent. It never moves a child: a child under
+	// another parent, in any repo, is ErrConflict and nothing changes. Self-parenting, cycles and the forge's
+	// child-count or depth limits are ErrInvalid. A missing issue is ErrNotFound, and a forge without sub-issues is
+	// ErrUnsupported. Both issues must be in the same repo.
+	//
+	// ErrInvalid, ErrForbidden, ErrNotFound, ErrConflict and ErrUnsupported are permanent. A rate limit,
+	// ErrIncomplete or another error may clear on retry.
 	AddSubIssue(ctx context.Context, repo RepoID, parent, child int) error
+}
+
+// IssueLocator finds the issue a CreateIssue made.
+type IssueLocator interface {
+	// FindIssueByKey returns only issues that the factory's own account authored, that are in repo now, and whose
+	// key was minted for repo. (zero, false, nil) means every such issue was read and none carries the key. That
+	// absence is authoritative only for creates older than the forge's settle time, so a caller treats an
+	// unresolved create as pending for its settle window. Any error is unknown, and a caller never re-creates on an
+	// error. Several matches are ErrConflict. An issue transferred to another repo, or one whose key marker was
+	// removed or edited, is not found. An issue whose body was edited after creation, by anyone including the
+	// factory, does not answer for its key, and an edited copy of a key does not conflict with the original. Edit
+	// evidence that cannot be read is an error.
+	FindIssueByKey(ctx context.Context, repo RepoID, key string) (Issue, bool, error)
 }
 
 // PRReader reads pull requests and reviews.

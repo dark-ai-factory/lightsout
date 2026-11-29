@@ -828,6 +828,27 @@ func TestServe_ReaderAndWriterTokensArePinned_SEC3(t *testing.T) {
 	}
 }
 
+func TestServe_WriterKnowsTheBotLogin(t *testing.T) { // INTG-1, SEC-11
+	t.Parallel()
+	r := newServeRig(t)
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	writeTok := "Bearer " + installationToken(github.WritePermissions())
+	before := len(r.gh.requestsSeen())
+	// The fixture has no issues listing, so the lookup may fail, but never for want of the bot login.
+	_, _, err = app.writer.FindIssueByKey(t.Context(), "7", "k1")
+	if err != nil && strings.Contains(err.Error(), "issue keys need Factory.BotLogin") {
+		t.Fatalf("FindIssueByKey = %v, want the writer to carry the bot login", err)
+	}
+	want := seenRequest{http.MethodGet, "/users/lightsout-factory[bot]", writeTok}
+	if !slices.Contains(r.gh.requestsSeen()[before:], want) {
+		t.Errorf("requests = %v, want %v among them", r.gh.requestsSeen()[before:], want)
+	}
+}
+
 func TestServe_BadCheckpointDirFailsBeforeGitHub(t *testing.T) {
 	t.Parallel()
 	r := newServeRig(t)

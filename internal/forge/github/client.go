@@ -30,6 +30,7 @@ const ForgeName = "github"
 
 const (
 	stateClosed         = "closed"
+	stateAll            = "all"
 	typeBlob            = "blob"
 	typeCommit          = "commit"
 	typeTree            = "tree"
@@ -47,13 +48,14 @@ const (
 
 // Compile-time checks that Client implements the read capabilities and the check writer. Client is the read half of
 // the merge queue (QueueEntries, MergeGroups, ObservedMerges): [QueueWriter] is the [forge.MergeQueue], with its own
-// token for Enqueue and Dequeue. The IssueWriter assertion arrives with WI-12j (which adds CreateIssue,
-// UpdateIssueBody, SetIssueType and AddSubIssue). BranchPusher lives on [*Pusher], bound by [Client.Pusher].
+// token for Enqueue and Dequeue. BranchPusher lives on [*Pusher], bound by [Client.Pusher].
 var (
 	_ forge.CheckWriter      = (*Client)(nil)
 	_ forge.IdentityReader   = (*Client)(nil)
 	_ forge.PermissionReader = (*Client)(nil)
 	_ forge.IssueReader      = (*Client)(nil)
+	_ forge.IssueWriter      = (*Client)(nil)
+	_ forge.IssueLocator     = (*Client)(nil)
 	_ forge.PRReader         = (*Client)(nil)
 	_ forge.DiffReader       = (*Client)(nil)
 	_ forge.TreeReader       = (*Client)(nil)
@@ -114,10 +116,13 @@ type CommitLookup interface {
 }
 
 // Factory is the factory's identity on GitHub, both as numeric strings: the App's ID (the producer of its check
-// runs) and the numeric account ID of its bot user (the author of its comments). A login is never compared.
+// runs) and the numeric account ID of its bot user (the author of its comments). Authorship is compared by ID, never by login.
 type Factory struct {
 	AppID string
 	BotID string
+	// BotLogin is the bot account's login, ending in "[bot]". It is used only as the key lookup's creator filter and a
+	// fail-closed consistency check; authorship is decided by BotID.
+	BotLogin string
 }
 
 // Client reads from GitHub. It implements the read side of the forge interfaces, and is safe for concurrent use.
@@ -446,6 +451,15 @@ func (c *Client) requireFactory() error {
 	return nil
 }
 
+// requireIssueKeys is checked, after requireFactory, by the operations that create or look up an issue by its key: the
+// lookup lists issues by the bot's login, and a login that is not a bot's would list another account's issues.
+func (c *Client) requireIssueKeys() error {
+	if l := c.cfg.Factory.BotLogin; len(l) <= len("[bot]") || !strings.HasSuffix(l, "[bot]") {
+		return errors.New("github: issue keys need Factory.BotLogin, a login ending in [bot]")
+	}
+	return nil
+}
+
 // ResolveBot returns the bot account of the GitHub App with the given slug, with its numeric account ID (the ID
 // that authors the App's comments, which is not the App's ID). The answer must be a Bot whose login is the slug
 // plus "[bot]", compared ignoring ASCII case.
@@ -587,6 +601,12 @@ func retryAfter(h http.Header, now time.Time, def time.Duration) time.Duration {
 // the page's items from the decoded body R, and total, when not nil, reads a total count that the collected
 // number must equal. The page links must advance one page at a time and end within MaxPages.
 func pageAll[R, T any](ctx context.Context, c *Client, op, path string, q url.Values, items func(*R) []T, total func(*R) int) ([]T, error) {
+	return pageAllSame(ctx, c, op, path, q, items, total, nil)
+}
+
+// pageAllSame is [pageAll] with a custom comparison for the re-read of the first and last page: same reports whether
+// two reads of a page are the same page. nil means reflect.DeepEqual over the whole item.
+func pageAllSame[R, T any](ctx context.Context, c *Client, op, path string, q url.Values, items func(*R) []T, total func(*R) int, same func(a, b []T) bool) ([]T, error) {
 	var all, first, last []T
 	if q == nil {
 		q = url.Values{}
@@ -625,10 +645,10 @@ func pageAll[R, T any](ctx context.Context, c *Client, op, path string, q url.Va
 		// one of them is skipped. The first and the last page are read again and must be unchanged, and the last
 		// must still be last. This does not catch a deletion on a middle page made after that page was read and
 		// before the last page was (WI-12d, #28).
-		if err := recheckPage(ctx, c, op, path, q, 1, first, items); err != nil {
+		if err := recheckPage(ctx, c, op, path, q, 1, first, items, same); err != nil {
 			return nil, err
 		}
-		if err := recheckPage(ctx, c, op, path, q, page, last, items); err != nil {
+		if err := recheckPage(ctx, c, op, path, q, page, last, items, same); err != nil {
 			return nil, err
 		}
 	}
@@ -647,13 +667,20 @@ func (c *Client) getPage(ctx context.Context, op, path string, q url.Values, pag
 	return resp, nil
 }
 
-func recheckPage[R, T any](ctx context.Context, c *Client, op, path string, q url.Values, page int, want []T, items func(*R) []T) error {
+func recheckPage[R, T any](ctx context.Context, c *Client, op, path string, q url.Values, page int, want []T, items func(*R) []T, same func(a, b []T) bool) error {
 	var body R
 	resp, err := c.getPage(ctx, op, path, q, page, &body)
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(want, items(&body)) || (page > 1 && resp.NextPage != 0) {
+	got := items(&body)
+	var equal bool
+	if same != nil {
+		equal = same(want, got)
+	} else {
+		equal = reflect.DeepEqual(want, got)
+	}
+	if !equal || (page > 1 && resp.NextPage != 0) {
 		return fmt.Errorf("github: %s: the list changed while it was read (page %d): %w", op, page, forge.ErrIncomplete)
 	}
 	return nil
@@ -682,6 +709,11 @@ func checkLinks(resp *gh.Response, op string, page int) error {
 // listArray is [pageAll] for an endpoint whose body is a JSON array.
 func listArray[T any](ctx context.Context, c *Client, op, path string, q url.Values) ([]T, error) {
 	return pageAll(ctx, c, op, path, q, func(r *[]T) []T { return *r }, nil)
+}
+
+// listArraySame is [listArray] whose first-page and last-page re-reads compare with same instead of the whole item.
+func listArraySame[T any](ctx context.Context, c *Client, op, path string, q url.Values, same func(a, b []T) bool) ([]T, error) {
+	return pageAllSame(ctx, c, op, path, q, func(r *[]T) []T { return *r }, nil, same)
 }
 
 // userDTO is the account object embedded in most answers. A deleted account is null or "ghost" with a zero ID.

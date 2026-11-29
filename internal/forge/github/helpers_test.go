@@ -4,11 +4,13 @@
 package github_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,6 +46,14 @@ type fixtureServer struct {
 	paths    []string // escaped path of every request, in order
 	auth     []string // Authorization header of every request
 	missed   []string
+	reqs     []recordedReq
+	// fallback answers a request that no exact handler takes. It is not counted as unexpected.
+	fallback http.HandlerFunc
+}
+
+// recordedReq is one request the server saw.
+type recordedReq struct {
+	Method, Path, Query, Body string
 }
 
 func newFixtureServer(t *testing.T) *fixtureServer {
@@ -55,10 +65,16 @@ func newFixtureServer(t *testing.T) *fixtureServer {
 }
 
 func (f *fixtureServer) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	f.mu.Lock()
 	f.paths = append(f.paths, r.URL.EscapedPath())
 	f.auth = append(f.auth, r.Header.Get("Authorization"))
+	f.reqs = append(f.reqs, recordedReq{Method: r.Method, Path: r.URL.EscapedPath(), Query: r.URL.RawQuery, Body: strings.TrimSpace(string(body))})
 	h, ok := f.handlers[r.URL.EscapedPath()]
+	if !ok && f.fallback != nil {
+		h, ok = f.fallback, true
+	}
 	if !ok {
 		f.missed = append(f.missed, r.Method+" "+r.URL.RequestURI())
 	}
@@ -154,6 +170,39 @@ func (f *fixtureServer) requests() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.paths...)
+}
+
+// calls returns the requests with the method (any when empty) whose path has the prefix, in order.
+func (f *fixtureServer) calls(method, pathPrefix string) []recordedReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []recordedReq
+	for _, q := range f.reqs {
+		if (method == "" || q.Method == method) && strings.HasPrefix(q.Path, pathPrefix) {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// total is the number of requests the server has seen.
+func (f *fixtureServer) total() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.reqs)
+}
+
+// writes returns the requests that are not GETs, and not the read-only GraphQL queries.
+func (f *fixtureServer) writes() []recordedReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []recordedReq
+	for _, q := range f.reqs {
+		if q.Method != http.MethodGet && q.Path != "/graphql" {
+			out = append(out, q)
+		}
+	}
+	return out
 }
 
 func (f *fixtureServer) unexpected() []string {

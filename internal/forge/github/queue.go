@@ -496,7 +496,7 @@ func (c *Client) pullRequestQueue(ctx context.Context, repo forge.RepoID, number
 	}
 	if len(errs) > 0 {
 		missing := len(errs) == 1 && errs[0].Type == gqlNotFound && len(errs[0].Path) == 2 &&
-			errs[0].Path[0] == "repository" && errs[0].Path[1] == "pullRequest" &&
+			errs[0].Path[0] == fieldRepository && errs[0].Path[1] == "pullRequest" &&
 			d.Repository != nil && d.Repository.PullRequest == nil
 		if missing && strconv.FormatInt(d.Repository.DatabaseID, 10) == string(repo) {
 			return prQueue{}, fmt.Errorf("github: pull request %s#%d: %w", repo, number, forge.ErrNotFound)

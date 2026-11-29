@@ -33,6 +33,8 @@ var (
 const (
 	maxRefBytes    = 255
 	eventSubIssues = "sub_issues"
+	// eventRepository is the webhook event for repository-level changes.
+	eventRepository = "repository"
 )
 
 // id is a JSON unsigned integer (at most 20 digits) kept as a decimal string. A JSON string, fraction, negative
@@ -193,7 +195,7 @@ func planFor(event string) (plan, bool) {
 		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
 			return forge.EventSubject{ID: e.Repository.ID.String()}, true
 		}}, true
-	case "repository":
+	case eventRepository:
 		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
 			return forge.EventSubject{ID: e.Repository.ID.String()}, true
 		}}, true

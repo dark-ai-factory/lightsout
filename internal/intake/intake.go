@@ -52,9 +52,10 @@ type Forge interface {
 	AddSubIssue(ctx context.Context, repo forge.RepoID, parent, child int) error
 }
 
-// Locator finds an issue the factory created by the idempotency key it was created with, wherever it lives now. It
-// is how an unresolved create is resolved: a forge has no create-if-absent, so a timeout leaves the issue either
-// absent or present, and only a lookup by the key tells which (the GitHub adapter's lookup is WI-12j).
+// Locator finds an issue the factory created by the idempotency key it was created with, in that repository; a child
+// transferred before it was identified is not found, and may be created a second time. It is how an unresolved create
+// is resolved: a forge has no create-if-absent, so a timeout leaves the issue either absent or present, and only a
+// lookup by the key tells which (the GitHub adapter's lookup is [forge.IssueLocator]).
 //
 // FindIssueByKey must return only issues the factory's own account authored: a key is text that anyone who can read
 // the proposal may copy into an issue of their own. Intake checks the author, the repository and that the issue is not
