@@ -30,8 +30,10 @@ memory. Write every result there, so nothing depends on this conversation surviv
      If the item was the last one of a backlog phase, run a milestone review before moving on:
      `scripts/codex.sh review --base <sha before the phase's first commit>` in the background. Weigh it as one
      more reviewer, and file confirmed findings as follow-up issues and rows.
-     If `reviews_missing` is non-empty, a reviewer's tool didn't run (for example a Codex usage limit). Run that
-     review on the item's commit once the tool is back, and file confirmed findings as follow-ups. If
+     If `reviews_missing` is non-empty, an outside reviewer didn't run (for example a usage limit). Entries with
+     `stand_in` were covered by the Claude stand-in. They are still owed: run the outside review
+     (`scripts/codex.sh review --commit <sha>`, or agy) on the item's commit once a model is back, and file confirmed
+     findings as follow-ups. Run catch-ups only between work items, never alongside one that needs the same quota. If
      `unsigned_commits` is non-empty, add them to "Unsigned commits to re-sign" in `project-status`.
    - `blocked`: send the question with `PushNotification` (short), and post it in full in chat with the options and
      the workflow's recommendation. Record it as an open decision in `project-status`, and as a comment on the
@@ -55,10 +57,10 @@ memory. Write every result there, so nothing depends on this conversation surviv
    Add `resume: true` when re-queuing an item whose worktree survived (for example after `blocked` at
    `review-cap`). Add `allowUnsigned: true` only while the user has allowed unsigned commits (memory
    `unsigned-commits-ok`): the commit then goes in unsigned if the SSH signer fails, instead of stalling the run.
-   Add `secondOpinion: "agy"` while the user has switched the outside model from Codex to Gemini (memory
-   `project-status`): the design check, the outside reviewer and the stuck-implementor fallback then run
-   `scripts/agy.sh` (Antigravity CLI) instead of `scripts/codex.sh`. In a session started before
-   `.claude/agents/agy-delegate.md` existed, also pass `secondOpinionAgent: "general-purpose"`.
+   The outside model is a chain: Codex, then Gemini (`scripts/agy.sh`), then a fresh-context Claude stand-in on a
+   different model (`standInModel`, default fable). So a usage limit no longer blocks a run (user decision,
+   2026-11-29). `secondOpinion: "agy"` only puts Gemini first. Pass `standIn: false` only if the user asks for
+   outside-only reviews again.
    Tell the user in one line which WI started. Then `ScheduleWakeup` with 1800s as a fallback.
 5. **Done:** when nothing is runnable (everything is done, blocked or waiting), summarize the run (commits,
    follow-ups, open decisions) and stop the loop with `ScheduleWakeup({stop: true})`.
