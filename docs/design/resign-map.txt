@@ -1,0 +1,94 @@
+# Commit hashes before and after re-signing (2026-11-29)
+#
+# Commits after e1b1f0b (old 06bd3e2 through 565bbbf), many made unsigned while the SSH signer was
+# unavailable and were re-signed and rebased onto origin/main before the first push, which gave them new hashes. Docs and issues were updated;
+# commit messages inside that range still cite the old hashes. Columns: old, new, subject.
+06bd3e2847c4a66e33f7172f274dcb27650c38e8 c0e28c418effdbaa2dafff448f0da12d6605f80c docs: record the WI-23b round-4 decision and split WI-23c (#8, #20)
+a68d8ec7760b5ede7d2138575c8226a0148a0f59 456f7233e53740575301a0494eed7eab15ccdc32 docs: record the P2 decision for existing switches as WI-23d (#11)
+1da6bf3f9ea1595a47e107816bf742f92bf97e00 b4bf2bd16e8ce2db3c154afa8838759a66e3b05b docs: record the recorder-location decision as WI-23e (#10)
+2ea16ca4da46c78f5b2a1162393f9db6caff5bb8 cd97cfd6bee1d951c17b0a28c98f0ef23acf4986 docs: record that exact-only oracle comparison is enough for v1 (#15)
+24e8dbd4b4c34952d1ce367ec714e20cdcb14f4b 5f7e77fa8fa3698994f657eee6445a8d54437f0a docs: plan the x/text 0.44 bump with a normalization pin as WI-03b (#21)
+bd36cc81e755c2ae79a64c8175a5ff37261c3483 b49e87f1661a81743f29de0b53a8be51df26ae7a docs: record the required-checks decision for main (#12)
+9b2af6b201dd790350cff8711bf534bc500624b0 db3c696ee236b6cba6b09b4f048ccd7dd34c69ec docs: add parallel-work field note 24 (line-ending rule rewrote a fixture)
+ac01c8a20adcafcf2cb98eeacc28decf02c2f297 0659bb24f12862e8ecd48ad40e82b3f4ce9cc58e docs: split WI-12 into WI-12a-c and file WI-10g (#22, #23, #24)
+1bb776695a9e8153e283a25c313e0b33153bcb28 c5bd49fb80ea649083a2cda104830b800828c3b1 docs: note 23 recurred (an oracle for the wrong consumer in WI-23b round 4)
+d434025f0171ec572f57a5e25566fbc29cd40f9a 23d9576436021170d91e882798db641d308c91c2 docs: backlog and field note 25 for WI-10c, WI-12a and their follow-ups (#8, #25-#29)
+cf69d63f0ede7ab88d5af8bd51694d2cc3e9b6b4 91525e666f9390a0478c980cf215c6afc2bf86d4 forge/github: App auth, REST/GraphQL client and read interfaces (INTG-1)
+6cd9fce5402f61690c529b94ff3999ec462f0c90 ee3477998bd1cc08c4f08b56f025fd01ea0c8fbc loop: event loop and HTTP server for the comment-command path (NFR-5)
+075f347932cb2e338ed8ec44a9da9052aac77a7e f2736ad94bd1910a75402195adfdb82b931dcd93 docs: record WI-10c and WI-12a commits in the backlog
+7c3fefd47fdc7d8902271b8d39a79c44c9b52b20 8e7a1a79b303d757d800f24775517ff0f9abdb91 activation: contract activation and the protected policy path (CON-2, CON-6, CON-10, SEC-10)
+5d6e4dc59b1434ab1fccc23db787b46072dc651b 9915e206650b15f0b65664051c84c738acf88f58 docs: record the WI-11 commit in the backlog
+eb966e75d3402e2623a6487cbc88b2aeeaf3370e b3b736351e0e2b99eafa9722ecb84055c95bf1dd shape: path, protected-path and PR shape gates (CON-6, CON-7, INT-18, INT-19)
+e2ba42617e63bf55168ffbf96c7ca696042317b2 568a629b7b16edb8de3689cb35894f041c528664 testbeds: switch detection on Kubernetes manifests, three ways (FLG-2, #8)
+6f22e35fe03a76a6535e8e8c3bd5c00aa52820ef 702dd2eb119bd735c8f1bfcdbf89836a3bdab799 testbeds: ruleset bypass visibility on real GitHub, four ways (SEC-2, SEC-5, #25)
+703780a43a70c8c3a4bb698d530461473117e195 79f1a2a7f4adada14b8155aa2cab5fa8df717376 docs: record the WI-14 and decision-testbed commits in the backlog
+596dde23fd1bd9a812fc0acccba11805cbc52499 f4c38bb53c4cfe4858677562ad310e25011e26de tooling: backlog dispatcher and work-item workflow
+cb98936908c97abdbd0dadfe8cdffd02298befe0 78dd56c7279132de23686b9c15d1470d8804d9da docs: run order for a testable slice and the WI-40 dev sandbox
+1532b9ae239137d78ddbc06413503bbf5a2e3395 e8b0ebfbb456abdae957784ef7cb87adc21a6df6 tooling: check commit signatures without an allowed-signers file
+edd355668cb7438ad651b2b1e02311302d2142bc 5dd85f8970a7663550a786cd28859941d8c960da forge/github: check and comment writes, activation plan check and factory serve (INTG-1)
+82c6ba53c4cfd0d9fd45d36c41c668dc001617d7 d00d04cfb69477546c50432e33d66293ea6f9cac docs: record WI-12b in the backlog (#41, #42, #43, #44, #45, #46, #47, #48)
+c7b9b47e22c62e56185130f6fdcefb873fc1dd18 910cbc8c5bd87aea6ba0989b5b402d6c673ff51a tooling: work-item reports reviews that didn't run and can commit unsigned
+677019226e4a338f8779943b39eeffdbeac8b537 439a434572ca6905dca33d4be21ec0d8482607f9 nonswitch: declarations, owner approval of impact and coverage gap, evidence for non-switchable changes (PIP-9)
+35046fbb5d025a21f3476364bc57c1ce33812120 3c619ff5cc0b37e92e13268afc1e1e3541033d6b docs: record WI-17 in the backlog (#49, #50, #51, #52, #53)
+f845b168b217796231ee4e81742ad9722d131e95 fd94a4be3127ff3f01b5aad78db9f0ba0a5d4b6f docs: parallel-work note 28 and mark WI-10 done (WI-10a–c landed)
+d78bdf58a2353ffa92a0b7c3617637142bb67a95 2f546e7aa6c988f48840903ba24e109732a535b7 intake: issue state machine, ideator binding, proposals, classification, splits and refusals (INT-1, INT-2, INT-3, INT-8, INT-11, INT-12)
+09921b469033e4c7bc51b7c15020cbdb2f790e46 7e8b921458d22cd4ca16fddb0b8fb75d20caa561 docs: record WI-19 in the backlog (#54, #55, #56, #57, #58, #59, #60, #61, #62)
+6e23b4d0bd6279b24b9b11e7611209ae38e0b13d 8f9196a673c1f6a91855eb7402cbb4b65097c4a6 pgstore: release each privilege case's connections before the next (NFR-4, SEC-10)
+26fbdfebc02f2bb2de8f77e8aa982fdfdc4d00a9 ab2629e5de2c364eb9c1205bbe5c974906390dfc intake: scenarios, spec and PR plan, switch minting, replans and hand-off (INT-4, INT-5, INT-14, INT-15, INT-16, INT-21, FLG-1, COST-1)
+aa231e0120f503182c8eebacbb3512e07c75a27e d67471478afac4e3ad093442b637d3fb9af69910 docs: record WI-20 in the backlog (#65, #66, #67, #68, #69, #70, #71, #72, #73)
+05413a16e7df8fe92636baca5af3a8cd5b644d09 bacfdd023ade0c7497fa9721655b7acf163c70bb docs: WI-20's landed SHA, WI-19j/k rows and parallel-work note 32 (#63, #64)
+258ef2ac281ea3a70756ab695d474bd9c99b9857 e7e8fc5ca2d2e9173e808b08e82c778f8aa7670e tooling: Antigravity (Gemini) as a second-opinion stand-in for Codex
+a4a1878ffc69eb2d84776de45dc28632beab74a5 fe76d5b246a7cf5c585115c2303828903059e863 fix: owner-authorized unflagged fix classes, QE fix records and the reproducer check (INT-17, INT-10)
+815fb8b4bdf7971b6f1f6b5446c8bf58bf3557df 88f3d08a50bbaca49d3b4f668644c26433aad759 docs: record WI-22 in the backlog (#78, #79, #80, #81)
+ac9a76e4edb3eedacd4ea2770dc72d462ec2a040 b5b430a6bd58eb558cfdb30ac26af8732462889f docs: WI-20j..m rows from the WI-20 catch-up review (#74, #75, #76, #77)
+93714a209f8fdc06a053db5544a2db8c705cf23c 1f166f886c0d7c63b04c6b8d2944b57e4cf0ceab make: run test-postgres packages one at a time; WI-11d row (#82)
+66e203da7e86a91a92a8096d2b82633b4d9dd133 9fda6b4ad9cdc50c59889ab9fb1fbe4194fa21e0 holdout: durable PostgreSQL backend with transactional success audit (INT-6, INT-9, NFR-4)
+1ed52f2c3058a1486c75abc4693ae2dac27984fe 558d9efb7d59bdc486a97659a402b0e68ecb25de docs: record WI-21a in the backlog (#83, #84, #85, #86)
+39315c84eb5a0bba91032b2b066851ce231c64ed 6bcd185f866faaacb063638403d9948010c5ade7 docs, tooling: WI-21a's landed SHA, note 33; integrate rewrites stale SHAs
+a924a00b806a46f73fe78ae587446fc75d3c746e acef2265bfec2a68b57cd8a88d4e210730cbfe98 candidate: immutable candidate manifest with verified artifact and complete flag values (PIP-14)
+b2522a5b5af3364af189fa979ecc5d0960f179d4 7d76e43dd25426508d50ef1f33070b21f2f4cb02 docs: record WI-25 in the backlog (#88, #89, #90, #91)
+a1c57ca519ccc0d7345a67183e655dc5c64f994d 82e56377d6619f810628fdac7829929d62770ac5 docs: WI-21g row from the WI-21a catch-up review (#87)
+4e220ed35d27b51e158021d1455ff9a70257e1db 82ba1e2912ca585c06fbcc5c0b73f357a27e453d runtime: admitted, sandboxed session launch with per-action audit and kagent adapter (RUN-8, RUN-2, RUN-5, AGT-6)
+fd33539f11092919ed69bc4bf7604592600e9cf8 164e7b44e0e71ceaaa32d981d71189414fee30b3 docs: record WI-28 in the backlog (#99, #100, #101, #102, #103)
+053b80f0b0e8f74311a56c47915ba250a60a2346 7fd5ac4c767bd85b96cb31db48fc61147a1678bd docs, tooling: Phase 4 milestone rows (#92-#98); agy reads dependency sources
+9c27d742092618ff23d32ae3fcc326b844d9943f 42ed351680bdea65b543e00e3fc6dbd5505568d9 deployment: pinned deployment manifest, offline mirror verification, BOM and preflight (RUN-1, RUN-9, NFR-8)
+d78948890f34c0f8896cd94c26917abee943a203 73f5a92dded2e28a0c6dcdd6b3b74755c92c8cd4 docs: record WI-29 in the backlog (#107, #108, #109, #110, #111)
+fc8aa6bccc16b9c0332c4aec2672324f24ea1555 aa0559ade6ba576e6a5351c2527feb355bff4bdc docs: WI-28f..h rows from the WI-28 catch-up review (#104, #105, #106)
+0f6a125c4e6e8bf9e1da0c155033f4329bcfbb76 b2d3bcd142a3bd8e489528c4ab560f4d399b0472 quota: team session and CI concurrency queues and a per-PR hourly CI cap (COST-2, COST-3)
+6343986d09cf9338704d80177ddc96e09ca85c99 d9a19f8eb6f708d273953a97deffdd3afaaadc41 docs: record WI-33 in the backlog (#112, #113, #114, #115)
+ef5b6b431d9799f6882967dc1b50a8a84b171bdc 12c7d2a2cadb1345ed2aa9b62676e7bb5e5f88b5 cost: run records, estimate-versus-actual notices and team and train totals (COST-1, COST-5)
+4ebeda8b0923a48135cd109852bd98b3d4d128b9 a7fb8b00091f2b583e22e00b703e19c8033f7f38 docs: record WI-35 in the backlog (#116, #117, #118, #119, #120)
+07fa89be97902286cc1fdf81035ae52fd0822904 e2b584b886004327120c12960cab06176bed64ea halt: admin halt and resume on the control issue, fencing queued work and sessions (SEC-6)
+fd404d6c89e8a475aac57e87b5cae8a24b47b2f7 dfbda3cbe76afd915fa33e19eb33f59b4901ec8e docs: record WI-36 in the backlog (#121, #122, #123, #124, #125)
+c5b99a20ebeee198026f489c63c26c061ed3f0d5 9d6a53d147feedc2950b7a946f77a9ab7e12b453 docs, tooling: record the 2026-11-26 owner decisions; agy avoids .git reads
+7bc542a567af17e1ca8682122539d9b489124266 d0db311dd653485f6f7922f4dc83f2f5cc3f461b verify: Verify orchestrator, check of record, merge path and halt revoke (PIP-1, PIP-2, SEC-2, SEC-4, NFR-6)
+9d456ad982be2eade15c2f71067021ca2c9d9cb8 c7d4d456751ebc9f3576c82545876c926f8f8511 docs: record WI-18 in the backlog (#133, #134, #135, #136, #137, #138, #139)
+cf7e1be2377bb5aaa6befce525b1387f097f4147 4200fdff8ab053b099fa7146937c94b74d818056 activation: lock the change row first so a concurrent duplicate delivery is a no-op (CON-6, CON-2, NFR-5)
+8b10d4445a2e31b3e912b348bb031e52eccacdec 41fd721805ceaf4ca90b4d6df96ce3f0c50dc1d8 docs: record WI-11d in the backlog (#140, #141)
+17cbff1e14fbd3063df729fb6b988368fc319747 1eb7745f956abfdd165e5a103f287b24ea69a75e verify, serve: wire Verify into factory serve with the ruleset auditor and merge-queue reads (PIP-2, SEC-2, SEC-6)
+e044be068399176694fcfcf99bc4b2797d4357c9 9f0384c23e3ff889d441e134e4628950ef836db9 docs: record WI-18a in the backlog (#147, #148, #149, #150, #151)
+1860e991c1881874553eb7d6a6849cad52918901 1b3e2647bf30d19fb0e534e1f10f8bc38d2d91b4 docs: WI-18aa row (#146) and parallel-work note 34
+25b37ac3885f4b68cfb5fa105dd56aa7946ce987 8e554daab99cdddd23503a27fe23ec3ad18c33ef tooling: work-item accepts two-letter WI suffixes (WI-18aa)
+d6ccd50dbd8fd5dd916975f8af8abfe064e4430e 36fe92f0179ed1c2cae7a756604a5b1416e3c7e7 verify: run the concurrent-pass test with one re-read per subject, as the loop does (PIP-2, NFR-5)
+36c4ffc2d7c07fb1cb3e2bb76e6a388efe4f3448 73a5e0c88e777dc2030fbf9f9b8dba80c89f6264 docs: record WI-18aa in the backlog (#152, #153, #154)
+7874831ae3c78fa9c560309314eddb569b8a8d2e 67a0cb46d37c470a82b443520704951f6661bdc5 pgstore: take the decision-chain lock only at commit, drop empty suite rows and go-cmp (INT-6, NFR-4)
+b5b78ed9f8dd33f89e783953d74115a5edaaebfb 01aa633ee334ba5bd6a53d844ea1916cc06912c5 docs: record WI-21d in the backlog (#155, #156)
+e8943d0f1a595c6db121360968dfd02efc2f6747 10dd0c9939e78b4933e8b2349d9399ad3bd8a444 acceptance: run the private suite on a complete plan, bound repairs and keep failures private (PIP-3, PIP-15, SEC-11)
+0de949d6775ef46302b54c1bf86cd4e2df66472b f2733a77f5e8d65370f63513c11706e20ae840ea docs: record WI-24 in the backlog (#157, #158, #159, #160, #161, #162)
+40a02d2846beb3c1458c2998c7c763482bd1dd41 f3d75194c797000f83b36485fb0e84c93b24d1c0 union: scheduled trains with the PIP-5 configuration matrix, cadence and recorded results (PIP-5, PIP-11, PIP-10)
+d498c455638cb07539894ad3b35e186a06f90a5a c2e4b6b4265176192d37eecff00f2d6e8e2f6a0f docs: record WI-26 in the backlog (#163, #164, #165, #166, #167)
+723c4b325a05bfa747d0058d622c1f8c6435ab1b 2a1d4a89302abefa354c42b47b45af8a4221faea tooling: work-item runs test-postgres in the background (about 20 min)
+055d049a8a489530881d6cc650190c2341fd0ce0 e3940f826aa784823935df7b4b804284bd2af480 secregress: SEC-11 regression suite over the forge fake, store and CODEOWNERS (SEC-11)
+91adaf36893b3fa340711d7479a937efe9af0307 14e7f315e22fda791585a373fa725eb03a8e799c docs: record WI-37 in the backlog (#168, #169, #170, #171, #172, #173)
+66803c189ee3837291d7e136f08d8d279883f2f3 e06a7526b3302a27a76c496c2355f27d708127f1 docs: parallel-work note 35, the gate outgrew the agents' clock
+e9444957420b2f2cde9908d8bb05264cb04e3899 014033d00029498ad233e4aa2b2465cac83b5e47 docs: record the WI-26 Codex catch-up follow-ups (#174, #175, #176)
+35cd436a5f53363bfb8d067609cfeda86e7dc4a0 f227216d207fadf6e0320cc0082c4f2997826603 docs: parallel-work note 47, catch-up reviews used up the live run's reviewer quota
+832884abf4638bc617907f9170650078a832fa6e d38884cff4a6c14d0264f915637a05811a781540 harness, coder, innerloop: factory-only harness bundles staged before launch, CI-bound inner-loop recipes and the coder start path (SEC-9, AGT-1, AGT-8, RUN-10)
+5cf3156ecebf7c59ce940b1114c48aea67fa2b90 4756f8b719241d6e05c1573749cc14315b2726ec docs: record WI-31 in the backlog (#177, #178, #179, #180, #181, #182, #183)
+19600178bd44c10971bb41b8d19bfa9b228ba246 3809f06954ca9a5a2774f15cdec54e5e8c55067f breaker: stop and escalate a change on repeated gate failures, no progress or overspend (COST-4, COST-7)
+3c93d8bac25cd6c3d74b65deef6cb5c3cf6f4d73 1cd65ee010b6798a815684e036d4865184ad5bed docs: record WI-34 in the backlog (#184, #185, #186, #187, #188)
+4ee794940e9172d3d0b9204ba30a150f2d321b01 6be015aad725d104d2501aea7ca2d29a0c981927 docs: parallel-work note 50, the commit stage couldn't outlast its own gate
+1cdd9c116f4f3b1f2158a9cf16a5184210d68905 6dd471e07d31a642ebb5326919b3acc0e12d843f union: train recovery, ejection and line stop (REC-1, REC-2, REC-3, REC-4)
+b04552563b82bd7919434e1efd8dba4c8bb59b69 d4d8d7356657c3a8bed58b0b5bdc43aa50f728cc docs: record WI-27 in the backlog (#189, #190, #191, #192)
+2b59871116c6cba4a30182ac2a6f64f58e923723 1904cead235c64a6e9c007a2110598b79a3baa53 github: merge queue writes with an exact-head enqueue and a scoped queue token (INTG-1, SEC-2, SEC-3)
+565bbbfef06898dc9d5e4980b82e9195b39b4c79 b07c9d889634e4c98fb6aa7c45aa673537cadc31 docs: record WI-12g in the backlog (#193, #194, #195)
