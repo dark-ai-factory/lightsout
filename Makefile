@@ -11,7 +11,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo deve
 LDFLAGS := -s -w -X $(PKG)/internal/version.Version=$(VERSION)
 BASE    ?= origin/main
 
-.PHONY: help tools build fmt fmt-files fmt-check lint lint-fix test test-postgres test-sec11 cover vuln tidy-check gen gen-check actionlint dco check ci clean
+.PHONY: help tools build fmt fmt-files fmt-check lint lint-fix test test-postgres test-harness test-sec11 cover vuln tidy-check gen gen-check actionlint dco check ci clean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -47,13 +47,18 @@ test: ## Run tests with race detector
 
 # -p 1: the packages share one server, and its max_connections is a budget for the whole run. Packages run one at a
 # time; each package's own parallel tests keep their small pools (see each rig's openPG).
-test-postgres: ## Run the store, event-loop, activation, intake, quota, cost, run-record, halt, verify, union and SEC-11 regression tests against LIGHTSOUT_TEST_POSTGRES_URL; any skipped test fails
+test-postgres: ## Run the store, event-loop, activation, intake, quota, cost, run-record, halt, verify, union, inner-loop and SEC-11 regression tests against LIGHTSOUT_TEST_POSTGRES_URL; any skipped test fails
 	@test -n "$$LIGHTSOUT_TEST_POSTGRES_URL" || { echo "LIGHTSOUT_TEST_POSTGRES_URL is not set" >&2; exit 2; }
 	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; rc=0; \
-	go test -p 1 -timeout 30m -race -shuffle=on -count=1 -v ./internal/store/... ./internal/loop/... ./internal/activation/... ./internal/intake/... ./internal/quota/... ./internal/cost/... ./internal/runrecord/... ./internal/halt/... ./internal/verify/... ./internal/union/... ./internal/secregress/... > "$$out" 2>&1 || rc=$$?; \
+	go test -p 1 -timeout 30m -race -shuffle=on -count=1 -v ./internal/store/... ./internal/loop/... ./internal/activation/... ./internal/intake/... ./internal/quota/... ./internal/cost/... ./internal/runrecord/... ./internal/halt/... ./internal/verify/... ./internal/union/... ./internal/secregress/... ./internal/innerloop/... > "$$out" 2>&1 || rc=$$?; \
 	if [ "$$rc" -ne 0 ]; then cat "$$out"; exit "$$rc"; fi; \
 	grep -E '^(ok|FAIL|-test.shuffle)' "$$out"; \
 	if grep -q -- '--- SKIP' "$$out"; then grep -- '--- SKIP' "$$out"; echo "PostgreSQL store, loop or activation tests were skipped" >&2; exit 1; fi
+
+# Not part of check: it needs the pinned binaries. CLAUDE_BIN and CODEX_BIN are the paths of Claude Code and Codex.
+test-harness: ## Run the real-binary SEC-9 tests (set CLAUDE_BIN and CODEX_BIN to the pinned binaries)
+	@test -n "$$CLAUDE_BIN" -a -n "$$CODEX_BIN" || { echo "CLAUDE_BIN and CODEX_BIN must name the pinned binaries" >&2; exit 2; }
+	LIGHTSOUT_TEST_CLAUDE_BIN="$$CLAUDE_BIN" LIGHTSOUT_TEST_CODEX_BIN="$$CODEX_BIN" go test -race -count=1 -v -run 'TestReal(Claude|Codex)_' ./internal/harness/
 
 test-sec11: ## Run the SEC-11 security regression suite (set LIGHTSOUT_TEST_POSTGRES_URL to include PostgreSQL)
 	go test -race -shuffle=on -count=1 ./internal/secregress/...

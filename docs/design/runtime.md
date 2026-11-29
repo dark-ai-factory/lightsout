@@ -31,19 +31,46 @@ that a bump removes or renames then fails a test instead of reading as an empty 
 
 `Launcher.Start` is the only way a session starts. The order is fixed, and every step fails closed:
 
-1. Validate the request (request ID, role, change or issue subject). Nothing else runs on a bad request.
+1. Validate the request (request ID, role, change or issue subject, and the harness task). Nothing else runs on a bad
+   request. A launcher built without a harness sandbox refuses every start and probe here (`ErrInvalidRequest`).
 2. Take the current install config. A config without a revision is refused with `install.ErrNoRevision`: no `Admit`,
    no start (RUN-1).
 3. `Config.Admit` the role against the qualification store (NFR-2). A denial is audited (`session-admission`, outcome
    `denied`, with the reason) and the session does not start.
-4. Audit the admission (`admitted`, with the tuple digest, qualification digest, install revision and deployment
-   manifest). If the append fails, nothing starts: an unaudited session is not allowed to run (NFR-4).
-5. `Runtime.Start` with the admitted profile. The kagent adapter inspects the Agent, its Harness and the Harness's
-   WorkerPool before it creates anything, creates the session, resolves its identity, and inspects again.
-6. Validate what the runtime reports: a well-formed ID, principal and revision, a sandbox class (RUN-2) and the exact
+4. Render the harness bundle of the admitted profile with `harness.Build` (SEC-9, [harness.md](harness.md)). A harness
+   name the factory cannot confine is `ErrHarnessUnsupported`: `session-refused` with reason `harness-unsupported` is
+   audited and the runtime is never called.
+5. Audit the admission (`admitted`, with the tuple digest, qualification digest, install revision, deployment manifest
+   and the harness attributes `harness` (name@version), `harness_policy`, `harness_bundle` and `harness_instructions`).
+   If the append fails, nothing starts: an unaudited session is not allowed to run (NFR-4).
+6. `Runtime.Start` with the admitted profile and the bundle in `Spec.Harness`. The kagent adapter inspects the Agent,
+   its Harness and the Harness's WorkerPool, stages the bundle (`API.StageHarness`, below), creates the session,
+   resolves its identity, and inspects again. A runtime that cannot deliver the bundle returns
+   `ErrHarnessUndeliverable`, audited as `session-refused` with reason `harness-undeliverable`.
+7. Validate what the runtime reports: a well-formed ID, principal and revision, a sandbox class (RUN-2) and the exact
    admitted image (RUN-6). On failure the session is stopped on a context detached from the caller, and
    `session-refused` is audited with every runtime-supplied value escaped and cut to 256 bytes.
-7. Audit `session-started`. If the append fails, the session is stopped.
+8. Audit `session-started`, with the same harness attributes. If the append fails, the session is stopped.
+
+### Staging the harness before the session exists (SEC-9)
+
+`kagent.API.StageHarness(ctx, StageHarnessRequest{Agent, RequestID, Bundle})` is not a kagent RPC. Like `StreamEvents`
+it is a seam for the transport (WI-28a) and is provisional until WI-28a settles how a session gets its harness. The
+adapter calls it after the first inspection and before `CreateSession`, so a refusal leaves nothing to delete:
+
+- the session a later `CreateSession` with this `RequestID` creates must run exactly this bundle, in force before the
+  harness's first process starts, or the hook returns `runtime.ErrHarnessUndeliverable`;
+- it is idempotent for the same `RequestID` and bundle digest, and a different bundle under an already staged
+  `RequestID` is refused;
+- `Adapter.Start` refuses a spec without a bundle (`ErrHarnessUndeliverable`) before it calls anything.
+
+It is not in the wire `mirrored` table, because it mirrors no proto message.
+
+### The probe bundle (RUN-9)
+
+`Launcher.Probe` carries a bundle too: `harness.ProbeTask()`, a fixed, inert task (a short benign prompt, no MCP
+servers, no source), rendered for the admitted profile and delivered through the same path. A runtime that cannot
+deliver a harness bundle therefore fails the preflight probe, not the first real session.
 
 ## Sandbox class (RUN-2)
 
@@ -141,8 +168,9 @@ design: `Admit` re-hashes every record, so the directory can only deny a role.
 
 ## What WI-28 verifies, and what it does not
 
-Against the admitted profile it verifies the image (byte for byte) and the sandbox class. It does not verify the
-harness, model, tools or egress of the running session.
+Against the admitted profile it verifies the image (byte for byte) and the sandbox class. It hands the harness bundle
+to the runtime and audits its digests, but it does not verify that the running session started exactly that bundle
+(WI-28a), nor the model, tools or egress of the running session.
 
 ## Open items
 

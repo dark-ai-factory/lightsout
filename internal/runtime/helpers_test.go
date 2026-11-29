@@ -7,11 +7,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
+
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/harness"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/install/installtest"
 	"github.com/elliott-davis/lightsout/internal/runtime"
@@ -121,6 +125,7 @@ type env struct {
 	log      *audit.Log
 	source   *staticSource
 	launcher *runtime.Launcher
+	sandbox  harness.Sandbox
 }
 
 type envOpts struct {
@@ -153,6 +158,7 @@ func newEnv(t *testing.T, o envOpts) *env {
 	if o.wrap != nil {
 		aud = o.wrap(aud)
 	}
+	sb := harnesstest.Sandbox(t)
 	l, err := runtime.NewLauncher(runtime.Config{
 		Runtime:        rt,
 		Install:        src,
@@ -160,12 +166,13 @@ func newEnv(t *testing.T, o envOpts) *env {
 		Audit:          aud,
 		Identity:       identity,
 		BuildVersion:   buildVersion,
+		Harness:        sb,
 		DetachTimeout:  o.detach,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{cfg: cfg, rt: rt, log: log, source: src, launcher: l}
+	return &env{cfg: cfg, rt: rt, log: log, source: src, launcher: l, sandbox: sb}
 }
 
 func (e *env) entries(t *testing.T) []audit.Entry {
@@ -213,7 +220,7 @@ var (
 )
 
 func coderRequest() runtime.StartRequest {
-	return runtime.StartRequest{RequestID: "req-1", Role: "coder", Subject: issueSubject}
+	return runtime.StartRequest{RequestID: "req-1", Role: "coder", Subject: issueSubject, Task: harnesstest.TaskPtr()}
 }
 
 // startCoder starts a coder session on the issue.
@@ -231,4 +238,33 @@ type auditorFunc func(context.Context, audit.Record) (audit.Entry, error)
 
 func (f auditorFunc) Append(ctx context.Context, r audit.Record) (audit.Entry, error) {
 	return f(ctx, r)
+}
+
+// harnessAttrs are the harness attributes the launcher puts on the admission and start entries for a bundle.
+func harnessAttrs(b *harness.Bundle) map[string]string {
+	return map[string]string{
+		"harness":              b.Harness + "@" + b.Version,
+		"harness_policy":       b.PolicyDigest,
+		"harness_bundle":       b.Digest(),
+		"harness_instructions": b.InstructionsDigest,
+	}
+}
+
+func mustRead(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// replaceFirst replaces the first occurrence of old, which must exist.
+func replaceFirst(t *testing.T, data []byte, old, repl string) []byte {
+	t.Helper()
+	s := string(data)
+	if !strings.Contains(s, old) {
+		t.Fatalf("fixture lacks %q", old)
+	}
+	return []byte(strings.Replace(s, old, repl, 1))
 }

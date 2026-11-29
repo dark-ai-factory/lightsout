@@ -181,6 +181,23 @@ func (r *rig) featurePlanned() (forge.Issue, string) {
 	return i, rev
 }
 
+// handOff commits the spec of the current plan revision (INT-5) and returns the revision.
+func (r *rig) handOff(i forge.Issue) string {
+	r.t.Helper()
+	r.eligible(i, head('a'))
+	if res, err := r.svc.Handoff(r.t.Context(), i.NodeID); err != nil || !res.Committed {
+		r.t.Fatalf("Handoff: %+v, %v", res, err)
+	}
+	return r.feat(i).PlanRevision
+}
+
+// featureHandedOff is a planned feature whose spec of the current revision is committed. It returns the revision.
+func (r *rig) featureHandedOff() (forge.Issue, string) {
+	r.t.Helper()
+	i, _ := r.featurePlanned()
+	return i, r.handOff(i)
+}
+
 // ---- reading the rows ----
 
 type featRowState struct {

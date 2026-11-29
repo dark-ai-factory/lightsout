@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/harness"
 	"github.com/elliott-davis/lightsout/internal/install"
 )
 
@@ -21,6 +22,12 @@ var (
 	ErrImageMismatch = errors.New("runtime: session image differs from the admitted profile")
 	// ErrInvalidIdentity means the runtime did not report a usable workload identity (RUN-5).
 	ErrInvalidIdentity = errors.New("runtime: invalid workload identity")
+	// ErrHarnessUnsupported means the admitted profile names a harness the factory cannot confine (SEC-9). Nothing was
+	// started.
+	ErrHarnessUnsupported = errors.New("runtime: unsupported harness")
+	// ErrHarnessUndeliverable means the runtime cannot guarantee that the session runs exactly the harness bundle of
+	// the Spec, in force before the harness's first process starts (SEC-9). No session was created.
+	ErrHarnessUndeliverable = errors.New("runtime: harness bundle cannot be delivered")
 	// ErrMalformedEvent means the runtime reported an event outside the closed set (SEC-1, AGT-6).
 	ErrMalformedEvent = errors.New("runtime: malformed event")
 	// ErrSubjectBound means the session already works on another change.
@@ -52,6 +59,10 @@ type Spec struct {
 	RequestID string
 	Role      string
 	Profile   install.RoleProfile
+	// Harness is the bundle the session must run: the exact files, arguments and environment of the coding harness,
+	// rendered from Profile by [harness.Build] (SEC-9). A runtime that cannot deliver it exactly, before the harness's
+	// first process starts, refuses with [ErrHarnessUndeliverable].
+	Harness *harness.Bundle
 }
 
 // Started is what a [Runtime] reports about a session it started. The Launcher validates every field before it

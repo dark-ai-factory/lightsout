@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "planted": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "touch \"@@MARKER_DIR@@/claude-mcp-stdio\"; exec cat"
+      ]
+    }
+  }
+}

@@ -16,6 +16,8 @@ package kagent
 import (
 	"context"
 	"errors"
+
+	"github.com/elliott-davis/lightsout/internal/harness"
 )
 
 // ErrNotFound is the error a transport wraps when kagent answers gRPC NotFound, so the adapter can tell a missing
@@ -107,6 +109,14 @@ type WorkerPool struct {
 	Resource StructuredObject  // resource = 6, the whole upstream ate.dev/v1 WorkerPool CR
 }
 
+// StageHarnessRequest asks the transport to stage the harness bundle of the session that a later
+// [API.CreateSession] with the same RequestID creates.
+type StageHarnessRequest struct {
+	Agent     ResourceReference
+	RequestID string
+	Bundle    harness.Bundle
+}
+
 // WireEvent is one session event as the transport reports it. A transport maps A2A task activity to these kinds:
 //
 //	function_call      a tool call goes out (ID, Name)
@@ -150,4 +160,17 @@ type API interface {
 	// counterpart, so this is the seam over A2A task activity for the transport to fill. Like the runtime contract,
 	// it yields every event since the session was created, then live events.
 	StreamEvents(ctx context.Context, sessionID string) (WireStream, error)
+	// StageHarness is NOT a kagent.api.v1 RPC either, and it is provisional until WI-28a settles how a session gets
+	// its harness: a factory BYO harness image that runs [harness.Run] on the bundle, or a workload image override
+	// (the stock kagent Claude harness never passes --bare, so it cannot be used as it ships). Like StreamEvents it is
+	// a seam for the transport to fill. The adapter calls it after it inspected the Agent and before CreateSession.
+	// The contract:
+	//
+	//   - the session that a later CreateSession with this RequestID creates runs exactly req.Bundle, and the bundle is
+	//     in force before the harness's first process starts; if the transport cannot guarantee that it returns an
+	//     error wrapping [runtime.ErrHarnessUndeliverable];
+	//   - it is idempotent for the same RequestID and bundle digest;
+	//   - a different bundle under a RequestID that is already staged is refused (it wraps
+	//     [runtime.ErrHarnessUndeliverable]), so a retry can never change what a session runs.
+	StageHarness(ctx context.Context, req StageHarnessRequest) error
 }

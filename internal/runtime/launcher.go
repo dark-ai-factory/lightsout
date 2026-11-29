@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/harness"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/yamlsafe"
 )
@@ -34,6 +35,10 @@ const (
 	reasonNotSandboxed    = "not-sandboxed"
 	reasonImageMismatch   = "image-mismatch"
 	reasonStartError      = "error"
+
+	reasonHarnessUnsupported   = "harness-unsupported"
+	reasonHarnessInvalid       = "harness-invalid"
+	reasonHarnessUndeliverable = "harness-undeliverable"
 )
 
 // maxAttrValue bounds a value taken from the runtime before it goes into an audit entry.
@@ -62,6 +67,9 @@ type Config struct {
 	Identity string
 	// BuildVersion is the factory build version, the template version of the factory's entries (RUN-5).
 	BuildVersion string
+	// Harness is the layout of the sandbox the coding harness runs in, with the URL of the gateway's model route
+	// (SEC-9). It is required: without it neither Start nor Probe can render a harness bundle, so both refuse.
+	Harness harness.Sandbox
 	// DetachTimeout bounds the stops and denial appends that must complete after the caller's context is gone.
 	// The default is 5 seconds.
 	DetachTimeout time.Duration
@@ -90,6 +98,11 @@ func NewLauncher(cfg Config) (*Launcher, error) {
 	case cfg.DetachTimeout < 0:
 		return nil, errors.New("new launcher: negative detach timeout")
 	}
+	if cfg.Harness != (harness.Sandbox{}) {
+		if err := cfg.Harness.Validate(); err != nil {
+			return nil, fmt.Errorf("new launcher: %w", err)
+		}
+	}
 	if cfg.DetachTimeout == 0 {
 		cfg.DetachTimeout = defaultDetachTimeout
 	}
@@ -104,6 +117,9 @@ type StartRequest struct {
 	Role string
 	// Subject is the change or issue the session works on (AGT-6).
 	Subject audit.Subject
+	// Task is what the harness does: its instructions, prompt, MCP servers and source (SEC-9). It is required and is
+	// validated before anything is admitted or started.
+	Task *harness.Task
 }
 
 // validForgeKey is the bound intake puts on a forge ID (internal/intake validKey): 1 to 256 bytes, each a printable
@@ -142,21 +158,26 @@ func validateSubject(s audit.Subject, kinds ...audit.SubjectKind) error {
 //  1. validate the request
 //  2. take the current install config, which must have a revision
 //  3. [install.Config.Admit] the role against the qualification store (audit a denial and stop)
-//  4. audit the admission (a failed append stops the launch)
-//  5. start the session through the Runtime
-//  6. validate what the runtime reports: identity, sandbox class, image (stop the session and audit a refusal)
-//  7. audit the start (a failed append stops the session)
+//  4. render the harness bundle of the admitted profile with [harness.Build] (audit a refusal and stop: a harness the
+//     factory cannot confine never reaches the runtime)
+//  5. audit the admission, with the digests of the bundle (a failed append stops the launch)
+//  6. start the session through the Runtime, handing it the bundle in [Spec.Harness]
+//  7. validate what the runtime reports: identity, sandbox class, image (stop the session and audit a refusal)
+//  8. audit the start (a failed append stops the session)
 //
 // It returns a session only when the whole sequence succeeded.
 func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error) {
 	if err := validateStartRequest(req); err != nil {
 		return nil, fmt.Errorf("start session: %w", err)
 	}
+	if l.cfg.Harness == (harness.Sandbox{}) {
+		return nil, fmt.Errorf("start session: %w: no harness sandbox is configured", ErrInvalidRequest)
+	}
 	cfg, err := l.current(ctx)
 	if err != nil {
 		return nil, err
 	}
-	sess, _, err := l.launch(ctx, cfg, req.Subject, req.RequestID, req.Role)
+	sess, _, err := l.launch(ctx, cfg, req.Subject, req.RequestID, req.Role, *req.Task)
 	return sess, err
 }
 
@@ -175,9 +196,9 @@ func (l *Launcher) current(ctx context.Context) (*install.Config, error) {
 	return cfg, nil
 }
 
-// launch runs steps 3 to 7 of [Launcher.Start] against cfg for a request that is already validated. It returns the
+// launch runs steps 3 to 8 of [Launcher.Start] against cfg for a request that is already validated. It returns the
 // admitted profile with the session.
-func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audit.Subject, requestID, role string) (*Session, install.RoleProfile, error) {
+func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audit.Subject, requestID, role string, task harness.Task) (*Session, install.RoleProfile, error) {
 	req := StartRequest{RequestID: requestID, Role: role, Subject: subject}
 	revision := cfg.Revision()
 	fail := func(err error) (*Session, install.RoleProfile, error) { return nil, install.RoleProfile{}, err }
@@ -188,19 +209,41 @@ func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audi
 	if !ok {
 		return fail(fmt.Errorf("start session: role %s vanished after admission", yamlsafe.Quote(req.Role)))
 	}
-	admitted := l.factoryRecord(req.Subject, "session-admission", "admitted", map[string]string{
+	bundle, err := harness.Build(profile, task, l.cfg.Harness)
+	if err != nil {
+		reason := reasonHarnessInvalid
+		sentinel := fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		if errors.Is(err, harness.ErrUnsupported) {
+			reason, sentinel = reasonHarnessUnsupported, fmt.Errorf("%w: %w", ErrHarnessUnsupported, err)
+		}
+		aerr := l.appendDetached(ctx, l.factoryRecord(req.Subject, "session-refused", string(audit.VerdictDenied), map[string]string{
+			attrRole:            req.Role,
+			attrReason:          reason,
+			attrInstallRevision: revision,
+			attrRequestID:       req.RequestID,
+		}))
+		return fail(errors.Join(fmt.Errorf("start session: %w", sentinel), aerr))
+	}
+	harnessAttrs := func(attrs map[string]string) map[string]string {
+		attrs["harness"] = yamlsafe.Escape(bundle.Harness+"@"+bundle.Version, maxAttrValue)
+		attrs["harness_policy"] = bundle.PolicyDigest
+		attrs["harness_bundle"] = bundle.Digest()
+		attrs["harness_instructions"] = bundle.InstructionsDigest
+		return attrs
+	}
+	admitted := l.factoryRecord(req.Subject, "session-admission", "admitted", harnessAttrs(map[string]string{
 		attrRole:              req.Role,
 		"tuple_digest":        profile.TupleDigest(),
 		"qualification":       profile.Qualification,
 		attrInstallRevision:   revision,
 		"deployment_manifest": cfg.DeploymentManifest(),
 		attrRequestID:         req.RequestID,
-	})
-	if _, err := l.cfg.Audit.Append(ctx, admitted); err != nil {
-		return fail(fmt.Errorf("start session: audit admission: %w", err))
+	}))
+	if _, aerr := l.cfg.Audit.Append(ctx, admitted); aerr != nil {
+		return fail(fmt.Errorf("start session: audit admission: %w", aerr))
 	}
 
-	started, err := l.cfg.Runtime.Start(ctx, Spec{RequestID: req.RequestID, Role: req.Role, Profile: profile})
+	started, err := l.cfg.Runtime.Start(ctx, Spec{RequestID: req.RequestID, Role: req.Role, Profile: profile, Harness: &bundle})
 	if err != nil {
 		target, outcome, reason := "session-start", OutcomeError, reasonStartError
 		if r := startRefusalReason(err); r != "" {
@@ -238,6 +281,7 @@ func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audi
 		attrIsolation:       string(started.Isolation),
 		attrInstallRevision: revision,
 	}
+	harnessAttrs(attrs)
 	if started.RuntimeRevision != "" {
 		attrs["runtime_revision"] = started.RuntimeRevision
 	}
@@ -301,6 +345,12 @@ func validateInstallSubject(s audit.Subject) error {
 func (r StartRequest) Validate() error { return validateStartRequest(r) }
 
 func validateStartRequest(req StartRequest) error {
+	if req.Task == nil {
+		return fmt.Errorf("%w: no harness task", ErrInvalidRequest)
+	}
+	if err := req.Task.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
 	if !requestIDPattern.MatchString(req.RequestID) || strings.HasPrefix(req.RequestID, ProbeRequestPrefix) {
 		return fmt.Errorf("%w: request id %s", ErrInvalidRequest, yamlsafe.Quote(req.RequestID))
 	}
@@ -338,6 +388,8 @@ func startRefusalReason(err error) string {
 		return reasonImageMismatch
 	case errors.Is(err, ErrInvalidIdentity):
 		return reasonInvalidIdentity
+	case errors.Is(err, ErrHarnessUndeliverable):
+		return reasonHarnessUndeliverable
 	}
 	return ""
 }

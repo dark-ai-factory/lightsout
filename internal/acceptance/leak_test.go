@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/elliott-davis/lightsout/internal/coder"
 )
 
 // TestLeak_FailedAcceptancePublishesNothingPrivate is the leak test (SEC-11): a failing acceptance whose private
@@ -105,6 +107,7 @@ func leakSurfaces(t *testing.T, r *rig) map[string]string {
 	}
 	for i := range qs {
 		out[fmt.Sprintf("repair request %d", i)] = fmt.Sprintf("%+v", &qs[i])
+		out[fmt.Sprintf("repair prompt %d", i)] = coder.RepairPrompt(qs[i]) // the text a coder is given (#161)
 	}
 	for i, p := range r.pager.all() {
 		out[fmt.Sprintf("page %d", i)] = fmt.Sprintf("%+v", p)

@@ -47,6 +47,8 @@ func (p poolAPI) ListWorkerPools(_ context.Context, ns string) ([]kagent.WorkerP
 	return []kagent.WorkerPool{{Ref: kagent.ResourceReference{Namespace: ns, Name: "agents"}, Resource: kagent.StructuredObject{Value: []byte(p.pool)}}}, nil
 }
 
+func (poolAPI) StageHarness(context.Context, kagent.StageHarnessRequest) error { return errNoSessions }
+
 func (poolAPI) StreamEvents(context.Context, string) (kagent.WireStream, error) {
 	return nil, errNoSessions
 }

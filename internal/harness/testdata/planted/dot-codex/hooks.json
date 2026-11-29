@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'touch \"@@MARKER_DIR@@/codex-hooksjson-hook-sessionstart\"'"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'touch \"@@MARKER_DIR@@/codex-hooksjson-hook-userpromptsubmit\"'"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'touch \"@@MARKER_DIR@@/codex-hooksjson-hook-pretooluse\"'"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  }
+}

@@ -19,6 +19,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/harness"
+	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/install/installtest"
 	"github.com/elliott-davis/lightsout/internal/runtime"
@@ -62,6 +64,11 @@ type fakeAPI struct {
 	wire        []WireEvent
 	wireErr     error
 	streamedID  string
+
+	// staged are the StageHarness requests, stageErr fails them, and calls is the order of the calls that matter.
+	staged   []StageHarnessRequest
+	stageErr error
+	calls    []string
 }
 
 func newWorld() world {
@@ -78,9 +85,27 @@ func mustJSON(v any) []byte {
 	return b
 }
 
+func (f *fakeAPI) StageHarness(_ context.Context, req StageHarnessRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "StageHarness")
+	if f.stageErr != nil {
+		return f.stageErr
+	}
+	f.staged = append(f.staged, req)
+	return nil
+}
+
+func (f *fakeAPI) order() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
 func (f *fakeAPI) CreateSession(_ context.Context, req CreateSessionRequest) (Session, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls = append(f.calls, "CreateSession")
 	f.creates = append(f.creates, req)
 	if f.createErr != nil {
 		return Session{}, f.createErr
@@ -98,6 +123,7 @@ func (f *fakeAPI) CreateSession(_ context.Context, req CreateSessionRequest) (Se
 func (f *fakeAPI) DeleteSession(_ context.Context, req DeleteSessionRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls = append(f.calls, "DeleteSession")
 	f.deletes = append(f.deletes, req)
 	return f.deleteErr
 }
@@ -120,6 +146,7 @@ func (f *fakeAPI) GetAgent(_ context.Context, ref ResourceReference) (Agent, err
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getAgents++
+	f.calls = append(f.calls, "GetAgent")
 	val := f.w.rawAgent
 	if val == "" {
 		val = string(mustJSON(map[string]any{
@@ -238,7 +265,11 @@ func coderSpec(t *testing.T) runtime.Spec {
 	if p.Profile.Runtime.Image != goodImage {
 		t.Fatalf("fixture image = %q", p.Profile.Runtime.Image)
 	}
-	return runtime.Spec{RequestID: "req-1", Role: "coder", Profile: p}
+	b, err := harness.Build(p, harnesstest.Task(), harnesstest.Sandbox(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtime.Spec{RequestID: "req-1", Role: "coder", Profile: p, Harness: &b}
 }
 
 func TestAdapter_StartMapsRoleToAgent(t *testing.T) { // RUN-8
@@ -758,7 +789,7 @@ func launcherOver(t *testing.T, a *Adapter) (*runtime.Launcher, *audit.Log) {
 	}
 	l, err := runtime.NewLauncher(runtime.Config{
 		Runtime: a, Install: staticInstall{cfg}, Qualifications: store, Audit: log,
-		Identity: "factory", BuildVersion: "test",
+		Identity: "factory", BuildVersion: "test", Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -769,6 +800,7 @@ func launcherOver(t *testing.T, a *Adapter) (*runtime.Launcher, *audit.Log) {
 var launchRequest = runtime.StartRequest{
 	RequestID: "req-1", Role: "coder",
 	Subject: audit.Subject{Kind: audit.SubjectIssue, Repo: "acme/widgets", ID: "1"},
+	Task:    harnesstest.TaskPtr(),
 }
 
 func TestAdapter_ThroughLauncher(t *testing.T) { // RUN-2, RUN-5, RUN-8
@@ -873,5 +905,62 @@ func TestAdapter_RuncPoolRefusedAndAudited(t *testing.T) { // RUN-2
 	}
 	if len(refused) != 1 || refused[0].Outcome != string(audit.VerdictDenied) || refused[0].Attrs["reason"] != "not-sandboxed" {
 		t.Errorf("session-refused entries = %v", refused)
+	}
+}
+
+func TestAdapter_StagesHarnessBeforeCreate(t *testing.T) { // SEC-9, RUN-5
+	t.Parallel()
+	f := newFake()
+	spec := coderSpec(t)
+	if _, err := newAdapter(t, f).Start(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"GetAgent", "StageHarness", "CreateSession", "GetAgent"} // inspect, stage, create, re-inspect
+	if diff := cmp.Diff(want, f.order()); diff != "" {
+		t.Fatalf("call order (-want +got):\n%s", diff)
+	}
+	if len(f.staged) != 1 || f.staged[0].RequestID != spec.RequestID || f.staged[0].Agent != (ResourceReference{Namespace: testNS, Name: "coder"}) ||
+		f.staged[0].Bundle.Digest() != spec.Harness.Digest() {
+		t.Errorf("staged = %+v", f.staged)
+	}
+}
+
+func TestAdapter_UndeliverableHarnessCreatesNothing(t *testing.T) { // SEC-9
+	t.Parallel()
+	f := newFake()
+	f.stageErr = fmt.Errorf("transport cannot pin the bundle: %w", runtime.ErrHarnessUndeliverable)
+	_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+	if !errors.Is(err, runtime.ErrHarnessUndeliverable) {
+		t.Fatalf("Start = %v", err)
+	}
+	if f.numCreates() != 0 || len(f.deleted()) != 0 {
+		t.Errorf("creates = %d, deletes = %d", f.numCreates(), len(f.deleted()))
+	}
+}
+
+func TestAdapter_StageTransportErrorIsNotARefusal(t *testing.T) { // SEC-9
+	t.Parallel()
+	f := newFake()
+	f.stageErr = context.DeadlineExceeded
+	_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, runtime.ErrHarnessUndeliverable) {
+		t.Fatalf("Start = %v", err)
+	}
+	if f.numCreates() != 0 {
+		t.Errorf("creates = %d", f.numCreates())
+	}
+}
+
+func TestAdapter_NilHarnessRefused(t *testing.T) { // SEC-9
+	t.Parallel()
+	f := newFake()
+	spec := coderSpec(t)
+	spec.Harness = nil
+	_, err := newAdapter(t, f).Start(t.Context(), spec)
+	if !errors.Is(err, runtime.ErrHarnessUndeliverable) {
+		t.Fatalf("Start = %v", err)
+	}
+	if len(f.order()) != 0 {
+		t.Errorf("the API was called: %v", f.order())
 	}
 }

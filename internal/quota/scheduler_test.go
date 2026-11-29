@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
+
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/install/installtest"
@@ -184,7 +186,7 @@ func newSched(t *testing.T, r *rig, q *Quota, rt *fake.Runtime, wrap func(Launch
 	r.src.mu.Unlock()
 	l, err := runtime.NewLauncher(runtime.Config{
 		Runtime: rt, Install: r.src, Qualifications: genuineStore(t, cfg), Audit: log,
-		Identity: "spiffe://factory/launcher", BuildVersion: "factory-test-1",
+		Identity: "spiffe://factory/launcher", BuildVersion: "factory-test-1", Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +247,7 @@ func (s *sched) stopRun() error {
 }
 
 func req(id, repo string) runtime.StartRequest {
-	return runtime.StartRequest{RequestID: id, Role: "coder", Subject: audit.Subject{Kind: audit.SubjectIssue, Repo: repo, ID: "I_kwDOAbCd12"}}
+	return runtime.StartRequest{RequestID: id, Role: "coder", Subject: audit.Subject{Kind: audit.SubjectIssue, Repo: repo, ID: "I_kwDOAbCd12"}, Task: harnesstest.TaskPtr()}
 }
 
 func newRigSched(t *testing.T) (*rig, *sched) {

@@ -444,8 +444,8 @@ func (c *committer) byKeyFiles(t *testing.T, key string) []string {
 func TestPlan_TransferClearsBindingsAndKey(t *testing.T) { // FLG-1
 	t.Parallel()
 	r := newRig(t)
-	i, _ := r.featurePlanned()
-	if err := r.svc.BindPullRequest(t.Context(), i.NodeID, "ui", "PR_node_1", 7); err != nil {
+	i, bindRev := r.featureHandedOff()
+	if err := r.svc.BindPullRequest(t.Context(), i.NodeID, bindRev, "ui", "PR_node_1", 7); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.feat(i); len(got.Bindings) != 1 {
@@ -490,7 +490,7 @@ func TestPlan_TransferClearsBindingsAndKey(t *testing.T) { // FLG-1
 		t.Errorf("the node's own reservation: %v", err)
 	}
 	// A pull request bound under the old place is not carried over: it can be bound again.
-	if err := r.svc.BindPullRequest(t.Context(), back.NodeID, "ui", "PR_node_9", 3); err != nil {
+	if err := r.svc.BindPullRequest(t.Context(), back.NodeID, r.handOff(back), "ui", "PR_node_9", 3); err != nil {
 		t.Errorf("a fresh binding: %v", err)
 	}
 }
@@ -727,7 +727,7 @@ func TestPlan_HistoryObservedOnEveryRevision(t *testing.T) { // INT-15, WI-17
 		t.Fatal(err)
 	}
 	g6 := gens(r.feat(i))["ui"]
-	if err := r.svc.BindPullRequest(t.Context(), i.NodeID, "ui", "PR_1", 7); err != nil {
+	if err := r.svc.BindPullRequest(t.Context(), i.NodeID, r.handOff(i), "ui", "PR_1", 7); err != nil {
 		t.Fatal(err)
 	}
 	g7 := gens(r.feat(i))["ui"]
@@ -912,20 +912,20 @@ func TestPlan_IntentChangeSupersedesFeature(t *testing.T) {
 func TestPlan_BindPullRequest(t *testing.T) { // INT-15
 	t.Parallel()
 	r := newRig(t)
-	i, _ := r.featurePlanned()
+	i, rev := r.featureHandedOff()
 	ctx := t.Context()
-	if err := r.svc.BindPullRequest(ctx, i.NodeID, "ui", "PR_1", 7); err != nil {
+	if err := r.svc.BindPullRequest(ctx, i.NodeID, rev, "ui", "PR_1", 7); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.svc.BindPullRequest(ctx, i.NodeID, "ui", "PR_1", 7); err != nil {
+	if err := r.svc.BindPullRequest(ctx, i.NodeID, rev, "ui", "PR_1", 7); err != nil {
 		t.Errorf("a repeat of the same binding: %v", err)
 	}
 	for name, f := range map[string]func() error{
-		"one change per pull request": func() error { return r.svc.BindPullRequest(ctx, i.NodeID, "ui", "PR_2", 8) },
-		"one pull request per change": func() error { return r.svc.BindPullRequest(ctx, i.NodeID, "store", "PR_1", 7) },
-		"not in the plan":             func() error { return r.svc.BindPullRequest(ctx, i.NodeID, "nope", "PR_3", 9) },
-		"bad number":                  func() error { return r.svc.BindPullRequest(ctx, i.NodeID, "store", "PR_3", 0) },
-		"bad change":                  func() error { return r.svc.BindPullRequest(ctx, i.NodeID, "store", "", 3) },
+		"one change per pull request": func() error { return r.svc.BindPullRequest(ctx, i.NodeID, rev, "ui", "PR_2", 8) },
+		"one pull request per change": func() error { return r.svc.BindPullRequest(ctx, i.NodeID, rev, "store", "PR_1", 7) },
+		"not in the plan":             func() error { return r.svc.BindPullRequest(ctx, i.NodeID, rev, "nope", "PR_3", 9) },
+		"bad number":                  func() error { return r.svc.BindPullRequest(ctx, i.NodeID, rev, "store", "PR_3", 0) },
+		"bad change":                  func() error { return r.svc.BindPullRequest(ctx, i.NodeID, rev, "store", "", 3) },
 	} {
 		if err := f(); !errors.Is(err, intake.ErrInvalidDraft) {
 			t.Errorf("%s: err = %v", name, err)
@@ -939,7 +939,7 @@ func TestPlan_BindPullRequest(t *testing.T) { // INT-15
 	if last := ts[len(ts)-1]; last["basis"] != "pr-bound" || last["change"] != "PR_1" {
 		t.Errorf("audit = %v", last)
 	}
-	if err := r.svc.BindPullRequest(ctx, "I_none", "ui", "PR_1", 7); !errors.Is(err, intake.ErrStaleDraft) {
+	if err := r.svc.BindPullRequest(ctx, "I_none", rev, "ui", "PR_1", 7); !errors.Is(err, intake.ErrStaleDraft) {
 		t.Errorf("no feature: err = %v", err)
 	}
 }
@@ -949,8 +949,8 @@ var _ = fmt.Sprintf
 func TestPlan_ResetDropsBindings(t *testing.T) { // INT-14, INT-4
 	t.Parallel()
 	r := newRig(t)
-	i, _ := r.featurePlanned()
-	if err := r.svc.BindPullRequest(t.Context(), i.NodeID, "ui", "PR_1", 7); err != nil {
+	i, rev := r.featureHandedOff()
+	if err := r.svc.BindPullRequest(t.Context(), i.NodeID, rev, "ui", "PR_1", 7); err != nil {
 		t.Fatal(err)
 	}
 	before := gens(r.feat(i))["ui"]
@@ -989,9 +989,9 @@ func TestPlan_ResetDropsBindings(t *testing.T) { // INT-14, INT-4
 func TestPullRequestPlan_OnlyBoundSameRepoFactoryBranches(t *testing.T) { // INT-14, SEC-1
 	t.Parallel()
 	r := newRig(t)
-	i, _ := r.featurePlanned()
+	i, rev := r.featureHandedOff()
 	ctx := t.Context()
-	if err := r.svc.BindPullRequest(ctx, i.NodeID, "ui", "PR_1", 7); err != nil {
+	if err := r.svc.BindPullRequest(ctx, i.NodeID, rev, "ui", "PR_1", 7); err != nil {
 		t.Fatal(err)
 	}
 	good := forge.PullRequest{Repo: r.repo, Number: 7, HeadRepo: r.repo, HeadRef: specplan.BranchName("dark-mode", "ui")}
@@ -1091,5 +1091,98 @@ func TestPlanView_HandedOff(t *testing.T) { // PIP-3, INT-5
 	}
 	if v, _ := r.svc.Plan(t.Context(), i.NodeID); v.HandedOff() {
 		t.Error("a new plan revision still counts as handed off by the old commit")
+	}
+}
+
+func TestPlanView_CodingReady_RefusesStaleOrPendingReplan(t *testing.T) { // INT-5
+	t.Parallel()
+	plan := &specplan.Plan{}
+	committed := func(rev string) *intake.CommittedSpec { return &intake.CommittedSpec{PlanRevision: rev} }
+	for _, tc := range []struct {
+		name string
+		v    intake.PlanView
+		want bool
+	}{
+		{"no commit", intake.PlanView{Standing: true, State: "planned", Plan: plan, Revision: "r2"}, false},
+		{"a commit of an older revision", intake.PlanView{Standing: true, State: "planned", Plan: plan, Revision: "r2", Committed: committed("r1")}, false},
+		{"a pending replan", intake.PlanView{Standing: true, State: "planning", Plan: plan, Revision: "r2", Committed: committed("r2")}, false},
+		{"not standing", intake.PlanView{State: "planned", Plan: plan, Revision: "r2", Committed: committed("r2")}, false},
+		{"no plan", intake.PlanView{Standing: true, State: "planned", Revision: "r2", Committed: committed("r2")}, false},
+		{"handed off and planned", intake.PlanView{Standing: true, State: "planned", Plan: plan, Revision: "r2", Committed: committed("r2")}, true},
+	} {
+		if got := tc.v.CodingReady(); got != tc.want {
+			t.Errorf("%s: CodingReady = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	if v, _ := r.svc.Plan(t.Context(), i.NodeID); v.CodingReady() || v.Repo != r.repo {
+		t.Errorf("before the hand-off: CodingReady = %v, repo = %q", v.CodingReady(), v.Repo)
+	}
+	r.handOff(i)
+	if v, _ := r.svc.Plan(t.Context(), i.NodeID); !v.CodingReady() {
+		t.Error("not coding ready after the hand-off")
+	}
+	r.replan(i, "more work is needed")
+	if v, _ := r.svc.Plan(t.Context(), i.NodeID); v.CodingReady() {
+		t.Error("coding ready during a pending replan")
+	}
+}
+
+func TestBindPullRequest_RefusedWhilePlanning(t *testing.T) { // INT-5, INT-15
+	t.Parallel()
+	r := newRig(t)
+	i, rev := r.featureHandedOff()
+	r.replan(i, "more work is needed")
+	if err := r.svc.BindPullRequest(t.Context(), i.NodeID, rev, "ui", "PR_1", 7); !errors.Is(err, intake.ErrStaleDraft) {
+		t.Errorf("binding while the feature is planning: err = %v", err)
+	}
+	if v, _ := r.svc.Plan(t.Context(), i.NodeID); len(v.Bindings) != 0 {
+		t.Errorf("bindings = %+v", v.Bindings)
+	}
+	// Planned but not handed off is refused as well.
+	r2 := newRig(t)
+	j, jrev := r2.featurePlanned()
+	if err := r2.svc.BindPullRequest(t.Context(), j.NodeID, jrev, "ui", "PR_1", 7); !errors.Is(err, intake.ErrStaleDraft) {
+		t.Errorf("binding before the hand-off: err = %v", err)
+	}
+}
+
+func TestBindPullRequest_StaleRevisionRace(t *testing.T) { // INT-5, SEC-10
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	i, r1 := r.featureHandedOff()
+	r.replan(i, "more work is needed")
+	p := featurePlan()
+	p.PRs[1].Title = "A different header toggle"
+	if _, err := r.svc.SubmitPlan(ctx, r.planDraft(i, "dark-mode", p)); err != nil {
+		t.Fatal(err)
+	}
+	r.settleAll(i)
+	r2 := r.handOff(i)
+	if r1 == r2 {
+		t.Fatal("the replan kept the plan revision")
+	}
+	before := len(r.featureTransitions(i.NodeID))
+	if err := r.svc.BindPullRequest(ctx, i.NodeID, r1, "ui", "PR_1", 7); !errors.Is(err, intake.ErrStaleDraft) {
+		t.Fatalf("bind with the old revision: err = %v", err)
+	}
+	v, _ := r.svc.Plan(ctx, i.NodeID)
+	if len(v.Bindings) != 0 {
+		t.Errorf("bindings = %+v", v.Bindings)
+	}
+	pr := forge.PullRequest{Repo: r.repo, Number: 7, HeadRepo: r.repo, HeadRef: specplan.BranchName("dark-mode", "ui")}
+	if _, _, ok, err := r.svc.PullRequestPlan(ctx, r.repo, pr); err != nil || ok {
+		t.Errorf("PullRequestPlan after the refused bind: ok = %v, err = %v", ok, err)
+	}
+	if ts := r.featureTransitions(i.NodeID); len(ts) != before {
+		t.Errorf("transitions %d, want %d (a refused binding wrote an entry)", len(ts), before)
+	}
+	if err := r.svc.BindPullRequest(ctx, i.NodeID, r2, "ui", "PR_1", 7); err != nil {
+		t.Fatalf("bind with the current revision: %v", err)
+	}
+	if ts := r.featureTransitions(i.NodeID); ts[len(ts)-1]["basis"] != "pr-bound" {
+		t.Errorf("last transition = %v", ts[len(ts)-1])
 	}
 }

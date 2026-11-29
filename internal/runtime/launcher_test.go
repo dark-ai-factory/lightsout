@@ -13,6 +13,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
+
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
@@ -51,6 +53,7 @@ func newOverrideEnv(t *testing.T, mutate func(*runtime.Started)) (*env, *fake.Ru
 		Audit:          &failingAuditor{log: log},
 		Identity:       identity,
 		BuildVersion:   buildVersion,
+		Harness:        harnesstest.Sandbox(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +137,9 @@ func TestLauncher_AdmitsBeforeScheduling(t *testing.T) { // NFR-2, RUN-6
 		"deployment_manifest": e.cfg.DeploymentManifest(),
 		"request_id":          "req-1",
 	}
+	for k, v := range harnessAttrs(starts[0].Harness) {
+		wantAdm[k] = v
+	}
 	if adm.Target != "session-admission" || adm.Outcome != "admitted" || adm.Action != audit.ActionStateTransition {
 		t.Errorf("admission entry = %v", adm)
 	}
@@ -151,6 +157,9 @@ func TestLauncher_AdmitsBeforeScheduling(t *testing.T) { // NFR-2, RUN-6
 		"isolation":         "gvisor",
 		"runtime_revision":  "rev-1",
 		"install_revision":  installRevision,
+	}
+	for k, v := range harnessAttrs(starts[0].Harness) {
+		wantStarted[k] = v
 	}
 	if started.Target != "session-started" || started.Outcome != "ok" {
 		t.Errorf("started entry = %v", started)
@@ -259,7 +268,7 @@ func TestLauncher_DeniesUnadmitted(t *testing.T) { // NFR-2, SEC-11
 			t.Parallel()
 			cfg, store := tt.build(t)
 			e := newEnv(t, envOpts{cfg: cfg, store: store})
-			s, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "req-1", Role: tt.role, Subject: issueSubject})
+			s, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "req-1", Role: tt.role, Subject: issueSubject, Task: harnesstest.TaskPtr()})
 			if err == nil || s != nil {
 				t.Fatalf("Start = %v, %v; want a denial", s, err)
 			}

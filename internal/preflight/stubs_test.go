@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
+
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/deployment"
 	"github.com/elliott-davis/lightsout/internal/deployment/deploymenttest"
@@ -264,7 +266,7 @@ func realLauncher(t *testing.T, s *setup, rt *fake.Runtime) *runtime.Launcher {
 	}
 	l, err := runtime.NewLauncher(runtime.Config{
 		Runtime: rt, Install: staticSource{s.cfg}, Qualifications: q, Audit: log,
-		Identity: "spiffe://factory/launcher", BuildVersion: "test-1",
+		Identity: "spiffe://factory/launcher", BuildVersion: "test-1", Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {
 		t.Fatal(err)

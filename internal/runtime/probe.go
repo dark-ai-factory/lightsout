@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/harness"
 	"github.com/elliott-davis/lightsout/internal/yamlsafe"
 )
 
@@ -48,6 +49,9 @@ type ProbeResult struct {
 
 // Probe launches a throwaway session of the role through the same admitted, sandboxed, audited path as [Launcher.Start]
 // and stops it at once (RUN-9). It proves the whole launch path works on this cluster before the factory depends on it.
+// The probe carries a bundle too: [harness.ProbeTask], a fixed inert task, rendered for the admitted profile and handed
+// to the runtime through the same delivery path as any session's, so a runtime that cannot deliver a harness bundle
+// fails the probe, not the first real session (SEC-9).
 //
 // The probe runs only against the active install: if the install source's current config has not req.InstallRevision
 // and req.InstallDigest, it returns [ErrRevisionMismatch] before any admission or runtime call. Its audit entries carry
@@ -65,6 +69,9 @@ func (l *Launcher) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, er
 	case req.InstallDigest == "":
 		return ProbeResult{}, fmt.Errorf("probe session: %w: empty install digest", ErrInvalidRequest)
 	}
+	if l.cfg.Harness == (harness.Sandbox{}) {
+		return ProbeResult{}, fmt.Errorf("probe session: %w: no harness sandbox is configured", ErrInvalidRequest)
+	}
 	cfg, err := l.current(ctx)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("probe session: %w", err)
@@ -81,7 +88,7 @@ func (l *Launcher) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, er
 	if err = validateInstallSubject(subject); err != nil {
 		return ProbeResult{}, fmt.Errorf("probe session: %w", err)
 	}
-	sess, profile, err := l.launch(ctx, cfg, subject, ProbeRequestPrefix+req.RequestID, req.Role)
+	sess, profile, err := l.launch(ctx, cfg, subject, ProbeRequestPrefix+req.RequestID, req.Role, harness.ProbeTask())
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("probe session: %w", err)
 	}

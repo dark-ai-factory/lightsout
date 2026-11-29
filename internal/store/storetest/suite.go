@@ -190,6 +190,8 @@ func RunCases(t *testing.T, f Factory, only ...string) {
 		{"HaltRows_RoundTripCAS_SEC6", haltRoundTrip},
 		{"VerifyRows_RoundTripCAS_PIP2", verifyRoundTrip},
 		{"HaltRows_RepoMustEqualID_SEC6", haltMismatch},
+		{"RecipeRows_RoundTripCAS_AGT8", recipeRoundTrip},
+		{"RecipeRows_RepoMustEqualID_AGT8", recipeMismatch},
 		{"Leases_Defer_DoesNotCountAttempt_NFR5", leaseDefer},
 	}
 	for _, c := range cases {

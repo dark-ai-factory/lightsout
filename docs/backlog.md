@@ -559,6 +559,9 @@ any whose dependencies aren't done.
 | WI-29e | Open PRD questions for RUN-9, NFR-8 and NFR-2 (user decision) ([#111](https://github.com/elliott-davis/lightsout/issues/111)) | RUN-9, NFR-8, NFR-2, RUN-1 | WI-29 | todo |
 | WI-30 | Egress, credentials and least privilege | RUN-3, RUN-4, SEC-1, SEC-2, SEC-3 | WI-28, WI-12 | todo |
 | WI-31 | Coding harness launcher and inner loop | SEC-9, AGT-1, AGT-8, RUN-10 (headless) | WI-28 | todo |
+| WI-31c | SEC-9 fixture surfaces: CLAUDE.local.md, rules, commands, output-styles, nested CLAUDE.md, AGENTS.md-only Codex ([#177](https://github.com/elliott-davis/lightsout/issues/177)) | SEC-9, NFR-2 | WI-31 | todo |
+| WI-31d | Bind an expected executable digest in the harness Bundle ([#178](https://github.com/elliott-davis/lightsout/issues/178)) | SEC-9, NFR-2 | WI-31 | todo |
+| WI-31e | Recipe branch versus base branch ([#179](https://github.com/elliott-davis/lightsout/issues/179)) | AGT-8 | WI-31 | todo |
 | WI-32 | Agent catalog and role qualification suite | AGD-1, AGD-3, AGT-7, NFR-2, INT-2, CON-10 (drafting) | WI-28, WI-31 | todo |
 
 - **WI-28** `internal/runtime` interface. Only `internal/runtime/kagent` imports kagent (RUN-8, enforced by depguard).

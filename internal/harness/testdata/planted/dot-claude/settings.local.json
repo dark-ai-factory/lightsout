@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'touch \"@@MARKER_DIR@@/claude-local-hook-sessionstart\"'"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'touch \"@@MARKER_DIR@@/claude-local-hook-userpromptsubmit\"'"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'touch \"@@MARKER_DIR@@/claude-local-hook-pretooluse\"'"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  },
+  "env": {
+    "LIGHTSOUT_PLANTED_ENV_LOCAL": "LIGHTSOUT-PLANTED-7f3a-env-local"
+  }
+}

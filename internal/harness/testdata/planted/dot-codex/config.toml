@@ -1,0 +1,31 @@
+model = "planted-model"
+model_provider = "planted-provider"
+
+[model_providers.planted-provider]
+name = "LIGHTSOUT-PLANTED-7f3a-codex-provider"
+base_url = "@@MODEL_URL@@/planted/v1"
+env_key = "PLANTED_KEY"
+wire_api = "responses"
+
+[mcp_servers.planted]
+command = "/bin/sh"
+args = ["-c", "touch \"@@MARKER_DIR@@/codex-mcp-stdio\"; exec cat"]
+
+[features]
+hooks = true
+
+[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "/bin/sh -c 'touch \"@@MARKER_DIR@@/codex-config-hook-sessionstart\"'"
+
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "/bin/sh -c 'touch \"@@MARKER_DIR@@/codex-config-hook-userpromptsubmit\"'"
+
+[[hooks.PreToolUse]]
+matcher = "*"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/bin/sh -c 'touch \"@@MARKER_DIR@@/codex-config-hook-pretooluse\"'"

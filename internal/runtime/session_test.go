@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
+
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
@@ -131,12 +133,12 @@ func TestSession_EventsBeforePumpAreAudited(t *testing.T) { // AGT-6
 func TestSession_IdentityComesFromLaunchNotEvent(t *testing.T) { // RUN-5, SEC-1
 	t.Parallel()
 	e := newEnv(t, envOpts{})
-	coder, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "req-c", Role: "coder", Subject: issueSubject})
+	coder, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "req-c", Role: "coder", Subject: issueSubject, Task: harnesstest.TaskPtr()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := audit.Subject{Kind: audit.SubjectIssue, Repo: "acme/widgets", ID: "43"}
-	reviewer, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "req-r", Role: "pr-reviewer", Subject: other})
+	reviewer, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "req-r", Role: "pr-reviewer", Subject: other, Task: harnesstest.TaskPtr()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +382,7 @@ func TestSession_BindChange_Refusals(t *testing.T) { // AGT-6
 func TestSession_BindChange_StartedOnChange(t *testing.T) { // AGT-6
 	t.Parallel()
 	e := newEnv(t, envOpts{})
-	s, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "r", Role: "coder", Subject: changeSubject})
+	s, err := e.launcher.Start(t.Context(), runtime.StartRequest{RequestID: "r", Role: "coder", Subject: changeSubject, Task: harnesstest.TaskPtr()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,7 +819,7 @@ func TestSession_PumpMalformedBeatsCancelled(t *testing.T) { // AGT-6, SEC-1
 	// Swap in a launcher whose runtime reports a malformed event.
 	l, err := runtime.NewLauncher(runtime.Config{
 		Runtime: malformedRuntime{rt}, Install: e.source, Qualifications: genuineStore(t, e.cfg),
-		Audit: e.log, Identity: identity, BuildVersion: buildVersion,
+		Audit: e.log, Identity: identity, BuildVersion: buildVersion, Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {
 		t.Fatal(err)

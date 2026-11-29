@@ -832,8 +832,8 @@ func kindRoundTrip(e *Env, kind store.Kind, id, repo string) {
 	}
 	rolled := row
 	rolled.ID = id + "-rolled-back"
-	if kind == store.KindHalt {
-		rolled.Repo = rolled.ID // a halt row's Repo is its ID
+	if kind == store.KindHalt || kind == store.KindRecipe {
+		rolled.Repo = rolled.ID // a halt or recipe row's Repo is its ID
 	}
 	err = e.Tx(func(tx store.Txn) error {
 		if _, perr := tx.Put(ctx, rolled, 0, ""); perr != nil {
@@ -867,6 +867,19 @@ func verifyRoundTrip(e *Env) { // PIP-2: a pull request row and a repo row of th
 	kindRoundTrip(e, store.KindAcceptance, "f:I_kwDOabc", TestRepo) // PIP-3: feature state, merge ledger and open set
 	kindRoundTrip(e, store.KindAcceptance, "m:I_kwDOabc", TestRepo)
 	kindRoundTrip(e, store.KindAcceptance, "open:"+TestRepo, TestRepo)
+}
+
+func recipeRoundTrip(e *Env) { // AGT-8
+	kindRoundTrip(e, store.KindRecipe, TestRepo, TestRepo)
+}
+
+func recipeMismatch(e *Env) { // AGT-8: a recipe row's Repo is its ID
+	r := store.Row{Kind: store.KindRecipe, ID: TestRepo, Repo: TestRepo + "-other", SchemaVersion: 1, Payload: json.RawMessage(`{"v":1}`)}
+	err := e.Tx(func(tx store.Txn) error {
+		_, perr := tx.Put(e.T.Context(), r, 0, "")
+		return perr
+	})
+	e.wantErr(err, store.ErrInvalid, "recipe row with another repo")
 }
 
 const haltInstall = "halt-install-1"

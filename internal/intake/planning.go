@@ -425,6 +425,8 @@ func (s *Service) planEffectsOnce(ctx context.Context, issue forge.Issue, p *pla
 type PlanView struct {
 	// Node is the issue node ID of the feature.
 	Node string
+	// Repo is the forge repository of the feature.
+	Repo forge.RepoID
 	// Number is the issue number of the feature, in Repo.
 	Number   int
 	State    string
@@ -484,6 +486,12 @@ func (v PlanView) HandedOff() bool {
 	return v.Committed != nil && v.Committed.PlanRevision == v.Revision
 }
 
+// CodingReady says a coder may start work on a pull request of the plan (INT-5, INT-14): the plan stands, is planned
+// (a pending replan puts the feature back to planning), and the spec of the current plan revision was committed.
+func (v PlanView) CodingReady() bool {
+	return v.Standing && v.State == featPlanned && v.Plan != nil && v.HandedOff()
+}
+
 // AcceptanceReady says the acceptance of the feature may start: the plan stands, is planned (a pending replan puts
 // the feature back to planning), is complete, and every pull request merged (INT-16).
 func (v PlanView) AcceptanceReady(merged map[string]bool) bool {
@@ -515,7 +523,7 @@ func (s *Service) Plan(ctx context.Context, featureNode string) (PlanView, error
 			return err
 		}
 		out = PlanView{
-			Node: featureNode, Number: f.Number, State: f.State, Key: f.Key, Kind: f.Kind, Revision: f.PlanRevision, Replans: f.Replans, Histories: map[string]nonswitch.History{},
+			Node: featureNode, Repo: forge.RepoID(f.Repo), Number: f.Number, State: f.State, Key: f.Key, Kind: f.Kind, Revision: f.PlanRevision, Replans: f.Replans, Histories: map[string]nonswitch.History{},
 			Standing: standing(&st, irow.ApprovedRevision, &f) == nil,
 		}
 		if f.Plan != nil {
@@ -553,8 +561,13 @@ func (s *Service) Plan(ctx context.Context, featureNode string) (PlanView, error
 // declaration of the pull request in its history. Each plan pull request has one binding and each change is one pull
 // request. The caller supplies the change and number from its own authenticated source; the binding is checked against
 // the issue row, and only for a feature that stands.
-func (s *Service) BindPullRequest(ctx context.Context, featureNode, prID, change string, number int) error {
-	if !validKey(featureNode) || !validLine(prID, 64) || !validLine(change, 256) || number < 1 {
+//
+// planRevision is the plan revision the coder started from. The binding is refused with [ErrStaleDraft] unless the
+// feature is planned (not planning), its current plan revision is planRevision and the spec of that revision is
+// committed (INT-5, SEC-10), so a replan between the start and the binding can never attach the old work to the new
+// plan.
+func (s *Service) BindPullRequest(ctx context.Context, featureNode, planRevision, prID, change string, number int) error {
+	if !validKey(featureNode) || !validLine(planRevision, 64) || !validLine(prID, 64) || !validLine(change, 256) || number < 1 {
 		return invalidDraft("binding")
 	}
 	frow, err := s.readFeatureRow(ctx, featureNode)
@@ -570,7 +583,8 @@ func (s *Service) BindPullRequest(ctx context.Context, featureNode, prID, change
 	}
 	return s.featureTx(ctx, forge.RepoID(f.Repo), f.Number, featureNode, "", func(ctx context.Context, tx store.Txn, c *featureCtx) ([]audit.Record, error) {
 		cf := &c.feat
-		if (cf.State != featPlanned && cf.State != featPlanning) || cf.Plan == nil {
+		if cf.State != featPlanned || cf.Plan == nil || planRevision != cf.PlanRevision ||
+			cf.Committed == nil || cf.Committed.PlanRevision != cf.PlanRevision {
 			return nil, ErrStaleDraft
 		}
 		if serr := standing(&c.issue, c.issueRow.ApprovedRevision, cf); serr != nil {

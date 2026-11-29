@@ -107,9 +107,18 @@ type inspection struct {
 // gVisor or microVM sandbox under the Agent's workload identity (RUN-2, RUN-5, RUN-6). Everything that can be checked
 // without a session is checked before CreateSession. A session that fails a check afterwards is deleted.
 //
-// Only the image and the sandbox class are verified against the profile. The harness, model, tools and egress of the
-// profile are not (WI-28a).
+// Between the first inspection and CreateSession it stages the harness bundle of the spec through [API.StageHarness]
+// (SEC-9): the session must run exactly that bundle, in force before the harness's first process starts. A spec
+// without a bundle is refused with [runtime.ErrHarnessUndeliverable], and a transport that fails to stage it creates
+// nothing either, so there is no session to delete. The transport's error is returned as it is: the transport wraps
+// [runtime.ErrHarnessUndeliverable] when it really cannot guarantee delivery, and a timeout stays a timeout.
+//
+// Only the image and the sandbox class are verified against the profile. The model, tools and egress of the profile
+// are not (WI-28a).
 func (a *Adapter) Start(ctx context.Context, spec runtime.Spec) (runtime.Started, error) {
+	if spec.Harness == nil {
+		return runtime.Started{}, fmt.Errorf("start kagent session: %w: the spec has no harness bundle", runtime.ErrHarnessUndeliverable)
+	}
 	agent, ok := a.cfg.Agents[spec.Role]
 	if !ok {
 		return runtime.Started{}, fmt.Errorf("start kagent session: %w: %s", ErrUnknownRole, yamlsafe.Quote(spec.Role))
@@ -120,6 +129,9 @@ func (a *Adapter) Start(ctx context.Context, spec runtime.Spec) (runtime.Started
 	before, err := a.inspect(ctx, ref, image)
 	if err != nil {
 		return runtime.Started{}, fmt.Errorf("start kagent session: inspect agent: %w", err)
+	}
+	if err = a.api.StageHarness(ctx, StageHarnessRequest{Agent: ref, RequestID: spec.RequestID, Bundle: *spec.Harness}); err != nil {
+		return runtime.Started{}, fmt.Errorf("start kagent session: stage harness: %w", err)
 	}
 	sess, err := a.api.CreateSession(ctx, CreateSessionRequest{Agent: ref, RequestID: spec.RequestID, Name: spec.RequestID})
 	if err != nil {
