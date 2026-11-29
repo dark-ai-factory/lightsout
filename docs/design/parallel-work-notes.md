@@ -745,3 +745,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **"Tracked" is a link, not a claim (AGT-5).** A finding that says it duplicates a deferred follow-up must carry that follow-up's record ID. When there is no ID, the factory treats the finding as new and files it, so a claim in a reviewer's text cannot suppress the only record.
 - **A reproduced defect at the round cap needs a named decision (AGT-5, PIP-1).** When the cap stops a fix for a finding that has a working reproduction, the factory records the change as merged with a known defect, names the follow-up that owns it, and shows that next to the requirement credit, so "done" never hides a reproduced bug.
 - **Read-only checks run on an exported snapshot (PIP-4).** A reviewer that has to run the staged tree gets its own copy of the exact staged content, and never shares the implementor's working tree or index, so verification cannot race the fix it is checking.
+
+## 56. Outside-review debt piled up behind live work, and every catch-up found something new
+
+**What happened.** The Claude stand-in did the outside reviews whenever Codex and Gemini were out, as the user decided on 2026-11-29. Each stand-in round left a catch-up review owed. Every live item used up the Codex short window, so the catch-ups never got a turn, and the debt grew to seven: WI-40, WI-12j, WI-31, WI-34, WI-27, WI-12g and the Phase 5 milestone. The dispatcher paused live work for one Codex window and ran them one at a time, each checked by a fresh verifier agent against the code and the existing follow-ups.
+- **The stand-in was not equivalent.** Every one of the six commit catch-ups found confirmed defects that no stand-in round had raised. They produced five new follow-up issues (#214–#218) and new cases on eleven existing ones. Two would be high once wired: recovery blaming a change for an unrelated failing gate (#189), and accepting a key marker whose REST and GraphQL bodies differ (#215). It also surfaced the probe guard that must land before the first live dogfood probe (#200).
+- **Most of what Codex raised was already tracked.** About half of its findings duplicated existing follow-ups. The verifier's "tracked: #N" check kept those from being filed twice.
+- **The milestone review didn't fit the window.** It ran last, over a diff of about 100 commits, and hit the usage limit partway through. It is still owed.
+
+**Product implication.**
+- **Review debt is backlog, with a schedule (AGT-5).** When a fallback reviewer stands in, the factory records the owed review as a work item that has a deadline and a quota reservation. It is not a best-effort note. Live work that would use up the same quota waits once the debt passes a threshold.
+- **A stand-in doesn't credit independence.** A change reviewed only by a stand-in from the same model family is marked as missing outside review until the owed review runs, and a requirement credited from it shows that.
+- **Size reviews to the budget.** Milestone reviews run first in a fresh window, or are split by package, so a quota limit can't drop the broadest review.

@@ -140,6 +140,7 @@ any whose dependencies aren't done.
 | WI-12jb | Edited or unverified split children are re-created without a limit (with WI-19g) ([#211](https://github.com/elliott-davis/lightsout/issues/211)) | INTG-1, INT-3, INT-11 | WI-12j | todo |
 | WI-12jc | Live-prove the creator filter, label-name folding and sub-issue parent identity (WI-12c fixtures) ([#212](https://github.com/elliott-davis/lightsout/issues/212)) | INTG-1, SEC-10 | WI-12j | todo |
 | WI-12jd | Fake forge fidelity and the intake type-reconcile loop ([#213](https://github.com/elliott-davis/lightsout/issues/213)) | INTG-1, INT-3 | WI-12j | todo |
+| WI-12je | IssueWriter evidence checks from the Codex catch-up: REST and GraphQL bodies must match for markers, null rename and type nodes, 404 conflict (before keyed creates are on) ([#215](https://github.com/dark-ai-factory/lightsout/issues/215)) | INTG-1, SEC-10 | WI-12j | todo |
 | WI-12k | Serve: credential origin (https, exact API host and port) and a webhook secret minimum length ([#41](https://github.com/elliott-davis/lightsout/issues/41)) | SEC-1, INTG-1 | WI-12b | todo |
 | WI-12l | Serve: load the install at the pinned revision, and tie `--store memory` to a dev mode ([#42](https://github.com/elliott-davis/lightsout/issues/42)) | NFR-4, NFR-5, SEC-10 | WI-12b | todo |
 | WI-12m | Audit checkpoints: single-writer lock, missing checkpoint at seq 0, pgstore context sentinels ([#43](https://github.com/elliott-davis/lightsout/issues/43)) | NFR-4, SEC-1 | WI-12b | todo |
@@ -293,6 +294,7 @@ any whose dependencies aren't done.
 | WI-40g | Dogfood forwarder reliability: restart state, unfetchable deliveries, readiness timeout ([#202](https://github.com/dark-ai-factory/lightsout/issues/202)) | — (contributor tooling) | WI-40 | todo |
 | WI-40h | Dogfood tokens and setup ledger: scoped preflight mint, least privilege, unfinished entries ([#203](https://github.com/dark-ai-factory/lightsout/issues/203)) | SEC-3 | WI-40 | todo |
 | WI-40i | Dogfood testbed gates and evidence: make check coverage, durable audit, merge_group runbook note ([#204](https://github.com/dark-ai-factory/lightsout/issues/204)) | NFR-4 | WI-40 | todo |
+| WI-40j | Dogfood testbed hardening from the Codex catch-up: redirects, permission levels, ledger lock, repo ID, ruleset reads ([#214](https://github.com/dark-ai-factory/lightsout/issues/214)) | — (contributor tooling) | WI-40 | todo |
 | WI-40b | A lightsout contract so Verify judges the factory's own PRs ([#197](https://github.com/dark-ai-factory/lightsout/issues/197)) | CON-1, CON-2, CON-6 | WI-40 | todo |
 | WI-40c | Protect the factory's own guardrail code before it manages itself ([#198](https://github.com/dark-ai-factory/lightsout/issues/198)) | CON-6, SEC-9 | WI-40b | todo |
 
@@ -538,7 +540,7 @@ any whose dependencies aren't done.
 | WI-25d | Manifest completeness, reason accuracy and rejection rendering ([#91](https://github.com/elliott-davis/lightsout/issues/91)) | PIP-14, FLG-3, SEC-1 | WI-25 | todo |
 | WI-26 | Train scheduling and configuration matrix | PIP-5, PIP-11, PIP-10 | WI-25, WI-18 | done (f3d7519) |
 | WI-26a | Wire overlap into planning and per-diff checks, plan dependencies and proposal authorization ([#163](https://github.com/elliott-davis/lightsout/issues/163)) | PIP-10, PIP-5, SEC-10 | WI-26 | todo |
-| WI-26b | Union production adapters and serve wiring, with result binding and label reconciliation ([#164](https://github.com/elliott-davis/lightsout/issues/164)) | PIP-5, PIP-9, PIP-11, FLG-3, COST-5, PIP-2, SEC-10 | WI-26 | todo |
+| WI-26b | Union production adapters and serve wiring, with result binding and label reconciliation ([#164](https://github.com/elliott-davis/lightsout/issues/164)) | PIP-5, PIP-9, PIP-11, FLG-3, COST-5, PIP-2, SEC-10 | WI-26, WI-27a | todo |
 | WI-26c | Confirm the train calendar and the PIP-11 readings (user decision) ([#165](https://github.com/elliott-davis/lightsout/issues/165)) | PIP-11 | WI-26 | todo |
 | WI-26d | Union fixes left at the round cap: bystander parking, pending wedge, supersession, retryable failures, overlap cost ([#166](https://github.com/elliott-davis/lightsout/issues/166)) | PIP-5, PIP-11, PIP-10, PIP-2, P6, SEC-11 | WI-26 | todo |
 | WI-26e | Train CI cost completeness and skip-row growth ([#167](https://github.com/elliott-davis/lightsout/issues/167)) | COST-5, PIP-11 | WI-26 | todo |
@@ -550,6 +552,7 @@ any whose dependencies aren't done.
 | WI-27b | Recovery port contracts and adapter trust: Changes completeness, inverse Verify and default-branch proof, owner paging ([#190](https://github.com/elliott-davis/lightsout/issues/190)) | REC-2, REC-3, REC-4, SEC-10 | WI-27 | todo |
 | WI-27c | Line stop robustness: damaged index rows, parking pages and activation gating ([#191](https://github.com/elliott-davis/lightsout/issues/191)) | REC-4, REC-1, NFR-4 | WI-27 | todo |
 | WI-27d | Recovery docs and diagnostics: Page doc, epoch on read paths, dropped port errors ([#192](https://github.com/elliott-davis/lightsout/issues/192)) | REC-4, SEC-1, NFR-4 | WI-27 | todo |
+| WI-27e | Recovery outage paths from the Codex catch-up: stopped row with an unsubmitted inverse, unbounded candidate waits, owed-ejection wake ([#218](https://github.com/dark-ai-factory/lightsout/issues/218)) | REC-4 | WI-27 | todo |
 
 - **WI-24** Runs only on a complete plan with every PR merged through Verify. It records the candidate SHA, artifact
   digest, switch config, suite and intent revisions and per-scenario results (PIP-3). A failure keeps the feature dark,
@@ -614,6 +617,7 @@ any whose dependencies aren't done.
 | WI-31e | Recipe branch versus base branch ([#179](https://github.com/elliott-davis/lightsout/issues/179)) | AGT-8 | WI-31 | todo |
 | WI-31f | Kill harness descendants that leave the process group ([#182](https://github.com/elliott-davis/lightsout/issues/182)) | RUN-10, SEC-9 | WI-31 | todo |
 | WI-31g | Coder and launcher fixes left at the round cap ([#183](https://github.com/elliott-davis/lightsout/issues/183)) | AGT-8, RUN-10, SEC-11 | WI-31 | todo |
+| WI-31h | Harness hardening from the Codex catch-up: MCP URL credentials, independent version pin for qualification, symlink checks ([#216](https://github.com/dark-ai-factory/lightsout/issues/216)) | SEC-9, RUN-4 | WI-31 | todo |
 | WI-32 | Agent catalog and role qualification suite | AGD-1, AGD-3, AGT-7, NFR-2, INT-2, CON-10 (drafting) | WI-28, WI-31 | todo |
 
 - **WI-28** `internal/runtime` interface. Only `internal/runtime/kagent` imports kagent (RUN-8, enforced by depguard).
@@ -676,6 +680,7 @@ any whose dependencies aren't done.
 | WI-34c | Owner resume to clear a breaker trip ([#186](https://github.com/elliott-davis/lightsout/issues/186)) | COST-4, COST-7, SEC-10 | WI-34 | todo |
 | WI-34d | Breaker fixes left at the round cap: lowered limits, Observation.Validate, COST-7 settle tests and the gate cap ([#187](https://github.com/elliott-davis/lightsout/issues/187)) | COST-4, COST-7 | WI-34 | todo |
 | WI-34e | Open PRD questions for COST-4 and COST-7 (user decision) ([#188](https://github.com/elliott-davis/lightsout/issues/188)) | COST-4, COST-7 | WI-34 | todo |
+| WI-34f | Breaker pass and failure ordering: replayed future-dated passes and first undated failures clear streaks ([#217](https://github.com/dark-ai-factory/lightsout/issues/217)) | COST-4 | WI-34 | todo |
 | WI-35 | Cost accounting | COST-1, COST-5 (both partial, library only) | WI-20, WI-28 | done (12c7d2a) |
 | WI-35a | Wire COST-1 and COST-5 into production and vet CI job attribution ([#116](https://github.com/elliott-davis/lightsout/issues/116)) | COST-1, COST-5 | WI-35 | todo |
 | WI-35b | Team cost notice surface and audience (user decision) ([#117](https://github.com/elliott-davis/lightsout/issues/117)) | COST-1, COST-5 | WI-35 | todo |
