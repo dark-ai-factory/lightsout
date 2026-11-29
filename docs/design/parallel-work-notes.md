@@ -646,9 +646,23 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 
 **What happened.**
 - **The setup.** Codex's weekly limit reset on 2026-11-28 at 16:14. The dispatcher resumed WI-31 right away. In the same minute it also started two owed catch-up reviews (WI-26 and WI-37) at high effort, in the background.
-- **What went wrong.** All three share one Codex account. In under an hour WI-31's round-2 Codex review hit a new short-window usage limit ("retry at 9:18 PM"). The catch-ups had finished, but the live run's review that counts went in with `ran=false`. So the outage of the last few days repeated itself within an hour of the reset.
+- **What went wrong.** All three share one Codex account. The design check got through, but by WI-31's first review round Codex had hit a new short-window usage limit ("retry at 9:18 PM"). The catch-ups finished, and every one of WI-31's four outside reviews went in with `ran=false`. So the outage of the last few days repeated itself within an hour of the reset.
 
 **Product implication.**
 - **Reviewer quota is one pool, so schedule it (AGT-5, COST-1).** Backlog work and catch-up work draw on the same provider limits. The control loop should budget them, giving the in-flight gate priority over catch-up work.
 - **A provider has more than one limit.** Clearing the weekly limit doesn't clear the shorter windows. A scheduler that tracks only the long reset will overrun the short one. Record each limit the provider reports, and pace work against the tightest one.
 - **Catch-up work is deferrable, so mark it that way.** A missed review should be queued at low priority behind live gates, not fired the moment the tool returns.
+
+## 48. No second opinion in any round, a severity dispute settled by a real-binary probe, and a design-doc follow-up ID with no issue again
+
+**What happened.** WI-31 (832884a) landed `internal/harness`, `internal/innerloop` and `internal/coder` after four review rounds, with seven follow-ups (WI-31a–g, #177–#183). Two fix-scope findings were still open at the round cap and became WI-31g.
+- **No second opinion:** Codex hit its usage limit in round 1 and stayed there for every round (reset around 21:18), so the outside reviewer never ran. This is the same outage as notes 45–47.
+- **A severity dispute:** the go reviewer rated a `$` in Codex prompts a medium fail-closed DoS, and the security reviewer rated it a high SEC-9 bypass. The orchestrator settled it by re-running the security reviewer's probe against the real binary (codex 0.172.0): `$-planted` and `$:planted` did load the planted skill. A later round also settled a sandbox-mode question with `codex sandbox` probes (workspace-write blocked `git commit` and the network). All probes ran in a scratch copy, not the worktree.
+- **A follow-up ID with no issue:** `docs/design/harness.md` handed the AGT-8 "flag for repair" path and repair sessions to WI-31b, but WI-31b had no backlog row or issue until recording, while WI-31c–e had already been filed. A reviewer raised it as a finding (`wi31b-untracked`), and the last round asked the orchestrator to make sure it was filed. Note 43 saw the same gap.
+- **A test that locked a defect in:** `TestRenderPRPrompt_RecipeCommandIsShownWhole` asserts the markdown-escaped recipe command, so the fidelity defect (`recipe-command-escaped`) passed every gate through three fix rounds.
+
+**Product implication.**
+- **A disputed severity is settled by running the real component, and the probe is part of the record (AGT-5, NFR-2).** When reviewers disagree on whether a control is bypassed, the factory runs the pinned binary against a planted fixture in a scratch sandbox, and the review round stores the probe and its output, not either reviewer's rating.
+- **Every ID a design doc hands work to must exist before the commit lands (AGT-5).** The recorder checks each `WI-NNx` named in the changed docs against the backlog and the tracker, and files the missing ones or blocks the commit, instead of relying on a reviewer to notice (note 43).
+- **A test that pins the output of a disputed behavior is part of the finding (AGT-5).** When a finding says a test asserts the defective form, the fix must change that test; a fix round that leaves it unchanged has not addressed the finding.
+- **A second-opinion outage needs a declared fallback (note 35).** Four consecutive items ran without the outside reviewer. The factory should record "no second opinion" as a reduced-assurance state on the change and route it to a second provider or to a later catch-up review with its own quota budget (note 47).
