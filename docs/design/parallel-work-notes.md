@@ -666,3 +666,13 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **Every ID a design doc hands work to must exist before the commit lands (AGT-5).** The recorder checks each `WI-NNx` named in the changed docs against the backlog and the tracker, and files the missing ones or blocks the commit, instead of relying on a reviewer to notice (note 43).
 - **A test that pins the output of a disputed behavior is part of the finding (AGT-5).** When a finding says a test asserts the defective form, the fix must change that test; a fix round that leaves it unchanged has not addressed the finding.
 - **A second-opinion outage needs a declared fallback (note 35).** Four consecutive items ran without the outside reviewer. The factory should record "no second opinion" as a reduced-assurance state on the change and route it to a second provider or to a later catch-up review with its own quota budget (note 47).
+
+## 49. A round reversed the second opinion's earlier advice while the second opinion was out, and probes ran through overlays
+
+**What happened.** WI-34 (1960017) landed `internal/breaker` after four review rounds, with five follow-ups (WI-34a–e, #184–#188).
+- **Advice reversed without its author:** in round 2, Codex advised not advancing the head on an error decision. In round 3 a security finding argued the opposite. The orchestrator tried to consult Codex, but it had hit its usage limit (reset 2026-11-29 02:21), so it decided on the evidence alone: `HeadSeq` is factory-trusted, and advancing the head only raises the counters. Round 4 also rejected a re-raised finding (green-blocked churn as a P4 provisional blocker) with no outside opinion available. Both are queued for Codex to re-check once it resets.
+- **Probes that wrote nothing:** every round reproduced the reviewers' findings with probe tests injected through `go test -overlay`, from the scratchpad, with nothing written to the worktree (compare note 46).
+
+**Product implication.**
+- **A decision that reverses an earlier second opinion is provisional until that reviewer or an equivalent one sees it (AGT-5).** When the round that overturns an outside reviewer's advice runs without that reviewer, the factory records the reversal as reduced assurance on the change, linked to the advice it overturns, and queues a targeted re-check (at catch-up priority, note 47) rather than treating the decision as settled (notes 46 and 48).
+- **Give reviewers a sanctioned way to reproduce findings without writing anything (SEC-9, AGT-5).** An overlay or scratch-copy probe, run by the harness and stored with the round, lets a reviewer demonstrate a defect without touching the workspace under review. That makes a probe part of the evidence, not a side effect.
