@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/contract"
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -115,6 +116,8 @@ type ObligationResult struct {
 	// RunID, RunAttempt and JobID identify the execution the verdict is based on. They are empty when there was none
 	// or when it was ambiguous.
 	RunID, RunAttempt, JobID string
+	// Completed is when that execution finished. It is zero when there was no execution or it had not finished.
+	Completed time.Time
 }
 
 // Decision is the result of [Evaluate]. It binds to the policy revision, install revision and candidate SHA.
@@ -441,7 +444,7 @@ func evaluateGate(r *ObligationResult, t Target, execs []forge.JobExecution) {
 
 // judge sets the verdict for the one current matching execution.
 func judge(r *ObligationResult, e *forge.JobExecution) {
-	r.RunID, r.RunAttempt, r.JobID = e.RunID, e.RunAttempt, e.JobID
+	r.RunID, r.RunAttempt, r.JobID, r.Completed = e.RunID, e.RunAttempt, e.JobID, e.Completed
 	switch {
 	case e.SupersededBy != "":
 		// A newest attempt that is already superseded means a newer attempt is missing from the snapshot.

@@ -107,6 +107,9 @@ func TestEvaluate_Pass(t *testing.T) { // PIP-2, CON-4
 		!o.Mandatory || len(o.Sources) != 1 {
 		t.Errorf("result fields = %+v", o)
 	}
+	if !o.Completed.Equal(t0.Add(time.Minute)) { // COST-4
+		t.Errorf("Completed = %v, want the execution's completion time", o.Completed)
+	}
 	if d.PolicyRevision != "pol1" || d.InstallRevision != "inst1" || d.CandidateSHA != candA {
 		t.Errorf("binding = %+v", d)
 	}

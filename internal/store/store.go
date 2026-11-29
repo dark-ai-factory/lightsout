@@ -108,6 +108,9 @@ const (
 	// before it pushes. Its ID equals its Repo, the forge repository ID, so there is one recipe row per repository.
 	// CurrentRevision is the 64-hex digest of the recipe the row holds.
 	KindRecipe Kind = "recipe"
+	// KindBreaker is one change's circuit-breaker state (WI-34, COST-4, COST-7). Its ID is 64 hex digits (a digest of
+	// the repository and the change's node ID) and Repo is the repository.
+	KindBreaker Kind = "breaker"
 )
 
 // Version is a row's compare-and-swap counter. It starts at 1 when the row is created. It is distinct from the
@@ -147,7 +150,7 @@ type Row struct {
 // Validate checks the row's own invariants. The error wraps [ErrInvalid].
 func (r Row) Validate() error {
 	switch r.Kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify, KindAcceptance, KindRecipe:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify, KindAcceptance, KindRecipe, KindBreaker:
 	default:
 		return invalidf("row kind %q", string(r.Kind))
 	}
@@ -480,7 +483,7 @@ func ValidateKey(name, s string) error { return checkKey(name, s) }
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {
 	switch kind {
-	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify, KindAcceptance, KindRecipe:
+	case KindIssue, KindChange, KindFeature, KindTrain, KindRepo, KindSwitch, KindQuota, KindCIRate, KindCostNotice, KindHalt, KindVerify, KindAcceptance, KindRecipe, KindBreaker:
 	default:
 		return invalidf("row kind %q", string(kind))
 	}

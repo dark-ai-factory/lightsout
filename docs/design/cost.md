@@ -149,7 +149,8 @@ The cc line names the ideator and the code owners, at most 10, then "and N more"
   first), then `Report(merged:<change>)`.
 - **WI-24**: `Report(accepted:<n>)`.
 - **WI-26**: WI-26 adds the train report surface (train tags on records and the per-feature train report).
-- **WI-34**: `cost.Over` and `Feature()`. It must compare with checked math, since `CIMinutes*60*factor` can overflow int64.
+- **WI-34**: `Feature()` totals the feature's spend (failed attempts included) and the breaker compares it with the plan estimate
+  at F times with checked math, since `CIMinutes*60*factor` can overflow int64. See [breaker.md](breaker.md).
 - A team report surface (a CLI or an API-first admin endpoint).
 
 ## Open items

@@ -47,10 +47,10 @@ test: ## Run tests with race detector
 
 # -p 1: the packages share one server, and its max_connections is a budget for the whole run. Packages run one at a
 # time; each package's own parallel tests keep their small pools (see each rig's openPG).
-test-postgres: ## Run the store, event-loop, activation, intake, quota, cost, run-record, halt, verify, union, inner-loop and SEC-11 regression tests against LIGHTSOUT_TEST_POSTGRES_URL; any skipped test fails
+test-postgres: ## Run the store, event-loop, activation, intake, quota, cost, run-record, halt, verify, union, inner-loop, breaker and SEC-11 regression tests against LIGHTSOUT_TEST_POSTGRES_URL; any skipped test fails
 	@test -n "$$LIGHTSOUT_TEST_POSTGRES_URL" || { echo "LIGHTSOUT_TEST_POSTGRES_URL is not set" >&2; exit 2; }
 	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; rc=0; \
-	go test -p 1 -timeout 30m -race -shuffle=on -count=1 -v ./internal/store/... ./internal/loop/... ./internal/activation/... ./internal/intake/... ./internal/quota/... ./internal/cost/... ./internal/runrecord/... ./internal/halt/... ./internal/verify/... ./internal/union/... ./internal/secregress/... ./internal/innerloop/... > "$$out" 2>&1 || rc=$$?; \
+	go test -p 1 -timeout 30m -race -shuffle=on -count=1 -v ./internal/store/... ./internal/loop/... ./internal/activation/... ./internal/intake/... ./internal/quota/... ./internal/cost/... ./internal/runrecord/... ./internal/halt/... ./internal/verify/... ./internal/union/... ./internal/secregress/... ./internal/innerloop/... ./internal/breaker/... > "$$out" 2>&1 || rc=$$?; \
 	if [ "$$rc" -ne 0 ]; then cat "$$out"; exit "$$rc"; fi; \
 	grep -E '^(ok|FAIL|-test.shuffle)' "$$out"; \
 	if grep -q -- '--- SKIP' "$$out"; then grep -- '--- SKIP' "$$out"; echo "PostgreSQL store, loop or activation tests were skipped" >&2; exit 1; fi

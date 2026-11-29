@@ -364,6 +364,13 @@ The payloads are versioned JSON decoded strictly (`docs/design/acceptance.md`). 
 subjects to `EventsDeps.Acceptance` the way it routes issue subjects, under the same halt fence (SEC-6): with none
 wired the re-read is a recorded placeholder, and a non-canonical ID is recorded as handled without being read.
 
+### Row kind `breaker` (WI-34)
+
+`KindBreaker` (migration `0014_breaker_kind.sql`, additive; `0013` is the recipe kind) is one change's circuit-breaker state
+(COST-4, COST-7). The ID is 64 hex digits, `sha256(uvarint-prefixed "lightsout.breaker.v1", repo, change node ID)`, and Repo
+is the repository. `CurrentRevision` stays empty: the head lives in the payload. The payload is versioned JSON decoded
+strictly (`docs/design/breaker.md`). The library is not wired into the loop yet.
+
 ### HTTP serving and lifecycle (`internal/server`)
 
 - `server.New` builds the `http.Server` for WI-10b's handler with `ReadHeaderTimeout` (5 s), `ReadTimeout`, `WriteTimeout` (30 s), `IdleTimeout` (60 s) and `MaxHeaderBytes` (64 KiB) set by default. The ingest handler bounds body size and concurrency but not slow clients.

@@ -896,3 +896,7 @@ func haltMismatch(e *Env) { // SEC-6: a halt row's Repo is its ID
 	})
 	e.wantErr(err, store.ErrInvalid, "halt row with Repo != ID")
 }
+
+func breakerRoundTrip(e *Env) { // COST-4, COST-7
+	kindRoundTrip(e, store.KindBreaker, strings.Repeat("ef", 32), TestRepo)
+}
