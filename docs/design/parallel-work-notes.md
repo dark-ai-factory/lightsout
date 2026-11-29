@@ -676,3 +676,11 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **A decision that reverses an earlier second opinion is provisional until that reviewer or an equivalent one sees it (AGT-5).** When the round that overturns an outside reviewer's advice runs without that reviewer, the factory records the reversal as reduced assurance on the change, linked to the advice it overturns, and queues a targeted re-check (at catch-up priority, note 47) rather than treating the decision as settled (notes 46 and 48).
 - **Give reviewers a sanctioned way to reproduce findings without writing anything (SEC-9, AGT-5).** An overlay or scratch-copy probe, run by the harness and stored with the round, lets a reviewer demonstrate a defect without touching the workspace under review. That makes a probe part of the evidence, not a side effect.
+
+## 50. The commit stage still couldn't outlast its own gate
+
+**What happened.** WI-34 passed four review rounds, then failed at `commit`. The commit agent started `make check` and `make test-postgres` in the background, as the workflow says since note 35. It then returned before either finished, because an agent's turn can't wait for its own background job to complete. Ending the turn killed both jobs. Nothing was wrong with the change. The dispatcher ran both gates itself on the staged tree, recorded its `git write-tree` hash (bd35af2), and resumed only the commit stage with a note: if the tree still had that hash, accept the dispatcher's result instead of re-running. It landed as 1960017. On a quiet machine, pgstore took 131s, not the 889s note 35 measured, so the gate's duration also depends on the host's load.
+
+**Product implication.**
+- **Long gates belong to the orchestrator, not to an agent turn (PIP-4, NFR-5).** "Run it in the background" doesn't help an agent that can't wait for a completion event. The factory should run gates as jobs it owns, bind each result to the exact tree hash it checked, and let the commit step consume that bound result. The commit step re-runs a gate only when the tree changed.
+- **A gate result is evidence keyed by content (NFR-4).** A tree-hash match is what made it safe to reuse the dispatcher's result. Record gate results with the tree or commit hash they cover, so that a stale result can never pass for a fresh one.
