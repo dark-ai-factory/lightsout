@@ -28,7 +28,7 @@ any whose dependencies aren't done.
 
 1. **WI-12b** `factory serve` wiring and the write interfaces, so the factory can post to GitHub.
 2. **WI-17**, then **WI-18**, the Verify stage and merge. WI-18 folds in WI-23d and needs the #25 decision.
-3. **WI-40** Dev sandbox: a hand-written PR in a disposable repo gets the Verify verdict as a check run.
+3. **WI-40** Dogfood: a hand-written PR in `dark-ai-factory/lightsout` itself gets the Verify verdict as an advisory check run (re-scoped 2026-11-29). Then **WI-40b** and **WI-40c** before any coder targets this repo.
 4. **WI-19** Intake on issues (refuse `forge.Issue.IsPullRequest`), then **WI-20** and **WI-22**.
 5. **WI-21a** before **WI-24**, then **WI-25**, then dependency order for the rest.
 
@@ -275,7 +275,9 @@ any whose dependencies aren't done.
 | WI-18ab | Fence `publishSuccess` against a lease takeover; hard prerequisite of WI-18b. Covers all three `publishSuccess` callers (`finishIntent`, `keepPublished` and the live `writeAdmission`), plus the halt, withdrawn and lease-lost recovery gaps (a stale success is superseded only if the pull request is looked at again). Ships the denial test: hold re-read A at `publishSuccess`, let re-read B withdraw or revoke and commit, release A, then assert the success is superseded and `hadPass` is false. Also cover the withdrawn-pass-adopts-stale-success case: after B withdraws the candidate and A's stale success lands, restore the conditions so the next look evaluates to Pass, and assert the stale success is superseded before or by phase one and is never adopted by `finishIntent` as the published run. Also cover the halt-deferred retry after a `recordEjected` (`RevokeHalted` skips ejected candidates) ([#152](https://github.com/elliott-davis/lightsout/issues/152)) | PIP-2, SEC-2, NFR-5 | WI-18aa | todo |
 | WI-18ac | No `in_progress` `lightsout/verify` run left under the success ([#153](https://github.com/elliott-davis/lightsout/issues/153)) | PIP-2 | WI-18aa | todo |
 | WI-18ad | Draft admission writes `in_progress` on a candidate head without a `shaIsCandidate` recheck. Denial test: a draft PR whose head is a candidate the frozen listing does not show gets no `in_progress` run ([#154](https://github.com/elliott-davis/lightsout/issues/154)) | PIP-2, SEC-2 | WI-18aa | todo |
-| WI-40 | Dev sandbox: drive `factory serve` from a disposable GitHub repo | — (contributor tooling; exercises PIP-1, INTG-1) | WI-12b, WI-18 | todo |
+| WI-40 | Dogfood: drive `factory serve` against `dark-ai-factory/lightsout` itself, check advisory | — (contributor tooling; exercises PIP-1, INTG-1) | WI-12b, WI-18 | todo |
+| WI-40b | A lightsout contract so Verify judges the factory's own PRs ([#197](https://github.com/dark-ai-factory/lightsout/issues/197)) | CON-1, CON-2, CON-6 | WI-40 | todo |
+| WI-40c | Protect the factory's own guardrail code before it manages itself ([#198](https://github.com/dark-ai-factory/lightsout/issues/198)) | CON-6, SEC-9 | WI-40b | todo |
 
 - **WI-13** Every mandatory gate needs an execution record with its trusted producer, workflow identity, pinned
   revision, job identity, merge-group SHA, actual execution and explicit success. Skipped, neutral, missing, stale,
@@ -367,17 +369,25 @@ any whose dependencies aren't done.
   From WI-34 (3809f06, WI-34a [#184](https://github.com/elliott-davis/lightsout/issues/184)): the Verify observer calls `breaker.Observe` with every gate decision of a change and its `HeadSeq`, a dedicated head-generation counter that advances on every head change (force-pushes included), never a row version. Call the breaker on a head change even when Verify produces no decision (`ErrIncomplete`), and feed it every attributable terminal attempt, not only the newest (`head-change-without-decision`, `attempt-history-feed`). Count merge-group failures only against the change whose head is the candidate (`merge-group-misattribution`).
 
 - **WI-40** A way to test the factory by hand through GitHub, its v1 UI. It is out of numeric order because the
-  user prioritized a testable slice (2026-11-23). Build it on `testbeds/`: disposable `lightsout-testbed-*` repos,
-  the read and write Apps, and restore on exit.
-  - **Scope:** a `testbeds` command that creates or resets `lightsout-testbed-sandbox` with a seeded contract,
-    CODEOWNERS and a gate workflow; forwards webhooks to a local `factory serve` (dev only, never in the install
-    path); and a short runbook in `testbeds/README.md`.
-  - **Acceptance:** opening a hand-written PR in the sandbox produces a factory check run with the Verify verdict
-    and its reasons. A PR that touches a protected path is refused, and the check names the gate. A code-owner
-    approval of the exact head moves it on. Teardown restores the repo, and the command refuses any repo not
-    named `lightsout-testbed-*`.
+  user prioritized a testable slice (2026-11-23). **Re-scoped 2026-11-29 (user decision): dogfood.** The factory's
+  first managed repo is lightsout itself, `dark-ai-factory/lightsout`, not a disposable sandbox. The org
+  `dark-ai-factory` holds the repo and two org-owned Apps: the factory App `dark-ai-factory-lightsout` (App ID
+  5978872) and the ruleset auditor `dark-ai-factory-auditor` (App ID 5978899, Administration rw and Metadata r
+  only). Both are installed on this repo only. Their keys are at `~/.config/lightsout/factory.pem` and `auditor.pem`,
+  and the webhook secret is at `~/.config/lightsout/webhook-secret`. The factory App's webhook URL is a placeholder,
+  so deliveries are pulled through the App API.
+  - **Scope:** a dev command and runbook (`testbeds/`) that runs a local `factory serve` against
+    `dark-ai-factory/lightsout` and forwards the App's webhook deliveries to it (dev only, never in the install path).
+    It also enables a merge queue on `main` through a ruleset in which `lightsout/verify` is **not required**
+    (advisory) until the owner says otherwise. Any repo setting it changes is recorded so it can be undone.
+  - **Acceptance:** a hand-written lightsout PR gets a factory check run with the Verify verdict and its reasons. With
+    no active contract, the merge-queue candidate's verdict is "blocked, no active policy", and the check says why.
+    The protected-path refusal and the code-owner approval become a follow-up (WI-40a), which needs WI-11b, WI-18b and WI-36c.
+    The lightsout contract itself is WI-40b, and protecting the factory's own guardrail code is WI-40c.
   - **Boundaries:** this is contributor tooling, not the factory harness (SEC-9), and it is not part of the offline
-    install or the BOM (NFR-8). No new third-party module without a justification.
+    install or the BOM (NFR-8). No new third-party module without a justification. The factory App has contents
+    read-only, so it can't push to this repo. Once the merge queue is on, the dispatcher lands work through PRs
+    instead of fast-forwarding main.
   - **From WI-18 (d0db311, WI-18m [#135](https://github.com/elliott-davis/lightsout/issues/135)):** confirm on real GitHub that the latest check run of a name wins, whether `lightsout/verify` is required on pull request heads (if not, the admission gets its own check name), whether a MERGE-method queue can fast-forward so the candidate equals the head, whether check runs satisfy a requirement on any branch by SHA, and how two required `lightsout/verify` entries pinned to different Apps combine.
   - **From WI-12b:** if the sandbox repo is owned by a user account, the exact-grant mint check may refuse to start (WI-12n, #44); check it first. Name the install repository and path so serve can load the install at the pinned revision (WI-12l, #42), and decide the dev flag surface for `--store memory`.
   - **From WI-18a:** run dark by passing the auditor flags (the testbed's admin:write App can serve as the auditor), because lights-on verbs wait on WI-36c. With no active policy every PR blocks (`no-active-policy`) until a first activation exists (WI-11b bootstrap). A cold-start PR stalls until another PR event (WI-18o), so push twice or land that fix first. Run the "To confirm live" list in [design/github.md](design/github.md).

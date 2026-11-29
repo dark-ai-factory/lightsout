@@ -21,7 +21,7 @@ const SLUG = WI.toLowerCase()
 const REPO = A.repo || '/Users/elliottdavis/src/lightsout'
 const WT = (A.worktreeRoot || '/Users/elliottdavis/src/lightsout-wt') + '/' + SLUG
 const BRANCH = SLUG
-const GH = 'gh -R elliott-davis/lightsout'
+const GH = 'gh -R dark-ai-factory/lightsout'
 const MAX_ROUNDS = A.maxRounds || 3 // fix rounds; each is followed by a re-review
 const RESUME = !!A.resume
 // allowUnsigned: the user's standing permission (while they're away) to commit without a signature when the SSH signer fails; the dispatcher lists those commits for re-signing.
