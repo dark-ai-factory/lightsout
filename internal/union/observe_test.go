@@ -72,7 +72,7 @@ func TestObserver_UpsertAndDeferAtCap(t *testing.T) {
 	// The page comes from the re-read, not the observer; the train drains the queue and the deferred pass lands.
 	r.accepted.set(b.issue.Number, acceptance.Qualification{Passed: true, Reason: acceptance.QualQualified, RunID: "run-b2", CandidateSHA: b.sha})
 	r.mustReread()
-	if keys := r.pager.keys(); len(keys) == 0 || !slices.Contains(keys, "union-page:pending-full:"+repoHex(r.repo)+":1") {
+	if keys := r.pager.keys(); len(keys) == 0 || !slices.Contains(keys, "union-page:pending-full:"+r.sched().Epoch+":"+repoHex(r.repo)+":1") {
 		t.Fatalf("pages = %v, want the pending-full page", keys)
 	}
 	r.ci(allSuccess)

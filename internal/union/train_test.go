@@ -55,7 +55,7 @@ func TestTrain_CarriedFeaturesAloneDoNotStartATrain(t *testing.T) { // PIP-11
 	r.pass(a, "run-a")
 	r.ci(func(j union.Job) candidate.Conclusion {
 		if j.Gate.CheckID == "unit" {
-			return candidate.ConclusionFailure
+			return candidate.ConclusionNeutral // blocks, but is no definite failure: no recovery starts
 		}
 		return candidate.ConclusionSuccess
 	})
@@ -183,7 +183,7 @@ func TestTrain_RunsFourLegsSharingIdenticalConfigs(t *testing.T) { // PIP-5
 		t.Errorf("labels = %v", got)
 	}
 	cs := r.comments(a)
-	if len(cs) != 2 || !strings.HasPrefix(cs[0].Body, "<!-- lightsout:union:"+v.ID+":running -->") || !strings.HasPrefix(cs[1].Body, "<!-- lightsout:union:"+v.ID+":qualified -->") {
+	if len(cs) != 2 || !strings.HasPrefix(cs[0].Body, v.marker("running")) || !strings.HasPrefix(cs[1].Body, v.marker("qualified")) {
 		t.Fatalf("receipts = %d", len(cs))
 	}
 	for _, want := range []string{"qualified", "proposal: factory default: accepted switches on", "release-defaults", "all-on", "exact"} {
@@ -284,9 +284,12 @@ func TestTrain_MixedProposalFailingIsBlockedAndRecorded(t *testing.T) { // PIP-5
 	if len(s.Proposals) != 0 {
 		t.Errorf("the used proposal is still queued: %+v", s.Proposals)
 	}
+	if s.Recovery == "" || !v.RecoveryStarted {
+		t.Errorf("recovery = %q, started = %v: the exact configuration failed definitely", s.Recovery, v.RecoveryStarted)
+	}
 	for _, p := range s.Pending {
-		if p.Train != v.ID {
-			t.Errorf("pending %+v is not carried by the blocked train", p)
+		if p.Train != "" || p.Finished != 0 {
+			t.Errorf("pending %+v is carried before the recovery ended", p)
 		}
 	}
 	if got := r.labels(a); !slices.Equal(got, []string{"lightsout:union-blocked"}) {

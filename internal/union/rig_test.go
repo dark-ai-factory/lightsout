@@ -121,6 +121,8 @@ type fakeCands struct {
 	cand  union.Candidate
 	err   error
 	calls atomic.Int64
+	// fn, when set, answers each request: it honors Contains, Excludes and At as the port's contract says.
+	fn func(union.CandidateRequest) (union.Candidate, error)
 }
 
 func (f *fakeCands) TrainCandidate(_ context.Context, req union.CandidateRequest) (union.Candidate, error) {
@@ -128,7 +130,24 @@ func (f *fakeCands) TrainCandidate(_ context.Context, req union.CandidateRequest
 	defer f.mu.Unlock()
 	f.calls.Add(1)
 	f.reqs = append(f.reqs, req)
+	if f.fn != nil {
+		return f.fn(req)
+	}
 	return f.cand, f.err
+}
+
+// answer makes the fake answer each request with fn.
+func (f *fakeCands) answer(fn func(union.CandidateRequest) (union.Candidate, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fn = fn
+}
+
+// requests are the requests made so far.
+func (f *fakeCands) requests() []union.CandidateRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.reqs)
 }
 
 func (f *fakeCands) set(c union.Candidate, err error) {
@@ -207,6 +226,8 @@ type fakeTrees struct {
 	mu    sync.Mutex
 	trees map[string]fs.FS
 	err   error
+	// failSHA are the commits whose tree cannot be read.
+	failSHA map[string]error
 }
 
 func (f *fakeTrees) Tree(_ context.Context, _ forge.RepoID, sha string) (fs.FS, error) {
@@ -215,10 +236,27 @@ func (f *fakeTrees) Tree(_ context.Context, _ forge.RepoID, sha string) (fs.FS, 
 	if f.err != nil {
 		return nil, f.err
 	}
+	if err, ok := f.failSHA[sha]; ok {
+		return nil, err
+	}
 	if t, ok := f.trees[sha]; ok {
 		return t, nil
 	}
 	return nil, errors.New("no such commit")
+}
+
+// failAt makes the tree of the commit unreadable (nil restores it).
+func (f *fakeTrees) failAt(sha string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failSHA == nil {
+		f.failSHA = map[string]error{}
+	}
+	if err == nil {
+		delete(f.failSHA, sha)
+		return
+	}
+	f.failSHA[sha] = err
 }
 
 func (f *fakeTrees) set(sha string, tree fs.FS) {
@@ -231,6 +269,8 @@ type fakeVerifier struct {
 	mu   sync.Mutex
 	deny bool
 	err  error
+	// denyDigest is one artifact digest that is not verified.
+	denyDigest string
 }
 
 func (f *fakeVerifier) VerifyArtifact(_ context.Context, c candidate.ArtifactClaim) (candidate.Provenance, error) {
@@ -239,7 +279,7 @@ func (f *fakeVerifier) VerifyArtifact(_ context.Context, c candidate.ArtifactCla
 	if f.err != nil {
 		return candidate.Provenance{}, f.err
 	}
-	if f.deny {
+	if f.deny || (f.denyDigest != "" && c.Digest == f.denyDigest) {
 		return candidate.Provenance{}, candidate.ErrUnverifiedArtifact
 	}
 	return candidate.Provenance{ArtifactClaim: c, Builder: "ci-builder", Evidence: "attestation-1"}, nil
@@ -333,13 +373,122 @@ func (f *fakeCosts) Train(context.Context, string) (runrecord.Totals, error) {
 type fakePager struct {
 	mu    sync.Mutex
 	pages []union.Page
+	// tried are the pages asked for, those that failed included.
+	tried []union.Page
+	// err, when set, fails every page without recording it.
+	err error
 }
 
 func (f *fakePager) Page(_ context.Context, p union.Page) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.tried = append(f.tried, p)
+	if f.err != nil {
+		return f.err
+	}
 	f.pages = append(f.pages, p)
 	return nil
+}
+
+func (f *fakePager) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
+// lineStopPages are the pages that told the owner the line stopped.
+func (f *fakePager) lineStopPages() []union.Page {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []union.Page
+	for _, p := range f.pages {
+		if p.Reason == union.ReasonLineStop {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// fakeChanges answers the commits between two commits with a scripted list.
+type fakeChanges struct {
+	mu    sync.Mutex
+	list  []union.Change
+	err   error
+	calls [][2]string
+}
+
+func (f *fakeChanges) MergedBetween(_ context.Context, _ forge.RepoID, base, head string) ([]union.Change, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, [2]string{base, head})
+	return slices.Clone(f.list), f.err
+}
+
+func (f *fakeChanges) set(list []union.Change, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.list, f.err = slices.Clone(list), err
+}
+
+// fakeInverses is the inverse port with a script per attempt: what Status says. Submit always starts an attempt pending.
+type fakeInverses struct {
+	mu      sync.Mutex
+	script  map[int]union.InverseStatus
+	submits []union.InverseRequest
+	reads   []union.InverseRequest
+	// statusFn, when set, answers Status for any request. submitFn does the same for Submit.
+	statusFn func(union.InverseRequest) (union.InverseStatus, error)
+	submitFn func(union.InverseRequest) (union.InverseStatus, error)
+}
+
+func (f *fakeInverses) Submit(_ context.Context, req union.InverseRequest) (union.InverseStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.submits = append(f.submits, req)
+	if f.submitFn != nil {
+		return f.submitFn(req)
+	}
+	return union.InverseStatus{Attempt: req.Attempt, State: union.InversePending}, nil
+}
+
+// answerStatus makes Status answer every request with fn.
+func (f *fakeInverses) answerStatus(fn func(union.InverseRequest) (union.InverseStatus, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statusFn = fn
+}
+
+// answerSubmit makes Submit answer every request with fn.
+func (f *fakeInverses) answerSubmit(fn func(union.InverseRequest) (union.InverseStatus, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.submitFn = fn
+}
+
+func (f *fakeInverses) Status(_ context.Context, req union.InverseRequest) (union.InverseStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads = append(f.reads, req)
+	if f.statusFn != nil {
+		return f.statusFn(req)
+	}
+	if st, ok := f.script[req.Attempt]; ok {
+		return st, nil
+	}
+	return union.InverseStatus{Attempt: req.Attempt, State: union.InversePending}, nil
+}
+
+func (f *fakeInverses) say(attempt int, st union.InverseStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st.Attempt = attempt
+	f.script[attempt] = st
+}
+
+func (f *fakeInverses) submitted() []union.InverseRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.submits)
 }
 
 func (f *fakePager) keys() []string {
@@ -377,6 +526,24 @@ type staticRepos []string
 
 func (s staticRepos) Repositories() []string { return s }
 
+// counterRand is a deterministic source of randomness: the bytes count up from a seed, so each epoch it makes differs.
+type counterRand struct {
+	mu sync.Mutex
+	n  byte
+}
+
+func newCounterRand() *counterRand { return &counterRand{} }
+
+func (c *counterRand) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n++
+	for i := range p {
+		p[i] = byte(i) + c.n
+	}
+	return len(p), nil
+}
+
 // ---- the rig ----
 
 type feature struct {
@@ -406,6 +573,8 @@ type rig struct {
 	halt     *fakeHalt
 	costs    *fakeCosts
 	pager    *fakePager
+	changes  *fakeChanges
+	inv      *fakeInverses
 	svc      *union.Service
 	logs     *bytes.Buffer
 	cfg      union.Config
@@ -477,10 +646,12 @@ func newRigWith(t *testing.T, o rigOpts) *rig {
 	r.halt = &fakeHalt{}
 	r.costs = &fakeCosts{}
 	r.pager = &fakePager{}
+	r.changes = &fakeChanges{}
+	r.inv = &fakeInverses{script: map[int]union.InverseStatus{}}
 	log := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	r.cfg = union.Config{
 		Forge: forgeName, FactoryActorID: r.fg.FactoryActor().ID, BuildVersion: "test-build", Clock: r.now, Logger: log,
-		PollEvery: time.Minute, JobTimeout: 6 * time.Hour, MaxAttempts: 3,
+		PollEvery: time.Minute, JobTimeout: 6 * time.Hour, MaxAttempts: 3, InverseRetries: 3,
 	}
 	if o.cfg != nil {
 		o.cfg(&r.cfg)
@@ -488,7 +659,7 @@ func newRigWith(t *testing.T, o rigOpts) *rig {
 	deps := union.Deps{
 		Store: r.st, Repos: staticRepos{string(r.repo)}, Accepted: r.accepted, Plans: r.plans, Candidates: r.cands, Ancestry: r.anc,
 		Policies: r.pol, Cadence: r.cad, Trees: r.trees, Verifier: r.ver, Dispatcher: r.disp, Results: r.results, Halt: r.halt,
-		Forge: r.fg, Costs: r.costs, Pager: r.pager,
+		Forge: r.fg, Costs: r.costs, Pager: r.pager, Changes: r.changes, Inverses: r.inv, Rand: newCounterRand(),
 	}
 	if o.noCosts {
 		deps.Costs = nil
@@ -508,7 +679,7 @@ func (r *rig) deps() union.Deps {
 	return union.Deps{
 		Store: r.st, Repos: staticRepos{string(r.repo)}, Accepted: r.accepted, Plans: r.plans, Candidates: r.cands, Ancestry: r.anc,
 		Policies: r.pol, Cadence: r.cad, Trees: r.trees, Verifier: r.ver, Dispatcher: r.disp, Results: r.results, Halt: r.halt,
-		Forge: r.fg, Costs: r.costs, Pager: r.pager,
+		Forge: r.fg, Costs: r.costs, Pager: r.pager, Changes: r.changes, Inverses: r.inv, Rand: newCounterRand(),
 	}
 }
 
@@ -652,7 +823,28 @@ type schedView struct {
 		Fingerprint string `json:"fingerprint"`
 		Train       string `json:"train"`
 	} `json:"last_abort"`
-	After   string `json:"after"`
+	After    string   `json:"after"`
+	Recovery string   `json:"recovery"`
+	Epoch    string   `json:"epoch"`
+	Owed     []string `json:"owed"`
+	Stop     *struct {
+		Train         string    `json:"train"`
+		Recovery      string    `json:"recovery"`
+		Reason        string    `json:"reason"`
+		Since         time.Time `json:"since"`
+		LastEligible  string    `json:"last_eligible"`
+		Paged         bool      `json:"paged"`
+		FailingChecks []string  `json:"failing_checks"`
+		Candidate     struct {
+			SHA      string `json:"sha"`
+			Artifact string `json:"artifact"`
+		} `json:"candidate"`
+	} `json:"stop"`
+	LastEligible *struct {
+		Train string `json:"train"`
+		Seq   int    `json:"seq"`
+		Exact string `json:"exact"`
+	} `json:"last_eligible"`
 	Pending []struct {
 		Node     string `json:"node"`
 		Number   int    `json:"number"`
@@ -710,7 +902,8 @@ type trainView struct {
 		Reason string `json:"reason"`
 	} `json:"left_out"`
 	Candidate struct {
-		SHA string `json:"sha"`
+		SHA      string `json:"sha"`
+		Artifact string `json:"artifact"`
 	} `json:"candidate"`
 	Legs          map[string]string   `json:"legs"`
 	Unsatisfiable map[string][]string `json:"unsatisfiable"`
@@ -739,8 +932,22 @@ type trainView struct {
 		Legs     []string `json:"legs"`
 		Manifest string   `json:"manifest"`
 	} `json:"failing"`
-	Reasons      []string `json:"reasons"`
-	CostRecorded bool     `json:"cost_recorded"`
+	Reasons         []string `json:"reasons"`
+	CostRecorded    bool     `json:"cost_recorded"`
+	Kind            string   `json:"kind"`
+	Recovery        string   `json:"recovery"`
+	Ejects          []string `json:"ejects"`
+	RecoveryStarted bool     `json:"recovery_started"`
+	Epoch           string   `json:"epoch"`
+}
+
+// marker is the marker line of a receipt of the train: the epoch, when the train has one, follows the train ID.
+func (v trainView) marker(event string) string {
+	id := v.ID
+	if v.Epoch != "" {
+		id += "@" + v.Epoch
+	}
+	return "<!-- lightsout:union:" + id + ":" + event + " -->"
 }
 
 func (r *rig) train(seq int) trainView {
@@ -826,10 +1033,16 @@ func (r *rig) audits(target string) []audit.Entry {
 // ciResult makes every job finish with conclusion(job).
 func (r *rig) ci(conclusion func(union.Job) candidate.Conclusion) {
 	r.results.set(func(j union.Job) (union.Execution, bool) {
+		c := conclusion(j)
+		jobConclusion := forge.ConclusionSuccess
+		if c == candidate.ConclusionFailure {
+			// A failure has a live failing job behind it, as a success has a successful one (SEC-11).
+			jobConclusion = forge.ConclusionFailure
+		}
 		return union.Execution{
 			Gate: j.Gate, Source: j.Source, Artifact: j.Artifact, Configuration: j.Configuration,
-			Conclusion: conclusion(j), Evidence: "ci-run-" + strconv.Itoa(j.Attempt),
-			Jobs: []forge.JobExecution{{Repo: r.repo, CandidateSHA: j.Source, Conclusion: forge.ConclusionSuccess, RunID: "run-" + j.Key[len(j.Key)-6:], JobID: "job-1", RunAttempt: "1"}},
+			Conclusion: c, Evidence: "ci-run-" + strconv.Itoa(j.Attempt),
+			Jobs: []forge.JobExecution{{Repo: r.repo, CandidateSHA: j.Source, Conclusion: jobConclusion, RunID: "run-" + j.Key[len(j.Key)-6:], JobID: "job-1", RunAttempt: "1"}},
 		}, true
 	})
 }

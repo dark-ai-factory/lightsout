@@ -35,6 +35,13 @@ type CandidateRequest struct {
 	Repo forge.RepoID
 	// Contains are the commits the candidate must contain, sorted and distinct.
 	Contains []string
+	// At, when set, pins the candidate: its SHA must equal At. Recovery probes the build of one commit with it
+	// (REC-2).
+	At string
+	// Excludes are commits the candidate must not contain, sorted and distinct. The source-revision recovery asks for a
+	// build without the change that broke the release defaults (REC-2). The scheduler proves the answer is the failed
+	// candidate or an ancestor of it.
+	Excludes []string
 }
 
 // Candidate is the build a train tests.
@@ -44,8 +51,10 @@ type Candidate struct {
 }
 
 // Candidates picks the train candidate. Contract: SHA is the newest default-branch commit that contains every commit
-// in Contains and has a customer CI artifact. With none it returns an error wrapping [ErrCandidateUnavailable]. The
-// scheduler validates what it returns and proves containment itself.
+// in Contains, none of Excludes, equals At when At is set, and has a customer CI artifact. With none it returns an
+// error wrapping [ErrCandidateUnavailable]. The scheduler validates what it returns and proves it itself: it checks At
+// by equality, and Contains and Excludes with [Ancestry.Contains]; for a source revision it also proves the candidate is the failed
+// candidate or an ancestor of it. A candidate that fails either check is never used.
 type Candidates interface {
 	TrainCandidate(ctx context.Context, req CandidateRequest) (Candidate, error)
 }
@@ -126,10 +135,89 @@ type Execution struct {
 // workflow path, workflow repository and workflow commit must match the job's [Job.Gate]. Configuration is the one the
 // factory dispatched and served, never text from the job's output. The scheduler itself checks the execution's gate,
 // source, artifact and configuration, that every job ran in the job's repository on its source commit, that a success
-// has a live successful job, and that every supersession names a job of the execution; it does not map producer or
-// workflow identity.
+// has a live successful job and a failure a live failing job (a failure with none blocks but is no evidence, and starts
+// no recovery), and that every supersession names a job of the execution; it does not map producer or workflow
+// identity.
 type Results interface {
 	Result(ctx context.Context, job Job) (Execution, bool, error)
+}
+
+// Change is a first-parent commit of the default branch the factory may have merged (REC-2). Number, Node and Flagged
+// come from the factory's own Verify merge records, never from commit text. A commit the factory did not merge has
+// Number 0 and Node "".
+type Change struct {
+	Number  int
+	Node    string
+	SHA     string
+	Flagged bool
+}
+
+// ErrBadChanges means [Changes] returned malformed output: a Number below 0, a Number above 0 with an invalid Node or
+// a Number of 0 with a Node, a SHA that is not a full commit, a duplicate SHA or a duplicate non-zero Number.
+var ErrBadChanges = errors.New("union: malformed changes")
+
+// Changes lists the commits between two commits of the default branch (REC-2).
+type Changes interface {
+	// MergedBetween returns every first-parent default-branch commit after base, up to and including head, oldest
+	// first. The list is complete and contiguous on the first-parent chain: base is not in it, the first commit's first
+	// parent is base, each later commit's first parent is the commit before it, and the last is head. The scheduler proves
+	// the order with [Ancestry] (each commit contains the one before it, and the first contains base) and stops the line
+	// on a list that fails it; it cannot prove that none was left out, so a port that omits a commit blames the next one.
+	// Number, Node and Flagged come from the factory's own Verify merge records, never from commit text. A commit the
+	// factory did not merge has Number 0 and Node "".
+	MergedBetween(ctx context.Context, repo forge.RepoID, base, head string) ([]Change, error)
+}
+
+// InverseState is where an inverse change is.
+type InverseState string
+
+// Inverse states.
+const (
+	InversePending      InverseState = "pending"
+	InverseConflict     InverseState = "conflict"
+	InverseVerifyFailed InverseState = "verify-failed"
+	InverseClosed       InverseState = "closed"
+	InverseMerged       InverseState = "merged"
+)
+
+// ErrBadInverse means [Inverses] answered for another attempt or with malformed fields (a head or merge that is not a
+// commit, a verify run that is not an ID). The answer is never used and never stored: it is waited out like a port that
+// failed, and stops the line when it lasts the timeout (REC-4). It does not fail the re-read.
+var ErrBadInverse = errors.New("union: malformed inverse status")
+
+// InverseRequest asks for the inverse of one change (REC-3).
+type InverseRequest struct {
+	Key    string
+	Repo   forge.RepoID
+	Train  string
+	Change Change
+	// Attempt is 1 for the first inverse. Attempt n above 1 is a repaired inverse of attempt n-1's conflict (REC-3).
+	Attempt int
+}
+
+// InverseStatus is where the inverse of one attempt is.
+type InverseStatus struct {
+	Attempt int
+	State   InverseState
+	PR      int
+	// Head is the PR head of this attempt at merge, MergeSHA the merge commit and VerifyRun the factory's Verify verdict
+	// that passed for that head: the run that judged every mandatory gate (not the admission check) of the merged
+	// candidate, bound to Head and to this attempt.
+	Head, MergeSHA, VerifyRun string
+}
+
+// Inverses opens and follows the inverse of a change, a pull request that undoes it. Contract: the port is idempotent
+// by Key. Attempt n above 1 is a repaired inverse of attempt n-1's conflict (REC-3). InverseMerged is reported only
+// when the factory's Verify verdict passed (every mandatory gate of the merged candidate, not the admission check),
+// bound to Head, the PR head of that same attempt at merge, and to that attempt; VerifyRun names that verdict. The
+// scheduler checks the shape and the ancestry itself (the merge contains Head and the failed commit, and neither is
+// already in the failed commit) and never takes a merge on trust. It cannot look the verdict up: that check belongs
+// to the adapter, and a scheduler-side lookup is follow-up work (WI-26b). A status that is for another attempt or is
+// malformed is never used, and a port that keeps answering one stops the line when that lasts the inverse timeout
+// (inverse-unverified).
+type Inverses interface {
+	Submit(ctx context.Context, req InverseRequest) (InverseStatus, error)
+	Status(ctx context.Context, req InverseRequest) (InverseStatus, error)
 }
 
 // Halt reads the halt state. *halt.Gate is one.
@@ -152,11 +240,32 @@ type Costs interface {
 	Train(ctx context.Context, id string) (runrecord.Totals, error)
 }
 
-// Page asks the owner's attention. It holds public data only.
+// Page asks the owner's attention. It holds public IDs and fixed codes only.
 type Page struct {
 	Key    string
 	Repo   forge.RepoID
 	Reason string
+	// Stop is the detail of a line stop (REC-4). It is nil for every other reason.
+	Stop *StopDetail
+}
+
+// StopDetail says why the line stopped and what was tried. Most of it is public IDs and fixed codes. FailingChecks
+// and Attempt.Switches are repository-derived text (contract check IDs and flag switch keys): bounded by validText and
+// clipped, but not escaped, so a [Pager] adapter must escape them before rendering.
+type StopDetail struct {
+	Train, Reason, LastEligibleManifest string
+	FailingChecks                       []string
+	Attempts                            []Attempt
+}
+
+// Attempt is one thing recovery tried. Kind is probe, replacement or inverse.
+type Attempt struct {
+	Kind, Train, Manifest string
+	Switches              []string
+	Change                int
+	// PR is the pull request of an inverse attempt, or 0.
+	PR      int
+	Verdict string
 }
 
 // Page reasons.
@@ -169,9 +278,11 @@ const (
 	// ReasonFeatureParked pages that a feature was carried through [maxCarried] finished trains without qualifying and
 	// was parked: it leaves the queue until its Acceptance passes under a new run.
 	ReasonFeatureParked = "union-feature-parked"
+	// ReasonLineStop pages that the line stopped: no train can qualify until the owner acts (REC-4).
+	ReasonLineStop = "union-line-stop"
 )
 
-// Pager pages the owner. It must be idempotent by Key. It is optional.
+// Pager pages the owner. It must be idempotent by Key. It is required: a line stop pages the owner (REC-4).
 type Pager interface {
 	Page(ctx context.Context, p Page) error
 }

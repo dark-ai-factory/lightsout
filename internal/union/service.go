@@ -6,10 +6,13 @@ package union
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -81,13 +84,34 @@ type reread struct {
 	audits []audit.Record
 	// fence is the policy revision the transaction holds the active-policy row against, or "".
 	fence string
+
+	// rec is the recovery in progress (or the one this re-read began or ended), with the row as it was read: recHeld is
+	// the zero value and recBefore nil for a recovery this re-read began.
+	rec       *recoveryRow
+	recHeld   heldRow
+	recBefore []byte
+	// What load found damaged or behind, for run to stop the line on (REC-4): the running train's ID when its row is
+	// damaged, whether the recovery row is, the highest train row when the schedule is behind them, and the digest of a
+	// schedule payload that did not decode.
+	damagedTrain  string
+	recDamaged    bool
+	rewound       int
+	damagedDigest string
+	// owedWrites are the recovery rows whose owed announcements this re-read posted: each is put marked announced.
+	owedWrites []owedWrite
+	// stopNow says this re-read set the line stop: it is paged by a later re-read, after the stop is committed (REC-4).
+	stopNow bool
+	// carried are the nodes whose carried count this re-read already raised for a finished train.
+	carried map[string]bool
+	// notes are extra receipt lines of a train's receipts, by train ID.
+	notes map[string][]string
 }
 
 // RereadTrain re-reads one repository's schedule (PIP-11). It reads the schedule and the running train, advances the
 // train or decides whether a train is due and starts one, and returns the function that records the result in the
 // loop's transaction.
 func (s *Service) RereadTrain(ctx context.Context, repo forge.RepoID) (func(ctx context.Context, tx store.Txn) error, error) {
-	r := &reread{s: s, repo: repo, now: s.now()}
+	r := &reread{s: s, repo: repo, now: s.now(), carried: map[string]bool{}, notes: map[string][]string{}}
 	if err := s.d.Store.Tx(ctx, r.load); err != nil {
 		return nil, err
 	}
@@ -98,36 +122,190 @@ func (s *Service) RereadTrain(ctx context.Context, repo forge.RepoID) (func(ctx 
 }
 
 func (r *reread) load(ctx context.Context, tx store.Txn) error {
+	// The transaction function may run again: nothing a former run found stays.
+	r.cur, r.curBefore, r.rec, r.recHeld, r.recBefore = nil, nil, nil, heldRow{}, nil
+	r.damagedTrain, r.recDamaged, r.rewound, r.damagedDigest = "", false, 0, ""
 	var err error
 	if r.held, err = getRow(ctx, tx, scheduleRowID(r.repo)); err != nil {
 		return err
 	}
 	if r.sched, err = r.s.decodeSchedule(r.held, r.repo); err != nil {
+		if !errors.Is(err, errRebuild) || !r.held.exists {
+			// A row that is well formed but not this version's (an unknown field, another version) fails closed: nothing is
+			// written over it, as nothing was before recovery (REC-4).
+			return err
+		}
+		// A damaged schedule is rebuilt, never trusted (REC-4): the line stops, and the old payload is named by its digest.
+		sum := sha256.Sum256(r.held.row.Payload)
+		r.damagedDigest = hex.EncodeToString(sum[:])
+		if r.sched, err = r.s.freshSchedule(r.repo); err != nil {
+			return err
+		}
+		r.before = nil
+	} else if r.before, err = json.Marshal(r.sched); err != nil {
 		return err
 	}
-	if r.before, err = json.Marshal(r.sched); err != nil {
+	// A train row after the schedule's last means the schedule is behind them (a store restored from an older copy, a
+	// lost write): it never overwrites one (puts of new trains are create-only), it stops the line. Holes are found one
+	// load at a time.
+	if r.rewound, err = r.highestAfter(ctx, tx, r.sched.Seq); err != nil {
 		return err
 	}
-	if r.sched.Current == "" {
+	if r.rewound > 0 || r.damagedDigest != "" {
 		return nil
 	}
+	if r.sched.Current != "" {
+		if cerr := r.loadCurrent(ctx, tx); cerr != nil {
+			return cerr
+		}
+	}
+	if r.sched.Recovery != "" {
+		if rerr := r.loadRecovery(ctx, tx); rerr != nil {
+			return rerr
+		}
+	}
+	r.checkBinding()
+	return nil
+}
+
+// checkBinding treats as a damaged recovery any state in which the schedule, the running train and the recovery row do
+// not agree on whose train is running (REC-4): a probe or replacement that belongs to another recovery, a recovery whose
+// current train is not the running one, a running replacement that is not the recovery's own, a recovery that already
+// ended but is still pointed to.
+func (r *reread) checkBinding() {
+	if r.recDamaged {
+		return
+	}
+	if r.rec != nil && (r.rec.Phase == phaseRecovered || r.rec.Phase == phaseStopped) {
+		r.recDamaged = true
+		return
+	}
+	if r.cur != nil && r.cur.row.Kind == "" {
+		// A normal train never runs beside a recovery, and a row that names a recovery is not a normal one.
+		if r.rec != nil || r.cur.row.Recovery != "" {
+			r.recDamaged = true
+		}
+		return
+	}
+	if r.cur == nil {
+		return
+	}
+	t := &r.cur.row
+	if r.rec == nil || t.Recovery != r.rec.ID || r.rec.Current != r.sched.Current || (t.Kind == kindReplacement && t.ID != r.rec.Replacement) {
+		if r.rec != nil {
+			r.recDamaged = true
+		}
+		// With no recovery loaded at all, damaged() already stops the line on the running recovery train.
+	}
+}
+
+// loadCurrent loads the running train. A damaged row is recorded for run to stop the line on, and never rewritten.
+func (r *reread) loadCurrent(ctx context.Context, tx store.Txn) error {
 	seq, ok := seqOf(r.repo, r.sched.Current)
 	if !ok {
-		return fmt.Errorf("%w: the running train %q is not this repository's", ErrCorrupt, r.sched.Current)
+		r.damagedTrain = r.sched.Current
+		return nil
 	}
 	lt, err := r.s.loadTrain(ctx, tx, r.repo, seq)
+	if errors.Is(err, ErrCorrupt) {
+		r.damagedTrain = r.sched.Current
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	if lt.row.State != stateRunning {
-		return fmt.Errorf("%w: the schedule's running train is %s", ErrCorrupt, lt.row.State)
+		r.damagedTrain = r.sched.Current
+		return nil
 	}
 	r.cur = &lt
 	r.curBefore, err = json.Marshal(lt.row)
 	return err
 }
 
+// loadRecovery loads the recovery in progress. A damaged or missing row is recorded for run to stop the line on.
+func (r *reread) loadRecovery(ctx context.Context, tx store.Txn) error {
+	seq, ok := recoverySeqOf(r.repo, r.sched.Recovery)
+	if !ok {
+		r.recDamaged = true
+		return nil
+	}
+	h, err := getRow(ctx, tx, recoveryRowID(r.repo, seq))
+	if errors.Is(err, ErrCorrupt) || (err == nil && !h.exists) {
+		r.recDamaged = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	rec, err := r.s.decodeRecovery(h, r.repo, seq)
+	if errors.Is(err, ErrCorrupt) {
+		r.recDamaged = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r.rec, r.recHeld = &rec, h
+	r.recBefore, err = json.Marshal(rec)
+	return err
+}
+
+// highestAfter is the highest train row there is above seq, or 0 when the row after seq is not there. It probes by
+// doubling, then halves: at most about 2*log2(n) reads, and one read when nothing is wrong.
+func (r *reread) highestAfter(ctx context.Context, tx store.Txn, seq int) (int, error) {
+	exists := func(n int) (bool, error) {
+		h, err := getRow(ctx, tx, trainRowID(r.repo, n))
+		return h.exists, err
+	}
+	if seq >= math.MaxInt32 {
+		return 0, nil
+	}
+	ok, err := exists(seq + 1)
+	if err != nil || !ok {
+		return 0, err
+	}
+	lo, step := seq+1, 1
+	hi := 0
+	for hi == 0 {
+		n := min(lo+step, math.MaxInt32)
+		ok, err = exists(n)
+		if err != nil {
+			return 0, err
+		}
+		switch {
+		case ok && n == math.MaxInt32:
+			return n, nil
+		case ok:
+			lo, step = n, step*2
+		default:
+			hi = n
+		}
+	}
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		if ok, err = exists(mid); err != nil {
+			return 0, err
+		}
+		if ok {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo, nil
+}
+
 func (r *reread) run(ctx context.Context) error {
+	if err := r.announceOwed(ctx); err != nil {
+		return err
+	}
+	if st := r.sched.Stop; st != nil && !st.Paged && !r.stopNow {
+		// The stop was committed by an earlier re-read: the owner is told now, and only now (REC-4).
+		if err := r.notifyStop(ctx); err != nil {
+			return err
+		}
+	}
 	switch full := len(r.sched.Pending) >= r.s.cfg.MaxPending; {
 	case full && !r.sched.PendingFull:
 		r.sched.PendingFull = true
@@ -138,14 +316,22 @@ func (r *reread) run(ctx context.Context) error {
 	if r.sched.PendingFull {
 		// Once per time the queue fills: the epoch is in the key, so a queue that fills again pages again.
 		key := "union-page:pending-full:" + repoHex(r.repo) + ":" + strconv.Itoa(r.sched.FullEpoch)
+		if r.sched.Epoch != "" {
+			key = "union-page:pending-full:" + r.sched.Epoch + ":" + repoHex(r.repo) + ":" + strconv.Itoa(r.sched.FullEpoch)
+		}
 		if err := r.s.page(ctx, Page{Key: key, Repo: r.repo, Reason: ReasonPendingFull}); err != nil {
 			return err
 		}
 	}
 	var err error
-	if r.cur != nil {
+	switch {
+	case r.damaged():
+		err = r.stopDamaged(ctx)
+	case r.cur != nil:
 		err = r.advance(ctx)
-	} else {
+	case r.sched.Recovery != "":
+		err = r.recover(ctx)
+	default:
 		err = r.idle(ctx)
 	}
 	if err != nil {
@@ -157,11 +343,8 @@ func (r *reread) run(ctx context.Context) error {
 	return nil
 }
 
-// page asks the owner's attention, once per key. Without a pager nothing is sent.
+// page asks the owner's attention, once per key. The pager is required (REC-4).
 func (s *Service) page(ctx context.Context, p Page) error {
-	if s.d.Pager == nil {
-		return nil
-	}
 	if err := s.guard(ctx); err != nil {
 		return err
 	}
@@ -192,6 +375,9 @@ func (r *reread) finish() func(ctx context.Context, tx store.Txn) error {
 			}
 		}
 		if perr := r.putTrains(ctx, tx); perr != nil {
+			return perr
+		}
+		if perr := r.putRecovery(ctx, tx); perr != nil {
 			return perr
 		}
 		if perr := r.putFinishRows(ctx, tx); perr != nil {
@@ -232,6 +418,25 @@ func (r *reread) check(ctx context.Context, tx store.Txn) (heldRow, error) {
 			return heldRow{}, fmt.Errorf("%w: the train moved since it was read", store.ErrConflict)
 		}
 	}
+	if r.rec != nil {
+		cur, gerr := getRow(ctx, tx, recoveryRowID(r.repo, r.rec.FailedSeq))
+		if gerr != nil {
+			return heldRow{}, gerr
+		}
+		if cur.version() != r.recHeld.version() {
+			return heldRow{}, fmt.Errorf("%w: the recovery moved since it was read", store.ErrConflict)
+		}
+	}
+	for i := range r.owedWrites {
+		w := &r.owedWrites[i]
+		cur, gerr := getRow(ctx, tx, recoveryRowID(r.repo, w.rec.FailedSeq))
+		if gerr != nil {
+			return heldRow{}, gerr
+		}
+		if cur.version() != w.held.version() {
+			return heldRow{}, fmt.Errorf("%w: a recovery moved since it was read", store.ErrConflict)
+		}
+	}
 	if r.fence != "" {
 		// A policy activation that commits first moves the revision, and this transaction is then redone
 		// (SEC-10, CON-2): a verdict is never recorded under a revision that is no longer the active one.
@@ -259,6 +464,29 @@ func (r *reread) putTrains(ctx context.Context, tx store.Txn) error {
 		}
 	}
 	return nil
+}
+
+// putRecovery puts the recovery row the re-read began or changed. A row the re-read began is created: it must not exist.
+func (r *reread) putRecovery(ctx context.Context, tx store.Txn) error {
+	for i := range r.owedWrites {
+		w := &r.owedWrites[i]
+		w.rec.normalize()
+		if err := putRow(ctx, tx, recoveryRowID(r.repo, w.rec.FailedSeq), r.repo, w.rec, w.held); err != nil {
+			return err
+		}
+	}
+	if r.rec == nil {
+		return nil
+	}
+	r.rec.normalize()
+	now, err := json.Marshal(r.rec)
+	if err != nil {
+		return fmt.Errorf("encode the recovery row: %w", err)
+	}
+	if r.recBefore != nil && bytes.Equal(now, r.recBefore) {
+		return nil
+	}
+	return putRaw(ctx, tx, recoveryRowID(r.repo, r.rec.FailedSeq), r.repo, now, r.recHeld)
 }
 
 // putFinishRows puts the durable rows of the train the re-read finished: the exact manifest of a qualified train, once,
@@ -315,6 +543,9 @@ func (r *reread) record(t *trainRow, from string) {
 		"from": from, attrReason: t.Reason, "candidate": t.Candidate.SHA, "artifact": t.Candidate.Artifact,
 		"policy_revision": t.Policy.Revision, "install_revision": t.Policy.InstallRevision, "proposal": t.ProposalRef,
 		"fingerprint": t.Fingerprint, "features": strconv.Itoa(len(t.Features)),
+	}
+	if t.Kind != "" {
+		attrs["kind"], attrs["recovery"] = t.Kind, t.Recovery
 	}
 	var legs []string
 	for _, l := range candidate.Legs() {

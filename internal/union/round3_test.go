@@ -13,10 +13,11 @@ import (
 	"github.com/elliott-davis/lightsout/internal/union"
 )
 
-// failsWhenAOn makes every job whose featA switch is on fail.
+// failsWhenAOn makes every job whose featA switch is on block its gate. The conclusion is neutral, not failure: the gate
+// is blocked but no definite failure starts a recovery, so these tests see trains carried as they always were.
 func failsWhenAOn(j union.Job) candidate.Conclusion {
 	if flagVariant(j, "featA") == "on" {
-		return candidate.ConclusionFailure
+		return candidate.ConclusionNeutral
 	}
 	return candidate.ConclusionSuccess
 }
@@ -166,8 +167,9 @@ func TestTrain_ZeroMatrixRowIsNeverQualified(t *testing.T) { // PIP-5
 		m.set("manifests", []any{})
 		m.set("legs", map[string]any{})
 	})
-	if err := r.reread(); !errors.Is(err, union.ErrCorrupt) {
-		t.Fatalf("err = %v, want ErrCorrupt", err)
+	r.mustReread()
+	if s := r.sched(); s.Stop == nil || s.Stop.Reason != "train-row-damaged" {
+		t.Fatalf("schedule = %+v, want the line stopped on a damaged train row", s)
 	}
 	if _, ok := r.rowRaw("qual:" + repoHex(r.repo) + ":" + strings.TrimPrefix(v.Legs["exact"], "sha256:")); ok {
 		t.Error("a qual row was written for a train with no matrix")

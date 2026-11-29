@@ -194,6 +194,9 @@ func (cfg *Config) checkTimersAndQuotas(c *collector, doc *document) {
 			c.addf(CodeInvalid, at("timers", f.name), "must be at least 1, got %d", f.v)
 		}
 	}
+	if v := cfg.timers.InverseRetries; v > MaxInverseRetries {
+		c.addf(CodeInvalid, at("timers", "inverseRetries"), "must be at most %d, got %d", MaxInverseRetries, v)
+	}
 	q2 := doc.Quotas
 	cfg.quotas = Quotas{Teams: slices.Clone(q2.Teams), DefaultTeam: q2.DefaultTeam, CIRunsPerPRPerHour: q2.CIRunsPerPRPerHour}
 	for i := range cfg.quotas.Teams {

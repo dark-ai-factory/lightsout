@@ -54,7 +54,7 @@ func TestPropose_UntestedProposalTriggersTrainAndIsRecorded(t *testing.T) { // P
 	r.clock.Advance(2 * time.Hour)
 	r.ci(func(j union.Job) candidate.Conclusion {
 		if j.Gate.CheckID == "unit" && flagVariant(j, "featA") == "on" {
-			return candidate.ConclusionFailure
+			return candidate.ConclusionNeutral // blocks, but is no definite failure: no recovery starts
 		}
 		return candidate.ConclusionSuccess
 	})

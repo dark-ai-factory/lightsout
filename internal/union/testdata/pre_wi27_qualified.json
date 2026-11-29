@@ -1,0 +1,220 @@
+[
+  {
+    "id": "feat:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:8ee5bef1760d6bb8b1f5ea4f996c0b71fe509c4ccfdd8b4adcd7840f8aa295ab",
+    "payload": {
+      "node": "I_6",
+      "qualified": true,
+      "run_id": "run-a",
+      "seq": 1,
+      "v": 1,
+      "verdict": "qualified"
+    }
+  },
+  {
+    "id": "manifest:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+    "payload": {
+      "canonical": "eyJmb3JtYXQiOiJsaWdodHNvdXQuY2FuZGlkYXRlL3YxIiwiZm9yZ2UiOiJnaXRodWIiLCJyZXBvIjoicjMiLCJzb3VyY2UiOiIzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzIiwiYXJ0aWZhY3QiOiJzaGEyNTY6MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsInBvbGljeSI6eyJyZXZpc2lvbiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJpbnN0YWxsUmV2aXNpb24iOiJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwidW5pb25HYXRlcyI6W3sicHJvZHVjZXJJZCI6ImFwcC0xIiwid29ya2Zsb3dJZCI6IndmL2NpLnltbCIsIndvcmtmbG93UmV2aXNpb24iOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwiY2hlY2tJZCI6ImUyZSIsIm1hbmRhdG9yeSI6dHJ1ZX0seyJwcm9kdWNlcklkIjoiYXBwLTEiLCJ3b3JrZmxvd0lkIjoid2YvY2kueW1sIiwid29ya2Zsb3dSZXZpc2lvbiI6ImVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWUiLCJjaGVja0lkIjoibGludCIsIm1hbmRhdG9yeSI6ZmFsc2V9LHsicHJvZHVjZXJJZCI6ImFwcC0xIiwid29ya2Zsb3dJZCI6IndmL2NpLnltbCIsIndvcmtmbG93UmV2aXNpb24iOiJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjIiwiY2hlY2tJZCI6InVuaXQiLCJtYW5kYXRvcnkiOnRydWV9XX0sImZsYWdTZXQiOiJzaGEyNTY6NmM1MTQyNmZlNjQ4Y2QyZDNlZTM4NjczMDQ1Y2JkNGRlYWQ0MTVhYzllMmE5ZDVmYjlkZjI0NWRlNWNjMjk1NyIsInJlbGVhc2VEZWZhdWx0cyI6W3sia2V5IjoiZmVhdEEiLCJtb2RlIjoiZGVmaW5lZCIsInZhcmlhbnQiOiJvZmYiLCJ2YWx1ZSI6InNoYTI1NjpkNjQ3NjM4YjU2NGE1NmFlNThlZDI3MjA0M2ZmOTRlYTE4MWM0OWVjNTQ1MmVmYWI2ZjAwMjEzMzZlMjg3MjkyIn0seyJrZXkiOiJmZWF0QiIsIm1vZGUiOiJkZWZpbmVkIiwidmFyaWFudCI6Im9mZiIsInZhbHVlIjoic2hhMjU2OmQ2NDc2MzhiNTY0YTU2YWU1OGVkMjcyMDQzZmY5NGVhMTgxYzQ5ZWM1NDUyZWZhYjZmMDAyMTMzNmUyODcyOTIifSx7ImtleSI6InByZXJlcSIsIm1vZGUiOiJkZWZpbmVkIiwidmFyaWFudCI6Im9mZiIsInZhbHVlIjoic2hhMjU2OmQ2NDc2MzhiNTY0YTU2YWU1OGVkMjcyMDQzZmY5NGVhMTgxYzQ5ZWM1NDUyZWZhYjZmMDAyMTMzNmUyODcyOTIifV0sImZsYWdzIjpbeyJrZXkiOiJmZWF0QSIsIm1vZGUiOiJmaXhlZCIsInZhcmlhbnQiOiJvbiIsInZhbHVlIjoic2hhMjU2OmM3YWVhMjQ4OTFjYzAyOGJjNDYwOGFmYzg5MjYxYTVlMTY5MWI0M2MxNzYxOTNhNTU1YmI5OTM1MDM4ZmQzYTYifSx7ImtleSI6ImZlYXRCIiwibW9kZSI6ImRlZmluZWQiLCJ2YXJpYW50Ijoib2ZmIiwidmFsdWUiOiJzaGEyNTY6ZDY0NzYzOGI1NjRhNTZhZTU4ZWQyNzIwNDNmZjk0ZWExODFjNDllYzU0NTJlZmFiNmYwMDIxMzM2ZTI4NzI5MiJ9LHsia2V5IjoicHJlcmVxIiwibW9kZSI6ImRlZmluZWQiLCJ2YXJpYW50Ijoib2ZmIiwidmFsdWUiOiJzaGEyNTY6ZDY0NzYzOGI1NjRhNTZhZTU4ZWQyNzIwNDNmZjk0ZWExODFjNDllYzU0NTJlZmFiNmYwMDIxMzM2ZTI4NzI5MiJ9XSwiZGVwZW5kZW5jaWVzIjpbXX0=",
+      "digest": "sha256:5e3c88f01e1d723889a6a0d320fe2bb192163dc82cc1ba1e5de70c0409eeaf90",
+      "format": "lightsout.candidate.envelope/v1",
+      "id": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+      "provenance": {
+        "builder": "ci-builder",
+        "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "evidence": "attestation-1",
+        "forge": "github",
+        "repo": "r3",
+        "source": "3333333333333333333333333333333333333333"
+      }
+    }
+  },
+  {
+    "id": "manifest:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:548c199a50e2764d0df6c8cd294dea2d0328fb9c8a784d3eea4514fbcafd07af",
+    "payload": {
+      "canonical": "eyJmb3JtYXQiOiJsaWdodHNvdXQuY2FuZGlkYXRlL3YxIiwiZm9yZ2UiOiJnaXRodWIiLCJyZXBvIjoicjMiLCJzb3VyY2UiOiIzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzIiwiYXJ0aWZhY3QiOiJzaGEyNTY6MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsInBvbGljeSI6eyJyZXZpc2lvbiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJpbnN0YWxsUmV2aXNpb24iOiJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwidW5pb25HYXRlcyI6W3sicHJvZHVjZXJJZCI6ImFwcC0xIiwid29ya2Zsb3dJZCI6IndmL2NpLnltbCIsIndvcmtmbG93UmV2aXNpb24iOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwiY2hlY2tJZCI6ImUyZSIsIm1hbmRhdG9yeSI6dHJ1ZX0seyJwcm9kdWNlcklkIjoiYXBwLTEiLCJ3b3JrZmxvd0lkIjoid2YvY2kueW1sIiwid29ya2Zsb3dSZXZpc2lvbiI6ImVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWUiLCJjaGVja0lkIjoibGludCIsIm1hbmRhdG9yeSI6ZmFsc2V9LHsicHJvZHVjZXJJZCI6ImFwcC0xIiwid29ya2Zsb3dJZCI6IndmL2NpLnltbCIsIndvcmtmbG93UmV2aXNpb24iOiJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjIiwiY2hlY2tJZCI6InVuaXQiLCJtYW5kYXRvcnkiOnRydWV9XX0sImZsYWdTZXQiOiJzaGEyNTY6NmM1MTQyNmZlNjQ4Y2QyZDNlZTM4NjczMDQ1Y2JkNGRlYWQ0MTVhYzllMmE5ZDVmYjlkZjI0NWRlNWNjMjk1NyIsInJlbGVhc2VEZWZhdWx0cyI6W3sia2V5IjoiZmVhdEEiLCJtb2RlIjoiZGVmaW5lZCIsInZhcmlhbnQiOiJvZmYiLCJ2YWx1ZSI6InNoYTI1NjpkNjQ3NjM4YjU2NGE1NmFlNThlZDI3MjA0M2ZmOTRlYTE4MWM0OWVjNTQ1MmVmYWI2ZjAwMjEzMzZlMjg3MjkyIn0seyJrZXkiOiJmZWF0QiIsIm1vZGUiOiJkZWZpbmVkIiwidmFyaWFudCI6Im9mZiIsInZhbHVlIjoic2hhMjU2OmQ2NDc2MzhiNTY0YTU2YWU1OGVkMjcyMDQzZmY5NGVhMTgxYzQ5ZWM1NDUyZWZhYjZmMDAyMTMzNmUyODcyOTIifSx7ImtleSI6InByZXJlcSIsIm1vZGUiOiJkZWZpbmVkIiwidmFyaWFudCI6Im9mZiIsInZhbHVlIjoic2hhMjU2OmQ2NDc2MzhiNTY0YTU2YWU1OGVkMjcyMDQzZmY5NGVhMTgxYzQ5ZWM1NDUyZWZhYjZmMDAyMTMzNmUyODcyOTIifV0sImZsYWdzIjpbeyJrZXkiOiJmZWF0QSIsIm1vZGUiOiJkZWZpbmVkIiwidmFyaWFudCI6Im9mZiIsInZhbHVlIjoic2hhMjU2OmQ2NDc2MzhiNTY0YTU2YWU1OGVkMjcyMDQzZmY5NGVhMTgxYzQ5ZWM1NDUyZWZhYjZmMDAyMTMzNmUyODcyOTIifSx7ImtleSI6ImZlYXRCIiwibW9kZSI6ImRlZmluZWQiLCJ2YXJpYW50Ijoib2ZmIiwidmFsdWUiOiJzaGEyNTY6ZDY0NzYzOGI1NjRhNTZhZTU4ZWQyNzIwNDNmZjk0ZWExODFjNDllYzU0NTJlZmFiNmYwMDIxMzM2ZTI4NzI5MiJ9LHsia2V5IjoicHJlcmVxIiwibW9kZSI6ImRlZmluZWQiLCJ2YXJpYW50Ijoib2ZmIiwidmFsdWUiOiJzaGEyNTY6ZDY0NzYzOGI1NjRhNTZhZTU4ZWQyNzIwNDNmZjk0ZWExODFjNDllYzU0NTJlZmFiNmYwMDIxMzM2ZTI4NzI5MiJ9XSwiZGVwZW5kZW5jaWVzIjpbXX0=",
+      "digest": "sha256:b65e5327670cfd2f2fbc8e5d11b39cbc2c1674b3b9d44dc17c721401852a5519",
+      "format": "lightsout.candidate.envelope/v1",
+      "id": "sha256:548c199a50e2764d0df6c8cd294dea2d0328fb9c8a784d3eea4514fbcafd07af",
+      "provenance": {
+        "builder": "ci-builder",
+        "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "evidence": "attestation-1",
+        "forge": "github",
+        "repo": "r3",
+        "source": "3333333333333333333333333333333333333333"
+      }
+    }
+  },
+  {
+    "id": "qual:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+    "payload": {
+      "manifest": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+      "seq": 1,
+      "v": 1
+    }
+  },
+  {
+    "id": "sched:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479",
+    "payload": {
+      "after": "2026-11-21T14:00:00Z",
+      "contract_assignments": [],
+      "current": "",
+      "expand_pending": [],
+      "finished": [
+        {
+          "candidate": "3333333333333333333333333333333333333333",
+          "exact": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+          "features": [
+            "I_6"
+          ],
+          "id": "t:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:1",
+          "qualified": [
+            0
+          ],
+          "seq": 1,
+          "verdict": "qualified"
+        }
+      ],
+      "full_epoch": 0,
+      "last_abort": null,
+      "last_run": {
+        "finished": "2026-11-21T12:01:00Z",
+        "started": "2026-11-21T12:00:00Z",
+        "train": "t:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:1"
+      },
+      "last_slot": "2026-11-21T12:00:00Z",
+      "pending": [],
+      "pending_full": false,
+      "proposals": [],
+      "repo": "r3",
+      "seq": 1,
+      "v": 1
+    }
+  },
+  {
+    "id": "train:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:1",
+    "payload": {
+      "candidate": {
+        "artifact": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "sha": "3333333333333333333333333333333333333333"
+      },
+      "cost_recorded": true,
+      "created": "2026-11-21T12:00:00Z",
+      "expand_merges": [],
+      "failing": [],
+      "features": [
+        {
+          "acceptance_candidate": "1111111111111111111111111111111111111111",
+          "node": "I_6",
+          "number": 1,
+          "off_variant": "off",
+          "on_variant": "on",
+          "run_id": "run-a",
+          "switch_key": "featA"
+        }
+      ],
+      "fingerprint": "af4b7a5f6c3a2f89309adbe0ea20261699144f8eb90693aa55bda0d9bcb0f09c",
+      "finished": "2026-11-21T12:01:00Z",
+      "id": "t:e49d63b2a8a78f048bafc4b4590029603a5a4165ee8bf98af15d62f24cd83479:1",
+      "jobs": [
+        {
+          "attempt": 1,
+          "dispatched_at": "2026-11-21T12:00:00Z",
+          "gate": {
+            "checkId": "e2e",
+            "producerId": "app-1",
+            "workflowId": "wf/ci.yml",
+            "workflowRevision": "dddddddddddddddddddddddddddddddddddddddd"
+          },
+          "manifest": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+          "note": "",
+          "recorded": {
+            "conclusion": "success",
+            "evidence": "ci-run-1"
+          }
+        },
+        {
+          "attempt": 1,
+          "dispatched_at": "2026-11-21T12:00:00Z",
+          "gate": {
+            "checkId": "unit",
+            "producerId": "app-1",
+            "workflowId": "wf/ci.yml",
+            "workflowRevision": "cccccccccccccccccccccccccccccccccccccccc"
+          },
+          "manifest": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+          "note": "",
+          "recorded": {
+            "conclusion": "success",
+            "evidence": "ci-run-1"
+          }
+        },
+        {
+          "attempt": 1,
+          "dispatched_at": "2026-11-21T12:00:00Z",
+          "gate": {
+            "checkId": "e2e",
+            "producerId": "app-1",
+            "workflowId": "wf/ci.yml",
+            "workflowRevision": "dddddddddddddddddddddddddddddddddddddddd"
+          },
+          "manifest": "sha256:548c199a50e2764d0df6c8cd294dea2d0328fb9c8a784d3eea4514fbcafd07af",
+          "note": "",
+          "recorded": {
+            "conclusion": "success",
+            "evidence": "ci-run-1"
+          }
+        },
+        {
+          "attempt": 1,
+          "dispatched_at": "2026-11-21T12:00:00Z",
+          "gate": {
+            "checkId": "unit",
+            "producerId": "app-1",
+            "workflowId": "wf/ci.yml",
+            "workflowRevision": "cccccccccccccccccccccccccccccccccccccccc"
+          },
+          "manifest": "sha256:548c199a50e2764d0df6c8cd294dea2d0328fb9c8a784d3eea4514fbcafd07af",
+          "note": "",
+          "recorded": {
+            "conclusion": "success",
+            "evidence": "ci-run-1"
+          }
+        }
+      ],
+      "left_out": [],
+      "legs": {
+        "all-off": "sha256:548c199a50e2764d0df6c8cd294dea2d0328fb9c8a784d3eea4514fbcafd07af",
+        "all-on": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+        "exact": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea",
+        "release-defaults": "sha256:548c199a50e2764d0df6c8cd294dea2d0328fb9c8a784d3eea4514fbcafd07af"
+      },
+      "manifests": [
+        {
+          "envelope_digest": "sha256:5e3c88f01e1d723889a6a0d320fe2bb192163dc82cc1ba1e5de70c0409eeaf90",
+          "id": "sha256:0783ad850ebf7427c48e31156eb2ace4298a7c6d738a350b5a872b68720c52ea"
+        },
+        {
+          "envelope_digest": "sha256:b65e5327670cfd2f2fbc8e5d11b39cbc2c1674b3b9d44dc17c721401852a5519",
+          "id": "sha256:548c199a50e2764d0df6c8cd294dea2d0328fb9c8a784d3eea4514fbcafd07af"
+        }
+      ],
+      "policy": {
+        "install_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "prev_slot": "0001-01-01T00:00:00Z",
+      "proposal_ref": "",
+      "qualified_features": [
+        "I_6"
+      ],
+      "reason": "",
+      "reasons": [],
+      "rejections": [],
+      "seq": 1,
+      "started": "2026-11-21T12:00:00Z",
+      "state": "qualified",
+      "unsatisfiable": {},
+      "v": 1
+    }
+  }
+]

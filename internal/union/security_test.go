@@ -410,9 +410,9 @@ func TestTrain_EnvelopeTamperIsError(t *testing.T) { // FLG-3
 			r.ci(allSuccess)
 			jobs, reads := len(r.disp.all()), r.results.readCount()
 			mut(r, v)
-			err := r.reread()
-			if !errors.Is(err, union.ErrCorrupt) {
-				t.Fatalf("err = %v, want ErrCorrupt", err)
+			r.mustReread()
+			if s := r.sched(); s.Stop == nil || s.Stop.Reason != "train-row-damaged" || s.Current != "" {
+				t.Fatalf("schedule = %+v, want the line stopped on a damaged train row", s)
 			}
 			if len(r.disp.all()) != jobs || r.results.readCount() != reads {
 				t.Error("a train was judged on corrupted data")

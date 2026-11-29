@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/url"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -133,6 +135,99 @@ func TestPG_ObserversAndRereadRaceOnTheScheduleRow(t *testing.T) { // PIP-11
 	}
 	// A re-read afterwards is consistent with whatever train the race made.
 	r.mustReread()
+}
+
+// recoveryEnded reports whether the schedule has a train after the failed one and none running or in recovery.
+func recoveryEnded(ctx context.Context, r *rig) bool {
+	var ended bool
+	_ = r.st.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		row, err := tx.Get(ctx, store.KindTrain, "sched:"+repoHex(r.repo))
+		if err != nil {
+			return nil //nolint:nilerr // no schedule yet: not ended
+		}
+		var s struct {
+			Seq      int    `json:"seq"`
+			Current  string `json:"current"`
+			Recovery string `json:"recovery"`
+		}
+		if json.Unmarshal(row.Payload, &s) == nil {
+			ended = s.Seq > 1 && s.Current == "" && s.Recovery == ""
+		}
+		return nil
+	})
+	return ended
+}
+
+// TestPG_RecoveryRacesObserver races the observers of new passes with the re-reads of a recovery in progress: the
+// recovery row, the schedule row and the train rows are compared and put in one transaction, so nothing is lost and no
+// recovery step is applied twice (REC-1, PIP-11).
+func TestPG_RecoveryRacesObserver(t *testing.T) {
+	r := pgRig(t)
+	for _, key := range []string{"featA", "featB", "prereq"} {
+		r.pass(r.newFeature(key, key), "run-"+key)
+	}
+	r.ci(failsWhen("featB"))
+	r.startTrain()
+	var extra []*feature
+	for i := range 4 {
+		f := r.newFeature("x"+strconv.Itoa(i), "other")
+		extra = append(extra, f)
+		r.accepted.set(f.issue.Number, acceptance.Qualification{Passed: true, Reason: acceptance.QualQualified, RunID: "run-x" + strconv.Itoa(i), CandidateSHA: f.sha})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i, f := range extra {
+		wg.Go(func() {
+			errs <- retried(t, func() error {
+				return r.st.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+					return r.svc.FeaturePassed(ctx, tx, acceptance.PassObservation{
+						Repo: r.repo, Node: f.issue.NodeID, Number: f.issue.Number, RunID: "run-x" + strconv.Itoa(i), CandidateSHA: f.sha,
+					})
+				})
+			})
+		})
+	}
+	wg.Go(func() {
+		for range 200 {
+			r.clock.Advance(time.Minute)
+			if err := retried(t, func() error {
+				fn, err := r.svc.RereadTrain(ctx, r.repo)
+				if err != nil || fn == nil {
+					return err
+				}
+				return r.st.Tx(ctx, fn)
+			}); err != nil {
+				errs <- err
+				return
+			}
+			if recoveryEnded(ctx, r) {
+				break
+			}
+		}
+		errs <- nil
+	})
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("operation failed: %v", err)
+		}
+	}
+	rec := r.recovery(1)
+	if rec.Phase != "recovered" || len(rec.Culprits) != 1 || r.train(r.sched().Seq).State != "qualified" {
+		t.Fatalf("recovery = %+v, schedule = %+v", rec, r.sched())
+	}
+	got := map[string]bool{}
+	for _, p := range r.sched().Pending {
+		got[p.Node] = true
+	}
+	for _, f := range extra {
+		if !got[f.issue.NodeID] {
+			t.Errorf("feature %s is not pending: its pass was lost to the race", f.key)
+		}
+	}
 }
 
 func TestPG_JSONBRoundTripDecodesByteExact(t *testing.T) { // FLG-3

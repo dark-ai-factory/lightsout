@@ -20,7 +20,8 @@ var expandMerge = sha(14)
 
 func failUnit(j union.Job) candidate.Conclusion {
 	if j.Gate.CheckID == "unit" {
-		return candidate.ConclusionFailure
+		// Neutral blocks the gate but is no definite failure: the train is carried, and starts no recovery.
+		return candidate.ConclusionNeutral
 	}
 	return candidate.ConclusionSuccess
 }

@@ -27,6 +27,9 @@ const (
 	DefaultInverseRetries          = 3
 	DefaultNoProgressIterations    = 5
 	DefaultSpendOverEstimateFactor = 5
+	// MaxInverseRetries is the most inverse repair retries the recovery row can remember (REC-3). It is the same number
+	// as union.MaxInverseRetries, and a test holds the two together.
+	MaxInverseRetries = 7
 	// DefaultQuorum is the default number of distinct policy approvers an activation needs.
 	DefaultQuorum = 2
 	// DefaultDenialAuditTimeoutSeconds is authz's default.

@@ -111,7 +111,7 @@ func TestTrain_CarriedFeaturesNeverStarveNewlyAccepted(t *testing.T) { // PIP-11
 	r.startTrain()
 	r.ci(func(j union.Job) candidate.Conclusion {
 		if j.Gate.CheckID == "unit" {
-			return candidate.ConclusionFailure
+			return candidate.ConclusionNeutral // blocks, but is no definite failure: no recovery starts
 		}
 		return candidate.ConclusionSuccess
 	})
@@ -251,7 +251,7 @@ func TestTrain_AbortRestoresPreviousVerdictLabel(t *testing.T) { // FLG-3
 	r.startTrain()
 	r.ci(func(j union.Job) candidate.Conclusion {
 		if j.Gate.CheckID == "unit" {
-			return candidate.ConclusionFailure
+			return candidate.ConclusionNeutral // blocks, but is no definite failure: no recovery starts
 		}
 		return candidate.ConclusionSuccess
 	})

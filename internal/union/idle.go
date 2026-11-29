@@ -33,7 +33,12 @@ var (
 )
 
 // attrReason is the audit attribute that names why.
-const attrReason = "reason"
+const (
+	attrReason   = "reason"
+	attrNode     = "node"
+	attrNumber   = "number"
+	attrRecovery = "recovery"
+)
 
 // rowSlack is the room a train row keeps free below the payload limit.
 const rowSlack = 64 << 10
@@ -130,7 +135,10 @@ func (r *reread) startTrain(ctx context.Context, interval time.Duration) error {
 		return err
 	}
 	unresolved := r.unresolvedMerges()
-	if !r.hasWork(passed, prop, unresolved) {
+	// A stopped line starts a train again only on a changed candidate or policy, and then with whatever it carries,
+	// new work or none (REC-4): the train that qualifies is what ends the stop.
+	stopped := r.sched.Stop != nil
+	if !stopped && !r.hasWork(passed, prop, unresolved) {
 		return r.skip(interval)
 	}
 	sp, err := r.members(ctx, passed, propPassed, prop, append(left, propLeft...))
@@ -138,7 +146,7 @@ func (r *reread) startTrain(ctx context.Context, interval time.Duration) error {
 		return err
 	}
 	sp.unresolved = unresolved
-	if !r.hasNewWork(sp) {
+	if !stopped && !r.hasNewWork(sp) {
 		// What was newly accepted cannot join (no switch key, a plan that is not its own, a train that is full): a
 		// train of nothing new would only repeat the release defaults.
 		return r.skip(interval)
@@ -155,6 +163,15 @@ func (r *reread) startTrain(ctx context.Context, interval time.Duration) error {
 	}
 	if !validView(view) {
 		return errors.New("union: the policy view is malformed or inconsistent")
+	}
+	if st := r.sched.Stop; st != nil && st.sameInputs(candidateRow{SHA: cand.SHA, Artifact: cand.ArtifactDigest}, policyRow{Revision: view.Revision, InstallRevision: view.InstallRevision}) {
+		// The candidate and policy (both revisions) that stopped the line, or the last a resume tried and blocked on:
+		// nothing changed that could change the answer.
+		r.wait()
+		return nil
+	}
+	if eerr := r.ensureEpoch(); eerr != nil {
+		return eerr
 	}
 	t := r.draft(sp, cand, view)
 	if a := r.sched.LastAbort; a != nil && a.Fingerprint == t.Fingerprint {
@@ -297,7 +314,7 @@ func (r *reread) dropUnusable(left []leftOut) {
 		e := r.sched.Pending[i]
 		r.sched.Pending = nonNilOf(slices.Delete(r.sched.Pending, i, i+1))
 		r.audits = append(r.audits, r.featureRecord("feature-dropped", trainName(r.repo, r.sched.Seq+1), map[string]string{
-			"node": e.Node, "number": strconv.Itoa(e.Number), "run": e.RunID, attrReason: l.Reason,
+			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), "run": e.RunID, attrReason: l.Reason,
 		}))
 	}
 }
@@ -360,6 +377,7 @@ func (r *reread) draft(sp startPlan, cand Candidate, view PolicyView) *trainRow 
 		Policy: policyRow{Revision: view.Revision, InstallRevision: view.InstallRevision},
 		Legs:   map[string]string{}, Unsatisfiable: map[string][]string{}, Manifests: []trainManifest{}, Rejections: []rejection{},
 		ExpandMerges: nonNilOf(sp.unresolved), Jobs: []trainJob{}, Failing: []failingRow{}, Reasons: []string{},
+		Epoch: r.sched.Epoch,
 	}
 	t.ID = trainName(r.repo, t.Seq)
 	if sp.prop != nil {
@@ -602,6 +620,10 @@ func clipText(s string, n int) string {
 // earlier and qualified aborts it. The expand train is found in the index of finished trains, or, when the index no
 // longer reaches it, by reading its train row: an evicted train is not a both-phases abort.
 func (r *reread) phasesHold(ctx context.Context, t *trainRow) (bool, error) {
+	if t.Kind != "" {
+		// An assignment never holds a probe or a replacement (see [Service.existing]): the change is assigned again.
+		return true, nil
+	}
 	for _, a := range r.sched.ContractAssignments {
 		if a.Train != t.ID {
 			continue
@@ -689,7 +711,16 @@ func (r *reread) headProposal(ctx context.Context) (*proposalEntry, map[string]a
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("read the qualification of a proposal member: %w", err)
 		}
+		ejected := false
+		if q.Passed {
+			if ejected, err = r.s.ejectedRun(ctx, r.repo, m.Node, q.RunID); err != nil {
+				return nil, nil, nil, err
+			}
+		}
 		switch {
+		case q.Passed && ejected:
+			ready = false
+			left = append(left, leftOut{Node: m.Node, Number: m.Number, Reason: reasonLeftOutEjected})
 		case q.Passed:
 			passed[m.Node] = q
 		case terminal(q.Reason):
@@ -792,7 +823,7 @@ func (r *reread) begin(ctx context.Context, t *trainRow, mx candidate.Matrix) er
 		}
 		if len(raw) > r.s.cfg.MaxManifestBytes {
 			t.Legs, t.Unsatisfiable, t.Manifests, r.newManifests = map[string]string{}, map[string][]string{}, []trainManifest{}, nil
-			return r.abortNew(ctx, t, reasonManifestTooBig)
+			return r.abortBegin(ctx, t, reasonManifestTooBig)
 		}
 		digest, err := r.adoptDigest(ctx, *m, env.Digest)
 		if err != nil {
@@ -822,12 +853,15 @@ func (r *reread) begin(ctx context.Context, t *trainRow, mx candidate.Matrix) er
 	}
 	if jobs := mandatory * r.s.cfg.MaxAttempts; jobs > MaxTrainJobs || len(base)+2*jobs*worstJob > store.MaxPayloadBytes-rowSlack {
 		t.Legs, t.Unsatisfiable, t.Manifests, r.newManifests = map[string]string{}, map[string][]string{}, []trainManifest{}, nil
-		return r.abortNew(ctx, t, reasonTooManyJobs)
+		return r.abortBegin(ctx, t, reasonTooManyJobs)
 	}
 	r.newTrain = t
 	r.sched.Seq = t.Seq
 	r.sched.Current = t.ID
-	r.sched.LastSlot = r.now
+	if t.Kind == "" {
+		// A probe or a replacement does not take the repository's slot: it is part of the recovery of a train that did.
+		r.sched.LastSlot = r.now
+	}
 	r.sched.After = r.now
 	r.fence = t.Policy.Revision
 	r.wake = true

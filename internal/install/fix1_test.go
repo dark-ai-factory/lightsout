@@ -621,7 +621,7 @@ func TestParse_TimersConfigured(t *testing.T) { // AGT-5, INT-15, PIP-15, REC-3,
   reviewRounds: 7
   replans: 8
   acceptanceRepairs: 9
-  inverseRetries: 10
+  inverseRetries: 7
   sameGateFailures: 11
   noProgressIterations: 12
   spendOverEstimateFactor: 14
@@ -629,7 +629,7 @@ func TestParse_TimersConfigured(t *testing.T) { // AGT-5, INT-15, PIP-15, REC-3,
 	doc = replaceOnce(t, doc, "denialAuditTimeoutSeconds: 5", "denialAuditTimeoutSeconds: 13")
 	cfg := mustParse(t, doc)
 	want := install.Timers{
-		ReviewRounds: 7, Replans: 8, AcceptanceRepairs: 9, InverseRetries: 10,
+		ReviewRounds: 7, Replans: 8, AcceptanceRepairs: 9, InverseRetries: 7,
 		SameGateFailures: 11, NoProgressIterations: 12, SpendOverEstimateFactor: 14,
 	}
 	if diff := cmp.Diff(want, cfg.Timers()); diff != "" {

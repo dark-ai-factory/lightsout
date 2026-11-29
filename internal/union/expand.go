@@ -31,7 +31,7 @@ const maxAssignTries = 3
 func (s *Service) qualifiedTrainOf(ctx context.Context, repo forge.RepoID, sched scheduleRow, merge string) (finishedEntry, bool, error) {
 	for i := range sched.Finished {
 		f := &sched.Finished[i]
-		if f.Verdict != stateQualified {
+		if f.Verdict != stateQualified || f.Kind != "" {
 			continue
 		}
 		ok, err := s.d.Ancestry.Contains(ctx, repo, merge, f.Candidate)
@@ -119,11 +119,12 @@ func (s *Service) existing(ctx context.Context, repo forge.RepoID, sched schedul
 	if seq > sched.Seq {
 		return a.Train, true, nil
 	}
-	state, err := s.stateOf(ctx, repo, seq)
+	row, err := s.readTrainRow(ctx, repo, seq)
 	if err != nil {
 		return "", false, err
 	}
-	return a.Train, state != stateSkipped && state != stateAborted, nil
+	// A probe or a replacement does not hold the change either: it is assigned again, to a train of its own.
+	return a.Train, row.State != stateSkipped && row.State != stateAborted && row.Kind == "", nil
 }
 
 // expandTrain finds the qualified train that contains the expand merge: the index, oldest first, then the queue entry
@@ -158,7 +159,8 @@ func (s *Service) qualifiedTrainRow(ctx context.Context, repo forge.RepoID, trai
 		row, gerr = s.loadTrainRow(ctx, tx, repo, seq)
 		return gerr
 	})
-	if err != nil || row.State != stateQualified {
+	if err != nil || row.State != stateQualified || row.Kind != "" {
+		// A probe or a replacement is no evidence of an expand: only a train of the queue's own work is.
 		return finishedEntry{}, false, err
 	}
 	return finishedEntry{ID: row.ID, Seq: row.Seq, Candidate: row.Candidate.SHA, Verdict: row.State, Exact: row.Legs["exact"]}, true, nil

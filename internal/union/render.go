@@ -46,9 +46,10 @@ func (w *receipt) linef(format string, args ...any) {
 
 // render is the receipt of a train event. Everything that comes from the repository (switch keys, gate names, reasons
 // a leg was rejected) is escaped; the rest is fixed text, IDs and numbers (SEC-1).
-func (s *Service) render(t *trainRow, event string, mq *candidate.MatrixQualification, totals *runrecord.Totals, defaults map[string]string) string {
+func (s *Service) render(t *trainRow, event string, mq *candidate.MatrixQualification, totals *runrecord.Totals, defaults map[string]string, notes []string) string {
 	w := &receipt{}
 	w.header(t, event)
+	w.recoveryNotes(notes)
 	w.features(t, defaults)
 	w.configurations(t, mq)
 	w.failing(t)
@@ -84,9 +85,13 @@ func (w *receipt) header(t *trainRow, event string) {
 		w.linef("- candidate: %s, artifact %s", code(t.Candidate.SHA, 80), code(t.Candidate.Artifact, 80))
 		w.linef("- policy revision: %s, install revision: %s", code(t.Policy.Revision, 80), code(t.Policy.InstallRevision, 80))
 	}
-	if t.ProposalRef != "" {
+	switch {
+	case t.Kind == kindReplacement || t.Kind == kindProbe:
+		// A train of a recovery runs an explicit configuration derived from the failed train, not the factory default.
+		w.linef("- configuration: recovery %s of %s, exact manifest %s", markdown.Escape(t.Kind, 32), code(t.Recovery, 200), code(t.Legs[string(candidate.LegExact)], 200))
+	case t.ProposalRef != "":
 		w.linef("- proposal: %s", markdown.Escape(t.ProposalRef, idLimit))
-	} else {
+	default:
 		w.linef("- proposal: factory default: accepted switches on")
 	}
 }

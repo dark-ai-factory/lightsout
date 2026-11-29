@@ -115,10 +115,10 @@
           "maximum": 1000
         },
         "inverseRetries": {
-          "description": "Inverse repair retries (REC-3). Default 3.",
+          "description": "Inverse repair retries (REC-3). Default 3, at most 7: the recovery row keeps eight attempts of the inverse change.",
           "type": "integer",
           "minimum": 1,
-          "maximum": 1000
+          "maximum": 7
         },
         "sameGateFailures": {
           "description": "Consecutive failures of the same gate before stopping (COST-4). The PRD gives no number: required.",

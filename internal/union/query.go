@@ -167,6 +167,7 @@ func (s *Service) poll(ctx context.Context) error {
 	var errs []error
 	for _, name := range s.d.Repos.Repositories() {
 		repo := forge.RepoID(name)
+		var corrupt error
 		err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
 			held, err := getRow(ctx, tx, scheduleRowID(repo))
 			if err != nil {
@@ -175,10 +176,16 @@ func (s *Service) poll(ctx context.Context) error {
 			due := true
 			if held.exists {
 				sched, derr := s.decodeSchedule(held, repo)
-				if derr != nil {
+				switch {
+				case errors.Is(derr, ErrCorrupt):
+					// A damaged schedule is rebuilt by the re-read, which stops the line (REC-4): wake it, commit the
+					// wake, and report the damage once.
+					corrupt = derr
+				case derr != nil:
 					return derr
+				default:
+					due = !sched.After.After(s.now())
 				}
-				due = !sched.After.After(s.now())
 			}
 			if !due {
 				return nil
@@ -188,6 +195,9 @@ func (s *Service) poll(ctx context.Context) error {
 			}
 			return nil
 		})
+		if err == nil && corrupt != nil {
+			err = corrupt
+		}
 		if err != nil {
 			// One repository's failure does not stop the others from being woken.
 			errs = append(errs, fmt.Errorf("poll union of %s: %w", repo, err))

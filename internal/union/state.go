@@ -6,10 +6,12 @@ package union
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"time"
 
@@ -53,6 +55,9 @@ const (
 	reasonLeftOutNotSwitchable = "switch-not-switchable"
 	// reasonLeftOutPlanMismatch leaves a feature out whose plan is not the plan of the issue it was accepted under.
 	reasonLeftOutPlanMismatch = "plan-mismatch"
+	// reasonLeftOutEjected leaves out a member whose latest Acceptance run is the one a recovery ejected for breaking a
+	// train: it joins again only under a new run (REC-1).
+	reasonLeftOutEjected = "ejected-by-recovery"
 	// reasonProposalRejected is recorded on a train whose candidate rejected the proposal it was asked to carry:
 	// the train ran without it, and the proposal is consumed.
 	reasonProposalRejected = "proposal-rejected"
@@ -84,6 +89,60 @@ type scheduleRow struct {
 	ExpandPending       []expandEntry   `json:"expand_pending"`
 	Finished            []finishedEntry `json:"finished"`
 	ContractAssignments []assignment    `json:"contract_assignments"`
+	// Recovery is the ID of the recovery in progress, or "" (REC-1, REC-2). While it is set no new train is started.
+	Recovery string `json:"recovery,omitempty"`
+	// Stop is why the line is stopped, or nil (REC-4). It stays until a train qualifies.
+	Stop *lineStop `json:"stop,omitempty"`
+	// LastEligible is the newest train that qualified (never a probe): the base of an unflagged recovery.
+	LastEligible *eligible `json:"last_eligible,omitempty"`
+	// Epoch is 32 lowercase hex digits drawn when the schedule was created: it is part of every external key of a train
+	// started under it, so a schedule rebuilt after a lost store never repeats a key (REC-4).
+	Epoch string `json:"epoch,omitempty"`
+	// Owed are the recoveries whose ejections were decided but whose receipts and labels are not posted yet (REC-1,
+	// REC-2): a later re-read posts them, after the decision is committed, and then clears the entry.
+	Owed []string `json:"owed,omitempty"`
+}
+
+// lineStop is a stopped line: the failed train, the recovery that gave up, the fixed reason code and the inputs the
+// stop was made on, so that a changed candidate or policy starts a new train (REC-4).
+type lineStop struct {
+	Train        string       `json:"train,omitempty"`
+	Recovery     string       `json:"recovery,omitempty"`
+	Reason       string       `json:"reason,omitempty"`
+	Since        time.Time    `json:"since,omitempty"`
+	Candidate    candidateRow `json:"candidate,omitempty"`
+	Policy       policyRow    `json:"policy,omitempty"`
+	LastEligible string       `json:"last_eligible,omitempty"`
+	Paged        bool         `json:"paged,omitempty"`
+	// FailingChecks are the check IDs of the train that caused the stop, fixed when it was made: the page names them
+	// whatever later happens to the recovery row (REC-4).
+	FailingChecks []string `json:"failing_checks,omitempty"`
+	// Resumed are the inputs of the last train started while stopped that ended blocked: the same inputs are not tried
+	// again (REC-4).
+	Resumed *resumeInputs `json:"resumed,omitempty"`
+}
+
+// resumeInputs are the candidate and policy a train ran on.
+type resumeInputs struct {
+	Candidate candidateRow `json:"candidate"`
+	Policy    policyRow    `json:"policy"`
+}
+
+// sameInputs reports whether the candidate and policy are the ones the stop was made on, or the last a resume tried.
+func (st *lineStop) sameInputs(c candidateRow, p policyRow) bool {
+	if c == st.Candidate && p == st.Policy {
+		return true
+	}
+	return st.Resumed != nil && c == st.Resumed.Candidate && p == st.Resumed.Policy
+}
+
+// eligible is a train that qualified: what a later recovery takes as its known good base.
+type eligible struct {
+	Train     string       `json:"train,omitempty"`
+	Seq       int          `json:"seq,omitempty"`
+	Candidate candidateRow `json:"candidate,omitempty"`
+	Policy    policyRow    `json:"policy,omitempty"`
+	Exact     string       `json:"exact,omitempty"`
 }
 
 type lastRun struct {
@@ -148,6 +207,8 @@ type finishedEntry struct {
 	Features  []string `json:"features"`
 	// Qualified are the positions in Features of the features the train qualified.
 	Qualified []int `json:"qualified"`
+	// Kind is "" for a normal train and kindReplacement for a replacement: a replacement is no evidence of an expand.
+	Kind string `json:"kind,omitempty"`
 }
 
 // qualRow is the durable row of an exact manifest of a qualified train. It is written once, by the earliest train.
@@ -166,6 +227,8 @@ type featureRow struct {
 	Verdict   string `json:"verdict"`
 	RunID     string `json:"run_id"`
 	Qualified bool   `json:"qualified"`
+	// Ejected says a recovery left the feature out of the train that qualified, because it broke the failed one.
+	Ejected bool `json:"ejected,omitempty"`
 }
 
 type assignment struct {
@@ -206,7 +269,23 @@ type trainRow struct {
 	// leg set on and whose Acceptance still passed, under the same run, when the train finished (PIP-5, PIP-14).
 	QualifiedFeatures []string `json:"qualified_features"`
 	CostRecorded      bool     `json:"cost_recorded"`
+	// Kind is "" for a normal train, kindProbe or kindReplacement for a train of a recovery (REC-1, REC-2).
+	Kind string `json:"kind,omitempty"`
+	// Recovery is the ID of the recovery a probe or replacement belongs to, and the failed train's own once it began one.
+	Recovery string `json:"recovery,omitempty"`
+	// Ejects are the nodes of the features a replacement leaves out because they broke the failed train.
+	Ejects []string `json:"ejects,omitempty"`
+	// RecoveryStarted says this train blocked and began a recovery.
+	RecoveryStarted bool `json:"recovery_started,omitempty"`
+	// Epoch is the schedule's epoch when the train was drafted: it is in the train's job keys and receipt markers.
+	Epoch string `json:"epoch,omitempty"`
 }
+
+// Kinds of train.
+const (
+	kindProbe       = "probe"
+	kindReplacement = "replacement"
+)
 
 type trainFeature struct {
 	Node                string `json:"node"`
@@ -339,34 +418,111 @@ func nonNilOf[T any](s []T) []T {
 	return s
 }
 
-// decodeSchedule reads the schedule row, or returns a fresh one when there is none.
+// errRebuild marks an [ErrCorrupt] schedule row that is genuinely damaged (it is not JSON, has a field of the wrong
+// type, or breaks a shape or limit of the version it claims): the re-read rebuilds it and stops the line (REC-4). A row
+// that is well formed but unknown to this version fails closed instead, and is never rebuilt.
+var errRebuild = errors.New("union: damaged schedule row")
+
+// decodeSchedule reads the schedule row, or returns a fresh one when there is none. It draws no randomness for a row
+// that exists: a schedule written before epochs keeps its old key formats until a re-read that writes gives it one
+// (see [reread.ensureEpoch]).
 func (s *Service) decodeSchedule(h heldRow, repo forge.RepoID) (scheduleRow, error) {
 	if !h.exists {
-		fresh := scheduleRow{V: payloadVersion, Repo: string(repo)}
-		fresh.normalize()
-		return fresh, nil
+		return s.freshSchedule(repo)
+	}
+	broken := func(format string, args ...any) (scheduleRow, error) {
+		return scheduleRow{}, fmt.Errorf("%w: %w: row %s: %s", ErrCorrupt, errRebuild, h.row.ID, fmt.Sprintf(format, args...))
+	}
+	// A lax decode first tells a row that is well formed but not this version's (a field or a version this code does
+	// not know) from one that is broken. Only the second is rebuilt.
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(h.row.Payload, &probe); err != nil {
+		return broken("%v", err)
+	}
+	// A row with no version, a null one or one that is not an integer is broken, and is rebuilt. An explicit integer that
+	// is not this version's is a row of another version, which fails closed and is never overwritten.
+	var version int
+	raw, ok := probe["v"]
+	if !ok || string(bytes.TrimSpace(raw)) == "null" {
+		return broken("no version")
+	}
+	if err := json.Unmarshal(raw, &version); err != nil {
+		return broken("%v", err)
+	}
+	if version != payloadVersion {
+		return scheduleRow{}, fmt.Errorf("%w: row %s has schema version %d, not %d", ErrCorrupt, h.row.ID, version, payloadVersion)
 	}
 	var r scheduleRow
-	if err := decodeStrict(h.row.Payload, &r); err != nil {
-		return scheduleRow{}, fmt.Errorf("%w: row %s: %w", ErrCorrupt, h.row.ID, err)
+	if err := json.Unmarshal(h.row.Payload, &r); err != nil {
+		return broken("%v", err)
+	}
+	var known scheduleRow
+	if err := decodeStrict(h.row.Payload, &known); err != nil {
+		return scheduleRow{}, fmt.Errorf("%w: row %s has a field this version does not know: %w", ErrCorrupt, h.row.ID, err)
 	}
 	switch {
-	case r.V != payloadVersion || r.Repo != string(repo):
-		return scheduleRow{}, fmt.Errorf("%w: row %s names another repository or version", ErrCorrupt, h.row.ID)
+	case r.Repo != string(repo):
+		return broken("names another repository")
 	case r.Seq < 0 || len(r.Pending) > DefaultMaxPending || len(r.Proposals) > DefaultMaxProposals ||
 		r.unresolvedExpand() > DefaultMaxExpand || len(r.ExpandPending)-r.unresolvedExpand() > MaxResolvedExpand ||
 		len(r.Finished) > MaxFinished || len(r.ContractAssignments) > MaxAssignments:
-		return scheduleRow{}, fmt.Errorf("%w: row %s is over a limit", ErrCorrupt, h.row.ID)
+		return broken("over a limit")
 	}
 	seen := map[string]bool{}
 	for _, e := range r.Pending {
 		if seen[e.Node] {
-			return scheduleRow{}, fmt.Errorf("%w: row %s lists a feature twice", ErrCorrupt, h.row.ID)
+			return broken("lists a feature twice")
 		}
 		seen[e.Node] = true
 	}
+	if err := r.checkRecoveryFields(h.row.ID); err != nil {
+		return scheduleRow{}, fmt.Errorf("%w: %w", errRebuild, err)
+	}
 	r.normalize()
 	return r, nil
+}
+
+// freshSchedule is a schedule with nothing in it and a new epoch.
+func (s *Service) freshSchedule(repo forge.RepoID) (scheduleRow, error) {
+	fresh := scheduleRow{V: payloadVersion, Repo: string(repo)}
+	var err error
+	if fresh.Epoch, err = s.newEpoch(); err != nil {
+		return scheduleRow{}, err
+	}
+	fresh.normalize()
+	return fresh, nil
+}
+
+// newEpoch draws 16 bytes from the injected source: 32 lowercase hex digits.
+func (s *Service) newEpoch() (string, error) {
+	var b [16]byte
+	if _, err := io.ReadFull(s.d.Rand, b[:]); err != nil {
+		return "", fmt.Errorf("draw an epoch: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+var epochPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// checkRecoveryFields validates the fields recovery added to the schedule row.
+func (r *scheduleRow) checkRecoveryFields(id string) error {
+	bad := func(what string) error { return fmt.Errorf("%w: row %s has a bad %s", ErrCorrupt, id, what) }
+	switch {
+	case r.Epoch != "" && !epochPattern.MatchString(r.Epoch):
+		return bad("epoch")
+	case r.Stop != nil && (!stopReasonOK(r.Stop.Reason) || len(r.Stop.Train) > store.MaxKeyBytes || len(r.Stop.Recovery) > store.MaxKeyBytes ||
+		len(r.Stop.LastEligible) > store.MaxKeyBytes):
+		return bad("stop")
+	case r.Stop != nil && (len(r.Stop.FailingChecks) > maxFailingChecks || slices.ContainsFunc(r.Stop.FailingChecks, func(c string) bool { return len(c) > maxCheckText })):
+		return bad("stop")
+	case len(r.Owed) > MaxOwed || slices.ContainsFunc(r.Owed, func(id string) bool { return len(id) > store.MaxKeyBytes }):
+		return bad("owed list")
+	case r.LastEligible != nil && (r.LastEligible.Seq < 1 || len(r.LastEligible.Train) > store.MaxKeyBytes || len(r.LastEligible.Exact) > store.MaxKeyBytes):
+		return bad("last eligible train")
+	case len(r.Recovery) > store.MaxKeyBytes:
+		return bad("recovery")
+	}
+	return nil
 }
 
 func (r *scheduleRow) pendingIndex(node string) int {
@@ -432,6 +588,15 @@ func (s *Service) decodeTrain(h heldRow, repo forge.RepoID, seq int) (trainRow, 
 	case stateRunning, stateQualified, stateBlocked, stateAborted, stateSkipped:
 	default:
 		return trainRow{}, fmt.Errorf("%w: row %s has an unknown state", ErrCorrupt, h.row.ID)
+	}
+	switch r.Kind {
+	case "", kindProbe, kindReplacement:
+	default:
+		return trainRow{}, fmt.Errorf("%w: row %s has an unknown kind", ErrCorrupt, h.row.ID)
+	}
+	if (r.Epoch != "" && !epochPattern.MatchString(r.Epoch)) || len(r.Ejects) > MaxTrainFeatures || len(r.Recovery) > store.MaxKeyBytes ||
+		(r.Kind == "" && len(r.Ejects) > 0) || (r.Kind != "" && r.Recovery == "") {
+		return trainRow{}, fmt.Errorf("%w: row %s has bad recovery fields", ErrCorrupt, h.row.ID)
 	}
 	// A train that ran, or finished judged, always has a matrix with its release-defaults and exact manifests: a row
 	// without them must never read as qualified (PIP-5).

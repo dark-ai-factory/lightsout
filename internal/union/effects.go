@@ -22,12 +22,23 @@ const (
 	labelRunning   = "running"
 	labelQualified = "qualified"
 	labelBlocked   = "blocked"
-	labelClear     = "-"
+	// labelEjected marks a feature (or change) a recovery left out of the train that qualified (REC-1, REC-2).
+	labelEjected = "ejected"
+	labelClear   = "-"
 )
 
 // markerLine is the first line of a receipt. train is a train ID and event a fixed word.
 func markerLine(train, event string) string {
 	return "<!-- lightsout:union:" + train + ":" + event + " -->"
+}
+
+// markerID is the train as a receipt marker names it: the train ID, and for a train drafted under an epoch the epoch
+// after an @ (REC-4), so a rebuilt schedule that reuses a train ID never finds the old receipt.
+func (t *trainRow) markerID() string {
+	if t.Epoch == "" {
+		return t.ID
+	}
+	return t.ID + "@" + t.Epoch
 }
 
 // uniformLabel gives every feature of the train the same label.
@@ -47,7 +58,7 @@ func (r *reread) announce(ctx context.Context, t *trainRow, event string, labels
 	if len(t.Features) == 0 {
 		return nil
 	}
-	body := r.s.render(t, event, mq, totals, r.releaseDefaults(t))
+	body := r.s.render(t, event, mq, totals, r.releaseDefaults(t), r.notes[t.ID])
 	for _, f := range t.Features {
 		issue, err := r.s.d.Forge.GetIssue(ctx, r.repo, f.Number)
 		if errors.Is(err, forge.ErrNotFound) {
@@ -59,7 +70,7 @@ func (r *reread) announce(ctx context.Context, t *trainRow, event string, labels
 		if issue.IsPullRequest || issue.NodeID != f.Node {
 			continue
 		}
-		if perr := r.s.postReceipt(ctx, r.repo, f.Number, markerLine(t.ID, event), body); perr != nil {
+		if perr := r.s.postReceipt(ctx, r.repo, f.Number, markerLine(t.markerID(), event), body); perr != nil {
 			return perr
 		}
 		if label := labels[f.Node]; label != "" {

@@ -60,7 +60,7 @@ func (r *reread) advance(ctx context.Context) error {
 		return derr
 	}
 	r.fence = t.Policy.Revision
-	if first {
+	if first && t.Kind != kindProbe {
 		// The train row was written running with no jobs: its first attempts were just sent, and the receipt that
 		// says so is posted now, after the row that makes them the train's own.
 		if aerr := r.announce(ctx, t, "running", uniformLabel(t, labelRunning), nil, nil); aerr != nil {
@@ -70,6 +70,9 @@ func (r *reread) advance(ctx context.Context) error {
 	if inFlight(t.Jobs) {
 		r.wait()
 		return nil
+	}
+	if t.Kind == kindProbe {
+		return r.judgeProbe(ctx, lt, view)
 	}
 	mq := candidate.QualifyMatrix(lt.matrix, view.Effective, resultsOf(lt))
 	switch mq.Verdict {
@@ -118,6 +121,10 @@ func (r *reread) drive(ctx context.Context, lt *loadedTrain) error {
 	manifests := lt.matrix.Manifests()
 	for i := range manifests {
 		m := manifests[i]
+		if lt.row.Kind == kindProbe && m.ID() != r.probeManifest(lt) {
+			// A probe is judged on one leg alone: only that manifest is dispatched (REC-1, REC-2).
+			continue
+		}
 		gates := m.Policy().UnionGates
 		for k := range gates {
 			if !gates[k].Mandatory {
@@ -157,7 +164,7 @@ func (r *reread) step(ctx context.Context, lt *loadedTrain, m candidate.Manifest
 
 func (r *reread) jobOf(lt *loadedTrain, m candidate.Manifest, g contract.GateRef, attempt int) Job {
 	return Job{
-		Key: jobKey(lt.row.ID, m.ID(), g, attempt), Train: lt.row.ID, Repo: r.repo, Manifest: m.ID(),
+		Key: jobKey(lt.row.Epoch, lt.row.ID, m.ID(), g, attempt), Train: lt.row.ID, Repo: r.repo, Manifest: m.ID(),
 		Legs: lt.matrix.LegsOf(m.ID()), Source: m.Source(), Artifact: m.ArtifactDigest(), Configuration: m.Configuration(),
 		Flags: m.Flags(), Gate: g, Attempt: attempt,
 	}
@@ -220,7 +227,7 @@ func ranThisJob(mismatched string) bool {
 // judge checks an execution against the job it answers. What CI says is untrusted: an execution of another gate,
 // source, artifact or configuration (a job of the execution that ran on another commit or in another repository
 // included), a conclusion only the factory may record, a success with no live successful job behind it or with a
-// superseded-by that names no job of the execution, or evidence that is not clean text is a mismatch with the
+// superseded-by that names no job of the execution, a failure with no live failing job behind it, or evidence that is not clean text is a mismatch with the
 // factory's own evidence, and never a pass (PIP-2, CON-4, SEC-11).
 func judge(repo forge.RepoID, m candidate.Manifest, g contract.GateRef, ex Execution) (candidate.Conclusion, string, string) {
 	mismatch := func(why string) (candidate.Conclusion, string, string) {
@@ -261,6 +268,13 @@ func judge(repo forge.RepoID, m candidate.Manifest, g contract.GateRef, ex Execu
 		return j.SupersededBy == "" && j.Conclusion == forge.ConclusionSuccess
 	}) {
 		// A success needs a live successful job behind it: none, or only superseded ones, is nothing that ran (PIP-2).
+		return mismatch("conclusion")
+	}
+	if ex.Conclusion == candidate.ConclusionFailure && !slices.ContainsFunc(ex.Jobs, func(j forge.JobExecution) bool {
+		return j.SupersededBy == "" && j.Conclusion == forge.ConclusionFailure
+	}) {
+		// A failure needs a live failing job behind it, as a success needs a live successful one: a failure with none
+		// still blocks, but it is no evidence about the code, and never starts a recovery (SEC-11, REC-1, REC-2).
 		return mismatch("conclusion")
 	}
 	for i := range ex.Jobs {
@@ -329,7 +343,25 @@ func (r *reread) complete(ctx context.Context, lt *loadedTrain, mq candidate.Mat
 		}
 	}
 	t.QualifiedFeatures = slices.Sorted(maps.Keys(qualified))
-	if err := r.settleQueues(ctx, t, exact, qualified, lost); err != nil {
+	// A blocked train that no stop or recovery is on is classified by the gates that definitely failed (REC-1, REC-2).
+	class := recoveryNone
+	// A train from before epochs (WI-27) has no epoch: its recorded failures predate the live-failing-job rule, so they
+	// are not definite evidence and it is carried as before.
+	if t.State == stateBlocked && t.Kind == "" && t.Epoch != "" && r.sched.Stop == nil && r.sched.Recovery == "" {
+		class = classify(lt, mq)
+	}
+	if st := r.sched.Stop; st != nil && t.State == stateBlocked && t.Kind == "" {
+		// A train started while the line is stopped that blocks again: its inputs are not tried again (REC-4).
+		st.Resumed = &resumeInputs{Candidate: t.Candidate, Policy: t.Policy}
+	}
+	// The proposal the train ran is consumed below, but an unflagged recovery replays it as it was queued: the values the
+	// proposer set, not the ones the exact manifest happens to fix.
+	var prop *proposalEntry
+	if i := slices.IndexFunc(r.sched.Proposals, func(p proposalEntry) bool { return t.ProposalRef != "" && p.Ref == t.ProposalRef }); i >= 0 {
+		p := r.sched.Proposals[i]
+		prop = &p
+	}
+	if err := r.settleQueues(ctx, t, exact, qualified, lost, class == recoverySwitched || class == recoveryUnflagged); err != nil {
 		return err
 	}
 	if proposalRejected {
@@ -357,7 +389,18 @@ func (r *reread) complete(ctx context.Context, lt *loadedTrain, mq candidate.Mat
 	}
 	r.fence = t.Policy.Revision
 	r.record(t, from)
-	return r.announce(ctx, t, t.State, labels, &mq, totals)
+	switch {
+	case class == recoverySwitched || class == recoveryUnflagged:
+		if berr := r.beginRecovery(ctx, lt, mq, class, prop); berr != nil {
+			return berr
+		}
+	case t.State == stateQualified:
+		r.markEligible(lt, exact)
+	}
+	if aerr := r.announce(ctx, t, t.State, labels, &mq, totals); aerr != nil {
+		return aerr
+	}
+	return r.afterComplete(ctx, lt, mq, class)
 }
 
 // settleQueues moves what the finished train carried out of the schedule's queues. A qualified train qualifies the
@@ -366,7 +409,7 @@ func (r *reread) complete(ctx context.Context, lt *loadedTrain, mq candidate.Mat
 // so it does not start a train of its own for nothing. A blocked train carries its features. Each feature that stays
 // counts the train; at [maxCarried] it is parked, so a feature whose switch breaks a gate cannot block every later
 // train that carries it (P6). The proposal the train used is consumed.
-func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qualified, lost map[string]bool) error {
+func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qualified, lost map[string]bool, recovering bool) error {
 	// Features of the train that still have their run: the same run that joined it.
 	inTrain := func(e pendingEntry) bool {
 		return slices.ContainsFunc(t.Features, func(f trainFeature) bool { return f.Node == e.Node && f.RunID == e.RunID })
@@ -378,11 +421,14 @@ func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qu
 			if e := &r.sched.Pending[i]; inTrain(*e) && !lost[e.Node] {
 				e.Train = t.ID
 				e.Finished++
+				r.carried[e.Node] = true
 			}
 		}
 		for i := range r.sched.ExpandPending {
 			e := &r.sched.ExpandPending[i]
-			if e.Train != "" {
+			if e.Train != "" || t.Kind != "" {
+				// A replacement is no evidence of an expand (see [Service.ExpandEvidence]): the merge stays queued for
+				// the next train of the queue's own work.
 				continue
 			}
 			ok, err := r.s.d.Ancestry.Contains(ctx, r.repo, e.ExpandMerge, t.Candidate.SHA)
@@ -397,13 +443,15 @@ func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qu
 		r.qualWrites = append(r.qualWrites, qualWrite{manifest: exact, seq: t.Seq})
 	case stateBlocked:
 		for i := range r.sched.Pending {
-			if e := &r.sched.Pending[i]; inTrain(*e) {
+			// A train that began a recovery carries nothing yet: its features count it when the recovery ends in a stop.
+			if e := &r.sched.Pending[i]; inTrain(*e) && !recovering {
 				e.Train = t.ID
 				e.Finished++
+				r.carried[e.Node] = true
 			}
 		}
 	}
-	if err := r.parkCarried(ctx, t); err != nil {
+	if err := r.parkCarried(ctx, t.ID); err != nil {
 		return err
 	}
 	if t.ProposalRef != "" {
@@ -418,7 +466,7 @@ const maxCarried = 2
 // parkCarried removes from the queue each feature that reached [maxCarried], audits it and pages the owner once for
 // it. Its feature row keeps the last verdict, so its qualification and label stay as they were. A new Acceptance run
 // adds it again. The page is idempotent by key, so a re-read that runs again pages nothing new.
-func (r *reread) parkCarried(ctx context.Context, t *trainRow) error {
+func (r *reread) parkCarried(ctx context.Context, trainID string) error {
 	var parked []pendingEntry
 	r.sched.Pending = nonNilOf(slices.DeleteFunc(r.sched.Pending, func(e pendingEntry) bool {
 		if e.Finished < maxCarried {
@@ -428,8 +476,8 @@ func (r *reread) parkCarried(ctx context.Context, t *trainRow) error {
 		return true
 	}))
 	for _, e := range parked {
-		r.audits = append(r.audits, r.featureRecord("feature-parked", t.ID, map[string]string{
-			"node": e.Node, "number": strconv.Itoa(e.Number), "run": e.RunID, "train": t.ID,
+		r.audits = append(r.audits, r.featureRecord("feature-parked", trainID, map[string]string{
+			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), "run": e.RunID, "train": trainID,
 		}))
 		sum := sha256.Sum256([]byte(e.Node))
 		key := "union-page:feature-parked:" + repoHex(r.repo) + ":" + hex.EncodeToString(sum[:]) + ":" + e.RunID
@@ -443,7 +491,7 @@ func (r *reread) parkCarried(ctx context.Context, t *trainRow) error {
 // indexFinished adds the train to the schedule's index of finished trains, a cache, and queues the durable row of each
 // of its features.
 func (r *reread) indexFinished(t *trainRow, exact string, qualified map[string]bool) {
-	fin := finishedEntry{ID: t.ID, Seq: t.Seq, Candidate: t.Candidate.SHA, Verdict: t.State, Exact: exact}
+	fin := finishedEntry{ID: t.ID, Seq: t.Seq, Candidate: t.Candidate.SHA, Verdict: t.State, Exact: exact, Kind: t.Kind}
 	for _, f := range t.Features {
 		fin.Features = append(fin.Features, f.Node)
 		r.featWrites = append(r.featWrites, featureRow{V: payloadVersion, Node: f.Node, Seq: t.Seq, Verdict: t.State, RunID: f.RunID, Qualified: qualified[f.Node]})
@@ -515,6 +563,9 @@ func setsOn(lt *loadedTrain, f trainFeature) bool {
 // The slot is given back, the inputs are remembered, the owner is paged once and the running label is removed.
 func (r *reread) abortRunning(ctx context.Context, lt *loadedTrain, reason string) error {
 	t := &lt.row
+	if t.Kind != "" {
+		return r.abortRecoveryTrain(ctx, lt, reason)
+	}
 	from := t.State
 	t.State, t.Reason, t.Finished = stateAborted, reason, r.now
 	r.sched.Current = ""

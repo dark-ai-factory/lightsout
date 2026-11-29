@@ -75,14 +75,45 @@ func seqOf(repo forge.RepoID, train string) (int, bool) {
 	return n, true
 }
 
-// jobKey is the idempotency key of one attempt of one gate for one manifest of one train.
-func jobKey(train, manifest string, g contract.GateRef, attempt int) string {
+// recoveryRowID is the row of the recovery of the failed train with the sequence number. Both IDs fit [store.MaxKeyBytes].
+//
+//	recovery row    rec:<repohex>:<seq>
+//	recovery ID     r:<repohex>:<seq>
+func recoveryRowID(repo forge.RepoID, seq int) string {
+	return "rec:" + repoHex(repo) + ":" + strconv.Itoa(seq)
+}
+
+func recoveryID(repo forge.RepoID, seq int) string {
+	return "r:" + repoHex(repo) + ":" + strconv.Itoa(seq)
+}
+
+// recoverySeqOf parses the failed train's sequence number out of a recovery ID of the repository.
+func recoverySeqOf(repo forge.RepoID, id string) (int, bool) {
+	rest, ok := strings.CutPrefix(id, "r:"+repoHex(repo)+":")
+	if !ok || rest == "" || (len(rest) > 1 && rest[0] == '0') || len(rest) > 10 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 1 || n > math.MaxInt32 || strconv.Itoa(n) != rest {
+		return 0, false
+	}
+	return n, true
+}
+
+// jobKey is the idempotency key of one attempt of one gate for one manifest of one train. A train drafted under an
+// epoch has it in the key (REC-4); one drafted before epochs keeps the exact format it was dispatched under, so a
+// running train is never dispatched twice by an upgrade.
+func jobKey(epoch, train, manifest string, g contract.GateRef, attempt int) string {
 	h := sha256.New()
 	for _, f := range []string{g.ProducerID, string(g.WorkflowID), g.WorkflowRevision, g.CheckID} {
 		h.Write(binary.AppendUvarint(nil, uint64(len(f))))
 		h.Write([]byte(f))
 	}
-	return "union:" + train + ":" + manifest + ":" + hex.EncodeToString(h.Sum(nil)) + ":" + strconv.Itoa(attempt)
+	prefix := "union:"
+	if epoch != "" {
+		prefix += epoch + ":"
+	}
+	return prefix + train + ":" + manifest + ":" + hex.EncodeToString(h.Sum(nil)) + ":" + strconv.Itoa(attempt)
 }
 
 // legNames are the legs as the rows spell them.
