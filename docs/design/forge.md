@@ -161,7 +161,7 @@ control plane checks this when it assigns, and WI-30 checks it on the real write
 - **No merge:** no pusher can merge or enqueue. It has no such methods, and the suite asserts it doesn't implement `MergeQueue`.
 - **Head follows:** a push, or any other move of a branch, updates the head of every open PR on that branch (in any repo, for forks), and takes a queued one out of the queue.
 - **Trusted base:** assigning a change binds a trusted base, the base branch head the control plane chose. It must be an existing commit of the repo (ErrInvalid otherwise).
-  - Every push must descend from it. A first push on an orphan commit, or on a parent that doesn't descend from the base (for example a fork PR head copied into the repo), is `ErrForbidden`, and the ref isn't created.
+  - Every push must descend from it. The first push, which creates the ref, must have the trusted base itself as its parent: a parent that is a descendant of the base (another change's head, say) is `ErrForbidden` too, and the ref isn't created. A first push on an orphan commit, or on a parent that doesn't descend from the base (for example a fork PR head copied into the repo), is `ErrForbidden`, and the ref isn't created.
   - The policy is evaluated over every path that differs between the trusted base and the new commit's tree (added, removed, changed and mode-changed), never over the paths the change lists.
     A parent that already carries a forbidden change from an earlier commit is therefore refused whatever the push lists.
 - **Push policy:** binding takes a `PushPolicy`, which the control plane builds.
@@ -179,6 +179,12 @@ control plane checks this when it assigns, and WI-30 checks it on the real write
 - **Input:**
   - A path with a segment that is `.git` on any common file system is ErrForbidden in `Push` and `CommitTree`: any case, trailing dots and spaces, an NTFS stream suffix, the `git~1` 8.3 name, and HFS-ignorable code points (U+200C-U+200F, U+202A-U+202E, U+206A-U+206F, U+FEFF). `gittree.New` still allows one so `contract.Load` can detect a nested repo with CodeForeignTree.
   - `ErrInvalid` covers an empty change, a duplicate path, a delete of a missing file and a write below a non-directory. A write below a symlink is ErrSymlink.
+
+- **Refusal contract:** when `forge.IsPushRefusal(err)` is true, this invocation caused no ref transition (objects it uploaded may remain). An implementation returns such a refusal as a single chain to one sentinel (`ErrConflict`, `ErrForbidden`, `ErrInvalid`, `ErrTooLarge`, `ErrSymlink`, `ErrNotFound` or `ErrUnsupported`) and never joins errors.
+  - `IsPushRefusal` walks one `errors.Unwrap` chain. It is false for a context error, a `*RateLimitError`, `ErrIncomplete` and any joined error.
+  - An outcome the implementation cannot prove is `*forge.UnresolvedPushError`, which matches `ErrIncomplete` only (never its cause). The caller resolves where the ref is by reading it.
+  - `internal/forge/pushrule` holds the rules the fake and the GitHub adapter share: change-ID and ref checks, `.git` and workflow paths, `CheckPath`, `Apply` and `Diff`.
+  - The policy diff is computed by path from the tree listings (`Diff(base, new)`, over non-tree entries), so a rename is both its paths and a mode-only change is a change.
 
 WI-30 enforces the same scoping on the real write path through credentials and egress. A fake-only denial does not satisfy SEC-2/3 by itself.
 

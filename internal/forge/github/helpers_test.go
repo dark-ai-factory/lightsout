@@ -74,9 +74,32 @@ func (f *fixtureServer) serve(w http.ResponseWriter, r *http.Request) {
 
 // on registers a handler for an exact escaped path.
 func (f *fixtureServer) on(path string, h http.HandlerFunc) {
+	if id, ok := strings.CutPrefix(path, repoAPI+"/git/trees/"); ok {
+		h = echoTreeID(id, h)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.handlers[path] = h
+}
+
+// echoTreeID fills in the tree ID that [treeJSON] leaves as a placeholder, as GitHub answers a tree under the ID asked for.
+func echoTreeID(id string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h(treeIDWriter{ResponseWriter: w, id: id}, r)
+	}
+}
+
+type treeIDWriter struct {
+	http.ResponseWriter
+	id string
+}
+
+func (w treeIDWriter) Write(b []byte) (int, error) {
+	out := strings.Replace(string(b), `{"sha":"x","truncated"`, `{"sha":"`+w.id+`","truncated"`, 1)
+	if _, err := w.ResponseWriter.Write([]byte(out)); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }
 
 // json serves a fixture: a file under testdata (when body ends in .json) or the literal JSON text.

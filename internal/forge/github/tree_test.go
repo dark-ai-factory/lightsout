@@ -295,3 +295,89 @@ func TestResolveRef(t *testing.T) { // INTG-1
 		t.Errorf("ResolveRef(empty segment) error = %v, want ErrInvalid", err)
 	}
 }
+
+func TestTreeListingFaults(t *testing.T) { // SEC-1
+	t.Parallel()
+	t.Run("a duplicate path in a base listing", func(t *testing.T) {
+		t.Parallel()
+		f := newFixtureServer(t)
+		f.commit(sha1a, sha1b)
+		f.json(repoAPI+"/git/trees/"+sha1b, treeJSON(false,
+			entry{"a", "100644", "blob", sha1c, 1}, entry{"a", "120000", "blob", sha1c, 1}))
+		if tree, err := f.client().Tree(t.Context(), repoID, sha1a); !errors.Is(err, forge.ErrIncomplete) || tree != nil {
+			t.Fatalf("Tree = %v, %v, want ErrIncomplete", tree, err)
+		}
+	})
+	t.Run("a listing under another tree's ID", func(t *testing.T) {
+		t.Parallel()
+		f := newFixtureServer(t)
+		f.commit(sha1a, sha1b)
+		f.on(repoAPI+"/git/trees/"+sha1b, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"sha":"` + sha1c + `","truncated":false,"tree":[]}`))
+		})
+		if tree, err := f.client().Tree(t.Context(), repoID, sha1a); !errors.Is(err, forge.ErrIncomplete) || tree != nil {
+			t.Fatalf("Tree = %v, %v, want ErrIncomplete", tree, err)
+		}
+	})
+	// GitHub always sends both the listing and the truncation flag; a missing one is not an empty tree (SEC-1).
+	for name, body := range map[string]string{
+		"no tree key":         `{"sha":"` + sha1b + `","truncated":false}`,
+		"tree null":           `{"sha":"` + sha1b + `","truncated":false,"tree":null}`,
+		"no truncated key":    `{"sha":"` + sha1b + `","tree":[]}`,
+		"explicit empty tree": `{"sha":"` + sha1b + `","truncated":false,"tree":[]}`,
+	} {
+		wantErr := name != "explicit empty tree"
+		check := func(t *testing.T, tree fs.FS, err error) {
+			t.Helper()
+			if wantErr && (!errors.Is(err, forge.ErrIncomplete) || tree != nil) {
+				t.Fatalf("Tree = %v, %v, want ErrIncomplete", tree, err)
+			}
+			if !wantErr && err != nil {
+				t.Fatalf("Tree: %v", err)
+			}
+		}
+		t.Run("recursive answer, "+name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixtureServer(t)
+			f.commit(sha1a, sha1b)
+			f.on(repoAPI+"/git/trees/"+sha1b, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+			tree, err := f.client().Tree(t.Context(), repoID, sha1a)
+			check(t, tree, err)
+		})
+		t.Run("walked level, "+name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixtureServer(t)
+			f.commit(sha1a, sha1b)
+			f.on(repoAPI+"/git/trees/"+sha1b, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("recursive") != "" {
+					_, _ = w.Write([]byte(treeJSON(true)))
+					return
+				}
+				_, _ = w.Write([]byte(treeJSON(false, entry{"sub", "040000", "tree", sha1c, 0})))
+			})
+			f.on(repoAPI+"/git/trees/"+sha1c, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(strings.Replace(body, sha1b, sha1c, 1)))
+			})
+			tree, err := f.client().Tree(t.Context(), repoID, sha1a)
+			check(t, tree, err)
+		})
+	}
+	t.Run("a walked level under another tree's ID", func(t *testing.T) {
+		t.Parallel()
+		f := newFixtureServer(t)
+		f.commit(sha1a, sha1b)
+		f.on(repoAPI+"/git/trees/"+sha1b, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("recursive") != "" {
+				_, _ = w.Write([]byte(treeJSON(true)))
+				return
+			}
+			_, _ = w.Write([]byte(treeJSON(false, entry{"sub", "040000", "tree", sha1c, 0})))
+		})
+		f.on(repoAPI+"/git/trees/"+sha1c, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"sha":"` + sha1a + `","truncated":false,"tree":[]}`))
+		})
+		if tree, err := f.client().Tree(t.Context(), repoID, sha1a); !errors.Is(err, forge.ErrIncomplete) || tree != nil {
+			t.Fatalf("Tree = %v, %v, want ErrIncomplete", tree, err)
+		}
+	})
+}

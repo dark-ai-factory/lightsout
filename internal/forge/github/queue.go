@@ -522,7 +522,7 @@ func (c *Client) pullRequestQueue(ctx context.Context, repo forge.RepoID, number
 		return prQueue{}, incomplete("pull request %s#%d: malformed answer", repo, number)
 	}
 	out := prQueue{nodeID: p.ID, state: p.State, draft: *p.IsDraft, base: p.BaseRefName, defaultBranch: d.Repository.DefaultBranchRef.Name, head: p.HeadRefOid}
-	if string(p.MergeQueueEntry) != "null" {
+	if string(p.MergeQueueEntry) != jsonNull {
 		var q struct {
 			State      string  `json:"state"`
 			HeadCommit *oidDTO `json:"headCommit"`

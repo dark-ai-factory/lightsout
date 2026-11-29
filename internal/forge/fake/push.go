@@ -6,21 +6,13 @@ package fake
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/gittree"
-	"github.com/elliott-davis/lightsout/internal/pathglob"
+	"github.com/elliott-davis/lightsout/internal/forge/pushrule"
 )
-
-const (
-	factoryRefPrefix = "refs/heads/factory/"
-	maxChangeIDLen   = 100
-)
-
-var changeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // assignment is a change issued to one coder, on top of one trusted base.
 type assignment struct {
@@ -47,7 +39,7 @@ func (f *Forge) AssignChange(ctx context.Context, repo forge.RepoID, changeID st
 	if owner.Forge == f.factory.Forge && owner.ID == f.factory.ID {
 		return fmt.Errorf("the factory identity merges and cannot be a coder: %w", forge.ErrForbidden)
 	}
-	if !validChangeID(changeID) {
+	if !pushrule.ValidChangeID(changeID) {
 		return fmt.Errorf("change ID %q: %w", changeID, forge.ErrInvalid)
 	}
 	if _, ok := r.commits[baseSHA]; !ok {
@@ -55,11 +47,6 @@ func (f *Forge) AssignChange(ctx context.Context, repo forge.RepoID, changeID st
 	}
 	r.assigned[changeID] = assignment{owner: owner, base: baseSHA}
 	return nil
-}
-
-func validChangeID(id string) bool {
-	return len(id) <= maxChangeIDLen && changeID.MatchString(id) && !strings.Contains(id, "..") &&
-		!strings.HasSuffix(id, ".lock") && !strings.HasSuffix(id, ".")
 }
 
 // Pusher is bound at construction to one principal, one repo and one ref (SEC-2, SEC-3). It cannot merge or
@@ -100,9 +87,9 @@ func (f *Forge) Pusher(ctx context.Context, principal forge.Actor, repo forge.Re
 	if policy.Deny == nil {
 		return nil, fmt.Errorf("a push policy needs a Deny function: %w", forge.ErrInvalid)
 	}
-	id, ok := strings.CutPrefix(ref, factoryRefPrefix)
-	if !ok || !validChangeID(id) {
-		return nil, fmt.Errorf("ref %q is not %s<change-id>: %w", ref, factoryRefPrefix, forge.ErrForbidden)
+	id, ok := strings.CutPrefix(ref, pushrule.FactoryRefPrefix)
+	if !ok || !pushrule.ValidChangeID(id) {
+		return nil, fmt.Errorf("ref %q is not %s<change-id>: %w", ref, pushrule.FactoryRefPrefix, forge.ErrForbidden)
 	}
 	r, err := f.repo(repo)
 	if err != nil {
@@ -126,7 +113,7 @@ func (p *Pusher) plan(r *repoRec, expectedParentSHA string, change forge.Change)
 	if err := p.f.canPush(r, p.principal, p.changeID); err != nil {
 		return nil, err
 	}
-	ref := factoryRefPrefix + p.changeID
+	ref := pushrule.FactoryRefPrefix + p.changeID
 	if ref == r.defaultRef || r.protected[ref] {
 		return nil, fmt.Errorf("ref %q is protected: %w", ref, forge.ErrForbidden)
 	}
@@ -138,37 +125,43 @@ func (p *Pusher) plan(r *repoRec, expectedParentSHA string, change forge.Change)
 		return nil, fmt.Errorf("parent %s: %w", expectedParentSHA, forge.ErrNotFound)
 	}
 	base := r.assigned[p.changeID].base
+	if _, exists := r.refs[ref]; !exists && expectedParentSHA != base {
+		return nil, fmt.Errorf("a new factory ref must start at the trusted base %s, not %s: %w", base, expectedParentSHA, forge.ErrForbidden)
+	}
 	if !r.ancestors(expectedParentSHA)[base] {
 		return nil, fmt.Errorf("parent %s does not descend from the trusted base %s: %w", expectedParentSHA, base, forge.ErrForbidden)
 	}
-	entries, err := applyChange(parent.entries, change)
+	entries, err := pushrule.Apply(parent.entries, change)
 	if err != nil {
 		return nil, err
 	}
-	return &pushPlan{parent: parent, entries: entries, paths: diffPaths(r.commits[base].entries, entries)}, nil
+	if err := checkEntries(entries); err != nil {
+		return nil, fmt.Errorf("push: %w", err)
+	}
+	// SEC-3: a symlink or gitlink the parent carries beyond the trusted base is refused like the GitHub pusher does.
+	// SEC-3: the fake compares bytes, never a SHA a caller put on an entry, so both lists lose their SHAs here.
+	baseBytes, nextBytes := byContent(r.commits[base].entries), byContent(entries)
+	if err := pushrule.CheckModes(baseBytes, nextBytes); err != nil {
+		return nil, err
+	}
+	return &pushPlan{parent: parent, entries: entries, paths: pushrule.Diff(baseBytes, nextBytes)}, nil
 }
 
-// diffPaths lists every file path that differs between two trees: added, removed, changed or mode-changed.
-func diffPaths(base, next []gittree.Entry) []string {
-	old, cur := files(&commit{entries: base}), files(&commit{entries: next})
-	var out []string
-	for path, n := range cur {
-		if o, ok := old[path]; !ok || o.Mode != n.Mode || !sameContent(o, n) {
-			out = append(out, path)
+// byContent returns a copy of es with the SHA cleared on every entry but a gitlink, whose SHA is its content. The
+// fake holds the bytes, so a caller-supplied SHA must not decide whether two files are the same.
+func byContent(es []gittree.Entry) []gittree.Entry {
+	out := slices.Clone(es)
+	for i := range out {
+		if out[i].Mode != gittree.ModeGitlink {
+			out[i].SHA = ""
 		}
 	}
-	for path := range old {
-		if _, ok := cur[path]; !ok {
-			out = append(out, path)
-		}
-	}
-	slices.Sort(out)
 	return out
 }
 
 // Push implements [forge.BranchPusher]. It is a compare-and-swap on the parent: when the ref exists its head
-// must be expectedParentSHA, and when it does not the parent must be an existing commit. Either way the parent
-// must descend from the change's trusted base, and the policy is evaluated over every path that differs between
+// must be expectedParentSHA, and when it does not the parent must be the change's trusted base itself (SEC-2, SEC-3).
+// Either way the parent must descend from the change's trusted base, and the policy is evaluated over every path that differs between
 // that base and the new tree, so a parent that already carries a forbidden change is refused whatever the push
 // lists. The change is applied to the parent's tree as a new commit authored by the principal, and pull requests on
 // the branch follow it. Deny runs outside the lock, so the parent is checked again before the write.
@@ -188,7 +181,7 @@ func (p *Pusher) Push(ctx context.Context, expectedParentSHA string, change forg
 		return "", err
 	}
 	for _, path := range plan.paths {
-		if perr := checkPolicy(path, p.policy); perr != nil {
+		if perr := pushrule.CheckPath(path, p.policy); perr != nil {
 			return "", perr
 		}
 	}
@@ -210,92 +203,6 @@ func (p *Pusher) Push(ctx context.Context, expectedParentSHA string, change forg
 		return "", fmt.Errorf("the trusted base changed during the push: %w", forge.ErrConflict)
 	}
 	sha := p.f.addCommit(r, []string{again.parent.sha}, change.Message, p.f.sig(p.f.actors[p.principal.ID].Actor), again.entries)
-	p.f.moveRef(r, factoryRefPrefix+p.changeID, sha)
+	p.f.moveRef(r, pushrule.FactoryRefPrefix+p.changeID, sha)
 	return sha, nil
-}
-
-func invalidf(format string, args ...any) error {
-	return fmt.Errorf("push: "+format+": %w", append(args, forge.ErrInvalid)...)
-}
-
-// checkPolicy refuses a workflow path without the workflows permission, and any path the control plane denies.
-// It must not be called with the forge's lock held, because Deny may read the forge.
-func checkPolicy(p string, policy forge.PushPolicy) error {
-	if isWorkflowPath(p) && !policy.Workflows {
-		return fmt.Errorf("push: path %q is under .github/workflows, which needs the workflows permission: %w", p, forge.ErrForbidden)
-	}
-	if policy.Deny != nil && policy.Deny(p) {
-		return fmt.Errorf("push: path %q is factory-protected: %w", p, forge.ErrForbidden)
-	}
-	return nil
-}
-
-func applyChange(base []gittree.Entry, change forge.Change) ([]gittree.Entry, error) {
-	if len(change.Writes) == 0 && len(change.Deletes) == 0 {
-		return nil, invalidf("empty change")
-	}
-	byPath := make(map[string]gittree.Entry, len(base))
-	for _, e := range base {
-		byPath[e.Path] = e
-	}
-	touched := map[string]bool{}
-	for _, d := range change.Deletes {
-		if touched[d] {
-			return nil, invalidf("path %q appears twice", d)
-		}
-		touched[d] = true
-		if e, ok := byPath[d]; !ok || e.Mode == gittree.ModeTree {
-			return nil, invalidf("delete %q: no such file", d)
-		}
-		delete(byPath, d)
-	}
-	for _, w := range change.Writes {
-		if touched[w.Path] {
-			return nil, invalidf("path %q appears twice", w.Path)
-		}
-		touched[w.Path] = true
-		if err := pathglob.ValidatePath(w.Path); err != nil {
-			return nil, fmt.Errorf("push: %w: %w", forge.ErrInvalid, err)
-		}
-		if hasDotGit(w.Path) {
-			return nil, fmt.Errorf("push: path %q has a .git segment: %w", w.Path, forge.ErrForbidden)
-		}
-		if err := checkParents(byPath, w.Path); err != nil {
-			return nil, err
-		}
-		mode := gittree.ModeBlob
-		if w.Executable {
-			mode = gittree.ModeExecutable
-		}
-		byPath[w.Path] = gittree.Entry{Path: w.Path, Mode: mode, Data: slices.Clone(w.Data)}
-	}
-	out := make([]gittree.Entry, 0, len(byPath))
-	for _, e := range byPath {
-		out = append(out, e)
-	}
-	slices.SortFunc(out, func(a, b gittree.Entry) int { return strings.Compare(a.Path, b.Path) })
-	if err := checkEntries(out); err != nil {
-		return nil, fmt.Errorf("push: %w", err)
-	}
-	return out, nil
-}
-
-// checkParents refuses a write below a symlink (ErrSymlink) or any other non-directory (ErrInvalid).
-func checkParents(byPath map[string]gittree.Entry, p string) error {
-	for i := range len(p) {
-		if p[i] != '/' {
-			continue
-		}
-		switch e, ok := byPath[p[:i]]; {
-		case !ok || e.Mode == gittree.ModeTree:
-		case e.Mode == gittree.ModeSymlink:
-			return fmt.Errorf("push: write %q below symlink %q: %w", p, e.Path, forge.ErrSymlink)
-		default:
-			return invalidf("write %q below a %s at %q", p, e.Mode, e.Path)
-		}
-	}
-	if e, ok := byPath[p]; ok && e.Mode == gittree.ModeTree {
-		return invalidf("write %q over a directory", p)
-	}
-	return nil
 }

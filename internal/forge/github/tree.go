@@ -65,14 +65,29 @@ type gitCommitDTO struct {
 
 type gitTreeDTO struct {
 	SHA       string `json:"sha"`
-	Truncated bool   `json:"truncated"`
-	Tree      []struct {
-		Path string `json:"path"`
-		Mode string `json:"mode"`
-		Type string `json:"type"`
-		SHA  string `json:"sha"`
-		Size *int   `json:"size"`
-	} `json:"tree"`
+	Truncated *bool  `json:"truncated"`
+	// Tree is nil when the key is missing or null: GitHub always sends the listing, so its absence is an
+	// incomplete answer, while an explicit empty array is the empty tree (SEC-1).
+	Tree *[]treeEntryDTO `json:"tree"`
+}
+
+type treeEntryDTO struct {
+	Path string `json:"path"`
+	Mode string `json:"mode"`
+	Type string `json:"type"`
+	SHA  string `json:"sha"`
+	Size *int   `json:"size"`
+}
+
+// complete checks that the answer is the tree asked for and carries both the listing and the truncation flag.
+func (t *gitTreeDTO) complete(want string) error {
+	if t.SHA != want {
+		return fmt.Errorf("github: get tree %s: answered tree %q: %w", want, t.SHA, forge.ErrIncomplete)
+	}
+	if t.Tree == nil || t.Truncated == nil {
+		return fmt.Errorf("github: get tree %s: answer lacks its listing or truncation flag: %w", want, forge.ErrIncomplete)
+	}
+	return nil
 }
 
 // rootTree finds the tree SHA of a commit.
@@ -97,9 +112,9 @@ func entryMode(mode, typ string) (gittree.EntryMode, bool) {
 		return gittree.ModeExecutable, true
 	case typ == typeBlob && mode == "120000":
 		return gittree.ModeSymlink, true
-	case typ == "commit" && mode == "160000":
+	case typ == typeCommit && mode == "160000":
 		return gittree.ModeGitlink, true
-	case typ == "tree" && (mode == "040000" || mode == "40000"):
+	case typ == typeTree && (mode == "040000" || mode == "40000"):
 		return gittree.ModeTree, true
 	}
 	return gittree.ModeInvalid, false
@@ -119,10 +134,33 @@ func (c *Client) listTree(ctx context.Context, rp, treeSHA string) ([]gittree.En
 	if _, err := c.get(ctx, "get tree", treePath, url.Values{"recursive": {"1"}}, &t); err != nil {
 		return nil, err
 	}
-	if !t.Truncated {
-		return c.entries(&t, "", false, maxEntries, nil)
+	if err := t.complete(treeSHA); err != nil {
+		return nil, err
 	}
-	return c.walkTree(ctx, rp, treeSHA, maxEntries)
+	if !*t.Truncated {
+		out, err := c.entries(&t, "", false, maxEntries, nil)
+		if err != nil {
+			return nil, err
+		}
+		return out, noDuplicatePaths(out)
+	}
+	out, err := c.walkTree(ctx, rp, treeSHA, maxEntries)
+	if err != nil {
+		return nil, err
+	}
+	return out, noDuplicatePaths(out)
+}
+
+// noDuplicatePaths refuses a listing that names one full path twice: which entry wins is then undefined (SEC-1).
+func noDuplicatePaths(es []gittree.Entry) error {
+	seen := make(map[string]struct{}, len(es))
+	for _, e := range es {
+		if _, dup := seen[e.Path]; dup {
+			return fmt.Errorf("github: tree lists %q twice: %w", e.Path, forge.ErrIncomplete)
+		}
+		seen[e.Path] = struct{}{}
+	}
+	return nil
 }
 
 func (c *Client) walkTree(ctx context.Context, rp, root string, maxEntries int) ([]gittree.Entry, error) {
@@ -139,7 +177,10 @@ func (c *Client) walkTree(ctx context.Context, rp, root string, maxEntries int) 
 		if _, err := c.get(ctx, "get tree", rp+"/git/trees/"+url.PathEscape(next.sha), nil, &t); err != nil {
 			return nil, err
 		}
-		if t.Truncated {
+		if err := t.complete(next.sha); err != nil {
+			return nil, err
+		}
+		if *t.Truncated {
 			return nil, fmt.Errorf("github: tree %s is truncated at one level: %w", next.sha, forge.ErrIncomplete)
 		}
 		var err error
@@ -147,7 +188,7 @@ func (c *Client) walkTree(ctx context.Context, rp, root string, maxEntries int) 
 		if err != nil {
 			return nil, err
 		}
-		for i := len(out) - len(t.Tree); i < len(out); i++ {
+		for i := len(out) - len(*t.Tree); i < len(out); i++ {
 			if out[i].Mode == gittree.ModeTree {
 				queue = append(queue, pending{out[i].Path, out[i].SHA})
 			}
@@ -160,8 +201,8 @@ func (c *Client) walkTree(ctx context.Context, rp, root string, maxEntries int) 
 // the path (empty, ".", ".." or one with a slash) is refused. Full paths of a recursive listing are validated by
 // [gittree.NewLazy].
 func (c *Client) entries(t *gitTreeDTO, prefix string, nested bool, maxEntries int, out []gittree.Entry) ([]gittree.Entry, error) {
-	for i := range t.Tree {
-		e := &t.Tree[i]
+	for i := range *t.Tree {
+		e := &(*t.Tree)[i]
 		mode, ok := entryMode(e.Mode, e.Type)
 		if !ok || !isFullSHA(e.SHA) {
 			return nil, fmt.Errorf("github: tree entry %q has mode %q, type %q: %w", e.Path, e.Mode, e.Type, gittree.ErrInvalidEntry)

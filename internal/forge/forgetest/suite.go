@@ -58,6 +58,7 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		{"SEC-2_pusher_cannot_merge_or_enqueue", testPusherCannotMerge},
 		{"SEC-2_push_stale_parent_conflicts", testPushStaleParent},
 		{"SEC-2_concurrent_pushes_one_wins", testPushConcurrent},
+		{"SEC-2_definitive_push_refusal_moves_no_ref", testPushRefusalMovesNoRef},
 		{"INTG-1_push_applies_writes_and_deletes", testPushApplies},
 		{"SEC-1_push_refuses_git_dir_and_malformed_changes", testPushInputs},
 		{"SEC-1_push_refuses_workflows_and_denied_paths", testPushPolicy},
@@ -134,6 +135,9 @@ type env struct {
 	coder  forge.Actor // the identity every push test assigns changes to, never the factory's own
 }
 
+// codeOwners is a path the push tests protect.
+const codeOwners = "CODEOWNERS"
+
 // allowAll is a Deny that protects nothing, for tests that are not about protected paths.
 func allowAll(string) bool { return false }
 
@@ -204,6 +208,18 @@ func wantErr(t *testing.T, err, want error) {
 	t.Helper()
 	if !errors.Is(err, want) {
 		t.Fatalf("error = %v, want %v", err, want)
+	}
+}
+
+// refused requires err to be a definitive push refusal of the given sentinel: a single chain that proves this push
+// caused no ref transition (SEC-2, COST-3).
+func refused(t *testing.T, err, sentinel error) {
+	t.Helper()
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("error = %v, want %v", err, sentinel)
+	}
+	if !forge.IsPushRefusal(err) {
+		t.Fatalf("error = %v matches %v but is not a definitive push refusal", err, sentinel)
 	}
 }
 
@@ -707,7 +723,7 @@ func testPushDenials(e *env) {
 	check(t, e.h.ProtectBranch(e.ctx(), e.repo, "factory/locked"))
 	p := e.pusher(bot, "locked")
 	_, err := p.Push(e.ctx(), e.base, change("a.txt", "1"))
-	wantErr(t, err, forge.ErrForbidden)
+	refused(t, err, forge.ErrForbidden)
 	if got := try(e.resolve("refs/heads/factory/locked")).get(t); got != e.base {
 		t.Fatalf("protected ref moved to %s", got)
 	}
@@ -741,7 +757,7 @@ func testPushAssignment(e *env) {
 	// Reassigning the change takes the original pusher's right away.
 	check(t, e.h.AssignChange(e.ctx(), e.repo, "mine", mallory, e.base))
 	_, err = p.Push(e.ctx(), first, change("b.txt", "2"))
-	wantErr(t, err, forge.ErrForbidden)
+	refused(t, err, forge.ErrForbidden)
 	if got := try(e.resolve(ref)).get(t); got != first {
 		t.Fatalf("ref moved to %s after a denied push", got)
 	}
@@ -754,7 +770,7 @@ func testPushReviewer(e *env) {
 	p := e.pusher(reviewer, "c1")
 	check(t, ids.MarkReviewer(e.ctx(), reviewer.ID))
 	_, err := p.Push(e.ctx(), e.base, change("a.txt", "1"))
-	wantErr(t, err, forge.ErrForbidden)
+	refused(t, err, forge.ErrForbidden)
 	_, err = e.resolve("refs/heads/factory/c1")
 	wantErr(t, err, forge.ErrNotFound)
 }
@@ -769,7 +785,7 @@ func testPushIsolation(e *env) {
 		t.Fatalf("change-b ref = %s, want %s: another change's push moved it", got, shaB)
 	}
 	_, err := a.Push(e.ctx(), shaB, change("a2.txt", "x"))
-	wantErr(t, err, forge.ErrConflict)
+	refused(t, err, forge.ErrConflict)
 	if got := try(e.resolve("refs/heads/factory/change-a")).get(t); got != shaA {
 		t.Fatalf("change-a ref moved to %s", got)
 	}
@@ -787,7 +803,7 @@ func testPushStaleParent(e *env) {
 	p := e.pusher(e.coder, "c1")
 	first := try(p.Push(e.ctx(), e.base, change("a.txt", "1"))).get(t)
 	_, err := p.Push(e.ctx(), e.base, change("b.txt", "2"))
-	wantErr(t, err, forge.ErrConflict)
+	refused(t, err, forge.ErrConflict)
 	if got := try(e.resolve("refs/heads/factory/c1")).get(t); got != first {
 		t.Fatalf("ref = %s after a stale push, want %s", got, first)
 	}
@@ -800,15 +816,20 @@ func testPushStaleParent(e *env) {
 	}
 }
 
-// raceOnce pushes n changes with the same parent at once and returns how many succeeded and the winner's SHA.
-func (e *env) raceOnce(p forge.BranchPusher, parent string, n int) (int, string) {
+// raceOnce pushes n changes with the same parent at once and returns how many succeeded and the winner's SHA. With
+// identical set, every racer pushes the very same change. Every loser must be a definitive ErrConflict.
+func (e *env) raceOnce(p forge.BranchPusher, parent string, n int, identical bool) (int, string) {
 	e.t.Helper()
 	var wg sync.WaitGroup
 	errs := make([]error, n)
 	shas := make([]string, n)
 	for i := range n {
 		wg.Go(func() {
-			shas[i], errs[i] = p.Push(e.ctx(), parent, change(fmt.Sprintf("f%d.txt", i), "x"))
+			name := fmt.Sprintf("f%d.txt", i)
+			if identical {
+				name = "same.txt"
+			}
+			shas[i], errs[i] = p.Push(e.ctx(), parent, change(name, "x"))
 		})
 	}
 	wg.Wait()
@@ -818,8 +839,8 @@ func (e *env) raceOnce(p forge.BranchPusher, parent string, n int) (int, string)
 		case err == nil:
 			wins++
 			winner = shas[i]
-		case !errors.Is(err, forge.ErrConflict):
-			e.t.Errorf("losing push error = %v, want ErrConflict", err)
+		case !errors.Is(err, forge.ErrConflict) || !forge.IsPushRefusal(err):
+			e.t.Errorf("losing push error = %v, want a refused ErrConflict", err)
 		}
 	}
 	return wins, winner
@@ -831,7 +852,7 @@ func testPushConcurrent(e *env) {
 	// Creating the ref, then moving it: each round exactly one of the pushes with the same parent wins.
 	parent := e.base
 	for round := range 2 {
-		wins, winner := e.raceOnce(p, parent, 8)
+		wins, winner := e.raceOnce(p, parent, 8, false)
 		if wins != 1 {
 			t.Fatalf("round %d: %d pushes with the same parent succeeded, want exactly 1", round, wins)
 		}
@@ -839,6 +860,50 @@ func testPushConcurrent(e *env) {
 	}
 	if got := try(e.resolve("refs/heads/factory/race")).get(t); got != parent {
 		t.Fatalf("ref = %s, want the last winner %s", got, parent)
+	}
+	// Racers that push the identical change from the same parent still have exactly one winner.
+	if wins, winner := e.raceOnce(p, parent, 8, true); wins != 1 {
+		t.Fatalf("identical pushes: %d succeeded, want exactly 1", wins)
+	} else if got := try(e.resolve("refs/heads/factory/race")).get(t); got != winner {
+		t.Fatalf("ref = %s after identical pushes, want the winner %s", got, winner)
+	}
+}
+
+// testPushRefusalMovesNoRef checks that each definitive refusal leaves the bound ref and every other factory ref
+// where they were (SEC-2, COST-3).
+func testPushRefusalMovesNoRef(e *env) {
+	t := e.t
+	ci := e.commit(e.base, "ci", blob(codeOwners, "* @alice"), blob("src/a.txt", "a"),
+		gittree.Entry{Path: "link", Mode: gittree.ModeSymlink, Data: []byte("src")})
+	p := e.pusherAt(e.coder, "refusals", ci, forge.PushPolicy{Deny: denyProtected})
+	other := e.pusherAt(e.coder, "bystander", ci, forge.PushPolicy{Deny: denyProtected})
+	otherSHA := try(other.Push(e.ctx(), ci, change("src/b.txt", "b"))).get(t)
+	head := try(p.Push(e.ctx(), ci, change("src/c.txt", "c"))).get(t)
+	rename := forge.Change{Message: "rename", Deletes: []string{codeOwners}, Writes: []forge.FileWrite{{Path: "docs/owners.txt", Data: []byte("* @alice")}}}
+	modeOnly := forge.Change{Message: "chmod", Writes: []forge.FileWrite{{Path: codeOwners, Data: []byte("* @alice"), Executable: true}}}
+	for _, tt := range []struct {
+		name   string
+		parent string
+		change forge.Change
+		want   error
+	}{
+		{"stale parent", ci, change("src/d.txt", "d"), forge.ErrConflict},
+		{"forbidden path", head, change(codeOwners, "* @mallory"), forge.ErrForbidden},
+		{"invalid change", head, forge.Change{Message: "empty"}, forge.ErrInvalid},
+		{"symlink", head, change("link/x.txt", "x"), forge.ErrSymlink},
+		{"protected path renamed to an allowed one", head, rename, forge.ErrForbidden},
+		{"mode-only change of a denied path", head, modeOnly, forge.ErrForbidden},
+	} {
+		_, err := p.Push(e.ctx(), tt.parent, tt.change)
+		if !errors.Is(err, tt.want) || !forge.IsPushRefusal(err) {
+			t.Errorf("%s: error = %v, want a refused %v", tt.name, err, tt.want)
+		}
+		if got := try(e.resolve("refs/heads/factory/refusals")).get(t); got != head {
+			t.Errorf("%s: the bound ref moved to %s", tt.name, got)
+		}
+		if got := try(e.resolve("refs/heads/factory/bystander")).get(t); got != otherSHA {
+			t.Errorf("%s: another factory ref moved to %s", tt.name, got)
+		}
 	}
 }
 
@@ -880,20 +945,20 @@ func testPushInputs(e *env) {
 		".g\u200cit/config", ".git\u200d", "\ufeff.git/config", ".gi\u202at", ".\u206agit", ".git::$INDEX_ALLOCATION/x",
 	} {
 		_, err := p.Push(e.ctx(), seed, change(bad, "x"))
-		wantErr(t, err, forge.ErrForbidden)
+		refused(t, err, forge.ErrForbidden)
 		_, err = e.h.CommitTree(e.ctx(), e.repo, []string{seed}, "git", []gittree.Entry{blob(bad, "x")})
 		wantErr(t, err, forge.ErrForbidden)
 	}
 	_, err := p.Push(e.ctx(), seed, forge.Change{Message: "empty"})
-	wantErr(t, err, forge.ErrInvalid)
+	refused(t, err, forge.ErrInvalid)
 	_, err = p.Push(e.ctx(), seed, forge.Change{Writes: []forge.FileWrite{{Path: "a", Data: nil}, {Path: "a", Data: nil}}})
-	wantErr(t, err, forge.ErrInvalid)
+	refused(t, err, forge.ErrInvalid)
 	_, err = p.Push(e.ctx(), seed, forge.Change{Deletes: []string{"missing.txt"}})
-	wantErr(t, err, forge.ErrInvalid)
+	refused(t, err, forge.ErrInvalid)
 	_, err = p.Push(e.ctx(), seed, change("link/x.txt", "x"))
-	wantErr(t, err, forge.ErrSymlink)
+	refused(t, err, forge.ErrSymlink)
 	_, err = p.Push(e.ctx(), seed, change("keep.txt/x", "x"))
-	wantErr(t, err, forge.ErrInvalid)
+	refused(t, err, forge.ErrInvalid)
 	if got := try(e.resolve("refs/heads/factory/in")).get(t); got != seed {
 		t.Fatalf("a refused push moved the ref to %s", got)
 	}
@@ -1835,7 +1900,7 @@ func testPushPolicy(e *env) {
 		blob(".github/workflows/ci.yml", "on: push"), blob(".github/actions/a/action.yml", "runs: x"),
 		blob("CODEOWNERS", "* @alice"), blob("src/main.go", "package main"))
 	p := e.pusherAt(e.coder, "pol", ci, forge.PushPolicy{Deny: denyProtected})
-	refused := []forge.Change{
+	bad := []forge.Change{
 		change(".github/workflows/x.yml", "on: push"),
 		change(".GitHub/Workflows/x.yml", "on: push"),
 		change(".github./workflows /x.yml", "on: push"),
@@ -1848,9 +1913,9 @@ func testPushPolicy(e *env) {
 		change("CODEOWNERS.", "* @mallory"),
 		{Message: "delete CODEOWNERS", Deletes: []string{"CODEOWNERS"}},
 	}
-	for i, c := range refused {
-		if _, err := p.Push(e.ctx(), ci, c); !errors.Is(err, forge.ErrForbidden) {
-			t.Errorf("refused change %d (%+v): error = %v, want ErrForbidden", i, c, err)
+	for i, c := range bad {
+		if _, err := p.Push(e.ctx(), ci, c); !errors.Is(err, forge.ErrForbidden) || !forge.IsPushRefusal(err) {
+			t.Errorf("refused change %d (%+v): error = %v, want a refused ErrForbidden", i, c, err)
 		}
 	}
 	if _, err := e.resolve("refs/heads/factory/pol"); !errors.Is(err, forge.ErrNotFound) {
@@ -1861,12 +1926,12 @@ func testPushPolicy(e *env) {
 	wp := e.pusherAt(e.coder, "pol", ci, forge.PushPolicy{Workflows: true, Deny: denyProtected})
 	next = try(wp.Push(e.ctx(), next, change(".github/workflows/x.yml", "on: push"))).get(t)
 	_, err := wp.Push(e.ctx(), next, change("CODEOWNERS", "* @mallory"))
-	wantErr(t, err, forge.ErrForbidden)
+	refused(t, err, forge.ErrForbidden)
 	_, err = wp.Push(e.ctx(), next, change(".github/actions/a/action.yml", "runs: evil"))
-	wantErr(t, err, forge.ErrForbidden)
+	refused(t, err, forge.ErrForbidden)
 	// Without Workflows the same push is refused, now because the parent already carries the workflow.
 	_, err = p.Push(e.ctx(), next, change("src/main.go", "package main // 3"))
-	wantErr(t, err, forge.ErrForbidden)
+	refused(t, err, forge.ErrForbidden)
 }
 
 // testPushTrustedBase checks that a push is judged by everything that differs from the trusted base, whatever the
@@ -1885,8 +1950,8 @@ func testPushTrustedBase(e *env) {
 		try(e.h.AddPullRequest(e.ctx(), e.repo, e.author, fork, "evil-"+name, e.main)).get(t)
 		p := e.pusherWith(e.coder, "from-"+name, forge.PushPolicy{Deny: denyProtected})
 		_, err := p.Push(e.ctx(), head, change("README", "hello"))
-		if !errors.Is(err, forge.ErrForbidden) {
-			t.Errorf("%s: push on top of a fork head error = %v, want ErrForbidden", name, err)
+		if !errors.Is(err, forge.ErrForbidden) || !forge.IsPushRefusal(err) {
+			t.Errorf("%s: push on top of a fork head error = %v, want a refused ErrForbidden", name, err)
 		}
 		if _, rerr := e.resolve("refs/heads/factory/from-" + name); !errors.Is(rerr, forge.ErrNotFound) {
 			t.Errorf("%s: a refused first push created the ref: %v", name, rerr)
@@ -1895,7 +1960,7 @@ func testPushTrustedBase(e *env) {
 		check(t, e.h.SetRef(e.ctx(), e.repo, "refs/heads/factory/existing-"+name, head))
 		q := e.pusherWith(e.coder, "existing-"+name, forge.PushPolicy{Deny: denyProtected})
 		_, err = q.Push(e.ctx(), head, change("README", "hello"))
-		wantErr(t, err, forge.ErrForbidden)
+		refused(t, err, forge.ErrForbidden)
 		if got := try(e.resolve("refs/heads/factory/existing-" + name)).get(t); got != head {
 			t.Errorf("%s: the ref moved to %s", name, got)
 		}
@@ -1904,10 +1969,26 @@ func testPushTrustedBase(e *env) {
 	orphan := try(e.h.CommitTree(e.ctx(), e.repo, nil, "orphan", []gittree.Entry{blob("README", "orphan")})).get(t)
 	p := e.pusher(e.coder, "orphaned")
 	_, err := p.Push(e.ctx(), orphan, change("README", "hello"))
-	wantErr(t, err, forge.ErrForbidden)
+	refused(t, err, forge.ErrForbidden)
 	if _, rerr := e.resolve("refs/heads/factory/orphaned"); !errors.Is(rerr, forge.ErrNotFound) {
 		t.Fatalf("a push on an orphan created the ref: %v", rerr)
 	}
+	// SEC-2, SEC-3: a new factory ref starts at the trusted base itself, never at a clean descendant of it.
+	donor := e.pusher(e.coder, "donor")
+	otherHead := try(donor.Push(e.ctx(), e.base, change("donor.txt", "d"))).get(t)
+	descendant := try(e.h.CommitTree(e.ctx(), e.repo, []string{e.base}, "clean descendant", []gittree.Entry{blob("desc.txt", "x")})).get(t)
+	for name, parent := range map[string]string{"another change's head": otherHead, "a clean descendant of the base": descendant} {
+		id := "start-" + strings.ReplaceAll(strings.ReplaceAll(name, "'", ""), " ", "-")
+		_, perr := e.pusher(e.coder, id).Push(e.ctx(), parent, change("README", "hello"))
+		if !errors.Is(perr, forge.ErrForbidden) || !forge.IsPushRefusal(perr) {
+			t.Errorf("first push on %s error = %v, want a refused ErrForbidden", name, perr)
+		}
+		if _, rerr := e.resolve("refs/heads/factory/" + id); !errors.Is(rerr, forge.ErrNotFound) {
+			t.Errorf("first push on %s created the ref: %v", name, rerr)
+		}
+	}
+	_, err = e.pusher(e.coder, "unknownparent").Push(e.ctx(), strings.Repeat("5", 40), change("README", "hello"))
+	wantErr(t, err, forge.ErrNotFound)
 	// A nil Deny fails closed at construction, and an unknown trusted base is invalid.
 	check(t, e.h.AssignChange(e.ctx(), e.repo, "nodeny", e.coder, e.base))
 	_, err = e.h.Pusher(e.ctx(), e.coder, e.repo, "refs/heads/factory/nodeny", forge.PushPolicy{})

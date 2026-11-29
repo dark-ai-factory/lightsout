@@ -80,11 +80,14 @@ Interim gap (COST-2): later pushes of the same change share one slot (`live` goe
 signal one change can have up to `ciRunsPerPRPerHour` gate-of-record runs in flight on one CI-run slot. Per-run slot
 accounting needs `ReleaseCIRun` (WI-18); WI-30 must not route agent pushes through `CIPusher` before WI-18 lands.
 
-`CIPusher` wraps a `forge.BranchPusher`. It refunds when the push failed definitively and wrote nothing: `ErrConflict`,
-`ErrForbidden`, `ErrInvalid`, `ErrTooLarge`, `ErrSymlink`, `ErrNotFound`, `ErrUnsupported`. A context error (`context.Canceled`, `context.DeadlineExceeded`) is never
-definitive, even joined with one of those: the push may have reached the forge. Any other failure keeps both
-charges: the push may have reached the forge and started CI, so the limit fails closed. The trade-off is that an
-ambiguous failure holds a CI-run slot until `CIRunLease` (6h) ends, and that is accepted until WI-18 can release it.
+`CIPusher` wraps a `forge.BranchPusher`. It refunds when `forge.IsPushRefusal(err)` is true: the push caused no ref
+transition (`ErrConflict`, `ErrForbidden`, `ErrInvalid`, `ErrTooLarge`, `ErrSymlink`, `ErrNotFound`, `ErrUnsupported`, as one
+chain). A joined error, an `*forge.UnresolvedPushError`, a context error and any other failure are not refusals and keep both
+charges: the push may have reached the forge and started CI, so the limit fails closed. The trade-off is that an ambiguous
+failure holds a CI-run slot until `CIRunLease` (6h) ends, and that is accepted until WI-18 can release it.
+
+When the refund itself fails, `Push` returns a `*RefundFailedError{Push, Refund}`. It unwraps to the push's refusal only, so
+`IsPushRefusal` is still true for it, and the charge stays until its lease ends.
 
 ## Scheduler
 

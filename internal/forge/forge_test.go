@@ -4,8 +4,10 @@
 package forge_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,5 +68,57 @@ func TestEnumStrings(t *testing.T) {
 		if got != want {
 			t.Errorf("String() = %q, want %q", got, want)
 		}
+	}
+}
+
+func TestIsPushRefusal(t *testing.T) { // SEC-2, COST-3
+	t.Parallel()
+	x := errors.New("x")
+	sentinels := []error{forge.ErrConflict, forge.ErrForbidden, forge.ErrInvalid, forge.ErrTooLarge, forge.ErrSymlink, forge.ErrNotFound, forge.ErrUnsupported}
+	for _, s := range sentinels {
+		if !forge.IsPushRefusal(s) {
+			t.Errorf("IsPushRefusal(%v) = false", s)
+		}
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nested wrappers", fmt.Errorf("a: %w", fmt.Errorf("b: %w", forge.ErrConflict)), true},
+		{"join", errors.Join(forge.ErrConflict, x), false},
+		{"two verbs", fmt.Errorf("%w: %w", forge.ErrForbidden, x), false},
+		{"join under wrapper", fmt.Errorf("w: %w", errors.Join(forge.ErrConflict, x)), false},
+		{"unresolved with refusal cause", &forge.UnresolvedPushError{Cause: forge.ErrConflict}, false},
+		{"canceled", fmt.Errorf("%w", context.Canceled), false},
+		{"deadline", fmt.Errorf("%w", context.DeadlineExceeded), false},
+		{"incomplete", fmt.Errorf("%w", forge.ErrIncomplete), false},
+		{"rate limit", fmt.Errorf("w: %w", &forge.RateLimitError{}), false},
+		{"unknown", x, false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := forge.IsPushRefusal(tt.err); got != tt.want {
+				t.Fatalf("IsPushRefusal(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUnresolvedPushError(t *testing.T) { // SEC-2, COST-3
+	t.Parallel()
+	err := &forge.UnresolvedPushError{Commit: "abc", Cause: context.Canceled}
+	if !errors.Is(err, forge.ErrIncomplete) {
+		t.Fatal("does not match ErrIncomplete")
+	}
+	for _, s := range []error{context.Canceled, forge.ErrConflict, forge.ErrForbidden, forge.ErrInvalid, forge.ErrTooLarge, forge.ErrSymlink, forge.ErrNotFound, forge.ErrUnsupported} {
+		if errors.Is(err, s) {
+			t.Errorf("matches %v", s)
+		}
+	}
+	if msg := err.Error(); !strings.Contains(msg, "abc") || !strings.Contains(msg, "context canceled") {
+		t.Fatalf("Error() = %q", msg)
 	}
 }

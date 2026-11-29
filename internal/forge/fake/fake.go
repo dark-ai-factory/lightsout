@@ -26,6 +26,7 @@ import (
 
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/gittree"
+	"github.com/elliott-davis/lightsout/internal/forge/pushrule"
 )
 
 // ForgeName is the Forge field of every actor the fake creates.
@@ -411,12 +412,12 @@ func copyEntries(entries []gittree.Entry) []gittree.Entry {
 // nested repository's metadata is another trust domain.
 func checkEntries(entries []gittree.Entry) error {
 	for _, e := range entries {
-		if hasDotGit(e.Path) {
+		if pushrule.HasDotGit(e.Path) {
 			return fmt.Errorf("path %q has a .git segment: %w", e.Path, forge.ErrForbidden)
 		}
 	}
 	if _, err := gittree.New(entries, lenient()); err != nil {
-		return fmt.Errorf("%w: %w", forge.ErrInvalid, err)
+		return pushrule.TreeError(err)
 	}
 	return nil
 }

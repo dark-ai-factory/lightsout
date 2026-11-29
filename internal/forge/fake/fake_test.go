@@ -105,3 +105,113 @@ func TestViaAppIsReported(t *testing.T) { // SEC-10
 		t.Fatalf("error = %v", serr)
 	}
 }
+
+// A parent that adds a symlink or a gitlink beyond the trusted base is refused, as the GitHub pusher does.
+func TestPushRefusesSymlinkAndGitlinkParents(t *testing.T) { // SEC-3
+	t.Parallel()
+	for name, e := range map[string]gittree.Entry{
+		"symlink": {Path: "evil", Mode: gittree.ModeSymlink, Data: []byte("/etc/passwd"), Size: 11},
+		"gitlink": {Path: "sub", Mode: gittree.ModeGitlink, SHA: "1111111111111111111111111111111111111111"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			f := fake.New(func() time.Time { return now })
+			ctx := t.Context()
+			repo, _ := f.AddRepo(ctx, "app", true)
+			alice, _ := f.AddActor(ctx, "alice", forge.ActorUser)
+			base, err := f.ResolveRef(ctx, repo, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, err := f.CommitTree(ctx, repo, []string{base}, "evil", []gittree.Entry{
+				{Path: "ok.txt", Mode: gittree.ModeBlob, Data: []byte("x"), Size: 1}, e,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = f.AssignChange(ctx, repo, "c1", alice, base); err != nil {
+				t.Fatal(err)
+			}
+			p, err := f.Pusher(ctx, alice, repo, "refs/heads/factory/c1", forge.PushPolicy{Deny: func(string) bool { return false }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.Push(ctx, parent, forge.Change{Message: "m", Writes: []forge.FileWrite{{Path: "unrelated.txt", Data: []byte("u")}}})
+			if !errors.Is(err, forge.ErrForbidden) || !forge.IsPushRefusal(err) {
+				t.Fatalf("err = %v, want a refused ErrForbidden", err)
+			}
+		})
+	}
+}
+
+// shaBearingFake builds a repo whose trusted base holds CODEOWNERS with the bytes baseOwners and a caller-supplied
+// SHA, and returns what a push test needs.
+func shaBearingFake(t *testing.T, baseOwners string) (f *fake.Forge, repo forge.RepoID, alice forge.Actor, base string) {
+	t.Helper()
+	ctx := t.Context()
+	f = fake.New(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+	repo, _ = f.AddRepo(ctx, "app", true)
+	alice, _ = f.AddActor(ctx, "alice", forge.ActorUser)
+	main, err := f.ResolveRef(ctx, repo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err = f.CommitTree(ctx, repo, []string{main}, "base", []gittree.Entry{
+		{Path: "CODEOWNERS", Mode: gittree.ModeBlob, Data: []byte(baseOwners), Size: len(baseOwners), SHA: "1111111111111111111111111111111111111111"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, repo, alice, base
+}
+
+func denyOwners(p string) bool { return p == "CODEOWNERS" }
+
+// The fake compares the bytes it holds, never a SHA a caller put on an entry (SEC-3).
+func TestPushPolicyComparesBytesNotSHAs(t *testing.T) { // SEC-3
+	t.Parallel()
+	t.Run("same SHA, different bytes", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f, repo, alice, base := shaBearingFake(t, "* @alice")
+		parent, err := f.CommitTree(ctx, repo, []string{base}, "evil", []gittree.Entry{
+			{Path: "CODEOWNERS", Mode: gittree.ModeBlob, Data: []byte("* @mallory"), Size: 10, SHA: "1111111111111111111111111111111111111111"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.AssignChange(ctx, repo, "c1", alice, base); err != nil {
+			t.Fatal(err)
+		}
+		if err = f.SetRef(ctx, repo, "refs/heads/factory/c1", parent); err != nil {
+			t.Fatal(err)
+		}
+		p, err := f.Pusher(ctx, alice, repo, "refs/heads/factory/c1", forge.PushPolicy{Deny: denyOwners})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = p.Push(ctx, parent, forge.Change{Message: "m", Writes: []forge.FileWrite{{Path: "unrelated.txt", Data: []byte("u")}}})
+		if !errors.Is(err, forge.ErrForbidden) || !forge.IsPushRefusal(err) {
+			t.Fatalf("err = %v, want a refused ErrForbidden", err)
+		}
+		if got, rerr := f.ResolveRef(ctx, repo, "refs/heads/factory/c1"); rerr != nil || got != parent {
+			t.Errorf("ref = %q, %v, want it unmoved at %s", got, rerr, parent)
+		}
+	})
+	t.Run("no-op rewrite with a SHA-bearing base", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		f, repo, alice, base := shaBearingFake(t, "* @alice")
+		if err := f.AssignChange(ctx, repo, "c2", alice, base); err != nil {
+			t.Fatal(err)
+		}
+		p, err := f.Pusher(ctx, alice, repo, "refs/heads/factory/c2", forge.PushPolicy{Deny: denyOwners})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = p.Push(ctx, base, forge.Change{Message: "m", Writes: []forge.FileWrite{{Path: "CODEOWNERS", Data: []byte("* @alice")}}}); err != nil {
+			t.Fatalf("a no-op rewrite: %v", err)
+		}
+	})
+}

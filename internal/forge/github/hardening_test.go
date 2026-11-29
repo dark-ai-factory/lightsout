@@ -61,7 +61,7 @@ func TestBlobWithoutAUsableSizeIsNotTrusted(t *testing.T) { // SEC-1
 			t.Parallel()
 			f := newFixtureServer(t)
 			f.commit(sha1a, sha1b)
-			f.json(repoAPI+"/git/trees/"+sha1b, `{"truncated":false,"tree":[{"path":"CODEOWNERS","mode":"100644","type":"blob",`+size+`"sha":"`+good+`"}]}`)
+			f.json(repoAPI+"/git/trees/"+sha1b, `{"sha":"x","truncated":false,"tree":[{"path":"CODEOWNERS","mode":"100644","type":"blob",`+size+`"sha":"`+good+`"}]}`)
 			f.blob(content)
 			got, err := f.client().ReadFile(t.Context(), repoID, sha1a, "CODEOWNERS")
 			if !errors.Is(err, forge.ErrIncomplete) || got != nil {
@@ -73,7 +73,7 @@ func TestBlobWithoutAUsableSizeIsNotTrusted(t *testing.T) { // SEC-1
 		t.Parallel()
 		f := newFixtureServer(t)
 		f.commit(sha1a, sha1b)
-		f.json(repoAPI+"/git/trees/"+sha1b, `{"truncated":false,"tree":[{"path":"empty","mode":"100644","type":"blob","size":0,"sha":"`+gittree.EmptyBlobSHA+`"}]}`)
+		f.json(repoAPI+"/git/trees/"+sha1b, `{"sha":"x","truncated":false,"tree":[{"path":"empty","mode":"100644","type":"blob","size":0,"sha":"`+gittree.EmptyBlobSHA+`"}]}`)
 		got, err := f.client().ReadFile(t.Context(), repoID, sha1a, "empty")
 		if err != nil || len(got) != 0 {
 			t.Fatalf("ReadFile = %q, %v", got, err)

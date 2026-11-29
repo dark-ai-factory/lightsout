@@ -236,7 +236,7 @@ func TestCIPusher_DefinitiveFailureRefunds(t *testing.T) { // COST-3
 	}
 }
 
-func TestCIPusher_RefundErrorIsJoined(t *testing.T) { // COST-3
+func TestCIPusher_RefundFailureIsRefundFailedError(t *testing.T) { // COST-3
 	t.Parallel()
 	r := newRig(t, memStore, Config{})
 	inner := &fakePusher{err: forge.ErrForbidden}
@@ -254,8 +254,12 @@ func TestCIPusher_RefundErrorIsJoined(t *testing.T) { // COST-3
 	cs.err = boom
 	close(inner.gate)
 	err := <-done
-	if !errors.Is(err, forge.ErrForbidden) || !errors.Is(err, boom) {
-		t.Fatalf("push = %v, want the push error joined with the refund error", err)
+	var re *RefundFailedError
+	if !errors.As(err, &re) || !errors.Is(re.Refund, boom) || !errors.Is(err, forge.ErrForbidden) || !forge.IsPushRefusal(err) {
+		t.Fatalf("push = %v, want a RefundFailedError that is still a refusal", err)
+	}
+	if errors.Is(err, boom) {
+		t.Errorf("the refund failure must not unwrap from the push error: %v", err)
 	}
 }
 
@@ -543,6 +547,46 @@ func TestCIPusher_ContextErrorKeepsCharge(t *testing.T) { // COST-3
 			}
 			if r.team().Holders == nil || len(r.team().Holders) != 1 {
 				t.Errorf("holders = %+v, want the CI-run slot held", r.team().Holders)
+			}
+		})
+	}
+}
+
+// TestCIPusher_OnlyASingleChainRefunds checks that a refusal refunds only when it is one chain to one sentinel, and
+// that every other error keeps the charge and the slot (COST-3).
+func TestCIPusher_OnlyASingleChainRefunds(t *testing.T) { // COST-3
+	t.Parallel()
+	x := errors.New("x")
+	tests := []struct {
+		name   string
+		err    error
+		refund bool
+	}{
+		{"singly wrapped refusal", fmt.Errorf("push: %w", forge.ErrConflict), true},
+		{"joined", errors.Join(forge.ErrConflict, x), false},
+		{"two verbs", fmt.Errorf("%w: %w", forge.ErrForbidden, x), false},
+		{"join under a wrapper", fmt.Errorf("push: %w", errors.Join(forge.ErrConflict, x)), false},
+		{"unresolved", &forge.UnresolvedPushError{Commit: "c", Cause: forge.ErrConflict}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, memStore, Config{})
+			run := CIRun{Repo: "111", Change: "c1"}
+			inner := &fakePusher{err: tt.err}
+			p := newPusher(t, r.q, inner, run)
+			if err := push(p); !errors.Is(err, tt.err) {
+				t.Fatalf("push = %v, want %v", err, tt.err)
+			}
+			if inner.count() != 1 {
+				t.Fatalf("triggers = %d, want 1", inner.count())
+			}
+			c, holders := r.ci(run), len(r.team().Holders)
+			if tt.refund && (len(c.Triggers) != 0 || c.Live != 0 || holders != 0) {
+				t.Errorf("a refusal kept the charge: ci row = %+v, holders = %d", c, holders)
+			}
+			if !tt.refund && (len(c.Triggers) != 1 || c.Live != 1 || holders != 1) {
+				t.Errorf("the charge was refunded: ci row = %+v, holders = %d", c, holders)
 			}
 		})
 	}

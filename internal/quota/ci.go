@@ -49,13 +49,27 @@ func NewCIPusher(q *Quota, inner forge.BranchPusher, run CIRun, detachTimeout ti
 	return &CIPusher{q: q, inner: inner, run: run, detachTimeout: detachTimeout}, nil
 }
 
-// definitive are the failures of a push that wrote nothing, so the CI trigger it was charged for never happened.
-var definitive = []error{forge.ErrConflict, forge.ErrForbidden, forge.ErrInvalid, forge.ErrTooLarge, forge.ErrSymlink, forge.ErrNotFound, forge.ErrUnsupported}
+// RefundFailedError says a push was refused, so its CI trigger never happened, but the refund of the charge failed.
+// It unwraps to the push error only, so [forge.IsPushRefusal] stays true for it. The charge stays until its lease ends.
+type RefundFailedError struct {
+	// Push is the push's refusal.
+	Push error
+	// Refund is why the refund failed.
+	Refund error
+}
+
+func (e *RefundFailedError) Error() string {
+	return fmt.Sprintf("%v (and the charge could not be refunded: %v)", e.Push, e.Refund)
+}
+
+// Unwrap returns the push's refusal only.
+func (e *RefundFailedError) Unwrap() error { return e.Push }
 
 // Push charges the trigger, then pushes. A charge that fails (queued, rate limited, or an error) is returned and
-// nothing is pushed. A push that failed definitively is refunded, and the refund's error is joined to the push's.
-// Any other failure keeps both charges: the push may have reached the forge, so the limit fails closed, and the slot
-// expires after CIRunLease.
+// nothing is pushed. A push that [forge.IsPushRefusal] proves caused no ref transition is refunded, and when the
+// refund fails the push's error is returned inside a [RefundFailedError]. Any other failure keeps the charge: a
+// joined error, an [forge.UnresolvedPushError], a context error or an unknown error may hide a push that reached the
+// forge, so the limit fails closed, and the slot expires after CIRunLease.
 func (p *CIPusher) Push(ctx context.Context, parent string, change forge.Change) (string, error) {
 	grant, err := p.q.ChargeCIRun(ctx, p.run)
 	if err != nil {
@@ -65,27 +79,13 @@ func (p *CIPusher) Push(ctx context.Context, parent string, change forge.Change)
 	if perr == nil {
 		return sha, nil
 	}
-	if !isDefinitive(perr) {
+	if !forge.IsPushRefusal(perr) {
 		return "", perr
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.detachTimeout)
 	defer cancel()
 	if rerr := p.q.RefundCIRun(rctx, grant); rerr != nil {
-		return "", errors.Join(perr, fmt.Errorf("refund ci run: %w", rerr))
+		return "", &RefundFailedError{Push: perr, Refund: fmt.Errorf("refund ci run: %w", rerr)}
 	}
 	return "", perr
-}
-
-// isDefinitive reports whether err proves the push wrote nothing. A context error never does, even beside a definitive
-// sentinel: the push may have reached the forge, so the charge stays (COST-3 fails closed).
-func isDefinitive(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	for _, d := range definitive {
-		if errors.Is(err, d) {
-			return true
-		}
-	}
-	return false
 }

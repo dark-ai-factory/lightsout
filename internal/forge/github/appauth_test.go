@@ -741,6 +741,17 @@ func TestWritePermissions_ExactLeastPrivilege_SEC3(t *testing.T) {
 	}
 }
 
+func TestPushPermissions_ExactLeastPrivilege_SEC3(t *testing.T) {
+	t.Parallel()
+	want := map[string]string{"metadata": "read", "contents": "write"}
+	if diff := cmp.Diff(want, github.PushPermissions()); diff != "" {
+		t.Errorf("PushPermissions mismatch (-want +got):\n%s", diff)
+	}
+	if _, ok := github.PushPermissions()["workflows"]; ok {
+		t.Error("the push token asks for workflows")
+	}
+}
+
 func TestToken_MissingOrDowngradedGrantRefused_SEC3(t *testing.T) {
 	t.Parallel()
 	good := func(req tokenReq) map[string]any {

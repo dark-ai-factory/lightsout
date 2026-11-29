@@ -31,9 +31,14 @@ const ForgeName = "github"
 const (
 	stateClosed         = "closed"
 	typeBlob            = "blob"
+	typeCommit          = "commit"
+	typeTree            = "tree"
+	jsonNull            = "null"
 	perPage             = 100
 	defaultMaxPages     = 50
 	defaultTreeRequests = 2000
+	defaultPushBlobs    = 50
+	defaultPushBytes    = 32 << 20
 	defaultRetryAfter   = time.Minute
 	defaultTimeout      = 30 * time.Second
 	defaultMaxBody      = 32 << 20
@@ -43,7 +48,7 @@ const (
 // Compile-time checks that Client implements the read capabilities and the check writer. Client is the read half of
 // the merge queue (QueueEntries, MergeGroups, ObservedMerges): [QueueWriter] is the [forge.MergeQueue], with its own
 // token for Enqueue and Dequeue. The IssueWriter assertion arrives with WI-12j (which adds CreateIssue,
-// UpdateIssueBody, SetIssueType and AddSubIssue) and BranchPusher with WI-12h.
+// UpdateIssueBody, SetIssueType and AddSubIssue). BranchPusher lives on [*Pusher], bound by [Client.Pusher].
 var (
 	_ forge.CheckWriter      = (*Client)(nil)
 	_ forge.IdentityReader   = (*Client)(nil)
@@ -91,6 +96,12 @@ type Config struct {
 	MaxTreeRequests int
 	// TreeLimits bound the trees [Client.Tree] builds. Zero fields mean gittree's defaults.
 	TreeLimits gittree.Limits
+	// MaxPushBlobs bounds the distinct new blobs one push uploads, so a single push stays under GitHub's
+	// content-creation limit (80 a minute). It is a per-push bound: nothing limits pushes per minute, and a
+	// per-installation budget is future work (COST-3). Zero means 50.
+	MaxPushBlobs int
+	// MaxPushBytes bounds the total raw bytes of the distinct new blobs of one push. Zero means 32 MiB.
+	MaxPushBytes int64
 	// MaxBodyBytes caps every REST answer. Zero means 32 MiB.
 	MaxBodyBytes int64
 	// DefaultRetryAfter is used when a rate-limit answer names no wait. Zero means one minute.
@@ -168,6 +179,12 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.MaxTreeRequests <= 0 {
 		cfg.MaxTreeRequests = defaultTreeRequests
+	}
+	if cfg.MaxPushBlobs <= 0 {
+		cfg.MaxPushBlobs = defaultPushBlobs
+	}
+	if cfg.MaxPushBytes <= 0 {
+		cfg.MaxPushBytes = defaultPushBytes
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaultMaxBody
@@ -270,6 +287,9 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The replay runs only for a request with no body or a replayable one. The pusher's ref mutation sets
+	// req.GetBody to nil on purpose, so that a 401 is never replayed: a second send after an unclear first one could
+	// win a race that the first lost, or move the ref twice (see Pusher.updateRef).
 	if inv, ok := t.tokens.(Invalidator); ok && resp.StatusCode == http.StatusUnauthorized && (req.Body == nil || req.GetBody != nil) && !t.backingOff() {
 		_ = resp.Body.Close()
 		inv.Invalidate(tok)

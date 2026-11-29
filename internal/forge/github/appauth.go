@@ -123,11 +123,20 @@ func ReadPermissions() map[string]string {
 
 // WritePermissions are the permissions of the write token, and nothing else. metadata is read-only and always
 // present. issues:write covers issue and pull request conversation comments and labels, and checks:write covers
-// check runs. pull_requests is absent until an operation needs it, contents is absent until the branch work
-// (WI-12h) names its own spec, the merge queue has its own token ([QueuePermissions]), and workflows is never
+// check runs. pull_requests is absent until an operation needs it, contents is absent because the push token
+// ([PushPermissions], WI-12h) is its own, the merge queue has its own token ([QueuePermissions]), and workflows is never
 // granted (SEC-3).
 func WritePermissions() map[string]string {
 	return map[string]string{permMetadata: levelRead, permIssues: levelWrite, "checks": levelWrite}
+}
+
+// PushPermissions are the permissions of the push token (WI-12h), and nothing else: metadata:read and contents:write.
+// contents:write is what git-data writes and updateRefs need, and it can push to any branch the rules leave
+// unprotected, so this token never leaves the control plane and the pusher is bound to one ref. It can also merge pull requests
+// through REST, so SEC-2 relies on the token never leaving the control plane and on the Pusher having no merge method. workflows is never
+// granted, so GitHub itself refuses a change under .github/workflows (SEC-2, SEC-3).
+func PushPermissions() map[string]string {
+	return map[string]string{permMetadata: levelRead, "contents": levelWrite}
 }
 
 // QueuePermissions are the permissions of the merge-queue token (WI-12g): metadata:read, pull_requests:read and

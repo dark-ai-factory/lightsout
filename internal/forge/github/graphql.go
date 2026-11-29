@@ -55,7 +55,7 @@ func (m *nodeMeta) edit() forge.EditState {
 		return forge.EditUnknown
 	}
 	switch s := string(bytes.TrimSpace(m.LastEditedAt)); s {
-	case "null":
+	case jsonNull:
 		return forge.EditOriginal
 	case "", `""`:
 		return forge.EditUnknown

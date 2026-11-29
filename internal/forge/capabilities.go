@@ -161,6 +161,13 @@ type TreeReader interface {
 // BranchPusher pushes to the one ref it was bound to at construction (SEC-2, SEC-3). It cannot merge or enqueue.
 type BranchPusher interface {
 	// Push applies change on top of expectedParentSHA as a compare-and-swap and returns the new commit SHA.
-	// A stale parent is ErrConflict. A denied principal, branch or ref is ErrForbidden.
+	// A stale parent is ErrConflict. A denied principal, branch or ref is ErrForbidden. When the ref does not
+	// exist yet, expectedParentSHA must be the change's trusted base itself (ErrForbidden otherwise), so only
+	// the base is ever the first parent of a factory ref (SEC-2, SEC-3).
+	//
+	// When IsPushRefusal(err) is true, this invocation caused no ref transition (objects it uploaded may remain). An
+	// implementation returns such refusals as a single chain to one sentinel and never joins them. An outcome it
+	// cannot prove is *UnresolvedPushError, which matches ErrIncomplete only, and the caller resolves where the ref
+	// is by reading it. A context error is never a refusal.
 	Push(ctx context.Context, expectedParentSHA string, change Change) (string, error)
 }

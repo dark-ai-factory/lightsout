@@ -74,9 +74,10 @@ func (c *Client) IsTeamMember(ctx context.Context, org, team, actorID string) (b
 }
 
 type repoDTO struct {
-	ID    int64  `json:"id"`
-	Name  string `json:"name"`
-	Owner struct {
+	ID     int64  `json:"id"`
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	Owner  struct {
 		Login string `json:"login"`
 	} `json:"owner"`
 	DefaultBranch string `json:"default_branch"`

@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -42,3 +43,45 @@ func (e *RateLimitError) Error() string {
 
 // Unwrap lets errors.Is(err, ErrRateLimited) match.
 func (e *RateLimitError) Unwrap() error { return ErrRateLimited }
+
+// UnresolvedPushError says a push may or may not have moved its ref: the caller resolves where the ref is by reading
+// it. It matches [ErrIncomplete] only, never Cause, so it is never a refusal ([IsPushRefusal]).
+type UnresolvedPushError struct {
+	// Commit is the commit the push tried to move the ref to.
+	Commit string
+	// Cause says why the outcome is unknown. It is for the message and is not matched by errors.Is.
+	Cause error
+}
+
+func (e *UnresolvedPushError) Error() string {
+	cause := "unknown"
+	if e.Cause != nil {
+		cause = e.Cause.Error()
+	}
+	return fmt.Sprintf("forge: push of commit %s unresolved: %s", e.Commit, cause)
+}
+
+// Unwrap matches [ErrIncomplete] only.
+func (e *UnresolvedPushError) Unwrap() error { return ErrIncomplete }
+
+// IsPushRefusal reports whether err is a definitive refusal of a push: this invocation caused no ref transition. It
+// walks a single chain of wrapped errors and is true only when the chain ends in one of the definitive sentinels.
+// A joined error (one that wraps several), a context error, a rate limit and anything that matches [ErrIncomplete]
+// are never refusals, because the push may have reached the forge.
+func IsPushRefusal(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch err { //nolint:errorlint // each node is compared on its own: errors.Is would see through a join or a wrapped sentinel
+		case context.Canceled, context.DeadlineExceeded, ErrIncomplete:
+			return false
+		case ErrConflict, ErrForbidden, ErrInvalid, ErrTooLarge, ErrSymlink, ErrNotFound, ErrUnsupported:
+			return true
+		}
+		if _, ok := err.(*RateLimitError); ok { //nolint:errorlint // this node only: a deeper match must not decide
+			return false
+		}
+		if _, ok := err.(interface{ Unwrap() []error }); ok {
+			return false
+		}
+	}
+	return false
+}

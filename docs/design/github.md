@@ -329,6 +329,92 @@ here.
   `MergeGroups`'s chain checks (two entries sharing a merge commit, or an entry based on a non-previous candidate, are
   `ErrIncomplete`).
 
+### BranchPusher (WI-12h, SEC-2, SEC-3, INTG-1)
+
+`Client.Pusher(ctx, PushBinding)` returns a `*Pusher`, the `forge.BranchPusher`. It has no merge, enqueue, check or issue
+methods. There is no served HTTP API, no store change and no `serve` wiring in this item.
+
+**Binding.** `PushBinding` holds the repo, the ref (`refs/heads/factory/<change-id>`), the trusted base (a full SHA), the
+`PushPolicy` and `Authorize`.
+
+- The token is a `PushPermissions()` token: `metadata: read` and `contents: write`, and never `workflows`. It never leaves
+  the control plane, and the client that carries it is not shared with a coder.
+- Binding is refused in this order: a nil `Deny` or `Authorize` (`ErrInvalid`), `Policy.Workflows` (`ErrUnsupported`: the
+  push token never holds workflows), a ref that is not a factory ref (`ErrForbidden`), a trusted base that is not a full
+  non-zero SHA (`ErrInvalid`), an unreadable repo or a mismatched ID, empty `node_id` or empty `default_branch` (`ErrIncomplete`), a ref that is
+  the default branch (`ErrForbidden`), a trusted base that is not a commit of the repo (`ErrInvalid`) and a failing
+  `Authorize` (`ErrForbidden`). The pusher keeps the repo's GraphQL node ID, which `updateRefs` needs.
+- `Authorize` is the control plane's live recheck of the same principal, installation, repo, ref, trusted base and
+  assignment revision. A reassignment, even to the same coder on a new base, makes it fail. It runs at bind, at the start of
+  each `Push` and immediately before the ref mutation. The window that remains after the last call is the caller's to
+  serialize (WI-30).
+
+**Push, steps 1 to 8 (no ref mutation).** Every refusal here satisfies `forge.IsPushRefusal`.
+
+1. Validate: a malformed or all-zero parent is `ErrNotFound`. `Authorize`. Re-read the repo: the default branch equal to
+   the ref is `ErrForbidden`, a changed node ID is `ErrIncomplete`, and so is an answer with no default branch (a repo
+   without one cannot be shown not to be the ref's branch).
+2. Fence: read the ref exactly (`GET repositories/{id}/git/ref/heads/factory/<id>`, the singular route, which does not
+   prefix-match). A ref at another SHA than the expected parent is `ErrConflict`, which includes a head rewound to an
+   ancestor. An existing ref on a protected branch is `ErrForbidden`. `beforeOid` is the expected parent, or the zero OID
+   when the ref is absent, and never another value read from the server.
+3. Ancestry: the parent must exist (`ErrNotFound`). When the ref is absent (`beforeOid` is the zero OID) the parent must
+   be the trusted base itself, else `ErrForbidden` with nothing sent (SEC-2, SEC-3: a new factory ref never starts at
+   a descendant, such as another change's head). Then `compare(trustedBase, parent)` must give the trusted base as its
+   merge base (`ErrForbidden` otherwise, and for a 404).
+4. Build the tree locally from the base and parent listings with `pushrule.Apply`, validate it with `gittree.NewLazy`
+   (`ErrTooLarge` or `ErrInvalid`), refuse `.git` paths, and compute every written blob's git ID locally. A tree listing
+   is trusted only when it is the one asked for: an answer under another tree ID, or one that names a path twice, is
+   `ErrIncomplete`, for the base, the parent and the read-back listing and for each level of a walk.
+5. Policy before any upload: `pushrule.CheckModes` and `CheckPath` over `pushrule.Diff(base, applied)`, so a refused
+   change sends no POST. `CheckModes` refuses (`ErrForbidden`, naming path and mode, never content) any differing path
+   that is a symlink, a gitlink or another mode a `Change` cannot write, so a parent that carries one beyond the trusted
+   base is refused. A symlink left untouched or deleted since the base is allowed. Tree entries are left out of the
+   mode check, as `Diff` leaves them out, so a path that is a directory in the parent (a file replaced by `x/y`) is
+   judged through its files. The fake applies the same rule.
+   Upload cap (`Config.MaxPushBlobs`, default 50, a per-push bound: one push stays under GitHub's 80 content-creating
+   requests a minute, but nothing limits pushes per minute, and a per-installation budget is future work (COST-3), and
+   `Config.MaxPushBytes`, default 32 MiB of raw bytes): a push whose distinct new blobs exceed either is `ErrTooLarge`,
+   after the policy and before any POST. Identical contents share a blob ID and count once.
+6. Create blobs, the tree (`base_tree` is the parent's tree, deletes are `sha: null` and come before the writes, so a
+   file replaced by a directory, or the reverse, deletes the old path first) and the commit with no author or
+   committer. Each answer is checked against the local value (`ErrIncomplete`).
+7. Read back the commit and list its tree fresh. Its files must equal the applied tree exactly: paths, modes (an executable
+   bit that did not survive is `ErrIncomplete`, naming the path and both modes) and blob IDs. A stored tree that lists a
+   path twice, or a path that was not meant, is `ErrIncomplete`.
+8. Final checks: `CheckModes` and the policy over `Diff(base, readBack)`, `.git` over every read-back path, then `Authorize` again.
+
+**Steps 9 and 10, the mutation.** One `updateRefs` GraphQL mutation with `force: false` and a `beforeOid`, sent with the
+`update-refs-preview` Accept header. The request has a body and no `GetBody`, so `authTransport` does not replay it after a
+401 (a comment next to the replay condition in `client.go` names this reliance, and a test pins it). No read of the ref ever
+produces success.
+
+| Answer | Result |
+| --- | --- |
+| 200, no errors, `data.updateRefs` an object with the key `clientMutationId` | the new commit SHA |
+| HTTP 401, or 403 that is not a rate limit (a 403 with `Retry-After` or `X-RateLimit-Remaining: 0` is one, whatever the body says) | `ErrForbidden` |
+| HTTP or GraphQL rate limit | `*forge.RateLimitError` (not a refusal) |
+| Error typed `FORBIDDEN` at path length 1 or less | `ErrForbidden` |
+| Error typed `UNPROCESSABLE` at path length 1 or less, ref moved, unreadable, or absent on an update | `ErrConflict` (also when it equals the new commit: the identical-commit loser) |
+| The same, ref still at `beforeOid`, or still absent on a creation | `ErrForbidden` (a protection or ruleset, which refuses creation of an absent ref as well) |
+| Anything else: transport error, context done, 5xx or other status, no or unknown type, a field-level error or an error path other than empty or `["updateRefs"]`, a result together with an error, a result that is not an object with `clientMutationId`, a malformed answer, null result with no error, an unreadable or oversized body (over 16 MiB) | `*forge.UnresolvedPushError` (matches `ErrIncomplete` only), with no ref read |
+
+The cause of an unresolved error is a status or type label, never GitHub's message or the token. A body that fails to read
+after dispatch, including one over the body cap, is a transport failure and never `ErrTooLarge`. The ref read that sorts an
+`UNPROCESSABLE` answer runs on a context detached from the caller's, bounded by 30 seconds.
+
+**Failures before the mutation** go through `refusal(op, err)`: a context error, rate limit or `ErrIncomplete` passes through,
+anything matching a refusal sentinel becomes a single chain to that sentinel (this flattens the mapper's two-verb 404 and 422
+errors), and anything else is `ErrIncomplete`.
+
+**For WI-12c.** The suite's `Harness` models `AssignChange` through `Authorize` and `TrustedBase`. It must declare that
+GitHub signs pushed commits (the suite's `Verified == false` check does not hold) and that the push token never holds
+`Workflows` (the suite's `Workflows: true` case does not hold).
+
+**For WI-30.** A `contents:write` token can also merge pull requests through REST, so SEC-2 relies on the push token never
+leaving the control plane and on the `Pusher` having no merge method. Serialize reassignment with in-flight publication, or count an unresolved send as possibly published:
+`IsPushRefusal` is false for it, so `CIPusher` keeps the charge.
+
 ### To confirm live (WI-40)
 
 - The `merge_queues` permission's name and level, and that the queue token needs nothing more.
@@ -344,6 +430,15 @@ here.
 - Whether `/branches/{b}` needs `contents:read` (moot for the auditor, which never calls it).
 - The real `gh-readonly-queue` ref names, for the fake.
 - Whether a later failing `lightsout/verify` on a locked group's candidate stops the merge (the halt window).
+- `BranchPusher` (WI-12h):
+  - whether `updateRefs` is GA or needs the preview header on github.com and on the target GHES release
+  - the error type and path of a stale `beforeOid`, and of a protected-branch or ruleset refusal
+  - whether a change under `.github/workflows` without the `workflows` permission comes back as `FORBIDDEN`
+  - that API commits made without an author are signed as the App, and which author and committer they get
+  - whether `git/ref` reads lag after `updateRefs`
+  - how GitHub orders and applies the items of one `POST git/trees` when a file becomes a directory or the reverse (we
+    send every delete before the writes, and the fake applies them in order, deleting a path and everything below it)
+  - a two-client race on create and on update, including the identical commit, counting ref transitions
 
 ### Confirmed live (WI-40, 2026-11-29)
 
@@ -439,7 +534,7 @@ repository. What the preflight did read, and what it could not:
   (it reads the issue after a 404 to tell them apart).
 - **`WritePermissions()`**: `metadata: read`, `issues: write`, `checks: write`. `issues: write` covers conversation
   comments on issues and pull requests and labels. `checks: write` covers check runs. `pull_requests` is absent until
-  an operation needs it. `contents` is absent until WI-12h brings its own spec, and the merge queue has its own token
+  an operation needs it. `contents` is absent because the push token (`PushPermissions`: `metadata: read`, `contents: write`) is its own, and the merge queue has its own token
   (`QueuePermissions`, see "Merge queue writes"). `workflows` is never granted (SEC-3). Reading and writing use two token sources, so a read-only token is never one that can write.
 - **Stricter mint validation.** Besides refusing a grant that was not requested or is higher than requested, the
   answer must hold every requested permission at exactly the requested level, else the error names the permission
@@ -458,7 +553,6 @@ repository. What the preflight did read, and what it could not:
 | Item | Goes to |
 | --- | --- |
 | Keyed `CreateIssue`, `UpdateIssueBody`, `SetIssueType`, `AddSubIssue`, the idempotency marker and the `forge.IssueWriter` compile-time assertion. Needs lookup-only recovery and durable create intent first. | WI-12j |
-| `BranchPusher` | WI-12h |
 | The harness public key (WI-16) and the artifact reads (`lightsout-oracle-report` and `.sig`), which need a read interface in `internal/forge` | WI-12i |
 
 The loop still has to serialize durable create intent per (repo, key), as the `CreateIssue` contract says. That is a
