@@ -7,11 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -1064,5 +1067,40 @@ func TestNewRequiresCollaborators(t *testing.T) {
 	t.Parallel()
 	if _, err := holdout.New(holdout.Config{}); err == nil {
 		t.Fatal("empty config accepted")
+	}
+}
+
+func TestOpen_ReaderCarriesRunPins(t *testing.T) { // PIP-3, SEC-10
+	t.Parallel()
+	e := newEnv(t)
+	rev := e.active()
+	rr := runRecord(rev, "run-1", "asg-1")
+	e.grant(rev, "run-1", "asg-1")
+	want := holdout.RunPins{
+		RunID: rr.RunID, Suite: rr.Suite, SuiteRevision: rev, IntentRevision: rr.IntentRevision,
+		CandidateSHA: rr.CandidateSHA, ArtifactDigest: rr.ArtifactDigest, SwitchConfigDigest: rr.SwitchConfigDigest,
+	}
+	opened := *e.now
+	rd1, err := e.store.Open(e.ctx(), "runner-a", "run-1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, rd1.Pins()); diff != "" {
+		t.Errorf("attempt 1 pins (-want +got):\n%s", diff)
+	}
+	if got, wantBy := rd1.ReportBy(), opened.Add(30*time.Minute); !got.Equal(wantBy) {
+		t.Errorf("ReportBy = %v, want %v", got, wantBy)
+	}
+	// Attempt 2 is granted with another assignment: the pins stay the run's own.
+	e.grant(rev, "run-1", "asg-2")
+	rd2, err := e.store.Open(e.ctx(), "runner-b", "run-1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, rd2.Pins()); diff != "" {
+		t.Errorf("attempt 2 pins (-want +got):\n%s", diff)
+	}
+	if _, ok := reflect.TypeFor[holdout.RunPins]().FieldByName("Assignment"); ok {
+		t.Error("RunPins has an Assignment field")
 	}
 }

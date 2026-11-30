@@ -52,6 +52,7 @@ type Deps struct {
 	Credentials Credentials
 	Candidates  Candidates
 	Dispatcher  Dispatcher
+	Admission   Admission
 	Repairs     Repairs
 	Pager       Pager
 	Halt        Halt
@@ -94,6 +95,8 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: nil candidates")
 	case d.Dispatcher == nil:
 		return nil, errors.New("acceptance: nil dispatcher")
+	case d.Admission == nil:
+		return nil, errors.New("acceptance: nil admission")
 	case d.Repairs == nil:
 		return nil, errors.New("acceptance: nil repairs")
 	case d.Pager == nil:

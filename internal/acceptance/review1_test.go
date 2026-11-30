@@ -410,7 +410,7 @@ func TestAcceptance_PollContinuesPastFailingRepository(t *testing.T) { // PIP-3
 	}
 	svc, err := acceptance.New(acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: r.plans, Intents: r.intents, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
-		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(bad), string(r.repo)},
+		Dispatcher: r.disp, Admission: r.admit, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(bad), string(r.repo)},
 		Clock: r.now, Logger: slog.New(slog.DiscardHandler),
 	}, r.cfg)
 	if err != nil {
@@ -468,7 +468,7 @@ func TestAcceptance_UnreadableHaltKeepsCause(t *testing.T) { // SEC-6
 	}
 	run, err := acceptance.NewRunner(acceptance.RunnerDeps{
 		Store: r.ho, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}, Credentials: r.creds,
-		Halt: r.halt, Logger: slog.New(slog.DiscardHandler),
+		Halt: r.halt, Clock: r.now, Logger: slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
 		t.Fatal(err)

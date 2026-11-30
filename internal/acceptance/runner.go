@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/loop"
@@ -21,15 +22,23 @@ var ErrHalted = loop.ErrHalted
 // failure must not lose a run that already finished.
 const recordAttempts = 3
 
-// RunnerDeps are the runner's collaborators. All but Halt are required.
+// defaultRecordMargin is how long before the report deadline the runner stops the driver, so the outcome can still be
+// recorded.
+const defaultRecordMargin = 30 * time.Second
+
+// RunnerDeps are the runner's collaborators. All but RecordMargin are required.
 type RunnerDeps struct {
 	Store       RunnerStore
 	Driver      Driver
 	Waker       Waker
 	Credentials RunnerCredentials
-	// Halt is optional: nil means unfenced.
-	Halt   Halt
-	Logger *slog.Logger
+	// Halt is read before the attempt is opened and again after the driver returns (SEC-6).
+	Halt Halt
+	// Clock is compared with the attempt's report deadline to bound the driver.
+	Clock func() time.Time
+	// RecordMargin is how long before the report deadline the driver's context ends. Zero means 30 seconds.
+	RecordMargin time.Duration
+	Logger       *slog.Logger
 }
 
 // Runner opens the suite for one attempt, drives the private tests and records the public outcome (PIP-3, PIP-15).
@@ -53,24 +62,34 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 		return nil, errors.New("acceptance: nil waker")
 	case d.Credentials == nil:
 		return nil, errors.New("acceptance: nil runner credentials")
+	case d.Halt == nil:
+		return nil, errors.New("acceptance: nil runner halt")
+	case d.Clock == nil:
+		return nil, errors.New("acceptance: nil runner clock")
 	case d.Logger == nil:
 		return nil, errors.New("acceptance: nil logger")
+	case d.RecordMargin < 0:
+		return nil, errors.New("acceptance: negative record margin")
+	}
+	if d.RecordMargin == 0 {
+		d.RecordMargin = defaultRecordMargin
 	}
 	return &Runner{d: d}, nil
 }
 
 // Run runs one job. A [holdout.ErrDenied] from Open (an expired, fenced or reused attempt, a foreign credential) is
-// returned as it is. A malformed report is [ErrBadReport] and records nothing; a failed driver is [ErrDriver], with no
+// returned as it is. A job that does not match the run's pins is [ErrJobMismatch]. A malformed report, from the driver or found by the runner, is [ErrBadReport].
+// An attempt the driver could not run (infrastructure, a panic, the deadline) is [ErrDriverUnavailable], and one cut
+// short by a halt, a fence or a shutdown is [ErrHalted]. All of these record nothing and wake nothing: the attempt
+// expires and the scheduler decides (PIP-15, SEC-6, P6). A driver error of any other kind is [ErrDriver], with no
 // cause, after every bound scenario was recorded as failed with the symptom "unexpected-error".
 func (r *Runner) Run(ctx context.Context, job Job) error {
-	if r.d.Halt != nil {
-		halted, err := r.d.Halt.HaltedNow(ctx)
-		if err != nil {
-			return errors.Join(ErrHalted, fmt.Errorf("read halt state: %w", err))
-		}
-		if halted {
-			return ErrHalted
-		}
+	halted, err := r.d.Halt.HaltedNow(ctx)
+	if err != nil {
+		return errors.Join(ErrHalted, fmt.Errorf("read halt state: %w", err))
+	}
+	if halted {
+		return ErrHalted
 	}
 	cred, err := r.d.Credentials.RunnerCredential(ctx, job.Repo, job.Assignment)
 	if err != nil {
@@ -80,13 +99,64 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	if err != nil {
 		return err
 	}
-	bindings := rd.Bindings()
-	ids := make([]string, 0, len(bindings))
-	for _, b := range bindings {
+	// The job is untrusted until it matches what the holdout store granted (SEC-10).
+	pins, suite := rd.Pins(), rd.Suite()
+	// The RunID check is defence in depth: Open already selected the reader by job.RunID.
+	if job.RunID != pins.RunID || job.Repo != suite.Repo || job.Issue != suite.Issue || job.CandidateSHA != pins.CandidateSHA ||
+		job.ArtifactDigest != pins.ArtifactDigest || job.SwitchConfigDigest != pins.SwitchConfigDigest {
+		r.d.Logger.ErrorContext(ctx, "acceptance_job_mismatch")
+		return ErrJobMismatch
+	}
+	// Every field is taken from the pins except Attempt and Assignment, which Open already authenticated, and
+	// SwitchKey, which is unpinned and bound by the driver's digest check (see [Driver]).
+	in := DriverInput{
+		Job: Job{
+			RunID: pins.RunID, Attempt: job.Attempt, Assignment: job.Assignment, Repo: suite.Repo, Issue: suite.Issue,
+			SwitchKey: job.SwitchKey, CandidateSHA: pins.CandidateSHA, ArtifactDigest: pins.ArtifactDigest,
+			SwitchConfigDigest: pins.SwitchConfigDigest,
+		},
+		Bindings: rd.Bindings(),
+	}
+	ids := make([]string, 0, len(in.Bindings))
+	for _, b := range in.Bindings {
 		ids = append(ids, b.ScenarioID)
 	}
 	slices.Sort(ids)
-	report, derr := r.d.Driver.Run(ctx, DriverInput{Job: job, Bindings: bindings}, rd)
+	remaining := rd.ReportBy().Sub(r.d.Clock()) - r.d.RecordMargin
+	if remaining <= 0 {
+		r.d.Logger.ErrorContext(ctx, "acceptance_driver_unavailable")
+		return ErrDriverUnavailable
+	}
+	dctx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
+	report, derr := runDriver(dctx, r.d.Driver, in, rd)
+	// A fence or shutdown (the parent context) or a halt means the run was cut short: record nothing (SEC-6).
+	if ctx.Err() != nil {
+		r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+		return ErrHalted
+	}
+	halted, herr := r.d.Halt.HaltedNow(ctx)
+	if herr != nil || halted {
+		r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+		if herr != nil {
+			return errors.Join(ErrHalted, fmt.Errorf("read halt state: %w", herr))
+		}
+		return ErrHalted
+	}
+	if dctx.Err() != nil || errors.Is(derr, ErrDriverUnavailable) {
+		r.d.Logger.ErrorContext(ctx, "acceptance_driver_unavailable")
+		return ErrDriverUnavailable
+	}
+	if errors.Is(derr, ErrJobMismatch) {
+		r.d.Logger.ErrorContext(ctx, "acceptance_job_mismatch")
+		return ErrJobMismatch
+	}
+	// A report the driver found malformed is a platform fault, like one outcomeOf rejects: nothing is recorded or woken,
+	// so the coder is not charged (PIP-15, P6).
+	if errors.Is(derr, ErrBadReport) {
+		r.d.Logger.ErrorContext(ctx, "acceptance_bad_report")
+		return ErrBadReport
+	}
 	if derr != nil {
 		// Static message only: the error text may hold private content (SEC-11).
 		r.d.Logger.ErrorContext(ctx, "acceptance_driver_failed")
@@ -109,6 +179,17 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		return errors.Join(rerr, werr)
 	}
 	return nil
+}
+
+// runDriver calls the driver and turns a panic into [ErrDriverUnavailable]. The panic value is discarded: it may hold
+// private text (SEC-11).
+func runDriver(ctx context.Context, d Driver, in DriverInput, rd *holdout.Reader) (rep Report, err error) {
+	defer func() {
+		if recover() != nil {
+			rep, err = Report{}, fmt.Errorf("driver panicked: %w", ErrDriverUnavailable)
+		}
+	}()
+	return d.Run(ctx, in, rd)
 }
 
 func (r *Runner) wake(ctx context.Context, job Job) error {

@@ -18,7 +18,7 @@ func TestNew_RequiresIntents(t *testing.T) { // SEC-10, INT-9
 	r := newRig(t)
 	deps := acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: r.plans, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
-		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: r.now,
+		Dispatcher: r.disp, Admission: r.admit, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: r.now,
 		Logger: slog.New(slog.DiscardHandler),
 	}
 	if _, err := acceptance.New(deps, r.cfg); err == nil || err.Error() != "acceptance: nil intents" {

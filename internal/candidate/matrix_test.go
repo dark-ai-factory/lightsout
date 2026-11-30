@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/elliott-davis/lightsout/internal/switches"
 )
 
 // matrixFixture is a fixture whose source tree has the given flags.
@@ -756,3 +758,35 @@ func TestBuildMatrix_SwitchVariants(t *testing.T) { // FLG-3
 
 // onDefaultBool is a boolean switch whose untargeted release default is on.
 const onDefaultBool = `{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on"}`
+
+func TestSwitchOnOff(t *testing.T) { // PIP-3
+	t.Parallel()
+	tests := []struct {
+		name         string
+		files        map[string]string
+		wantOn, want string
+		ok           bool
+	}{
+		{name: "one true and one false", files: map[string]string{flagsPath: flagdDoc(map[string]string{"k": `{"state":"ENABLED","variants":{"yes":true,"no":false},"defaultVariant":"no"}`})}, wantOn: "yes", want: "no", ok: true},
+		{name: "two true variants", files: map[string]string{flagsPath: flagdDoc(map[string]string{"k": `{"state":"ENABLED","variants":{"a":true,"b":true,"c":false},"defaultVariant":"c"}`})}},
+		{name: "one variant only", files: map[string]string{flagsPath: flagdDoc(map[string]string{"k": `{"state":"ENABLED","variants":{"on":true},"defaultVariant":"on"}`})}},
+		{name: "non-boolean", files: map[string]string{flagsPath: flagdDoc(map[string]string{"k": `{"state":"ENABLED","variants":{"a":"x","b":"y"},"defaultVariant":"a"}`})}},
+		{name: "conflicting definitions", files: map[string]string{
+			flagsPath:                flagdDoc(map[string]string{"k": offBool}),
+			"other/flags.flagd.json": flagdDoc(map[string]string{"k": `{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on"}`}),
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			set, err := switches.Detect(t.Context(), mkTree(t, tt.files), switches.DefaultLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			on, off, ok := SwitchOnOff(set.Switches["k"])
+			if ok != tt.ok || on != tt.wantOn || off != tt.want {
+				t.Errorf("SwitchOnOff = %q, %q, %v; want %q, %q, %v", on, off, ok, tt.wantOn, tt.want, tt.ok)
+			}
+		})
+	}
+}

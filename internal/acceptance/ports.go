@@ -101,6 +101,16 @@ type Dispatcher interface {
 	Dispatch(ctx context.Context, job Job) error
 }
 
+// Admission says whether a run could start now. A nil error means a job dispatched now would start promptly, and the
+// caller owns one reservation: it must call release exactly once when its pass ends, whatever the outcome, and
+// Dispatch does not consume it. release is idempotent and safe after a fence or the reservation's TTL, which is only a
+// backstop for a crashed caller. Any error means do not issue a grant (P6), and there is nothing to release. The
+// scheduler asks before it issues a grant, so a grant never waits for a free runner and expires unopened, and
+// concurrent admissions cannot oversubscribe the runners.
+type Admission interface {
+	Admit(ctx context.Context) (release func(), err error)
+}
+
 // Repairs asks for a repair of a failed feature. It must be idempotent by Key.
 type Repairs interface {
 	RequestRepair(ctx context.Context, req RepairRequest) error
@@ -141,6 +151,16 @@ type RunnerStore interface {
 // Driver runs the private tests for one attempt against the candidate and reports a verdict per scenario. It runs
 // outside the candidate's sandbox and sees private bindings and files through rd. A report holds scenario IDs, pass
 // flags and symptoms only; an error is never echoed (it may hold private text).
+//
+// A Driver must bind Job.SwitchKey. It is the one job field the holdout store does not pin, so the driver recomputes
+// the switch configuration at Job.CandidateSHA for Job.SwitchKey and compares its digest with Job.SwitchConfigDigest.
+// On a mismatch, or for a switch that cannot be served on, it returns [ErrJobMismatch].
+//
+// The error contract: a report's per-scenario symptoms are the candidate's failures. [ErrDriverUnavailable],
+// [ErrJobMismatch], [ErrBadReport] (a report the driver itself found malformed, such as a scenario outside its
+// layer), a panic, a deadline overrun, a halt and a cancellation all record nothing. Any other error
+// records every scenario as "unexpected-error"; that path exists for drivers that cannot classify a failure, and the
+// production driver always classifies.
 type Driver interface {
 	Run(ctx context.Context, in DriverInput, rd *holdout.Reader) (Report, error)
 }

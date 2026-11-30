@@ -146,6 +146,20 @@ type RunRecord struct {
 	Assignment         string // the runner assignment for this attempt
 }
 
+// RunPins are the public inputs a run is pinned to (INT-7). A [Reader] carries them so the runner can check that the
+// job it was handed is the job that was granted. They are public: nothing private belongs here. There is deliberately
+// no Assignment: the stored record keeps attempt 1's, and the attempt's own assignment is authenticated by the
+// credential that opened it.
+type RunPins struct {
+	RunID              string
+	Suite              SuiteID
+	SuiteRevision      Revision
+	IntentRevision     string
+	CandidateSHA       string
+	ArtifactDigest     string
+	SwitchConfigDigest string
+}
+
 // Grant is the right to open one suite revision for one attempt of one run.
 type Grant struct {
 	RunID     string

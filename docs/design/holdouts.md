@@ -356,6 +356,9 @@ WI-24 adds what Acceptance needs of the store (PIP-3, PIP-15, SEC-11). They add 
    (`ErrConflict`).
 4. **`Reader.Bindings()`** returns a deep copy of the revision's scenario bindings, so the runner can check a driver's
    report against the bound scenarios. The result is private (entry and case IDs) and must never be logged.
+   **`Reader.Pins()` and `Reader.ReportBy()`** return the run's public pins (run, suite revision, intent revision, candidate
+   SHA, artifact digest, switch config digest; deliberately no assignment) and the attempt's report deadline, so the runner can
+   check its job against the grant and bound the driver by the deadline.
 5. **`RunResult` and `SettleRun`** (scheduler only, uniform `ErrDenied` for every other role before any backend read; an
    unknown run or another repo's run is `ErrNotFound`, audited as a denial with the install-level subject).
    `RunResult` is the public view of a run: the pins `IssueGrant` stored, the bound scenario IDs, each attempt's timing and

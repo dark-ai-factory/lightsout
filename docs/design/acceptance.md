@@ -132,18 +132,90 @@ See step 3: the intent revision is the unit a budget belongs to. A new approved 
 ## The runner
 
 `Runner.Run(job)`: (1) halted: `ErrHalted`, nothing opened; (2) the runner credential for the job's assignment and
-`Open` (a `holdout.ErrDenied` is returned as it is); (3) the `Driver` with the job and `Reader.Bindings()`; (4) the
-report is checked against the bindings (an unknown or duplicate ID, a pass with a symptom, a failure without a defined
-symptom: `ErrBadReport`, nothing recorded; a bound scenario the driver left out failed with `not-run`); (5)
-`RecordOutcome` (retried in process up to three times on errors other than denied, invalid and conflict, because
-`Open` is one-shot, with no sleep); (6) `Waker.Wake`, **after every record attempt, even a failed one**: the scheduler
-reads the outcome from the holdout store (P6). A retry that is refused (denied or conflict) after a transient failure
-is `ErrOutcomeUncertain`, not a denial: the earlier attempt may have committed. A refusal on the first attempt is returned
-as it is. A failed record and a failed wake are joined. A failing driver gets `ErrDriver`, never wrapped, with the static log
-message `acceptance_driver_failed`, after every bound scenario was recorded failed with `unexpected-error`.
+`Open` (a `holdout.ErrDenied` is returned as it is); (3) **job binding**: the job is compared with `Reader.Pins()` and
+`Reader.Suite()` (run ID, repo, issue, candidate SHA, artifact digest, switch config digest). Any difference is
+`ErrJobMismatch`, with the static log message `acceptance_job_mismatch` and no attribute taken from the job; the driver
+is not called and nothing is recorded or woken (SEC-10). The `DriverInput.Job` is built from the pins, plus the attempt
+and assignment of the job (which `Open` authenticated) and its switch key; (4) **the deadline**: the driver's context ends
+at `Reader.ReportBy()` minus `RecordMargin` (default 30 seconds) on the runner's clock. With no time left the driver is not
+called (`ErrDriverUnavailable`); (5) the `Driver`, called through a function that recovers a panic and discards its value
+(it may hold private text): a panic is `ErrDriverUnavailable`; (6) **the halt or cancel check after the driver**: if the
+runner's context ended (a fence or a shutdown), or the installation is halted, or the halt state cannot be read, the run
+returns `ErrHalted` (joined with the read error when there is one) and records nothing; (7) a deadline overrun or an
+`ErrDriverUnavailable` is `ErrDriverUnavailable`, and an `ErrJobMismatch` from the driver is `ErrJobMismatch` (log `acceptance_job_mismatch`) and an `ErrBadReport` from the
+driver (a scenario outside its layer) is `ErrBadReport` (log `acceptance_bad_report`), all recording nothing; (8) any other driver error records every bound scenario as `unexpected-error` and returns `ErrDriver`
+with the static log message `acceptance_driver_failed` (that path is for drivers that cannot classify a failure; the
+production driver always classifies); (9) otherwise the report is checked against the bindings (an unknown or duplicate
+ID, a pass with a symptom, a failure without a defined symptom: `ErrBadReport`, nothing recorded; a bound scenario the
+driver left out failed with `not-run`); (10) `RecordOutcome` (retried in process up to three times on errors other than
+denied, invalid and conflict, because `Open` is one-shot, with no sleep); (11) `Waker.Wake`, **after every record attempt,
+even a failed one**: the scheduler reads the outcome from the holdout store (P6). A retry that is refused (denied or
+conflict) after a transient failure is `ErrOutcomeUncertain`, not a denial: the earlier attempt may have committed. A
+refusal on the first attempt is returned as it is. A failed record and a failed wake are joined.
+
+**The record-nothing contract.** An unavailable driver, a job mismatch, a bad report, a panic, a deadline overrun, and a halt, fence
+or cancellation observed by the post-driver check (6) record nothing and wake nothing: the opened attempt expires at its report deadline and the scheduler counts
+it toward `MaxAttempts`, charging no repair (PIP-15). Only a report and `ErrCandidateDown` (a report of
+`candidate-unavailable`, from the production driver) record. `Halt` and `Clock` are required in `RunnerDeps`. A halt, fence or cancel that lands after check (6) does not stop
+`RecordOutcome`, because holdout does not consult the halt state; a late failure is refused `late` once the run is
+settled. Store-side halt fencing is follow-up WI-24ck.
 
 **The Runner and the Driver run outside the candidate's sandbox.** Candidate code never sees the Reader, a credential or
-the runner's output (AGT-2). A report has no free-text field.
+the runner's output (AGT-2). A report has no free-text field. The runner never echoes a driver's error text.
+
+## Admission
+
+The scheduler asks `Admission.Admit` before it issues a grant: in `grant` after the intent check and before the
+credential and the candidate pick, and in `retryOrBlock` before it issues the next attempt's grant. A refusal returns
+`*loop.RetryError{Deferred: true, Err: errors.Join(ErrNotAdmitted, cause)}`: the pass rolls back, the feature row and the
+open set are unchanged, nothing is posted, and no attempt is counted. A nil answer hands the pass one reservation and a `release` func. A pass holds at most one reservation (a retry that abandons its run and starts a new one in the same pass reuses it), and `RereadAcceptance` releases it when the pass ends, whatever the outcome: a dispatch, a wait, a deferral or rollback, or an error. `Dispatch` consumes nothing, and the reservation's TTL only covers a pass that crashed. The point is that a grant never waits for a free
+runner and expires unopened (P6). The dispatcher is not asked again for the dispatch call: a deferred `RetryError` from
+`Dispatch` passes through, and the next pass re-dispatches an unopened adopted attempt. `Admission` is required in
+`Deps` (`TestScheduler_NotAdmittedIssuesNoGrant`, `TestScheduler_NotAdmittedBeforeNextAttempt`).
+
+## Production ports (WI-24c)
+
+**The Picker** (`internal/acceptance/candidates`). `Candidate` validates the request (sorted, distinct, full
+lowercase SHAs, a switch key), reads the default branch's head, and finds the newest merge S by a tournament over the
+merges (each must contain the one before it; merges that are not linear are unavailable), then proves that every merge is
+contained in S and S in the head. The commits it tries are S, then the head's first-parent commits after S oldest first,
+ending with the head; when `Commits(S, head)` is incomplete (`forge.ErrIncomplete`, whatever its cause) or S is not on the
+head's first-parent line (it came in through a second parent), only the head is tried. A walk longer than `MaxWalk`
+(default 32) tries its first `MaxWalk-1` commits and the head. A commit qualifies when CI claims an artifact for it
+(`Artifacts`, untrusted), the `candidate.ArtifactVerifier` vouches for exactly that claim, and the feature switch can be
+served on. Only an empty, complete `Commits` answer proves containment (`Ancestry.Contains`): an incomplete answer is
+"no". A failed read is returned and is not `ErrCandidateUnavailable`.
+
+**`SwitchConfig` v1.** The configuration a candidate runs with: the commit SHA, the digest of the tree's switch set
+(`switches.Set.Digest`) and the overrides (today the feature switch, served on: ENABLED, `defaultVariant` set to the
+variant whose value is true, no targeting). Every other flag is served as the tree defines it. The digest is
+`sha256` over `lightsout/acceptance/switch-config/v1\n` and the canonical JSON. `SwitchConfigAt` uses the default
+switches limits, as `candidate.Build` does, and `candidate.SwitchOnOff` is the same on/off rule, so the Picker and the
+driver cannot disagree. It is related to FLG-3 and `Manifest.Configuration()` only in intent: the PIP-5 matrix builds a
+manifest per leg from a verified artifact and a policy, which Acceptance does not have at this point, so Acceptance pins
+its own small configuration.
+
+**`Layered`** (`internal/acceptance/driver`). It groups the bindings by layer (an unknown layer is
+`ErrDriverUnavailable` before anything else), recomputes the switch configuration from the tree at the job's commit
+(`ErrNotServable` or a digest other than the job's is `ErrJobMismatch`, before provisioning), provisions an `Environment`
+from a public-only `Spec` (AGT-2), runs each layer's `Executor` in sorted order outside the environment and tears the
+environment down with a context that is not cancelled. `ErrCandidateDown` from `Provision` or an executor is the
+candidate's failure: every scenario of the layer is `candidate-unavailable` and the error is nil, so it records and
+charges the coder. An adapter returns it only when its own platform is healthy; a platform failure is
+`ErrDriverUnavailable`, which records nothing. Returned errors are sentinels with fixed text and never wrap a port's error.
+
+**`Pool`** (`internal/acceptance/dispatch`). A bounded worker pool that is the `Dispatcher`, the `Admission` and a
+`halt.Fencer`. `Admit` is nil only while the installation runs, `Run` is active and in-flight plus queued jobs plus live
+reservations are fewer than the workers; a nil answer reserves a slot under a per-admission token and returns its
+`release`, so concurrent admissions cannot oversubscribe the pool. `release` deletes that token and is idempotent, so a
+second call, or one after a `Fence` or the TTL, frees nobody else's slot. `Dispatch` consumes no reservation: a
+dispatched job counts through the queue or in flight, and it is queued even with none (an adopted unopened attempt). The
+reservation of the pass that dispatched it is counted with it until that pass releases, which is conservative. `Fence`
+clears the reservations. `ReserveTTL` (default 2 minutes, on the injected `Clock`) only covers a pass that crashed
+without releasing (`TestScheduler_CandidateWaitReleasesAdmission`, `TestScheduler_AbandonedRunRestartsWithOneWorker`). `Dispatch` is idempotent by (run, attempt) and returns a deferred `RetryError` while halted, closed or
+full. Workers re-check the halt state before a job. `Fence` cancels every in-flight job and drops the queue; the runner
+then records nothing. The pool never retries or re-enqueues a job, not even on `ErrOutcomeUncertain` (WI-24df), and logs
+`acceptance_run_failed` with the run ID, the attempt and a fixed class only.
 
 ## Symptom vocabulary
 
@@ -271,7 +343,7 @@ comment of the factory (`TestPostReceipt_MarkerDenials`).
 ## Ports
 
 `Plans`, `Intents`, `Merges`, `Holdouts`, `Credentials`, `Candidates`, `Dispatcher`, `Repairs`, `Pager`, `Halt`, `Forge`,
-`RepoSource` (scheduler); `RunnerStore`, `Driver`, `Waker`, `RunnerCredentials`, `Halt` (runner). `StoreWaker` wakes the
+`RepoSource`, `Admission` (scheduler); `RunnerStore`, `Driver`, `Waker`, `RunnerCredentials`, `Halt` (runner). `StoreWaker` wakes the
 acceptance subject in one transaction. `*intake.Service`, `*verify.Verifier`, `*holdout.Store` and `*halt.Gate` satisfy
 `Plans` and `Intents`, `Merges`, `Holdouts` and `Halt`.
 
@@ -309,10 +381,33 @@ the repair prompt run on the memory store only (follow-up WI-24ea).
   refused `late`, so it is never evidence; the refusal is in the audit log only.
 - **Blocked features leave the open set.** A suite correction or a new plan revision does not wake a blocked feature by
   itself; the wiring of that wake is WI-24b.
-- **The production `Driver`'s artifact output** joins the leak surfaces with WI-24c.
+- **WI-24ca:** halt- or shutdown-fenced attempts and infrastructure failures still count toward `MaxAttempts`. They hold
+  the attempt, and the INT-9 approval of a successor suite revision, until `ReportBy`, because holdout has no early
+  release. Time to page is up to `MaxAttempts` x `MaxRunDuration` (`TestScheduler_DriverUnavailablePagesWithoutCharging`
+  pins this).
+- **WI-24cb:** the `Environments`, `Executors`, `Artifacts` and `Verifier` adapters do not exist yet; they need WI-28a,
+  WI-30 and WI-25b. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
+  candidate at `Endpoint()`, so an adapter must keep these invariants (acceptance criteria): the environment has no
+  network egress (SEC-1); candidate stdout, logs and artifacts never reach a coder-, PR- or issue-visible surface
+  (AGT-2, PIP-15); `Endpoint()` is an address the adapter assigns inside the sandbox network, never one the candidate
+  declares. The negative test WI-24cb must add: a candidate echoes the request bodies it receives to stdout and attempts
+  egress, and no leak surface (`internal/secregress`) contains them.
+- **WI-24cc:** the `candidate-unavailable` wait has no escalation, and ancestry answers are not cached.
+- **WI-24cd:** a mismatched job still uses up the attempt, because the check runs after `Open`.
+- **WI-24ce:** `admission-wedge-no-page`: a pool that never admits holds a feature without paging the owner.
+- **WI-24cf:** `teardown-voids-report`: a failing `Teardown` can void an otherwise good report.
+- **WI-24cg:** `picker-scheduler-integration`: the Picker is not tested through the scheduler.
+- **WI-24ch:** `driver-error-logged-thrice`: a driver error is logged at three layers.
+- **WI-24ci:** `recordmargin-vs-maxrunduration`: `RecordMargin` is not checked against `MaxRunDuration`.
+- **WI-24cj:** `switchconfig-no-prereq-closure`: `SwitchConfig` carries no prerequisite closure.
+- **WI-24ck:** store-side halt fencing, so a halt that lands after the runner's check stops `RecordOutcome`.
+- **The flag dependency closure is not served.** `SwitchConfig` overrides only the feature switch.
+- **The scheduler does not re-prove containment.** It validates the candidate's shape and trusts the `Candidates`
+  contract; the Picker proves containment at pick time.
+- **Acceptance check runs** remain with WI-37e.
+- **WI-24b must not wire acceptance into serve until WI-24cb, WI-24ca and WI-24eba have landed.**
 - A dispatch is re-sent when a re-read adopts a run whose attempt is not opened yet (idempotent by contract).
 - Owned elsewhere: **WI-24a** INT-7 (the requalification that clears `not-attested`); **WI-24b** the serve wiring
-  (`RequireDurable`, `MergeObservers`, the loop's `Acceptance` and `Task`); **WI-24c** the production `Dispatcher` (a
-  `halt.Fencer`), `Driver` and `Candidates`; **WI-20b** the `Pager`; **WI-31** and **WI-20n** the repair pull requests,
+  (`RequireDurable`, `MergeObservers`, the loop's `Acceptance` and `Task`); **WI-20b** the `Pager`; **WI-31** and **WI-20n** the repair pull requests,
   which are attributed to the feature and are not INT-15 replans; **WI-22a** the fix skip; **WI-26** `ManifestID` (done: union.md); and the
   PIP-1 Checks display.

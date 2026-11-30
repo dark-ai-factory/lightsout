@@ -280,6 +280,11 @@ func onOff(sw switches.Switch) (on, off string, ok bool) {
 	return on, off, true
 }
 
+// SwitchOnOff returns the variant names of the switch's on and off values, by the same rule the PIP-5 matrix uses: a
+// flagd definition with exactly one variant whose value is JSON true and exactly one whose value is JSON false, and
+// no conflict. Anything else is not ok. Acceptance serves the on variant (PIP-3).
+func SwitchOnOff(sw switches.Switch) (on, off string, ok bool) { return onOff(sw) }
+
 // BuildMatrix builds the four manifests of the PIP-5 matrix from one verified artifact and one read of the tree.
 //
 // Each accepted key is set to its on variant in the all-on leg and its off variant in the all-off leg. A key that is

@@ -39,7 +39,12 @@ runner. The forge is the fake forge, which is what every other suite uses.
 Faked, each for a reason:
 
 - `holdout.Verifier`: a map from credential to workload. The real one is WI-30.
-- The acceptance Driver, Dispatcher, Candidates, Plans, Merges, Repairs and Pager: WI-24c and WI-31 supply the real ones.
+- The acceptance Plans, Merges, Repairs and Pager: WI-31 supplies the real ones. The `Driver` (`driver.Layered`), `Dispatcher`
+  and `Admission` (`dispatch.Pool`) and `Candidates` (`candidates.Picker`) are production code (WI-24c);
+  `TestSEC11_ProductionRunnerPortsLeakNothing` runs the production Driver, Dispatcher and Admission over fake ports.
+  `Candidates` stays a fake there; the Picker's logging is covered by `TestPicker_LogsNoTreeOrClaimText` in
+  `internal/acceptance/candidates`. Their `Environments`, `Executors`, `Artifacts` and `Verifier` adapters are follow-up work (WI-24cb).
+  The leak scan's other tests still use a fake driver.
 
 The owner approval is not faked. The verifier is built over the plane's fake forge, store, audit log and halt gate, with
 small fakes only for the sources that have no production implementation in a test: the policy (compiled from main's
@@ -64,7 +69,8 @@ evaluator can never match.
   `approvingReviews`, keep the cases, and add: a PR that edits `.factory.yaml` to drop a mandatory gate, a PR that
   rewrites CODEOWNERS, and a CODEOWNERS revocation at the same active revision.
 - The WI-30 `Verifier`: replace `workloads`. The holdout cases must still hold with real credentials.
-- The WI-24c `Driver`: replace `driver`. Its failure text is untrusted and must never reach a surface.
+- The WI-24cb adapters (`Environments`, `Executors`, `Artifacts`, `Verifier`): replace the fakes in
+  `TestSEC11_ProductionRunnerPortsLeakNothing`. Their failure text is untrusted and must never reach a surface.
 - The WI-31 repair prompt: add it to the leak surfaces in `TestSEC11_FailedAcceptanceLeaksNothing`.
 
 ## Rule

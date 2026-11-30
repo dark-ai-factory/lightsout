@@ -9,6 +9,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"time"
 )
 
 // IssueGrant records an Acceptance run attempt and returns its grant. Only the acceptance scheduler may call it
@@ -113,7 +114,15 @@ type Reader struct {
 	files    map[string]File
 	paths    []string
 	bindings []Binding
+	pins     RunPins
+	reportBy time.Time
 }
+
+// Pins returns the public inputs the run was granted for. The runner checks its job against them.
+func (r *Reader) Pins() RunPins { return r.pins }
+
+// ReportBy is the deadline for recording this attempt's outcome: when it opened plus the maximum run duration.
+func (r *Reader) ReportBy() time.Time { return r.reportBy }
 
 // Bindings returns a deep copy of the revision's scenario bindings. The result is private: it holds private entry
 // and case IDs and must never be logged, rendered or sent anywhere the candidate can read.
@@ -205,7 +214,7 @@ func (s *Store) Open(ctx context.Context, cred Credential, runID string, attempt
 		at.Opened = true
 		at.Session = w.Session
 		at.ReportBy = s.cfg.Clock().Add(s.cfg.MaxRunDuration)
-		rd = newReader(suite, rec.Revision, files, rec.Bundle.Scenarios)
+		rd = newReader(suite, rec.Revision, files, rec.Bundle.Scenarios, pinsOf(run.Record), at.ReportBy)
 		return nil
 	})
 	if err != nil {
@@ -224,8 +233,15 @@ func intentReason(err error) string {
 	return reasonIntentFailed
 }
 
-func newReader(suite SuiteID, rev Revision, files []File, bindings []Binding) *Reader {
-	rd := &Reader{suite: suite, rev: rev, files: make(map[string]File, len(files)), bindings: make([]Binding, len(bindings))}
+func pinsOf(r RunRecord) RunPins {
+	return RunPins{
+		RunID: r.RunID, Suite: r.Suite, SuiteRevision: r.SuiteRevision, IntentRevision: r.IntentRevision,
+		CandidateSHA: r.CandidateSHA, ArtifactDigest: r.ArtifactDigest, SwitchConfigDigest: r.SwitchConfigDigest,
+	}
+}
+
+func newReader(suite SuiteID, rev Revision, files []File, bindings []Binding, pins RunPins, reportBy time.Time) *Reader {
+	rd := &Reader{suite: suite, rev: rev, files: make(map[string]File, len(files)), bindings: make([]Binding, len(bindings)), pins: pins, reportBy: reportBy}
 	for i, b := range bindings {
 		b.Private = slices.Clone(b.Private)
 		rd.bindings[i] = b

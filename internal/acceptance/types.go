@@ -24,6 +24,13 @@ var (
 	// ErrOutcomeUncertain says a record retry was refused after a transient failure, so an earlier attempt may have
 	// committed. The scheduler was woken and reads the outcome from the holdout store.
 	ErrOutcomeUncertain = errors.New("acceptance: outcome record is uncertain")
+	// ErrJobMismatch says the job does not match the run's grant; nothing was recorded.
+	ErrJobMismatch = errors.New("acceptance: the job does not match the run's grant; nothing was recorded")
+	// ErrDriverUnavailable says the driver could not run the attempt (infrastructure, panic or deadline); nothing was
+	// recorded and the attempt expires.
+	ErrDriverUnavailable = errors.New("acceptance: the driver could not run the attempt (infrastructure, panic or deadline); nothing was recorded, the attempt expires")
+	// ErrNotAdmitted says the dispatcher cannot start a run now; no grant was issued.
+	ErrNotAdmitted = errors.New("acceptance: the dispatcher cannot start a run now; no grant was issued")
 	// ErrCorrupt says an acceptance row disagrees with its own inputs.
 	ErrCorrupt = errors.New("acceptance: row does not match its inputs")
 )

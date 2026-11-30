@@ -120,6 +120,11 @@ func TestRunner_MissingScenarioIsNotRun(t *testing.T) { // PIP-15
 	}
 }
 
+// running is a halt reader that never halts.
+type running struct{}
+
+func (running) HaltedNow(context.Context) (bool, error) { return false, nil }
+
 // recordingStore wraps the holdout store to count calls and fail RecordOutcome.
 type recordingStore struct {
 	acceptance.RunnerStore
@@ -143,7 +148,7 @@ func (s *recordingStore) RecordOutcome(ctx context.Context, c holdout.Credential
 func (r *rig) runnerOn(rs acceptance.RunnerStore, halt acceptance.Halt) *acceptance.Runner {
 	r.t.Helper()
 	rn, err := acceptance.NewRunner(acceptance.RunnerDeps{
-		Store: rs, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}, Credentials: r.creds, Halt: halt,
+		Store: rs, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}, Credentials: r.creds, Halt: halt, Clock: r.now,
 		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)),
 	})
 	if err != nil {
@@ -160,7 +165,7 @@ func TestRunner_RecordOutcomeRetriedInProcess(t *testing.T) { // PIP-15
 		r.startedRun()
 		rs := &recordingStore{RunnerStore: r.ho, failFirst: 1, failWith: errors.New("connection reset")}
 		r.driver.script(allPass())
-		if err := r.runnerOn(rs, nil).Run(t.Context(), r.disp.all()[0]); err != nil {
+		if err := r.runnerOn(rs, running{}).Run(t.Context(), r.disp.all()[0]); err != nil {
 			t.Fatal(err)
 		}
 		if rs.opens.Load() != 1 || rs.records.Load() != 2 {
@@ -175,7 +180,7 @@ func TestRunner_RecordOutcomeRetriedInProcess(t *testing.T) { // PIP-15
 		r.startedRun()
 		rs := &recordingStore{RunnerStore: r.ho, failFirst: 10, failWith: holdout.ErrDenied}
 		r.driver.script(allPass())
-		if err := r.runnerOn(rs, nil).Run(t.Context(), r.disp.all()[0]); !errors.Is(err, holdout.ErrDenied) {
+		if err := r.runnerOn(rs, running{}).Run(t.Context(), r.disp.all()[0]); !errors.Is(err, holdout.ErrDenied) {
 			t.Fatalf("error = %v", err)
 		}
 		if rs.records.Load() != 1 {
@@ -188,7 +193,7 @@ func TestRunner_RecordOutcomeRetriedInProcess(t *testing.T) { // PIP-15
 		r.startedRun()
 		rs := &recordingStore{RunnerStore: r.ho, failFirst: 10, failWith: errors.New("down")}
 		r.driver.script(allPass())
-		if err := r.runnerOn(rs, nil).Run(t.Context(), r.disp.all()[0]); err == nil {
+		if err := r.runnerOn(rs, running{}).Run(t.Context(), r.disp.all()[0]); err == nil {
 			t.Fatal("no error")
 		}
 		if rs.records.Load() != 3 {
@@ -365,7 +370,7 @@ func (s *commitThenFailStore) RecordOutcome(ctx context.Context, c holdout.Crede
 func (r *rig) runnerWith(rs acceptance.RunnerStore, w acceptance.Waker) *acceptance.Runner {
 	r.t.Helper()
 	rn, err := acceptance.NewRunner(acceptance.RunnerDeps{
-		Store: rs, Driver: r.driver, Waker: w, Credentials: r.creds, Logger: slog.New(slog.NewJSONHandler(r.logs, nil)),
+		Store: rs, Driver: r.driver, Waker: w, Credentials: r.creds, Halt: r.halt, Clock: r.now, Logger: slog.New(slog.NewJSONHandler(r.logs, nil)),
 	})
 	if err != nil {
 		r.t.Fatal(err)
@@ -485,4 +490,382 @@ func TestRunner_DriverFailureRecordFailsStillWakes(t *testing.T) { // P6, PIP-15
 			t.Errorf("%d wakes, want 1", n)
 		}
 	})
+}
+
+// funcDriver is a driver that runs a function.
+type funcDriver func(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error)
+
+func (f funcDriver) Run(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error) {
+	return f(ctx, in, rd)
+}
+
+// runnerFor builds a runner over the rig's store with the given driver, store, waker, halt reader and record margin.
+func (r *rig) runnerFor(d acceptance.Driver, rs acceptance.RunnerStore, w acceptance.Waker, h acceptance.Halt, margin time.Duration) *acceptance.Runner {
+	r.t.Helper()
+	rn, err := acceptance.NewRunner(acceptance.RunnerDeps{
+		Store: rs, Driver: d, Waker: w, Credentials: r.creds, Halt: h, Clock: r.now, RecordMargin: margin,
+		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)),
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return rn
+}
+
+// wantOpenedNotRecorded checks that the attempt was opened and nothing was recorded.
+func (r *rig) wantOpenedNotRecorded(job acceptance.Job) {
+	r.t.Helper()
+	res, err := r.ho.RunResult(r.t.Context(), "scheduler", job.RunID)
+	if err != nil || res.Final || !res.Attempts[0].Opened || res.Attempts[0].Recorded {
+		r.t.Fatalf("result = %+v, %v; want an opened attempt with nothing recorded", res, err)
+	}
+}
+
+func testSwappedJobRefused(t *testing.T, swap func(j *acceptance.Job)) {
+	t.Helper()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	swap(&job)
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	rs := &recordingStore{RunnerStore: r.ho}
+	err := r.runnerFor(r.driver, rs, w, running{}, 0).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrJobMismatch) {
+		t.Fatalf("error = %v, want ErrJobMismatch", err)
+	}
+	if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 0 {
+		t.Errorf("%d driver calls, %d records, %d wakes after a mismatched job", r.driver.calls, rs.records.Load(), w.wakes.Load())
+	}
+	mustContain(t, "the log", r.logs.String(), "acceptance_job_mismatch")
+	mustLogNoJobAttrs(t, r.logs.String(), job)
+	r.wantOpenedNotRecorded(job)
+	r.mustReread()
+	if q, qerr := r.svc.Qualification(t.Context(), r.repo, r.issue.Number); qerr != nil || q.Passed {
+		t.Errorf("qualification = %+v, %v; want not passed", q, qerr)
+	}
+}
+
+// mustLogNoJobAttrs checks that the acceptance_job_mismatch record carries no job attributes: it is a bare message.
+func mustLogNoJobAttrs(t *testing.T, logs string, job acceptance.Job) {
+	t.Helper()
+	found := false
+	for line := range strings.SplitSeq(strings.TrimSpace(logs), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q is not JSON: %v", line, err)
+		}
+		if rec["msg"] != "acceptance_job_mismatch" {
+			continue
+		}
+		found = true
+		for k := range rec {
+			if k != "time" && k != "level" && k != "msg" {
+				t.Errorf("acceptance_job_mismatch carries attribute %q", k)
+			}
+		}
+	}
+	if !found {
+		t.Error("no acceptance_job_mismatch record")
+	}
+	for _, v := range []string{job.RunID, job.CandidateSHA, job.ArtifactDigest, job.SwitchConfigDigest, job.SwitchKey} {
+		if v != "" && strings.Contains(logs, v) {
+			t.Errorf("the log contains the job value %q", v)
+		}
+	}
+}
+
+// otherRunStore opens another run's reader whatever run the caller asks for.
+type otherRunStore struct {
+	acceptance.RunnerStore
+	cred  holdout.Credential
+	runID string
+}
+
+func (s otherRunStore) Open(ctx context.Context, _ holdout.Credential, _ string, attempt int) (*holdout.Reader, error) {
+	return s.RunnerStore.Open(ctx, s.cred, s.runID, attempt)
+}
+
+func TestRunner_SwappedRunIDRefused(t *testing.T) { // PIP-3, SEC-10
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	const otherRun, otherAsg = "other-run", "other-asg"
+	g, err := r.ho.IssueGrant(t.Context(), "scheduler", holdout.RunRecord{
+		RunID: otherRun, Suite: r.suite, SuiteRevision: r.rev, IntentRevision: intentV1,
+		CandidateSHA: job.CandidateSHA, ArtifactDigest: job.ArtifactDigest, SwitchConfigDigest: job.SwitchConfigDigest, Assignment: otherAsg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := r.creds.RunnerCredential(t.Context(), job.Repo, otherAsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	rs := &recordingStore{RunnerStore: otherRunStore{RunnerStore: r.ho, cred: cred, runID: otherRun}}
+	job.Attempt = g.Attempt
+	err = r.runnerFor(r.driver, rs, w, running{}, 0).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrJobMismatch) {
+		t.Fatalf("error = %v, want ErrJobMismatch", err)
+	}
+	if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 0 {
+		t.Errorf("%d driver calls, %d records, %d wakes after a swapped run ID", r.driver.calls, rs.records.Load(), w.wakes.Load())
+	}
+	mustContain(t, "the log", r.logs.String(), "acceptance_job_mismatch")
+	mustLogNoJobAttrs(t, r.logs.String(), job)
+}
+
+func TestRunner_SwappedCandidateSHARefused(t *testing.T) { // PIP-3, SEC-10
+	t.Parallel()
+	testSwappedJobRefused(t, func(j *acceptance.Job) { j.CandidateSHA = strings.Repeat("e", 40) })
+}
+
+func TestRunner_SwappedArtifactDigestRefused(t *testing.T) { // PIP-3, SEC-10
+	t.Parallel()
+	testSwappedJobRefused(t, func(j *acceptance.Job) { j.ArtifactDigest = "sha256:" + strings.Repeat("9", 64) })
+}
+
+func TestRunner_SwappedSwitchConfigDigestRefused(t *testing.T) { // PIP-3, SEC-10
+	t.Parallel()
+	testSwappedJobRefused(t, func(j *acceptance.Job) { j.SwitchConfigDigest = "sha256:" + strings.Repeat("9", 64) })
+}
+
+func TestRunner_SwappedRepoRefused(t *testing.T) { // SEC-10
+	t.Parallel()
+	testSwappedJobRefused(t, func(j *acceptance.Job) { j.Repo = forge.RepoID("other/repo") })
+}
+
+func TestRunner_SwappedIssueRefused(t *testing.T) { // SEC-10
+	t.Parallel()
+	testSwappedJobRefused(t, func(j *acceptance.Job) { j.Issue++ })
+}
+
+// TestRunner_DriverGetsTheGrantedJob checks that the driver receives the granted job unchanged. Swapped pins are
+// covered by the swap tests.
+func TestRunner_DriverGetsTheGrantedJob(t *testing.T) { // PIP-3
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	r.driver.script(allPass())
+	if err := r.runLatest(); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(job, r.driver.saw[0].Job); diff != "" {
+		t.Errorf("driver job (-granted +got):\n%s", diff)
+	}
+}
+
+func TestNewRunner_RequiresHaltAndClock(t *testing.T) { // SEC-6
+	t.Parallel()
+	r := newRig(t)
+	base := acceptance.RunnerDeps{
+		Store: r.ho, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}, Credentials: r.creds,
+		Halt: r.halt, Clock: r.now, Logger: slog.New(slog.DiscardHandler),
+	}
+	if _, err := acceptance.NewRunner(base); err != nil {
+		t.Fatal(err)
+	}
+	noHalt := base
+	noHalt.Halt = nil
+	if _, err := acceptance.NewRunner(noHalt); err == nil {
+		t.Error("a runner with no halt reader was accepted")
+	}
+	noClock := base
+	noClock.Clock = nil
+	if _, err := acceptance.NewRunner(noClock); err == nil {
+		t.Error("a runner with no clock was accepted")
+	}
+}
+
+func TestRunner_DriverPanicRecordsNothing(t *testing.T) { // SEC-11, PIP-15
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &recordingStore{RunnerStore: r.ho}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		panic("the suite failed at " + canary)
+	})
+	err := r.runnerFor(d, rs, w, running{}, 0).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) || strings.Contains(err.Error(), canary) {
+		t.Fatalf("error = %v, want ErrDriverUnavailable without the panic value", err)
+	}
+	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
+		t.Errorf("%d records and %d wakes after a panic", rs.records.Load(), w.wakes.Load())
+	}
+	r.wantOpenedNotRecorded(job)
+	r.mustReread()
+	if v := r.wantState("running"); v.Repairs != 0 {
+		t.Errorf("repairs = %d after a panic", v.Repairs)
+	}
+	mustNotContain(t, "the log", r.logs.String(), canary)
+	mustContain(t, "the log", r.logs.String(), "acceptance_driver_unavailable")
+}
+
+func TestRunner_HaltDuringDriverRecordsNothing(t *testing.T) { // SEC-6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &recordingStore{RunnerStore: r.ho}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		r.halt.halted.Store(true)
+		return allPass().report, nil
+	})
+	err := r.runnerFor(d, rs, w, r.halt, 0).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrHalted) {
+		t.Fatalf("error = %v, want ErrHalted", err)
+	}
+	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
+		t.Errorf("%d records and %d wakes after a halt", rs.records.Load(), w.wakes.Load())
+	}
+	r.wantOpenedNotRecorded(job)
+}
+
+func TestRunner_CanceledDuringDriverRecordsNothing(t *testing.T) { // SEC-6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &recordingStore{RunnerStore: r.ho}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		cancel()
+		return allPass().report, nil
+	})
+	err := r.runnerFor(d, rs, w, running{}, 0).Run(ctx, job)
+	if !errors.Is(err, acceptance.ErrHalted) {
+		t.Fatalf("error = %v, want ErrHalted", err)
+	}
+	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
+		t.Errorf("%d records and %d wakes after a cancellation", rs.records.Load(), w.wakes.Load())
+	}
+	r.wantOpenedNotRecorded(job)
+}
+
+func TestRunner_HaltReadErrorAfterDriverRecordsNothing(t *testing.T) { // SEC-6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &recordingStore{RunnerStore: r.ho}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		r.halt.unreadable.Store(true)
+		return allPass().report, nil
+	})
+	err := r.runnerFor(d, rs, w, r.halt, 0).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrHalted) {
+		t.Fatalf("error = %v, want ErrHalted", err)
+	}
+	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
+		t.Errorf("%d records and %d wakes after an unreadable halt state", rs.records.Load(), w.wakes.Load())
+	}
+	r.wantOpenedNotRecorded(job)
+}
+
+func TestRunner_DriverUnavailableRecordsNothing(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for name, derr := range map[string]error{
+		"unavailable":  fmt.Errorf("the platform said %s: %w", canary, acceptance.ErrDriverUnavailable),
+		"job mismatch": fmt.Errorf("%s: %w", canary, acceptance.ErrJobMismatch),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.startedRun()
+			job := r.disp.all()[0]
+			rs := &recordingStore{RunnerStore: r.ho}
+			w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+			d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+				return acceptance.Report{}, derr
+			})
+			err := r.runnerFor(d, rs, w, running{}, 0).Run(t.Context(), job)
+			if !errors.Is(err, errors.Unwrap(derr)) || strings.Contains(err.Error(), canary) {
+				t.Fatalf("error = %v", err)
+			}
+			if rs.records.Load() != 0 || w.wakes.Load() != 0 {
+				t.Errorf("%d records and %d wakes", rs.records.Load(), w.wakes.Load())
+			}
+			r.wantOpenedNotRecorded(job)
+			r.mustReread()
+			if v := r.wantState("running"); v.Repairs != 0 {
+				t.Errorf("repairs = %d", v.Repairs)
+			}
+			mustNotContain(t, "the log", r.logs.String(), canary)
+			if errors.Is(derr, acceptance.ErrJobMismatch) {
+				mustContain(t, "the log", r.logs.String(), "acceptance_job_mismatch") // SEC-10
+				mustNotContain(t, "the log", r.logs.String(), "acceptance_driver_unavailable")
+			}
+		})
+	}
+}
+
+func TestRunner_DriverBadReportRecordsNothing(t *testing.T) { // PIP-15, P6, SEC-11
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &recordingStore{RunnerStore: r.ho}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		return acceptance.Report{}, fmt.Errorf("%s: %w", canary, acceptance.ErrBadReport)
+	})
+	err := r.runnerFor(d, rs, w, running{}, 0).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrBadReport) || strings.Contains(err.Error(), canary) {
+		t.Fatalf("error = %v, want ErrBadReport", err)
+	}
+	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
+		t.Errorf("%d records and %d wakes", rs.records.Load(), w.wakes.Load())
+	}
+	r.wantOpenedNotRecorded(job)
+	r.mustReread()
+	if v := r.wantState("running"); v.Repairs != 0 || len(r.repairs.all()) != 0 {
+		t.Errorf("repairs = %d, requests = %d, want none", v.Repairs, len(r.repairs.all()))
+	}
+	mustContain(t, "the log", r.logs.String(), "acceptance_bad_report")
+	mustNotContain(t, "the log", r.logs.String(), canary)
+}
+
+func TestRunner_DeadlineBoundsHungDriver(t *testing.T) { // P6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &recordingStore{RunnerStore: r.ho}
+	d := funcDriver(func(ctx context.Context, _ acceptance.DriverInput, _ *holdout.Reader) (acceptance.Report, error) {
+		<-ctx.Done()
+		return acceptance.Report{}, ctx.Err()
+	})
+	// The report deadline is 30 minutes after the open, so a margin of 30 minutes less 1ms leaves 1ms.
+	err := r.runnerFor(d, rs, acceptance.StoreWaker{Store: r.st, Forge: forgeName}, running{}, 30*time.Minute-time.Millisecond).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) {
+		t.Fatalf("error = %v, want ErrDriverUnavailable", err)
+	}
+	if rs.records.Load() != 0 {
+		t.Errorf("%d records after a deadline", rs.records.Load())
+	}
+	r.wantOpenedNotRecorded(job)
+}
+
+func TestRunner_NoTimeLeftSkipsDriver(t *testing.T) { // P6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &recordingStore{RunnerStore: r.ho}
+	err := r.runnerFor(r.driver, rs, acceptance.StoreWaker{Store: r.st, Forge: forgeName}, running{}, 31*time.Minute).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) {
+		t.Fatalf("error = %v, want ErrDriverUnavailable", err)
+	}
+	if r.driver.calls != 0 || rs.records.Load() != 0 {
+		t.Errorf("%d driver calls and %d records with no time left", r.driver.calls, rs.records.Load())
+	}
+	mustContain(t, "the log", r.logs.String(), "acceptance_driver_unavailable")
 }

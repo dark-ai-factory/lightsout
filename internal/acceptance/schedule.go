@@ -26,12 +26,14 @@ import (
 // pass is one re-read of one feature. Its external effects all come before the function it returns, and every one of
 // them is idempotent, so a pass that fails at any point is simply run again (NFR-5).
 type pass struct {
-	s      *Service
-	repo   forge.RepoID
-	number int
-	issue  forge.Issue
-	view   intake.PlanView
-	node   string
+	s *Service
+	// release gives back the admission reservation the pass holds, if any.
+	release func()
+	repo    forge.RepoID
+	number  int
+	issue   forge.Issue
+	view    intake.PlanView
+	node    string
 
 	// viewRead says the plan was read in this pass: the transfer check and the normal flow share one read.
 	viewRead bool
@@ -84,6 +86,7 @@ func (s *Service) RereadAcceptance(ctx context.Context, repo forge.RepoID, numbe
 		return s.dropFromOpen(repo, number), nil
 	}
 	p := &pass{s: s, repo: repo, number: number, issue: issue, node: issue.NodeID, merged: map[string]bool{}}
+	defer p.releaseAdmission()
 	if err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error { return p.load(ctx, tx) }); err != nil {
 		return nil, err
 	}
@@ -844,6 +847,9 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	if p.view.Intent == nil {
 		return runRow{}, p.wait(ctx, waitNotReady, nil)
 	}
+	if err := p.admit(ctx); err != nil {
+		return runRow{}, err
+	}
 	cred, err := p.credential(ctx)
 	if err != nil {
 		return runRow{}, err
@@ -878,6 +884,31 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 		Attempt: g.Attempt, Assignment: rr.Assignment, ExpiresAt: g.ExpiresAt.UTC().Format(time.RFC3339Nano),
 		Verdict: verdictRunning,
 	}, nil
+}
+
+// admit asks whether a runner could start now, before a grant is issued. A refusal is a deferral that counts no attempt:
+// the pass rolls back and the feature is read again later (P6).
+//
+// A pass holds at most one reservation: a second call in the same pass (a retry that abandons its run and starts a new
+// one) reuses it. The pass releases it when it ends (see releaseAdmission).
+func (p *pass) admit(ctx context.Context) error {
+	if p.release != nil {
+		return nil
+	}
+	release, err := p.s.d.Admission.Admit(ctx)
+	if err != nil {
+		return &loop.RetryError{After: p.s.cfg.PollEvery, Deferred: true, Err: errors.Join(ErrNotAdmitted, err)}
+	}
+	p.release = release
+	return nil
+}
+
+// releaseAdmission gives the pass's reservation back, if it holds one. It runs when the pass ends on every path.
+func (p *pass) releaseAdmission() {
+	if p.release != nil {
+		p.release()
+		p.release = nil
+	}
 }
 
 // adopt builds the row's run from a run the holdout store already holds.
@@ -996,6 +1027,9 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 	last := res.Attempts[len(res.Attempts)-1].Number
 	if last < p.s.cfg.MaxAttempts {
 		next := last + 1
+		if err := p.admit(ctx); err != nil {
+			return err
+		}
 		cred, err := p.credential(ctx)
 		if err != nil {
 			return err

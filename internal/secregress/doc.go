@@ -22,8 +22,9 @@
 //   - A same-name foreign check never satisfies a mandatory gate: [TestSEC11_SameNameForeignCheckBlocks]
 //     (the evaluator) and [TestSEC11_SameNameForeignCheckBlocksTheVerifier] (the verifier collects the evidence).
 //   - A coder cannot read private holdout fixtures: [TestSEC11_CoderCannotReadPrivateFixture].
-//   - A failed acceptance run leaks nothing private: [TestSEC11_FailedAcceptanceLeaksNothing] and
-//     [TestSEC11_BadDriverReportRecordsNothing].
+//   - A failed acceptance run leaks nothing private: [TestSEC11_FailedAcceptanceLeaksNothing],
+//     [TestSEC11_BadDriverReportRecordsNothing] and [TestSEC11_ProductionRunnerPortsLeakNothing] (the production runner,
+//     driver and dispatcher).
 //
 // Whatever can run for real does. The fake forge is the forge. The store is the in-memory store and, when
 // LIGHTSOUT_TEST_POSTGRES_URL is set, PostgreSQL (make test-postgres). The audit chains, the event loop and router,
@@ -33,8 +34,11 @@
 // Some things are faked, each because its production counterpart does not exist yet or is not wired:
 //
 //   - holdout.Verifier: a map from credential to workload. WI-30 supplies the real one.
-//   - The acceptance Driver, Dispatcher, Candidates, Plans, Merges, Repairs and Pager: WI-24c and WI-31 supply the real
-//     ones.
+//   - The acceptance Plans, Merges, Repairs and Pager: WI-31 supplies the real ones. The Driver (Layered), Dispatcher
+//     and Admission (dispatch.Pool) are production code (WI-24c) and run in [TestSEC11_ProductionRunnerPortsLeakNothing]
+//     over fake ports. Candidates stays a fake there; the Picker's logging is covered by TestPicker_LogsNoTreeOrClaimText
+//     in internal/acceptance/candidates. The Environments, Executors, Artifacts and Verifier adapters are follow-up
+//     work (WI-24cb). The other leak tests still use a fake driver.
 //   - The verifier's policy, install, plan, proposal and review sources: small fakes that feed the production
 //     [verify.Verifier]. serve already wires activation.Activator as verify's Policy and Proposals
 //     (cmd/factory/verify.go), but driving a real first activation here is follow-up work

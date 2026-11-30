@@ -54,6 +54,11 @@ func (credentials) RunnerCredential(_ context.Context, _ forge.RepoID, assignmen
 	return holdout.Credential("runner:" + assignment + ":" + secretCanary), nil
 }
 
+// admitting admits every run.
+type admitting struct{}
+
+func (admitting) Admit(context.Context) (func(), error) { return func() {}, nil }
+
 type plans struct{ view intake.PlanView }
 
 func (p plans) Plan(context.Context, string) (intake.PlanView, error) { return p.view, nil }
@@ -97,15 +102,21 @@ func candidateOf(sha string) acceptance.Candidate {
 	return acceptance.Candidate{SHA: sha, ArtifactDigest: "sha256:" + strings.Repeat("e", 64), SwitchConfigDigest: "sha256:" + strings.Repeat("f", 64)}
 }
 
+// dispatcher records the jobs it is given and, when next is set, hands them on to it.
 type dispatcher struct {
 	mu   sync.Mutex
 	jobs []acceptance.Job
+	next acceptance.Dispatcher
 }
 
-func (d *dispatcher) Dispatch(_ context.Context, j acceptance.Job) error {
+func (d *dispatcher) Dispatch(ctx context.Context, j acceptance.Job) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.jobs = append(d.jobs, j)
+	next := d.next
+	d.mu.Unlock()
+	if next != nil {
+		return next.Dispatch(ctx, j)
+	}
 	return nil
 }
 
@@ -244,6 +255,8 @@ type leakRig struct {
 	svc     *acceptance.Service
 	runner  *acceptance.Runner
 	logs    *logBuf
+	// prod is the production runner stack, set by newProdLeakRig.
+	prod *prodStack
 }
 
 func (r *leakRig) now() time.Time { return r.clock.Now().UTC() }
@@ -251,6 +264,12 @@ func (r *leakRig) now() time.Time { return r.clock.Now().UTC() }
 // newLeakRig builds the acceptance scheduler and runner over the real store, the real holdout store with an approved
 // bundle that carries the canary, and a complete, handed-off feature plan.
 func newLeakRig(t *testing.T, mk storeMaker) *leakRig {
+	t.Helper()
+	return newLeakRigWith(t, mk, nil)
+}
+
+// newLeakRigWith is newLeakRig with a hook that may change the scheduler's collaborators before it is built.
+func newLeakRigWith(t *testing.T, mk storeMaker, wire func(r *leakRig, deps *acceptance.Deps)) *leakRig {
 	t.Helper()
 	ctx := t.Context()
 	r := &leakRig{t: t, clock: storetest.NewClock(), logs: &logBuf{}}
@@ -285,10 +304,14 @@ func newLeakRig(t *testing.T, mk storeMaker) *leakRig {
 		Intent:    &intake.ApprovedIntent{Revision: intentV1, Scenarios: scenarios()},
 	}
 	creds := credentials{}
-	r.svc, err = acceptance.New(acceptance.Deps{
+	deps := acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: plans{view}, Intents: liveIntents, Merges: r.merges, Holdouts: r.ho, Credentials: creds, Candidates: r.cands,
-		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: running{}, Repos: staticRepos{string(r.repo)}, Clock: r.now, Logger: log,
-	}, acceptance.Config{
+		Dispatcher: r.disp, Admission: admitting{}, Repairs: r.repairs, Pager: r.pager, Halt: running{}, Repos: staticRepos{string(r.repo)}, Clock: r.now, Logger: log,
+	}
+	if wire != nil {
+		wire(r, &deps)
+	}
+	r.svc, err = acceptance.New(deps, acceptance.Config{
 		Forge: fake.ForgeName, FactoryActorID: r.fg.FactoryActor().ID, BuildVersion: "test-build", Repairs: acceptanceRepairs(t),
 		MaxAttempts: 3, PollEvery: time.Minute, HaltRecheck: 30 * time.Second,
 	})
@@ -296,7 +319,7 @@ func newLeakRig(t *testing.T, mk storeMaker) *leakRig {
 		t.Fatal(err)
 	}
 	r.runner, err = acceptance.NewRunner(acceptance.RunnerDeps{
-		Store: r.ho, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: fake.ForgeName}, Credentials: creds, Logger: log,
+		Store: r.ho, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: fake.ForgeName}, Credentials: creds, Halt: running{}, Clock: r.now, Logger: log,
 	})
 	if err != nil {
 		t.Fatal(err)

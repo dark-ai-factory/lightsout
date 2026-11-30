@@ -280,6 +280,29 @@ func (f *fakePager) all() []acceptance.Page {
 	return slices.Clone(f.pages)
 }
 
+// fakeAdmission admits until a test makes it refuse.
+type fakeAdmission struct {
+	refuse   atomic.Bool
+	calls    atomic.Int64
+	releases atomic.Int64
+	refused  atomic.Int64
+}
+
+// live is the number of reservations admitted and not yet released.
+func (a *fakeAdmission) live() int64 { return a.calls.Load() - a.refused.Load() - a.releases.Load() }
+
+var errNoRunner = errors.New("no free runner")
+
+func (a *fakeAdmission) Admit(context.Context) (func(), error) {
+	a.calls.Add(1)
+	if a.refuse.Load() {
+		a.refused.Add(1)
+		return nil, errNoRunner
+	}
+	var once sync.Once
+	return func() { once.Do(func() { a.releases.Add(1) }) }, nil
+}
+
 type fakeHalt struct{ halted, unreadable atomic.Bool }
 
 func (h *fakeHalt) HaltedNow(context.Context) (bool, error) {
@@ -348,10 +371,18 @@ type countingHoldouts struct {
 	afterGrant func()
 	// tamper, when set, edits each RunResult the store returns, as a store that answered for another run would.
 	tamper func(*holdout.RunResult)
+	// failGrant, when set, is asked with the 1-based call number before each IssueGrant; a non-nil answer is the
+	// grant's error and the store is not called.
+	failGrant func(n int64) error
 }
 
 func (c *countingHoldouts) IssueGrant(ctx context.Context, cred holdout.Credential, rr holdout.RunRecord) (holdout.Grant, error) {
-	c.grants.Add(1)
+	n := c.grants.Add(1)
+	if c.failGrant != nil {
+		if err := c.failGrant(n); err != nil {
+			return holdout.Grant{}, err
+		}
+	}
 	g, err := c.Holdouts.IssueGrant(ctx, cred, rr)
 	if c.afterGrant != nil {
 		c.afterGrant()
@@ -486,6 +517,7 @@ type rig struct {
 	repairs *fakeRepairs
 	pager   *fakePager
 	halt    *fakeHalt
+	admit   *fakeAdmission
 	driver  *fakeDriver
 	svc     *acceptance.Service
 	runner  *acceptance.Runner
@@ -554,6 +586,7 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 	r.repairs = &fakeRepairs{}
 	r.pager = &fakePager{}
 	r.halt = &fakeHalt{}
+	r.admit = &fakeAdmission{}
 	r.driver = &fakeDriver{}
 	log := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
@@ -563,7 +596,7 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 	}
 	deps := acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: r.plans, Intents: r.intents, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
-		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: now, Logger: log,
+		Dispatcher: r.disp, Admission: r.admit, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: now, Logger: log,
 	}
 	if mut != nil {
 		mut(&deps)
@@ -573,7 +606,7 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 		t.Fatal(err)
 	}
 	r.runner, err = acceptance.NewRunner(acceptance.RunnerDeps{
-		Store: r.ho, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}, Credentials: r.creds, Logger: log,
+		Store: r.ho, Driver: r.driver, Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}, Credentials: r.creds, Halt: r.halt, Clock: now, Logger: log,
 	})
 	if err != nil {
 		t.Fatal(err)
