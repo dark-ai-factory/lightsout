@@ -31,9 +31,10 @@ type Plans interface {
 	Plan(ctx context.Context, featureNode string) (intake.PlanView, error)
 }
 
-// Merges reads what Verify recorded of a merged pull request: the factory's own merge record, never forge or commit text. *verify.Verifier is one.
+// Merges reads what Verify recorded of a merged pull request: its own merge record, the pull request's node ID and the
+// stored non-switchable record of the merged candidate, never caller text. *verify.Verifier is one.
 type Merges interface {
-	MergedPullRequest(ctx context.Context, repo forge.RepoID, number int) (verify.MergeRecord, bool, error)
+	MergedChange(ctx context.Context, repo forge.RepoID, number int) (verify.MergedChange, bool, error)
 }
 
 // CandidateRequest says what a train candidate must contain.

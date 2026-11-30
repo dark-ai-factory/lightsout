@@ -126,6 +126,12 @@ const (
 	ReasonDeclarationUnsupported Reason = "declaration-unsupported"
 	// ReasonAwaitingContractTrain: the contract phase is not yet assigned to a train.
 	ReasonAwaitingContractTrain Reason = "contract-train-unassigned"
+	// ReasonExpandNotInPlan: Verify found no single expand change for this contract phase in the contract's own
+	// approved plan, so no expand evidence can be bound to it.
+	ReasonExpandNotInPlan Reason = "expand-not-in-plan"
+	// ReasonExpandNotBound: the plan names exactly one expand change, but it has no complete intake binding yet. The
+	// contract waits for the binding instead of blocking.
+	ReasonExpandNotBound Reason = "expand-not-bound"
 )
 
 // Action says what to do next.
@@ -144,6 +150,8 @@ const (
 	ActionRunDetection        Action = "run-detection"
 	ActionAttestIsolation     Action = "attest-isolation"
 	ActionAssignContractTrain Action = "assign-contract-train"
+	// ActionPlanExpandWithContract: replan so the plan holds exactly one expand-phase change of the same migration.
+	ActionPlanExpandWithContract Action = "plan-expand-with-contract"
 )
 
 // Obligation is the verdict for one part of the change. Evidence lines are raw text.
@@ -190,6 +198,21 @@ type ExpandEvidence struct {
 	Qualification string
 	// Qualified is true when the expand train qualified in production.
 	Qualified bool
+	// Seq is the expand merge's train sequence number, as union assigned it.
+	Seq int
+}
+
+// ContractAssignment is the train WI-26 assigned a contract-phase change to, after its expand merge's train.
+type ContractAssignment struct {
+	Change, Train            string
+	Seq                      int
+	ExpandMerge, ExpandTrain string
+}
+
+// ExpandKey names the expand change of a contract-phase change, as Verify finds it in the contract's own approved plan.
+type ExpandKey struct {
+	Change string
+	PR     int
 }
 
 // Input is everything [Evaluate] needs besides the effective contract.
@@ -213,10 +236,19 @@ type Input struct {
 	Detection *Detection
 	// Isolation is the independent isolation finding of a declared change. It must be nil for an undeclared change.
 	Isolation *IsolationEvidence
-	// Expand is the expand train evidence of a contract-phase change, and ContractTrain the train the contract phase
-	// is assigned to, when known.
-	Expand        *ExpandEvidence
-	ContractTrain string
+	// Expand is the expand train evidence of a contract-phase change, and Contract the assignment of the contract
+	// phase to a train, when known. ExpandOf is the expand change the contract's own approved plan names: the expand
+	// record must be that change's.
+	Expand   *ExpandEvidence
+	Contract *ContractAssignment
+	ExpandOf *ExpandKey
+	// ExpandPlanned says the plan names exactly one expand change for this contract phase but it has no complete
+	// binding, so ExpandOf is nil. It is only valid on a contract-phase change with a nil ExpandOf.
+	ExpandPlanned bool
+	// ExpandUnverified is set by Verify when the source supplied expand evidence that Verify could not match to its
+	// own stored merge and record of the expand change. It is invalid input: the evidence is not Verify's (PIP-9,
+	// SEC-1, SEC-11).
+	ExpandUnverified bool
 }
 
 // Decision is the result of [Evaluate]. It binds to the change, the target, both SHAs and the revisions. Every
@@ -338,7 +370,7 @@ func (d *Decision) finish() {
 // validInput is step (a): the binding checks. Anything out of place is invalid input and nothing else is said.
 func validInput(eff *contract.Effective, in *Input) bool {
 	t := in.Target
-	if eff == nil || eff.Revision == "" || eff.InstallRevision == "" || !validToken(in.Change) || (in.ContractTrain != "" && !validToken(in.ContractTrain)) ||
+	if eff == nil || eff.Revision == "" || eff.InstallRevision == "" || !validToken(in.Change) || !validContract(in) || !validExpandOf(in) || in.ExpandUnverified ||
 		t.Forge == "" || t.Repo == "" || t.PR < 1 ||
 		!fullSHA.MatchString(t.HeadSHA) || !fullSHA.MatchString(t.CandidateSHA) || !fullSHA.MatchString(in.BaselineSHA) ||
 		in.BaselineSHA == t.CandidateSHA {
@@ -492,11 +524,23 @@ func validDetection(in *Input) bool {
 	return true
 }
 
+func validContract(in *Input) bool {
+	c := in.Contract
+	return c == nil || (c.Change == in.Change && validToken(c.Train) && validToken(c.ExpandTrain) && c.Seq >= 1 &&
+		fullSHA.MatchString(c.ExpandMerge))
+}
+
+func validExpandOf(in *Input) bool {
+	k := in.ExpandOf
+	return k == nil || (k.Change != "" && validToken(k.Change) && k.PR >= 1)
+}
+
 func validDeclarationBinding(in *Input) bool {
 	decl := in.Declaration
 	if decl == nil {
 		// A removal is observed as the empty digest: a digest here is the history of some declaration.
-		return in.Expand == nil && in.Isolation == nil && in.History.Digest == ""
+		return in.Expand == nil && in.Contract == nil && in.ExpandOf == nil && !in.ExpandPlanned && in.Isolation == nil &&
+			in.History.Digest == ""
 	}
 	if decl.Change != in.Change || decl.PR != in.Target.PR {
 		return false
@@ -511,7 +555,16 @@ func validDeclarationBinding(in *Input) bool {
 			return false
 		}
 	}
-	return in.Expand == nil || (decl.Migration != nil && decl.Migration.Phase == PhaseContract)
+	if (in.Expand != nil || in.Contract != nil) && in.ExpandOf == nil {
+		return false
+	}
+	if in.ExpandPlanned && in.ExpandOf != nil {
+		return false
+	}
+	if in.Expand == nil && in.Contract == nil && in.ExpandOf == nil && !in.ExpandPlanned {
+		return true
+	}
+	return decl.Migration != nil && decl.Migration.Phase == PhaseContract
 }
 
 // undeclared is step (c): the change is switchable.
@@ -692,6 +745,16 @@ func (d *Decision) migration(in *Input) (Obligation, bool) {
 	if m == nil || m.Phase != PhaseContract {
 		return Obligation{ID: IDMigration, Disposition: Pass}, true
 	}
+	if in.ExpandOf == nil {
+		if in.ExpandPlanned {
+			return Obligation{
+				ID: IDMigration, Disposition: Pending, Reason: ReasonExpandNotBound, Action: ActionShipExpandInTrain,
+			}, true
+		}
+		return Obligation{
+			ID: IDMigration, Disposition: Blocked, Reason: ReasonExpandNotInPlan, Action: ActionPlanExpandWithContract,
+		}, true
+	}
 	ex := in.Expand
 	if ex == nil || !ex.Qualified {
 		return Obligation{
@@ -701,7 +764,7 @@ func (d *Decision) migration(in *Input) (Obligation, bool) {
 	if !expandBound(in) {
 		return Obligation{ID: IDMigration}, false
 	}
-	if in.ContractTrain == "" {
+	if in.Contract == nil {
 		return Obligation{
 			ID: IDMigration, Disposition: Pending, Reason: ReasonAwaitingContractTrain, Action: ActionAssignContractTrain,
 		}, true
@@ -709,8 +772,12 @@ func (d *Decision) migration(in *Input) (Obligation, bool) {
 	return Obligation{ID: IDMigration, Disposition: Pass}, true
 }
 
-// expandBound checks that qualified expand evidence is for the expand phase of this migration, in another change,
-// and that the contract phase is on a later, distinct train.
+// expandBound checks that qualified expand evidence is the evidence of the expand change the plan names. It
+// requires, of the expand record: it passes [Record.CheckExpand]; its migration ID is this migration's; its forge and
+// repo are this change's; its change and PR are not this change's and are the ones in.ExpandOf; its issue is
+// in.Issue; its candidate is the evidence's merge SHA. It requires, of the evidence: a full merge SHA, a token train,
+// a qualification digest and Seq >= 1. When the contract phase is assigned it also requires that the assignment's
+// expand merge and train are the evidence's, that its Seq is later than the evidence's and that its train differs.
 func expandBound(in *Input) bool {
 	ex := in.Expand
 	rm := ex.Record.Declaration.Migration
@@ -719,10 +786,15 @@ func expandBound(in *Input) bool {
 	case ex.Record.CheckExpand() != nil, rm.ID != m.ID,
 		ex.Record.Forge != in.Target.Forge || ex.Record.Repo != in.Target.Repo,
 		ex.Record.Change == in.Change || ex.Record.PR == in.Target.PR,
+		ex.Record.PR != in.ExpandOf.PR, ex.Record.Change != in.ExpandOf.Change,
+		ex.Record.Issue != in.Issue,
 		ex.Record.CandidateSHA != ex.MergeSHA,
 		!fullSHA.MatchString(ex.MergeSHA), !validToken(ex.Train), !qualification.MatchString(ex.Qualification),
-		in.ContractTrain != "" && in.ContractTrain == ex.Train:
+		ex.Seq < 1:
 		return false
+	}
+	if c := in.Contract; c != nil {
+		return c.ExpandMerge == ex.MergeSHA && c.ExpandTrain == ex.Train && c.Seq > ex.Seq && c.Train != ex.Train
 	}
 	return true
 }
@@ -747,7 +819,10 @@ func (d *Decision) record(eff *contract.Effective, in *Input) *Record {
 		ReleaseDefaults: in.Oracle.ReleaseDefaults, CandidateConfig: in.Oracle.CandidateConfig,
 		Declaration: cloneDeclaration(decl), DeclarationDigest: decl.Digest(), Generation: in.History.Generation,
 		Coverage: d.Coverage, ImpactRevision: imp, RecoveryRevision: rec,
-		Gates: []GateResult{}, Oracles: []OracleResult{}, DetectionRan: in.Detection != nil, ContractTrain: in.ContractTrain,
+		Gates: []GateResult{}, Oracles: []OracleResult{}, DetectionRan: in.Detection != nil,
+	}
+	if c := in.Contract; c != nil {
+		r.ContractTrain, r.ContractSeq = c.Train, c.Seq
 	}
 	r.ApprovalRevision = expectedApprovalRevision(r)
 	if iso := in.Isolation; iso != nil {
@@ -776,7 +851,7 @@ func (d *Decision) record(eff *contract.Effective, in *Input) *Record {
 	r.Oracles = sortedOracles(r.Oracles)
 	if ex := in.Expand; ex != nil && ex.Qualified {
 		r.Expand = &ExpandRef{
-			Change: ex.Record.Change, PR: ex.Record.PR, MergeSHA: ex.MergeSHA, Train: ex.Train,
+			Change: ex.Record.Change, PR: ex.Record.PR, Seq: ex.Seq, MergeSHA: ex.MergeSHA, Train: ex.Train,
 			Qualification: ex.Qualification, RecordDigest: ex.Record.Digest(),
 		}
 	}

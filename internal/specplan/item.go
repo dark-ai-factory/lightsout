@@ -42,3 +42,35 @@ func (p *Plan) Item(prID, change string, number int, revision string) (shape.Pla
 	}
 	return it, nil
 }
+
+// ExpandOf returns the ID of the expand-phase pull request of the migration that pull request prID is the contract
+// phase of. It returns false when prID is not a contract phase, and when the plan has no other pull request that is
+// the expand phase of the same migration ID or has more than one. Verify uses it to choose the expand change of a
+// contract from the contract's own approved plan, never from an adapter's say-so, which is why a contract and its
+// expand must be in the same plan in v1 (PIP-9, SEC-11).
+func (p *Plan) ExpandOf(prID string) (string, bool) {
+	r := p.PR(prID)
+	if r == nil || r.NonSwitchable == nil {
+		return "", false
+	}
+	m := r.NonSwitchable.Migration
+	if m == nil || m.Phase != string(nonswitch.PhaseContract) {
+		return "", false
+	}
+	found := ""
+	for i := range p.PRs {
+		o := &p.PRs[i]
+		if o.ID == prID || o.NonSwitchable == nil {
+			continue
+		}
+		om := o.NonSwitchable.Migration
+		if om == nil || om.ID != m.ID || om.Phase != string(nonswitch.PhaseExpand) {
+			continue
+		}
+		if found != "" {
+			return "", false
+		}
+		found = o.ID
+	}
+	return found, found != ""
+}

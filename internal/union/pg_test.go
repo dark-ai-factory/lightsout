@@ -324,7 +324,7 @@ func TestPG_ConcurrentExpandEvidenceAgree(t *testing.T) { // PIP-9
 	trains := make([]string, 8)
 	for i := range trains {
 		g.Go(func() error {
-			ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge)
+			ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge))
 			trains[i] = ev.Train
 			return err
 		})

@@ -103,6 +103,15 @@ type Declaration struct {
 	Migration    *Migration
 }
 
+// Clone returns a deep copy of the declaration, or nil for nil.
+func (d *Declaration) Clone() *Declaration {
+	if d == nil {
+		return nil
+	}
+	c := cloneDeclaration(d)
+	return &c
+}
+
 // ErrInvalidDeclaration is wrapped by every [DeclarationError].
 var ErrInvalidDeclaration = errors.New("nonswitch: invalid declaration")
 

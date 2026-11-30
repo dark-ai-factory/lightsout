@@ -621,20 +621,27 @@ type mergeKey struct {
 // fakeMerges is Verify's merge record, by repository and pull request number.
 type fakeMerges struct {
 	mu    sync.Mutex
-	by    map[mergeKey]verify.MergeRecord
+	by    map[mergeKey]verify.MergedChange
 	err   error
 	calls int
 }
 
-func (f *fakeMerges) MergedPullRequest(_ context.Context, repo forge.RepoID, n int) (verify.MergeRecord, bool, error) {
+func (f *fakeMerges) MergedChange(_ context.Context, repo forge.RepoID, n int) (verify.MergedChange, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	rec, ok := f.by[mergeKey{repo, n}]
-	return rec, ok, f.err
+	m, ok := f.by[mergeKey{repo, n}]
+	if m.Record != nil {
+		rec := *m.Record // a copy: a caller never changes what Verify holds
+		m.Record = &rec
+	}
+	if f.err != nil {
+		return verify.MergedChange{}, false, f.err
+	}
+	return m, ok, nil
 }
 
-func (f *fakeMerges) put(repo forge.RepoID, pr int, rec verify.MergeRecord) {
+func (f *fakeMerges) put(repo forge.RepoID, pr int, rec verify.MergedChange) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.by[mergeKey{repo, pr}] = rec
@@ -652,9 +659,10 @@ func (f *fakeMerges) setErr(err error) {
 	f.err = err
 }
 
-// expandFor is the expand change's record of the merge. Each distinct merge gets a stable pull request, and Verify's
-// record of that pull request names the merge, a head of its own and the factory's pass.
-func (r *rig) expandFor(merge string) nonswitch.Record {
+// expandRecordOf is the expand change's sealed record of the merge, as Verify stored it at the intent. Each distinct
+// merge gets a stable pull request, and Verify's merge record of that pull request names the merge, a head of its own,
+// the factory's pass, the PR's node ID (the record's change) and this record.
+func (r *rig) expandRecordOf(merge string) nonswitch.Record {
 	r.expandMu.Lock()
 	pr, ok := r.expandPRs[merge]
 	if !ok {
@@ -664,14 +672,42 @@ func (r *rig) expandFor(merge string) nonswitch.Record {
 	r.expandMu.Unlock()
 	sum := sha256.Sum256([]byte("head:" + merge))
 	head := hex.EncodeToString(sum[:])[:40]
-	r.merges.put(r.repo, pr, verify.MergeRecord{Head: head, Commit: merge, At: r.now(), HadPass: true})
 	base := sha256.Sum256([]byte("base:" + merge))
-	return sealed(nonswitch.Record{
-		Forge: forgeName, Repo: r.repo, Change: fmt.Sprintf("expand-%d", pr), PR: pr, HeadSHA: head,
+	change := fmt.Sprintf("expand-%d", pr)
+	rec := sealed(nonswitch.Record{
+		Forge: forgeName, Repo: r.repo, Change: change, PR: pr, HeadSHA: head,
 		CandidateSHA: merge, BaselineSHA: hex.EncodeToString(base[:])[:40],
-		Declaration: validDeclaration(fmt.Sprintf("expand-%d", pr), pr, nonswitch.PhaseExpand),
+		Declaration: validDeclaration(change, pr, nonswitch.PhaseExpand),
 		Disposition: nonswitch.Pass, Generation: 1,
 	})
+	r.merges.put(r.repo, pr, verify.MergedChange{
+		MergeRecord: verify.MergeRecord{Head: head, Commit: merge, At: r.now(), HadPass: true}, Node: change, Record: &rec,
+	})
+	return rec
+}
+
+// expandFor registers Verify's record of the expand change merged as merge, and returns its pull request number: the
+// number Verify chose from the contract's plan.
+func (r *rig) expandFor(merge string) int { return r.expandRecordOf(merge).PR }
+
+// editMerge changes what Verify holds of the pull request, to make a variant: another node, head, candidate, no pass or
+// record, a contract-phase record, another migration. A change to the record is resealed by the caller if it must stay
+// well-formed.
+func (r *rig) editMerge(pr int, edit func(m *verify.MergedChange)) {
+	r.t.Helper()
+	r.merges.mu.Lock()
+	defer r.merges.mu.Unlock()
+	k := mergeKey{r.repo, pr}
+	m, ok := r.merges.by[k]
+	if !ok {
+		r.t.Fatalf("Verify has no merge of pull request %d", pr)
+	}
+	if m.Record != nil {
+		rec := *m.Record
+		m.Record = &rec
+	}
+	edit(&m)
+	r.merges.by[k] = m
 }
 
 // validDeclaration is a valid declaration of the migration m1 in the phase.
@@ -707,7 +743,8 @@ func contractFor(change string) nonswitch.Declaration {
 
 // assign assigns the change a contract train after the merge, whose expand record Verify recorded.
 func (r *rig) assign(ctx context.Context, change, merge string) (string, error) {
-	return r.svc.AssignContractTrain(ctx, r.repo, contractFor(change), r.expandFor(merge), merge)
+	a, err := r.svc.AssignContractTrain(ctx, r.repo, contractFor(change), r.expandFor(merge))
+	return a.Train, err
 }
 
 func (r *rig) now() time.Time { return r.clock.Now().UTC() }
@@ -751,7 +788,7 @@ func newRigWith(t *testing.T, o rigOpts) *rig {
 	t.Helper()
 	r := &rig{
 		t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}, feats: map[string]*feature{}, flags: baseFlags(),
-		merges: &fakeMerges{by: map[mergeKey]verify.MergeRecord{}}, expandPRs: map[string]int{},
+		merges: &fakeMerges{by: map[mergeKey]verify.MergedChange{}}, expandPRs: map[string]int{},
 	}
 	var err error
 	if o.store != nil {

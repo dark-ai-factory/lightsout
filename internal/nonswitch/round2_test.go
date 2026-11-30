@@ -116,7 +116,7 @@ func TestRecord_ContractTrainIsRecorded(t *testing.T) { // PIP-9
 	for _, train := range []string{"train-2", "train-3"} {
 		e := contractEnv(t)
 		e.in.Expand = expandEvidence(t)
-		e.in.ContractTrain = train
+		assign(e, train)
 		d := e.eval()
 		wantDisp(t, d, Pass)
 		if d.Record.ContractTrain != train {

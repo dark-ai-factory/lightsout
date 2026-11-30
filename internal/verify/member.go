@@ -19,6 +19,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/gate"
 	"github.com/elliott-davis/lightsout/internal/loop"
+	"github.com/elliott-davis/lightsout/internal/nonswitch"
 	"github.com/elliott-davis/lightsout/internal/specplan"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -55,6 +56,19 @@ type work struct {
 	// policyRevision and installRevision are what the intent was decided under, re-checked in the transaction.
 	policyRevision  string
 	installRevision string
+	// nsRecord is the non-switchable record of the intent's candidate, nsCandidate its SHA and nsRow the payload of
+	// its row, which the intent transaction writes after the pull request row (PIP-9).
+	nsRecord    *nonswitch.Record
+	nsCandidate string
+	nsRow       json.RawMessage
+}
+
+// nonswitchRecordOf is the non-switchable record of a declared change's evaluation, or nil.
+func nonswitchRecordOf(c *collected) *nonswitch.Record {
+	if c.in.Declared && c.in.Nonswitch != nil && c.in.Nonswitch.Record != nil {
+		return c.in.Nonswitch.Record
+	}
+	return nil
 }
 
 // intentWork is what the intent transaction authorizes.
@@ -822,6 +836,9 @@ func (v *Verifier) evaluate(ctx context.Context, w *work, c *collected, verdict 
 	if verdict.Disposition == Blocked {
 		st.candidate(q.CandidateSHA).State = stateBlocked
 	}
+	// A candidate that is not a pass holds no record digest: its record row may be overwritten, and only a pass that
+	// was ejected (see recordEjected) may still merge and carry its digest (PIP-9).
+	st.candidate(q.CandidateSHA).NonswitchRecord = ""
 	return v.publishVerdict(ctx, w, q, st.candidate(q.CandidateSHA), verdict)
 }
 
@@ -883,6 +900,18 @@ func (v *Verifier) tryIntent(ctx context.Context, w *work, c *collected, verdict
 		w.wakeRepo = true // the rules moved, in the mode or in any other way: the repository pass decides again
 		return false, nil
 	}
+	// A record the store would refuse must not become an intent: the transaction would fail on every attempt (NFR-4).
+	var nsRow json.RawMessage
+	rec := nonswitchRecordOf(c)
+	if rec != nil {
+		row, eerr := storableNonswitchRow(w.pr, q.CandidateSHA, rec)
+		if eerr != nil {
+			blockNonswitchStage(verdict)
+			verdict.Disposition = Blocked
+			return false, nil //nolint:nilerr // a record the store would refuse is a blocked verdict, not a failure of the look
+		}
+		nsRow = row
+	}
 	var iw *intentWork
 	if len(verdict.RequiredApprovals) > 0 {
 		iw, err = v.prepareIntent(ctx, w.repo, c, verdict, st)
@@ -900,6 +929,17 @@ func (v *Verifier) tryIntent(ctx context.Context, w *work, c *collected, verdict
 	v.record(cs, c, verdict, g)
 	cs.State = stateIntent
 	cs.Consumed = nil
+	cs.NonswitchRecord = ""
+	attrs := map[string]string{
+		"pr": strconv.Itoa(w.pr), attrHead: q.HeadSHA, attrCandidate: q.CandidateSHA, attrVerdict: verdict.Digest(),
+		"gate": c.gateDigest, "targets": verdict.TargetsDigest(), "content_version": verdict.ContentVersion,
+		"policy_revision": verdict.PolicyRevision, "at": now.Format(time.RFC3339Nano),
+	}
+	if rec != nil {
+		cs.NonswitchRecord = rec.Digest()
+		w.nsRecord, w.nsCandidate, w.nsRow = rec, q.CandidateSHA, nsRow
+		attrs["nonswitch_record"] = cs.NonswitchRecord
+	}
 	if iw != nil {
 		for _, u := range iw.used {
 			cs.Consumed = append(cs.Consumed, u)
@@ -915,12 +955,16 @@ func (v *Verifier) tryIntent(ctx context.Context, w *work, c *collected, verdict
 	if idx+1 < len(g.Members) {
 		w.wake = append(w.wake, g.Members[idx+1].PR)
 	}
-	w.audit = append(w.audit, v.transition(v.changeSubject(w.repo, st.Node), targetIntent, "intent", map[string]string{
-		"pr": strconv.Itoa(w.pr), attrHead: q.HeadSHA, attrCandidate: q.CandidateSHA, attrVerdict: verdict.Digest(),
-		"gate": c.gateDigest, "targets": verdict.TargetsDigest(), "content_version": verdict.ContentVersion,
-		"policy_revision": verdict.PolicyRevision, "at": now.Format(time.RFC3339Nano),
-	}))
+	w.audit = append(w.audit, v.transition(v.changeSubject(w.repo, st.Node), targetIntent, "intent", attrs))
 	return true, nil
+}
+
+// freshDigest is the digest of the non-switchable record the evaluation makes now, or "".
+func freshDigest(c *collected) string {
+	if rec := nonswitchRecordOf(c); rec != nil {
+		return rec.Digest()
+	}
+	return ""
 }
 
 // reasonRulesChanged is why a pass is withdrawn or revoked when the branch rules are not what it was decided under.
@@ -948,6 +992,8 @@ func (v *Verifier) revalidate(ctx context.Context, w *work, c *collected, verdic
 		return "policy-changed", nil
 	case verdict.InstallRevision != cs.InstallRevision:
 		return "install-changed", nil
+	case freshDigest(c) != cs.NonswitchRecord:
+		return ReasonNonswitchChanged, nil
 	case verdict.Rules.Digest != cs.RulesDigest:
 		return reasonRulesChanged, nil
 	}
@@ -1001,6 +1047,7 @@ func (v *Verifier) rulesMoved(ctx context.Context, w *work, rs *repoState, cs *c
 // blocked verdict stays a block of the head, whichever path brought it here (PIP-1).
 func (v *Verifier) withdraw(ctx context.Context, w *work, verdict *Verdict, q forge.QueueMember, cs *candidateState, reason string) error {
 	cs.State = stateWithdrawn
+	cs.NonswitchRecord = ""
 	w.audit = append(w.audit, v.transition(v.changeSubject(w.repo, w.next.Node), targetWithdrawn, reason, map[string]string{"pr": strconv.Itoa(w.pr), attrCandidate: q.CandidateSHA}))
 	cs.VerdictDigest, cs.CheckID = "", ""
 	if verdict.Disposition == Pass {
@@ -1141,6 +1188,7 @@ func (v *Verifier) revokeCandidate(ctx context.Context, w *work, q forge.QueueMe
 		cs.CheckID = run.ID
 	}
 	cs.State = stateRevoked
+	cs.NonswitchRecord = ""
 	cs.VerdictDigest, cs.Disposition = "", string(Blocked)
 	w.audit = append(w.audit, v.transition(v.changeSubject(w.repo, w.next.Node), targetRevoked, reason, map[string]string{
 		"pr": strconv.Itoa(w.pr), attrHead: q.HeadSHA, attrCandidate: q.CandidateSHA,
@@ -1285,9 +1333,19 @@ func (v *Verifier) applyWork(ctx context.Context, tx store.Txn, w *work) error {
 			return perr
 		}
 	}
+	return appendWork(ctx, tx, w)
+}
+
+// appendWork writes the record row of an intent, after the pull request row, and then the audit records, last.
+func appendWork(ctx context.Context, tx store.Txn, w *work) error {
+	if w.nsRecord != nil {
+		if err := putNonswitchRecord(ctx, tx, w.repo, w.pr, w.nsCandidate, w.nsRow); err != nil {
+			return err
+		}
+	}
 	for i := range w.audit {
-		if _, aerr := tx.Append(ctx, w.audit[i]); aerr != nil {
-			return fmt.Errorf("append %s record: %w", w.audit[i].Target, aerr)
+		if _, err := tx.Append(ctx, w.audit[i]); err != nil {
+			return fmt.Errorf("append %s record: %w", w.audit[i].Target, err)
 		}
 	}
 	return nil
@@ -1304,4 +1362,17 @@ func rememberedGroups(repo forge.RepoID, rs *repoState) []forge.MergeGroup {
 		out = append(out, mg)
 	}
 	return out
+}
+
+// blockNonswitchStage turns the nonswitch stage Decide added into the unstorable-record block, so the check lists
+// nonswitch once. It appends the stage only when the verdict has none.
+func blockNonswitchStage(verdict *Verdict) {
+	for i := range verdict.Stages {
+		if verdict.Stages[i].ID == StageNonswitch {
+			verdict.Stages[i].Disposition = Blocked
+			verdict.Stages[i].Reasons = []string{ReasonNonswitchRecordUnstorable}
+			return
+		}
+	}
+	verdict.Stages = append(verdict.Stages, Stage{ID: StageNonswitch, Disposition: Blocked, Reasons: []string{ReasonNonswitchRecordUnstorable}})
 }

@@ -220,7 +220,7 @@ rows are not rolled back. Run the new version on every worker before the first i
 
 ## What later items consume
 
-- **WI-18** (verify): `specplan.Item` (from the recorded plan revision only), `specplan.CheckSwitchIntroduction` (the PR
+- **WI-18** (verify): `Plan.ExpandOf(prID)` names the one expand-phase PR of a contract PR's migration (none or several give false); a contract and its expand must be in the same plan in v1, which is how Verify picks the expand change from the contract's own approved plan (PIP-9). `specplan.Item` (from the recorded plan revision only), `specplan.CheckSwitchIntroduction` (the PR
   that adds the switch adds exactly the plan's key, default off; every other PR adds none; the verdict must pass),
   `PlanView` and the histories (`nonswitch.History` per pull request, observed on every plan revision and binding). No pull
   request inherits another's dark-merge evidence (INT-14). Agent pull requests that edit `.lightsout/specs/**` are refused.

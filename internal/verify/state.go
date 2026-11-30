@@ -94,6 +94,9 @@ type candidateState struct {
 	Head     string            `json:"head"`
 	Reasons  []string          `json:"reasons"`
 	Consumed []pendingApproval `json:"consumed"`
+	// NonswitchRecord is the digest of the stored non-switchable record the intent was decided with, or "" when the
+	// change is not declared (row <repo>/n<pr>/ns, PIP-9).
+	NonswitchRecord string `json:"nonswitch_record,omitempty"`
 }
 
 // mergedState records that the pull request merged.
@@ -103,6 +106,9 @@ type mergedState struct {
 	At      string `json:"at"`
 	By      string `json:"by"`
 	HadPass bool   `json:"had_pass"`
+	// NonswitchRecord is the digest of the merged candidate's stored non-switchable record, copied only from a
+	// candidate that held a pass.
+	NonswitchRecord string `json:"nonswitch_record,omitempty"`
 }
 
 // prState is the payload of a pull request's verify row (version 1).

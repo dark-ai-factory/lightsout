@@ -58,6 +58,10 @@ const (
 	ReasonPlanItemInvalid     = "plan-item-invalid"
 	ReasonRulesRefused        = "rules-refused"
 	ReasonAgentBranchUnbound  = "agent-branch-unbound"
+	// ReasonNonswitchChanged withdraws or revokes a pass whose stored non-switchable record is no longer the one the
+	// fresh evaluation makes (PIP-9). ReasonNonswitchRecordUnstorable blocks a pass whose record the store would refuse.
+	ReasonNonswitchChanged          = "nonswitch-changed"
+	ReasonNonswitchRecordUnstorable = "nonswitch-record-unstorable"
 )
 
 // CheckState is what the forge shows for another required check on the candidate.

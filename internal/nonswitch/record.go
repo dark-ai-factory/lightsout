@@ -38,8 +38,10 @@ type OracleResult struct {
 
 // ExpandRef names the expand train a contract-phase change depends on.
 type ExpandRef struct {
-	Change        string
-	PR            int
+	Change string
+	PR     int
+	// Seq is the expand merge's train sequence number, union's ordering value.
+	Seq           int
 	MergeSHA      string
 	Train         string
 	Qualification string
@@ -80,6 +82,8 @@ type Record struct {
 	Expand    *ExpandRef
 	// ContractTrain is the train the contract phase was assigned to, or "" when none or not a contract phase.
 	ContractTrain string
+	// ContractSeq is the sequence number of the contract phase's assignment, or 0 when none.
+	ContractSeq int
 }
 
 // ErrNotExpandRecord means a record is not a well-formed expand record. Its text is fixed: no record string is echoed.
@@ -153,6 +157,7 @@ type jsonIsolation struct {
 type jsonExpand struct {
 	Change        string `json:"change"`
 	PR            int    `json:"pr"`
+	Seq           int    `json:"seq"`
 	MergeSHA      string `json:"mergeSha"`
 	Train         string `json:"train"`
 	Qualification string `json:"qualification"`
@@ -209,7 +214,7 @@ func (r Record) Digest() string {
 	}
 	var ex *jsonExpand
 	if e := r.Expand; e != nil {
-		ex = &jsonExpand{e.Change, e.PR, e.MergeSHA, e.Train, e.Qualification, e.RecordDigest}
+		ex = &jsonExpand{e.Change, e.PR, e.Seq, e.MergeSHA, e.Train, e.Qualification, e.RecordDigest}
 	}
 	var iso *jsonIsolation
 	if i := r.Isolation; i != nil {
@@ -245,10 +250,11 @@ func (r Record) Digest() string {
 		Isolation         *jsonIsolation     `json:"isolation"`
 		Expand            *jsonExpand        `json:"expand"`
 		ContractTrain     string             `json:"contractTrain"`
+		ContractSeq       int                `json:"contractSeq"`
 	}{
 		r.Forge, string(r.Repo), r.Change, r.PR, r.HeadSHA, r.BaselineSHA, r.CandidateSHA, r.PolicyRevision,
 		r.InstallRevision, string(r.Kind), r.Issue, r.AuthorizationID, r.ReleaseDefaults, r.CandidateConfig,
 		d.json(), r.DeclarationDigest, r.Generation, coverageJSON(r.Coverage), r.ImpactRevision, r.RecoveryRevision,
-		r.ApprovalRevision, string(r.Disposition), jg, jo, r.DetectionRan, iso, ex, r.ContractTrain,
+		r.ApprovalRevision, string(r.Disposition), jg, jo, r.DetectionRan, iso, ex, r.ContractTrain, r.ContractSeq,
 	}))
 }

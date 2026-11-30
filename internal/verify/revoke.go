@@ -261,6 +261,7 @@ func (v *Verifier) recordRevoked(ctx context.Context, repo forge.RepoID, pr int,
 				continue
 			}
 			cs.State = stateRevoked
+			cs.NonswitchRecord = ""
 			recs = append(recs, v.transition(v.changeSubject(repo, st.Node), targetRevoked, haltedReason, map[string]string{
 				"pr": strconv.Itoa(pr), attrCandidate: sha,
 			}))

@@ -427,12 +427,36 @@ func (v *Verifier) collectNonswitch(ctx context.Context, m *member, c *collected
 		Change: m.issue.NodeID, Target: t, BaselineSHA: m.baseline, Kind: in.Oracle.Kind, Issue: in.Oracle.Issue,
 		AuthorizationID: in.Oracle.AuthorizationID, Declaration: decl, History: hist, Gate: *in.Gate, Oracle: in.Oracle,
 	}
+	req := NonswitchRequest{Target: t, BaselineSHA: m.baseline, Change: m.issue.NodeID, Declaration: decl.Clone()}
+	if decl != nil {
+		// The expand change is the contract's own plan's, found by Verify (PIP-9). Anything but exactly one bound
+		// expand leaves the key zero, and the evaluation blocks as expand-not-in-plan.
+		if id, ok := c.plan.Plan.ExpandOf(c.planPR); ok {
+			// Planned but not yet bound: the contract waits (pending), it is not blocked.
+			ni.ExpandPlanned = true
+			for _, b := range c.plan.Bindings {
+				if b.PR == id && b.Number >= 1 && b.Change != "" {
+					ni.ExpandOf = &nonswitch.ExpandKey{Change: b.Change, PR: b.Number}
+					ni.ExpandPlanned = false
+					req.ExpandPR, req.ExpandChange = b.Number, b.Change
+					break
+				}
+			}
+		}
+	}
 	if v.d.Nonswitch != nil {
-		ns, err := v.d.Nonswitch.NonswitchInputs(ctx, NonswitchRequest{Target: t, BaselineSHA: m.baseline})
+		ns, err := v.d.Nonswitch.NonswitchInputs(ctx, req)
 		if err != nil {
 			return fmt.Errorf("read the non-switchable evidence: %w", err)
 		}
-		ni.Detection, ni.Isolation, ni.Expand, ni.ContractTrain = ns.Detection, ns.Isolation, ns.Expand, ns.ContractTrain
+		ni.Detection, ni.Isolation, ni.Expand, ni.Contract = ns.Detection, ns.Isolation, ns.Expand, ns.Contract
+		if ns.Expand != nil && req.ExpandPR >= 1 {
+			verified, verr := v.expandIsVerifys(ctx, m, req, ns.Expand)
+			if verr != nil {
+				return verr
+			}
+			ni.ExpandUnverified = !verified
+		}
 		// The oracle's authorization ID stands. A source that names a different one makes the evaluation reject the
 		// input (fail closed); a source that names none changes nothing.
 		if ns.AuthorizationID != "" {
@@ -442,6 +466,23 @@ func (v *Verifier) collectNonswitch(ctx context.Context, m *member, c *collected
 	d := nonswitch.Evaluate(c.eff, ni)
 	in.Nonswitch = &d
 	return nil
+}
+
+// expandIsVerifys reports whether the source's expand evidence is Verify's own: the plan's expand pull request is
+// recorded as merged with the factory's pass, for the planned change, at the evidence's merge commit, and its stored
+// record is the evidence's record. The source is an adapter and untrusted (SEC-1): evidence Verify cannot match is not
+// Verify's and the evaluation is invalid input (PIP-9, SEC-11). A damaged record is the same answer; any other read
+// error is returned for a retry. collect runs outside any store transaction.
+func (v *Verifier) expandIsVerifys(ctx context.Context, m *member, req NonswitchRequest, ev *nonswitch.ExpandEvidence) (bool, error) {
+	mc, ok, err := v.MergedChange(ctx, m.repo, req.ExpandPR)
+	if errors.Is(err, ErrNonswitchRecordDamaged) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the merge of the expand change: %w", err)
+	}
+	return ok && mc.HadPass && mc.Node == req.ExpandChange && mc.Record != nil &&
+		mc.Record.Digest() == ev.Record.Digest() && mc.Commit == ev.MergeSHA, nil
 }
 
 // collectReview builds the review decision: the owner areas, the approval data of a lights-on change and the gate

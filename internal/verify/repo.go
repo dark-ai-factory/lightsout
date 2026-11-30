@@ -14,6 +14,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/loop"
+	"github.com/elliott-davis/lightsout/internal/nonswitch"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
 
@@ -242,6 +243,57 @@ func (v *Verifier) MergedPullRequest(ctx context.Context, repo forge.RepoID, num
 		return MergeRecord{}, false, fmt.Errorf("read merge of pull request %d: %w", number, err)
 	}
 	return rec, ok, nil
+}
+
+// MergedChange is a merged pull request as Verify recorded it, with the PR's node ID and the non-switchable record of the
+// merged candidate.
+type MergedChange struct {
+	MergeRecord
+	// Node is the node ID of the pull request's change, as the verify row holds it.
+	Node string
+	// Record is the factory's stored record of the merged candidate, or nil when the merge holds none (an undeclared
+	// change, a merge without the factory's pass, or a merge from before records were stored).
+	Record *nonswitch.Record
+}
+
+// MergedChange reads the merge the verify row records for a pull request, with its node ID and the stored
+// non-switchable record of the merged candidate, in one transaction. ok is false when there is no row or the pull
+// request is not recorded as merged. A malformed merge time is an error, and so is a record row that is missing or
+// is not the one the merge recorded ([ErrNonswitchRecordDamaged]): on any error the value is zero and ok is false.
+func (v *Verifier) MergedChange(ctx context.Context, repo forge.RepoID, number int) (MergedChange, bool, error) {
+	var out MergedChange
+	var ok bool
+	err := v.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		out, ok = MergedChange{}, false
+		st, row, gerr := getPR(ctx, tx, repo, number)
+		if gerr != nil {
+			return gerr
+		}
+		if row.ID == "" || st.Merged == nil {
+			return nil
+		}
+		at, perr := time.Parse(time.RFC3339Nano, st.Merged.At)
+		if perr != nil {
+			return fmt.Errorf("verify row %s: malformed merge time", row.ID)
+		}
+		mc := MergedChange{
+			MergeRecord: MergeRecord{Head: st.Merged.Head, Commit: st.Merged.Commit, At: at.UTC(), HadPass: st.Merged.HadPass},
+			Node:        st.Node,
+		}
+		if d := st.Merged.NonswitchRecord; d != "" {
+			rec, rerr := readNonswitchRecord(ctx, tx, repo, number, st.Merged.Commit, d)
+			if rerr != nil {
+				return rerr
+			}
+			mc.Record = &rec
+		}
+		out, ok = mc, true
+		return nil
+	})
+	if err != nil {
+		return MergedChange{}, false, fmt.Errorf("read merged change of pull request %d: %w", number, err)
+	}
+	return out, ok, nil
 }
 
 // observe reads what a merge needs before its transaction: the pull request, and whether the factory had published its
@@ -481,6 +533,11 @@ func (v *Verifier) recordEjected(ctx context.Context, tx store.Txn, repo forge.R
 	for i := range st.Candidates {
 		// A block stays a block: the failure is on the head and a new push is what clears it (PIP-1).
 		if c := &st.Candidates[i]; c.State != stateEjected && c.State != stateRevoked && c.State != stateWithdrawn && c.State != stateBlocked {
+			// Only a pass (an intent or a published candidate) can still merge with the factory's pass, when the merge
+			// listing lags the repository pass that ejected it, so only it keeps its record digest (PIP-9).
+			if c.State != stateIntent && c.State != statePublished {
+				c.NonswitchRecord = ""
+			}
 			c.State, changed = stateEjected, true
 		}
 	}
@@ -506,6 +563,15 @@ func (v *Verifier) recordMerge(ctx context.Context, tx store.Txn, repo forge.Rep
 	}
 	if st.Node == "" {
 		st.Node = om.node
+	}
+	// Only the digest of a pass is copied: an intent, a published candidate, or one ejected after its pass (the merge
+	// listing can lag the repository pass that ejected it). Ejecting clears the digest of any other candidate, and a
+	// withdrawn, revoked, blocked or evaluated candidate holds none, so such a merge has no record and the union
+	// answers ErrExpandRecordMissing. A pass whose row a later intent overwrote reads as ErrNonswitchRecordDamaged,
+	// which the union maps to the same final answer (PIP-9, SEC-11).
+	if cs := st.candidate(om.merge.MergedCommit); om.hadPass && cs != nil &&
+		(cs.State == stateIntent || cs.State == statePublished || cs.State == stateEjected) {
+		st.Merged.NonswitchRecord = cs.NonswitchRecord
 	}
 	if perr := putPR(ctx, tx, repo, &st, row); perr != nil {
 		return perr

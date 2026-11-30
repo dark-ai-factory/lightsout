@@ -642,7 +642,7 @@ func TestRecovery_ProbeDoesNotHoldContractAssignment(t *testing.T) { // PIP-9
 	}
 	// A qualified train that is a replacement is no evidence of an expand either, and the evidence stays train 1's.
 	r.settled()
-	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge)
+	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge))
 	if err != nil || ev.Train != trainID(r, 1) || !ev.Qualified {
 		t.Errorf("evidence = %+v, %v", ev, err)
 	}

@@ -132,7 +132,18 @@ A migration is declared with an ID and a phase. The expand phase passes. The con
 `awaiting-expand-train`) until the expand change has qualified in an earlier train. Qualified evidence must be bound:
 the expand record is for the same migration ID and the expand phase, in the same forge and repo, for another change and
 PR; the merge SHA is a full SHA, the train is an identifier and the qualification is a `sha256:` digest; and when the contract
-train differs from the expand train. A contract phase with qualified, bound expand evidence but no assigned train is
+train differs from the expand train. The expand evidence is also bound to the plan and to the assignment: `Input.ExpandOf` is the
+expand change (`ExpandKey`: change node ID and PR) that Verify found in the contract's own approved plan, and the expand
+record must be that change's, with the contract's issue; `ExpandEvidence.Seq` is at least 1; and, when the contract is assigned,
+`Input.Contract` (`ContractAssignment`: change, train, `Seq`, expand merge, expand train) must be for this change, name
+the evidence's merge and train, and have a later `Seq` and another train than the expand's. A contract phase whose plan holds zero or several
+expands of the migration is `Blocked` with `expand-not-in-plan` (action `plan-expand-with-contract`): replan so the plan holds exactly one
+expand of the migration. When the plan names exactly one expand but it has no complete intake binding yet (no PR number or
+no change ID), Verify sets `Input.ExpandPlanned` and the contract is `Pending` with `expand-not-bound` (action
+`ship-expand-in-train`), so the block does not stick to the head: once the binding appears the same head is evaluated
+again. Invalid input are: `ExpandPlanned` together with `ExpandOf`; `ExpandPlanned`, `ExpandOf` or a `Contract` on a change that is not a contract phase; expand evidence or a `Contract` without `ExpandOf`; and expand evidence that Verify could not match to its own stored merge and record, which Verify marks with `Input.ExpandUnverified` (Verify, not the source, is the authority for the expand: its merge must be of the same change with the factory's pass, and its stored record must have the evidence record's digest and merge commit). `Record` and its `Digest()` now carry `ExpandRef.Seq` and `ContractSeq`
+(`ContractTrain` stays). Digest changes are stored-data migrations. `EncodeRecord` and `DecodeRecord` (strict JSON v2: unknown, duplicate, differently cased and trailing members are rejected; unsorted,
+`ErrBadRecord`) are how Verify stores a record: callers compare `Digest()`, never bytes. A contract phase with qualified, bound expand evidence but no assigned train is
 pending (`contract-train-unassigned`, action `assign-contract-train`), so it never passes before the same-train check can
 run. The expand record must itself be well formed: a change ID and PR, a valid declaration for that change and PR, and a
 declaration digest that matches it, a passing disposition, a generation of 1 or more and an approval revision equal to the one recomputed from the record's own fields (64 bare lowercase hex digits, the
@@ -145,7 +156,7 @@ change that is not a contract-phase migration is also invalid.
 - Call oracle, then nonswitch, then review.
 - Authenticate the isolation attestation before constructing `IsolationEvidence`: it must be signed by a reviewer or
   verifier key, never a coder session. nonswitch does not authenticate it.
-- Supply `Detection` (WI-14b) and `IsolationEvidence` from an independent reviewer, and pass `ContractTrain`. Without them
+- Supply `Detection` (WI-14b) and `IsolationEvidence` from an independent reviewer, and pass `Contract`. Without them
   nonswitch stays pending.
 - Put `Decision.Approval` in `review.Snapshot.NonSwitchable` only, never in `LightsOn`, and pass `Declaration.Isolation()`
   to shape as `PlanItem.NonSwitchable`.
@@ -153,7 +164,8 @@ change that is not a contract-phase migration is also invalid.
   does not: require both passes.
 - Add a merge-boundary negative test: an undeclared change with `protected-path` or an unauthorized difference does not
   merge despite a nonswitch `Pass`.
-- Persist and audit `Decision.Record` in the merge transaction, with its `Digest()` in the audit `Attrs`.
+- Persist and audit `Decision.Record` in the merge transaction, with its `Digest()` in the audit `Attrs`. Done at the intent
+  (WI-26hca): the record row is written in the intent transaction and its digest is the `nonswitch_record` attr of `verify-pass-intent`.
 - Show the escaped declaration, rationale and per-path gaps to the owner in the check output (PIP-1), before the approval.
 - CON-8 lights-on impact digests use their own domain.
 - Include the old paths of renames in `OwnerAreas`.
@@ -167,8 +179,8 @@ change that is not a contract-phase migration is also invalid.
 **WI-26**
 - The authoritative qualification lookup ties the expand record and its merge SHA to a qualified manifest, and then fills
   `ExpandEvidence.Qualification` and `Qualified`.
-- Assign the contract phase to a later, distinct train, pass it as `Input.ContractTrain`, and refuse a train that holds both
-  phases.
+- Assign the contract phase to a later, distinct train, pass it as `Input.Contract` (the `ContractAssignment` `AssignContractTrain`
+  returns), and refuse a train that holds both phases. Pass `ExpandOf` only from `NonswitchRequest`'s expand key.
 
 **WI-14b**
 - Fill `Detection`, including dependency findings for gitlinks and `.gitmodules`, bound to the candidate SHA.

@@ -120,9 +120,21 @@ type OracleSource interface {
 }
 
 // NonswitchRequest names what the non-switchable evidence is wanted for.
+//
+// Declaration and the expand key (ExpandPR, ExpandChange) come from the pull request's own approved plan, chosen by
+// Verify, never by the source. They are the only values an adapter may pass to union.AssignContractTrain and
+// union.ExpandEvidence: an expand pull request the adapter picks itself is not evidence of this change (PIP-9, SEC-1).
 type NonswitchRequest struct {
 	Target      gate.Target
 	BaselineSHA string
+	// Change is the node ID of the pull request's change.
+	Change string
+	// Declaration is a copy of the approved plan's declaration of the pull request, nil when it is switchable.
+	Declaration *nonswitch.Declaration
+	// ExpandPR and ExpandChange name the expand change of a contract-phase pull request as the contract's own plan
+	// binds it, or are zero when the plan names none, or more than one, or it is not bound yet.
+	ExpandPR     int
+	ExpandChange string
 }
 
 // NonswitchInputs is the evidence [nonswitch.Evaluate] takes besides the plan's declaration and the gate and oracle
@@ -131,7 +143,7 @@ type NonswitchInputs struct {
 	Detection       *nonswitch.Detection
 	Isolation       *nonswitch.IsolationEvidence
 	Expand          *nonswitch.ExpandEvidence
-	ContractTrain   string
+	Contract        *nonswitch.ContractAssignment
 	AuthorizationID string
 }
 

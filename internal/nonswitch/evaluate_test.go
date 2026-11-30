@@ -372,8 +372,16 @@ func contractEnv(t *testing.T) *env {
 	t.Helper()
 	e := newEnv(t)
 	e.in.Declaration.Migration = &Migration{ID: "orders.v2", Phase: PhaseContract}
+	e.in.ExpandOf = &ExpandKey{Change: "change-5", PR: 5}
 	e.rehistory(t)
 	return e
+}
+
+// assign sets the contract assignment of e to train, after the expand evidence's train, with seq 2.
+func assign(e *env, train string) {
+	e.in.Contract = &ContractAssignment{
+		Change: e.in.Change, Train: train, Seq: 2, ExpandMerge: e.in.Expand.MergeSHA, ExpandTrain: e.in.Expand.Train,
+	}
 }
 
 func expandEvidence(t *testing.T) *ExpandEvidence {
@@ -386,7 +394,7 @@ func expandEvidence(t *testing.T) *ExpandEvidence {
 	ex.rehistory(t)
 	d := ex.eval()
 	wantDisp(t, d, Pass)
-	return &ExpandEvidence{Record: *d.Record, MergeSHA: d.Record.CandidateSHA, Train: "train-1", Qualification: qualSum, Qualified: true}
+	return &ExpandEvidence{Record: *d.Record, MergeSHA: d.Record.CandidateSHA, Train: "train-1", Qualification: qualSum, Qualified: true, Seq: 1}
 }
 
 func TestEvaluate_ContractRefusesExpandMergeOfAnotherCandidate(t *testing.T) { // PIP-9, SEC-1
@@ -394,7 +402,7 @@ func TestEvaluate_ContractRefusesExpandMergeOfAnotherCandidate(t *testing.T) { /
 	e := contractEnv(t)
 	e.in.Expand = expandEvidence(t)
 	e.in.Expand.MergeSHA = mergeSHA
-	e.in.ContractTrain = "train-2"
+	assign(e, "train-2")
 	if e.in.Expand.Record.CandidateSHA == mergeSHA {
 		t.Fatal("the fixture's candidate is the merge")
 	}
@@ -423,12 +431,12 @@ func TestEvaluate_ContractWaitsForExpandTrain(t *testing.T) { // PIP-9
 
 	e = contractEnv(t)
 	e.in.Expand = expandEvidence(t)
-	e.in.ContractTrain = "train-2"
+	assign(e, "train-2")
 	d = e.eval()
 	wantDisp(t, d, Pass)
 	wantOb(t, d, IDMigration, Pass, ReasonNone)
 	want := &ExpandRef{
-		Change: "change-5", PR: 5, MergeSHA: e.in.Expand.Record.CandidateSHA, Train: "train-1", Qualification: qualSum,
+		Change: "change-5", PR: 5, Seq: 1, MergeSHA: e.in.Expand.Record.CandidateSHA, Train: "train-1", Qualification: qualSum,
 		RecordDigest: e.in.Expand.Record.Digest(),
 	}
 	if diff := cmp.Diff(want, d.Record.Expand); diff != "" {
@@ -454,7 +462,7 @@ func TestEvaluate_ExpandEvidenceMismatch(t *testing.T) { // PIP-9
 		"empty train":                func(e *env) { e.in.Expand.Train = "" },
 		"bad qualification":          func(e *env) { e.in.Expand.Qualification = "sha256:abc" },
 		"qualification without form": func(e *env) { e.in.Expand.Qualification = "" },
-		"same train":                 func(e *env) { e.in.ContractTrain = "train-1" },
+		"same train":                 func(e *env) { assign(e, "train-1") },
 		"record without a change": func(e *env) {
 			e.in.Expand.Record.Change = ""
 			e.in.Expand.Record.Declaration.Change = ""
@@ -589,6 +597,7 @@ func TestEvaluate_DoesNotModifyInputs(t *testing.T) { // PIP-9
 	e.in.Declaration.Migration = &Migration{ID: "orders.v2", Phase: PhaseContract}
 	e.rehistory(t)
 	e.in.Expand = expandEvidence(t)
+	e.in.ExpandOf = &ExpandKey{Change: "change-5", PR: 5}
 	e.in.Detection = &Detection{CandidateSHA: candSHA, Complete: true, Findings: []Finding{{Path: srcPath, Category: CategoryData}}}
 	e.in.Oracle.Gaps = append(e.in.Oracle.Gaps, oracle.Gap{Path: "a", Missing: []contract.Observable{contract.ObservableWrites, contract.ObservableEvents}})
 	beforeDecl, beforeOracle, beforeExpand := cloneDeclaration(e.in.Declaration), *e.in.Oracle, e.in.Expand.Record.Declaration
@@ -737,14 +746,14 @@ func TestEvaluate_ContractTrainUnassignedIsPending(t *testing.T) { // PIP-9
 	t.Parallel()
 	e := contractEnv(t)
 	e.in.Expand = expandEvidence(t)
-	e.in.ContractTrain = ""
+	e.in.Contract = nil
 	d := e.eval()
 	o := wantOb(t, d, IDMigration, Pending, ReasonAwaitingContractTrain)
 	if o.Action != ActionAssignContractTrain {
 		t.Errorf("action = %s", o.Action)
 	}
 	wantDisp(t, d, Pending)
-	e.in.ContractTrain = "train-1" // the same train stays invalid input
+	assign(e, "train-1") // the same train stays invalid input
 	wantInvalid(t, e.eval())
 }
 
@@ -870,8 +879,8 @@ func TestEvaluate_RealExpandRecordQualifiesContract(t *testing.T) { // PIP-9
 		t.Fatalf("ApprovalRevision = %q", d.Record.ApprovalRevision)
 	}
 	e := contractEnv(t)
-	e.in.Expand = &ExpandEvidence{Record: *d.Record, MergeSHA: d.Record.CandidateSHA, Train: "train-1", Qualification: qualSum, Qualified: true}
-	e.in.ContractTrain = "train-2"
+	e.in.Expand = &ExpandEvidence{Record: *d.Record, MergeSHA: d.Record.CandidateSHA, Train: "train-1", Qualification: qualSum, Qualified: true, Seq: 1}
+	assign(e, "train-2")
 	wantDisp(t, e.eval(), Pass)
 }
 
@@ -975,14 +984,14 @@ func TestEvaluate_TrainIdentifiers(t *testing.T) { // PIP-9, SEC-10
 	for _, train := range []string{"t\xff", "train 2", "x\u200by"} {
 		e := contractEnv(t)
 		e.in.Expand = expandEvidence(t)
-		e.in.ContractTrain = train
+		assign(e, train)
 		wantInvalid(t, e.eval())
 	}
 	for _, train := range []string{"a\xfe", "train 1"} {
 		e := contractEnv(t)
 		e.in.Expand = expandEvidence(t)
 		e.in.Expand.Train = train
-		e.in.ContractTrain = "train-2"
+		assign(e, "train-2")
 		wantInvalid(t, e.eval())
 	}
 }
@@ -1039,6 +1048,168 @@ func TestRecord_CheckExpand(t *testing.T) { // PIP-9, SEC-1
 			if err := r.CheckExpand(); !errors.Is(err, ErrNotExpandRecord) {
 				t.Errorf("CheckExpand = %v, want ErrNotExpandRecord", err)
 			}
+		})
+	}
+}
+
+// boundContract is a contract-phase env with qualified expand evidence and a bound assignment to train-2.
+func boundContract(t *testing.T) *env {
+	t.Helper()
+	e := contractEnv(t)
+	e.in.Expand = expandEvidence(t)
+	assign(e, "train-2")
+	return e
+}
+
+func TestEvaluate_ContractAssignmentOfAnotherExpandMergeIsError(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	e := boundContract(t)
+	e.in.Contract.ExpandMerge = mergeSHA
+	d := e.eval()
+	wantDisp(t, d, Error)
+	if len(d.Reasons) != 1 || d.Reasons[0] != ReasonInvalidInput {
+		t.Errorf("reasons = %v", d.Reasons)
+	}
+}
+
+func TestEvaluate_ContractAssignmentOfAnotherExpandTrainIsError(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	e := boundContract(t)
+	e.in.Contract.ExpandTrain = "train-9"
+	wantInvalid(t, e.eval())
+}
+
+func TestEvaluate_ContractTrainNotAfterExpandTrainIsError(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	for _, seq := range []int{1, 0} { // equal to the expand's seq, and lower
+		e := boundContract(t)
+		e.in.Contract.Seq = seq
+		wantInvalid(t, e.eval())
+	}
+	e := boundContract(t)
+	e.in.Contract.Train = e.in.Expand.Train
+	wantInvalid(t, e.eval())
+	// Both sequence numbers are valid and the trains differ, but the contract's is lower than the expand's.
+	e = boundContract(t)
+	e.in.Expand.Seq, e.in.Contract.Seq = 3, 2
+	wantInvalid(t, e.eval())
+}
+
+func TestEvaluate_ContractAssignmentOfAnotherChangeIsInvalidInput(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	e := boundContract(t)
+	e.in.Contract.Change = "change-9"
+	wantInvalid(t, e.eval())
+}
+
+func TestEvaluate_QualifiedExpandWithoutSeqIsError(t *testing.T) { // PIP-9
+	t.Parallel()
+	e := boundContract(t)
+	e.in.Expand.Seq = 0
+	wantInvalid(t, e.eval())
+}
+
+func TestEvaluate_ContractAssignmentWithoutContractPhaseIsInvalidInput(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	c := &ContractAssignment{Change: "change-7", Train: "train-2", Seq: 2, ExpandMerge: mergeSHA, ExpandTrain: "train-1"}
+	e := newEnv(t)
+	e.undeclare()
+	e.in.Contract = c
+	wantInvalid(t, e.eval())
+	e = newEnv(t)
+	e.in.Declaration.Migration = &Migration{ID: "orders.v2", Phase: PhaseExpand}
+	e.rehistory(t)
+	e.in.Contract = c
+	wantInvalid(t, e.eval())
+	e = newEnv(t) // no migration at all, and an expand key without a contract phase
+	e.in.ExpandOf = &ExpandKey{Change: "change-5", PR: 5}
+	wantInvalid(t, e.eval())
+}
+
+func TestEvaluate_BoundContractAssignmentPasses(t *testing.T) { // PIP-9
+	t.Parallel()
+	e := boundContract(t)
+	d := e.eval()
+	wantDisp(t, d, Pass)
+	if d.Record.ContractTrain != "train-2" || d.Record.ContractSeq != 2 || d.Record.Expand == nil || d.Record.Expand.Seq != 1 {
+		t.Errorf("record = train %q seq %d expand %+v", d.Record.ContractTrain, d.Record.ContractSeq, d.Record.Expand)
+	}
+}
+
+func TestEvaluate_ExpandRecordOfAnotherFeatureIsError(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	tests := map[string]func(e *env){
+		"another PR":     func(e *env) { e.in.ExpandOf.PR = 6 },
+		"another change": func(e *env) { e.in.ExpandOf.Change = "change-6" },
+		"another issue":  func(e *env) { e.in.Expand.Record.Issue = 13 },
+	}
+	for name, mod := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := boundContract(t)
+			mod(e)
+			wantInvalid(t, e.eval())
+		})
+	}
+}
+
+func TestEvaluate_ContractWithoutPlannedExpandIsBlocked(t *testing.T) { // PIP-9
+	t.Parallel()
+	e := contractEnv(t)
+	e.in.ExpandOf = nil
+	d := e.eval()
+	wantDisp(t, d, Blocked)
+	o := wantOb(t, d, IDMigration, Blocked, ReasonExpandNotInPlan)
+	if o.Action != ActionPlanExpandWithContract {
+		t.Errorf("action = %s", o.Action)
+	}
+}
+
+func TestEvaluate_ExpandEvidenceWithoutKeyIsInvalidInput(t *testing.T) { // PIP-9
+	t.Parallel()
+	e := contractEnv(t)
+	e.in.Expand = expandEvidence(t)
+	e.in.ExpandOf = nil
+	wantInvalid(t, e.eval())
+}
+
+func TestEvaluate_PlannedButUnboundExpandIsPending(t *testing.T) { // PIP-9
+	t.Parallel()
+	e := contractEnv(t)
+	e.in.ExpandOf, e.in.ExpandPlanned = nil, true
+	d := e.eval()
+	wantDisp(t, d, Pending)
+	o := wantOb(t, d, IDMigration, Pending, ReasonExpandNotBound)
+	if o.Action != ActionShipExpandInTrain {
+		t.Errorf("action = %s", o.Action)
+	}
+}
+
+func TestEvaluate_ExpandPlannedContradictionsAreInvalidInput(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	tests := map[string]func(e *env){
+		"with a key": func(e *env) { e.in.ExpandPlanned = true },
+		"on an expand phase": func(e *env) {
+			e.in.ExpandOf, e.in.ExpandPlanned = nil, true
+			e.in.Declaration.Migration.Phase = PhaseExpand
+		},
+		"on a switchable change": func(e *env) {
+			e.in.ExpandOf, e.in.ExpandPlanned, e.in.Declaration, e.in.History = nil, true, nil, History{}
+		},
+		"with expand evidence and no key": func(e *env) {
+			e.in.Expand, e.in.ExpandOf, e.in.ExpandPlanned = expandEvidence(t), nil, true
+		},
+		"with an assignment and no key": func(e *env) {
+			e.in.Contract = &ContractAssignment{Change: e.in.Change, Train: "train-2", Seq: 2, ExpandMerge: strings.Repeat("e", 40), ExpandTrain: "train-1"}
+			e.in.ExpandOf, e.in.ExpandPlanned = nil, true
+		},
+	}
+	for name, mod := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := contractEnv(t)
+			mod(e)
+			wantInvalid(t, e.eval())
 		})
 	}
 }

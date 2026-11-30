@@ -64,7 +64,7 @@ func (r *rig) assertFailsClosed(id string, before []byte) {
 		r.t.Error("the line was stopped on a row that was not damaged")
 	}
 	// The other readers fail closed on it too: no answer is made from a row this version cannot read.
-	if _, err := r.svc.ExpandEvidence(r.t.Context(), r.repo, r.expandFor(sha(14)), sha(14)); !errors.Is(err, union.ErrCorrupt) {
+	if _, err := r.svc.ExpandEvidence(r.t.Context(), r.repo, r.expandFor(sha(14))); !errors.Is(err, union.ErrCorrupt) {
 		r.t.Errorf("ExpandEvidence = %v, want ErrCorrupt", err)
 	}
 	if err := r.observe(r.feats["a"], "run-new"); !errors.Is(err, union.ErrCorrupt) {
@@ -125,7 +125,7 @@ func TestSchedule_PreEpochReadersDrawNoEpoch(t *testing.T) { // REC-4
 	if oerr := r.observe(a, "run-new"); oerr != nil {
 		t.Errorf("FeaturePassed = %v", oerr)
 	}
-	if _, aerr := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(sha(14)), sha(14)); aerr != nil {
+	if _, aerr := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(sha(14))); aerr != nil {
 		t.Errorf("ExpandEvidence = %v", aerr)
 	}
 	if s := r.sched(); s.Epoch != "" {

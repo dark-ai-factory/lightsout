@@ -97,7 +97,8 @@ const (
 	// row per installation.
 	KindHalt Kind = "halt"
 	// KindVerify is the verify orchestrator's state (WI-18). A pull request row has ID "<repo>/n<pr>" and the pull
-	// request's head SHA as CurrentRevision. The repository row has ID "<repo>/repo" and the digest of the branch
+	// request's head SHA as CurrentRevision. A pull request's non-switchable record row has ID "<repo>/n<pr>/ns" and
+	// the candidate SHA as CurrentRevision. The repository row has ID "<repo>/repo" and the digest of the branch
 	// rules as CurrentRevision. Repo is the repository.
 	KindVerify Kind = "verify"
 	// KindAcceptance is the acceptance scheduler's state (WI-24, PIP-3). Repo is the repository for all three ID
@@ -479,6 +480,10 @@ func validDigest(s string) bool {
 
 // ValidateKey checks a delivery forge or ID. The error wraps [ErrInvalid].
 func ValidateKey(name, s string) error { return checkKey(name, s) }
+
+// ValidatePayload checks a row payload the way [Row.Validate] does for Payload: what Put refuses, so a caller can
+// find it before a transaction. The error wraps [ErrInvalid].
+func ValidatePayload(raw json.RawMessage) error { return checkObject("payload", raw, false) }
 
 // ValidateRowKey checks the kind and ID of a row lookup. The error wraps [ErrInvalid].
 func ValidateRowKey(kind Kind, id string) error {

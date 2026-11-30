@@ -4,16 +4,19 @@
 package store_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/store/memstore"
 )
 
 func TestRowValidate(t *testing.T) { // SEC-1
@@ -122,5 +125,41 @@ func TestCIRateRowValidate(t *testing.T) { // COST-3
 	bad.Kind = "ci_rate"
 	if err := bad.Validate(); !errors.Is(err, store.ErrInvalid) {
 		t.Errorf("unknown kind: err = %v, want ErrInvalid", err)
+	}
+}
+
+func TestValidatePayload_MatchesPut(t *testing.T) { // NFR-4
+	t.Parallel()
+	st, err := memstore.New(time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := store.ValidatePayload(json.RawMessage(`{"a":1}`)); err != nil {
+		t.Fatalf("a valid payload: %v", err)
+	}
+	tests := map[string]json.RawMessage{
+		"oversize":      json.RawMessage(`{"a":"` + strings.Repeat("a", store.MaxPayloadBytes) + `"}`),
+		"NUL":           json.RawMessage(`{"a":"x\u0000y"}`),
+		"invalid UTF-8": json.RawMessage("{\"a\":\"\xff\"}"),
+		"not an object": json.RawMessage(`["a"]`),
+		"empty":         nil,
+		"a bare string": json.RawMessage(`"a"`),
+	}
+	for name, p := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := store.ValidatePayload(p); !errors.Is(err, store.ErrInvalid) {
+				t.Errorf("ValidatePayload err = %v, want ErrInvalid", err)
+			}
+			row := store.Row{Kind: store.KindTrain, ID: "t-" + strings.ReplaceAll(name, " ", "-"), Repo: "r", SchemaVersion: 1, Payload: p}
+			err := st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+				_, err := tx.Put(ctx, row, 0, "")
+				return err
+			})
+			if !errors.Is(err, store.ErrInvalid) {
+				t.Errorf("Put err = %v, want ErrInvalid", err)
+			}
+		})
 	}
 }
