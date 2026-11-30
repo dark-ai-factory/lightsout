@@ -920,7 +920,21 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 - **A test that closes a finding must fail without the fix (AGT-5).** When a round adds a test to close a finding, the factory runs it against the pre-fix tree, or against a mutant that removes the guarded branch, and only marks the finding closed if the test fails there. An assertion that reads a field or attribute no production code writes is flagged at review time.
 - **Reserve follow-up IDs when first cited (note 66).** A follow-up ID that appears in code or a design doc is reserved in the backlog, with the finding key it belongs to, in the same round, so the record step reads the mapping instead of relying on round summaries.
 
-## 63. Follow-ups grew faster than items closed
+## 70. Round-one follow-ups lived only in a round summary again, a fix opened the next finding, and obligations piled onto items that do not exist yet
+
+**What happened.** WI-24c (c093ce4) landed the production acceptance dispatcher, driver and candidate picker in `internal/acceptance` and ran to its round cap. It closed with fourteen follow-up issues (WI-24ca–cn, #280–#293) covering 17 findings plus five review notes.
+- **Round-one follow-ups missed the final list.** The round-1 orchestrator named five follow-ups (store-side halt fencing, the stored switch config, the switch dependency closure, the check-run leak obligation and candidate egress). None of them reached the 17-item list the record step received. The recorder rebuilt them from the round summary, and the design doc already cited WI-24ca–cd and WI-24ck for some of them (notes 52, 64, 66, 69).
+- **A fix opened the next round's finding.** Round 1 fixed concurrent over-admission by reserving a runner slot under the lock in `Admit`. Round 2 found that the reservation leaked when a pass waited or rolled back, which starved the pool. The orchestrator confirmed the leak by re-running the reviewers' scratch repros after checking that the scratch files were byte-identical to the worktree, then chose a per-pass reservation alone (note 68).
+- **Obligations landed on items that do not exist yet.** Several findings can only be fixed in the WI-24cb adapters or the WI-24b serve wiring. The record step had to turn design-doc prose ("an adapter must keep these invariants", "WI-24b must not wire acceptance until WI-24cb, WI-24ca and WI-24eba have landed") into issue acceptance criteria and backlog notes. WI-24b now waits on three items plus two wiring checks (note 66).
+- **The commit named requirements it does not complete.** The commit subject cites PIP-3 and SEC-6, which stay library-level until WI-24cb and WI-24b. Two round reports had to tell the recorder not to mark them complete.
+- **Disposition was decided alone.** The orchestrator moved the sec reviewer's hanging-candidate finding (it had a proof of concept) from fix to follow-up, and reclassified the TTL oversubscription finding as a configuration check. Codex and Gemini were out (notes 45–69).
+
+**Product implication.**
+- **Every follow-up a round report names joins the item's finding list in that round (NFR-5).** The record step reads one list, keyed by finding, and refuses to record while a round report names a key that is not on it.
+- **Obligations for unbuilt work are acceptance criteria on that work, not prose.** When a finding's fix belongs to a later item, the factory adds a criterion to that item's issue in the same round, with the finding key and a named test. A serve or wiring item lists its blocking items as data, so its readiness can be computed.
+- **Requirement claims carry a level.** A commit or backlog entry records each ID as library-level, wired or accepted, so "cites PIP-3" can't be read as "PIP-3 done".
+
+## 71. Follow-ups grew faster than items closed
 
 **What happened.** After WI-32, ten items (WI-32 to WI-24eb) opened 51 follow-up issues, holding 113 findings: 96 low, 17 medium, none high or critical. The backlog reached 253 rows to do and 63 done. Every item ended at the round cap, and the user asked whether the agents were being overly cautious. Each cause was reasonable on its own:
 - **No filing floor.** Triage could fix a finding, reject it or defer it. Anything deferred or still open at the cap became an issue and a backlog row, whatever its severity, so a weak assertion in a test got its own row.
