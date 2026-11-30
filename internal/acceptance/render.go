@@ -32,6 +32,78 @@ const (
 	seeScenario = "see the approved scenario on the issue"
 )
 
+// Receipt size bounds (PIP-15, SEC-1).
+const (
+	// maxReceiptBytes bounds every receipt below GitHub's 65536-character comment limit, the same bound intake uses.
+	maxReceiptBytes = 60000
+	// expectedCellLimit bounds the Expected cell of one failed-scenario row.
+	expectedCellLimit = 4000
+	// maxEventBytes bounds the event word of a marker line.
+	maxEventBytes = 200
+)
+
+// bodyBudget is what a receipt may spend on a list or table: the receipt limit less the marker line of scope and event
+// (and its newline) and the text rendered around the list, so the bound holds by construction (PIP-15, SEC-1).
+func bodyBudget(scope, event string, around ...string) int {
+	n := maxReceiptBytes - len(markerLine(scope, event)) - 1
+	for _, a := range around {
+		n -= len(a)
+	}
+	return n
+}
+
+// joinFit joins items with sep while the result stays within limit bytes. Items left over are replaced by
+// sep + "and N more".
+func joinFit(items []string, sep string, limit int) string {
+	total := 0
+	for i, it := range items {
+		if i > 0 {
+			total += len(sep)
+		}
+		total += len(it)
+	}
+	if total <= limit {
+		return strings.Join(items, sep)
+	}
+	var b strings.Builder
+	kept := 0
+	for _, it := range items {
+		more := len(sep) + len("and ") + len(strconv.Itoa(len(items)-kept)) + len(" more")
+		add := len(it)
+		if kept > 0 {
+			add += len(sep)
+		}
+		if b.Len()+add+more > limit {
+			break
+		}
+		if kept > 0 {
+			b.WriteString(sep)
+		}
+		b.WriteString(it)
+		kept++
+	}
+	if kept > 0 {
+		b.WriteString(sep)
+	}
+	fmt.Fprintf(&b, "and %d more", len(items)-kept)
+	return b.String()
+}
+
+// mergedEventPrefix starts the marker event of the merged-without-pass receipt.
+const mergedEventPrefix = "merged-without-pass-"
+
+// boundedEvent is the merged-without-pass marker event of the offender list joined: the prefix and joined when that is
+// short enough for a marker line, and otherwise the prefix, "h" and 16 hex digits of the SHA-256 of joined. It is
+// deterministic, so a changed set still gets a new receipt.
+func boundedEvent(joined string) string {
+	prefix := mergedEventPrefix
+	if len(prefix)+len(joined) <= maxEventBytes {
+		return prefix + joined
+	}
+	sum := sha256.Sum256([]byte(joined))
+	return prefix + "h" + hex.EncodeToString(sum[:])[:16]
+}
+
 // symptomText is the fixed text for a symptom (PIP-15). It never carries text from a run.
 func symptomText(sy holdout.Symptom) string {
 	switch sy {
@@ -80,6 +152,9 @@ func markerLine(scope, event string) string {
 func (s *Service) postReceipt(ctx context.Context, repo forge.RepoID, issue int, scope, event, content string) error {
 	marker := markerLine(scope, event)
 	body := marker + "\n" + content
+	if len(body) > maxReceiptBytes {
+		return fmt.Errorf("receipt %s is %d bytes, over %d", event, len(body), maxReceiptBytes)
+	}
 	comments, err := s.d.Forge.ListComments(ctx, repo, issue)
 	if err != nil {
 		return fmt.Errorf("list comments: %w", err)
@@ -168,22 +243,20 @@ func renderRunning(r *runRow, retry bool, corrects, replaced string) string {
 }
 
 func renderPassed(r *runRow) string {
-	var b strings.Builder
-	b.WriteString("Acceptance passed. Every approved scenario passed against the candidate with the switch on.\n\n")
-	b.WriteString(pinsLines(r))
-	b.WriteString("\nScenarios: ")
+	prefix := "Acceptance passed. Every approved scenario passed against the candidate with the switch on.\n\n" +
+		pinsLines(r) + "\nScenarios: "
+	const suffix = "\n\nThe feature stays dark until the owner enables it.\n"
 	ids := make([]string, 0, len(r.Results))
 	for _, x := range r.Results {
 		ids = append(ids, markdown.Code(x.ScenarioID, idLimit))
 	}
-	b.WriteString(strings.Join(ids, ", "))
-	b.WriteString("\n\nThe feature stays dark until the owner enables it.\n")
-	return b.String()
+	return prefix + joinFit(ids, ", ", bodyBudget(r.RunID, "passed", prefix, suffix)) + suffix
 }
 
-func feedbackTable(fbs []Feedback) string {
-	var b strings.Builder
-	b.WriteString("| Scenario | Expected | Symptom |\n| --- | --- | --- |\n")
+// feedbackTable renders the failed scenarios as a table of at most budget bytes, header and trailer included.
+func feedbackTable(fbs []Feedback, budget int) string {
+	header := "| Scenario | Expected | Symptom |\n| --- | --- | --- |\n"
+	rows := make([]string, 0, len(fbs))
 	for _, fb := range fbs {
 		expected := seeScenario
 		if len(fb.Expected) > 0 {
@@ -191,60 +264,64 @@ func feedbackTable(fbs []Feedback) string {
 			for i, t := range fb.Expected {
 				parts[i] = markdown.Escape(t, thenLimit)
 			}
-			expected = strings.Join(parts, "; ")
+			expected = joinFit(parts, "; ", expectedCellLimit)
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s |\n", markdown.Code(fb.ScenarioID, idLimit), expected, fb.Symptom)
+		rows = append(rows, fmt.Sprintf("| %s | %s | %s |\n", markdown.Code(fb.ScenarioID, idLimit), expected, fb.Symptom))
 	}
-	return b.String()
+	fit, err := markdown.FitGroups(rows, budget-len(header), "failed scenarios")
+	if err != nil {
+		// Bounded rows make this unreachable; a receipt is never an error.
+		return header + fmt.Sprintf("_%d failed scenarios not shown._\n", len(rows))
+	}
+	return header + fit
 }
 
 func renderFailed(r *runRow, fbs []Feedback, repairs, limit int) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Acceptance failed. A repair was requested (%d of %d). The feature stays dark.\n\n", repairs, limit)
-	b.WriteString(pinsLines(r))
-	b.WriteString("\n")
-	b.WriteString(feedbackTable(fbs))
-	return b.String()
+	prefix := fmt.Sprintf("Acceptance failed. A repair was requested (%d of %d). The feature stays dark.\n\n", repairs, limit) +
+		pinsLines(r) + "\n"
+	return prefix + feedbackTable(fbs, bodyBudget(r.RunID, "failed", prefix))
 }
 
 func renderBlocked(r *runRow, fbs []Feedback, limit int) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Acceptance failed and the repair limit (%d) is used up. The feature is blocked and the owner was paged. It stays dark.\n\n", limit)
-	b.WriteString(pinsLines(r))
-	if len(fbs) > 0 {
-		b.WriteString("\n")
-		b.WriteString(feedbackTable(fbs))
+	prefix := fmt.Sprintf("Acceptance failed and the repair limit (%d) is used up. The feature is blocked and the owner was paged. It stays dark.\n\n", limit) +
+		pinsLines(r)
+	if len(fbs) == 0 {
+		return prefix
 	}
-	return b.String()
+	prefix += "\n"
+	return prefix + feedbackTable(fbs, bodyBudget(r.RunID, "blocked", prefix))
 }
 
 func renderRunnerGone(r *runRow, attempts int) string {
 	return fmt.Sprintf("No runner reported after %d attempts. The feature is blocked and the owner was paged. It stays dark.\n\n", attempts) + pinsLines(r)
 }
 
-func renderMergedWithoutPass(prs []int) string {
+// renderMergedWithoutPass is the receipt for the marker line of scope and event.
+func renderMergedWithoutPass(prs []int, scope, event string) string {
 	parts := make([]string, len(prs))
 	for i, n := range prs {
 		parts[i] = "#" + strconv.Itoa(n)
 	}
-	return "Acceptance is blocked: " + strings.Join(parts, ", ") +
-		" merged without a published Verify pass. The owner was paged. The block stays until the owner resolves it; a new plan revision does not lift it. The feature stays dark.\n"
+	const prefix = "Acceptance is blocked: "
+	const suffix = " merged without a published Verify pass. The owner was paged. The block stays until the owner resolves it; a new plan revision does not lift it. The feature stays dark.\n"
+	return prefix + joinFit(parts, ", ", bodyBudget(scope, event, prefix, suffix)) + suffix
 }
 
-func renderWait(reason string, blocking []string) string {
+// renderWait is the receipt for the marker line of scope and event.
+func renderWait(reason string, blocking []string, scope, event string) string {
 	switch reason {
 	case waitSuiteNotElig:
-		var b strings.Builder
-		b.WriteString("Acceptance is waiting: the private suite is not ready for a run.")
-		if len(blocking) > 0 {
-			ids := make([]string, len(blocking))
-			for i, id := range blocking {
-				ids[i] = markdown.Code(id, idLimit)
-			}
-			b.WriteString(" Scenarios without approved coverage: " + strings.Join(ids, ", ") + ".")
+		const prefix = "Acceptance is waiting: the private suite is not ready for a run."
+		if len(blocking) == 0 {
+			return prefix + "\n"
 		}
-		b.WriteString("\n")
-		return b.String()
+		const lead = " Scenarios without approved coverage: "
+		const suffix = ".\n"
+		ids := make([]string, len(blocking))
+		for i, id := range blocking {
+			ids[i] = markdown.Code(id, idLimit)
+		}
+		return prefix + lead + joinFit(ids, ", ", bodyBudget(scope, event, prefix, lead, suffix)) + suffix
 	case waitCandidate:
 		return "Acceptance is waiting: no merged build with a verified artifact and the switch on is available yet.\n"
 	case waitNotAttested:

@@ -4,12 +4,17 @@
 package acceptance_test
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
 	"github.com/elliott-davis/lightsout/internal/coder"
+	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/intake"
 )
 
 // TestLeak_FailedAcceptancePublishesNothingPrivate is the leak test (SEC-11): a failing acceptance whose private
@@ -43,14 +48,16 @@ func TestLeak_FailedAcceptancePublishesNothingPrivate(t *testing.T) { // SEC-11,
 		t.Fatalf("setup: %d repairs, %d pages", len(r.repairs.all()), len(r.pager.all()))
 	}
 
-	secrets := []string{canary, "tests/", "fixtures/", "entry-", "priv-", "package t //"}
-	for what, text := range leakSurfaces(t, r) {
-		for _, secret := range secrets {
-			if strings.Contains(text, secret) {
-				t.Errorf("%s contains %q:\n%s", what, secret, text)
-			}
+	surfaces := leakSurfaces(t, r)
+	for _, id := range []string{"f:" + r.issue.NodeID, acceptance.LedgerRowID(r.issue.NodeID, r.repo, r.issue.Number), "open:" + string(r.repo)} {
+		if _, ok := surfaces["row "+id]; !ok {
+			t.Errorf("row %s is missing: the scenario writes it", id)
 		}
 	}
+	if _, ok := surfaces["the run result of "+r.disp.all()[0].RunID]; !ok {
+		t.Error("no run result: the scenario writes one")
+	}
+	wantNoSecrets(t, surfaces)
 	// What the coder gets is the closed vocabulary only.
 	for _, q := range r.repairs.all() {
 		for _, f := range q.Failures {
@@ -66,6 +73,20 @@ func TestLeak_FailedAcceptancePublishesNothingPrivate(t *testing.T) { // SEC-11,
 	for _, sy := range res.Symptoms {
 		if !sy.Valid() {
 			t.Errorf("symptom %q is outside the vocabulary", sy)
+		}
+	}
+}
+
+// leakSecrets is the private text no surface may carry.
+var leakSecrets = []string{canary, "tests/", "fixtures/", "entry-", "priv-", "package t //"}
+
+func wantNoSecrets(t *testing.T, surfaces map[string]string) {
+	t.Helper()
+	for what, text := range surfaces {
+		for _, secret := range leakSecrets {
+			if strings.Contains(text, secret) {
+				t.Errorf("%s contains %q:\n%s", what, secret, text)
+			}
 		}
 	}
 }
@@ -98,11 +119,9 @@ func leakSurfaces(t *testing.T, r *rig) map[string]string {
 		out[fmt.Sprintf("denial-chain entry %d", i)] = fmt.Sprintf("%+v", &ns[i])
 	}
 	for _, id := range []string{"f:" + r.issue.NodeID, acceptance.LedgerRowID(r.issue.NodeID, r.repo, r.issue.Number), "open:" + string(r.repo)} {
-		row, ok := r.rowRaw(id)
-		if !ok {
-			t.Fatalf("row %s is missing: the scenario writes it", id)
+		if row, ok := r.rowRaw(id); ok {
+			out["row "+id] = string(row.Payload)
 		}
-		out["row "+id] = string(row.Payload)
 	}
 	js, qs := r.disp.all(), r.repairs.all()
 	for i := range js {
@@ -115,10 +134,173 @@ func leakSurfaces(t *testing.T, r *rig) map[string]string {
 	for i, p := range r.pager.all() {
 		out[fmt.Sprintf("page %d", i)] = fmt.Sprintf("%+v", p)
 	}
-	res, err := r.ho.RunResult(t.Context(), "scheduler", r.disp.all()[0].RunID)
-	if err != nil {
-		t.Fatal(err)
+	seen := map[string]bool{}
+	for i := range js {
+		if seen[js[i].RunID] {
+			continue
+		}
+		seen[js[i].RunID] = true
+		res, err := r.ho.RunResult(t.Context(), "scheduler", js[i].RunID)
+		switch {
+		case err == nil:
+			out["the run result of "+js[i].RunID] = fmt.Sprintf("%+v", res)
+		case errors.Is(err, holdout.ErrNotFound):
+			out["the run result error of "+js[i].RunID] = err.Error()
+		default:
+			t.Fatalf("read the run result of %s: %v", js[i].RunID, err)
+		}
 	}
-	out["the run result"] = fmt.Sprintf("%+v", res)
 	return out
+}
+
+func wantReceipt(t *testing.T, r *rig, text string) {
+	t.Helper()
+	cs := r.comments()
+	for i := range cs {
+		if strings.Contains(cs[i].Body, text) {
+			return
+		}
+	}
+	t.Errorf("no receipt contains %q", text)
+}
+
+func wantPage(t *testing.T, r *rig, reason string) {
+	t.Helper()
+	for _, p := range r.pager.all() {
+		if p.Reason == reason {
+			return
+		}
+	}
+	t.Errorf("no page with reason %q: %+v", reason, r.pager.all())
+}
+
+// TestLeak_OtherPathsPublishNothingPrivate takes the paths the main leak test does not reach (a suite correction, a dead
+// runner, a merge without a pass, a full ledger and a suite that is not eligible) and scans the same surfaces.
+func TestLeak_OtherPathsPublishNothingPrivate(t *testing.T) { // SEC-11, PIP-15, INT-9
+	t.Parallel()
+	canaryError := driverStep{err: fmt.Errorf("%s: assertion failed in tests/%s_test.go entry-%s-a", canary, canary, canary)}
+	for _, tc := range []struct {
+		name                  string
+		wantRows, wantResults int
+		run                   func(t *testing.T, r *rig)
+	}{
+		{"suite correction", 3, 2, func(t *testing.T, r *rig) {
+			t.Helper()
+			v := r.startedRun()
+			failed := v.Current.RunID
+			r.failAndRepair()
+			b := r.bundle(r.rev, intentV1, &holdout.Correction{Replaces: r.rev, FailedRun: failed, Reason: "the test was wrong: " + canary})
+			b.Files[0].Bytes = append(b.Files[0].Bytes, " corrected "+canary...)
+			rev, err := r.ho.Propose(t.Context(), "qe", b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.review(rev, intentV1)
+			r.cands.set(candidateOf(sha4), nil)
+			r.mustReread()
+			if v = r.wantState("running"); v.Current.Basis != "suite-correction" {
+				t.Fatalf("basis = %q", v.Current.Basis)
+			}
+			r.finishRun(failing("toggle"))
+			wantReceipt(t, r, "follows a correction of the private suite")
+			if n := len(r.repairs.all()); n != 2 {
+				t.Errorf("%d repair requests, want 2", n)
+			}
+		}},
+		{"runner unavailable", 3, 1, func(t *testing.T, r *rig) {
+			t.Helper()
+			r.startedRun()
+			for range 2 {
+				r.clock.Advance(61 * time.Minute)
+				r.mustReread()
+			}
+			jobs := r.disp.all()
+			rd, err := r.ho.Open(t.Context(), holdout.Credential("runner:"+jobs[2].Assignment), jobs[2].RunID, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rd.Paths()) == 0 {
+				t.Fatal("the reader is empty")
+			}
+			for _, p := range rd.Paths() {
+				if _, ok := rd.File(p); !ok {
+					t.Fatalf("file %s is not readable", p)
+				}
+			}
+			r.clock.Advance(31 * time.Minute)
+			r.mustReread()
+			r.wantState("blocked")
+			wantPage(t, r, acceptance.ReasonRunnerUnavailable)
+			wantReceipt(t, r, "No runner reported")
+		}},
+		{"merged without pass", 3, 1, func(t *testing.T, r *rig) {
+			t.Helper()
+			r.startedRun()
+			r.driver.script(canaryError)
+			if err := r.runLatest(); err == nil {
+				t.Fatal("the runner reported no error")
+			}
+			r.mustReread()
+			r.mergePR(150, "x", sha4, false)
+			r.mustReread()
+			if v := r.wantState("blocked"); v.WaitReason != "merged-without-pass" {
+				t.Fatalf("wait reason = %q", v.WaitReason)
+			}
+			wantPage(t, r, acceptance.ReasonMergedWithoutPass)
+			wantReceipt(t, r, "merged without a published Verify pass")
+		}},
+		{"ledger full", 3, 1, func(t *testing.T, r *rig) {
+			t.Helper()
+			r.startedRun()
+			r.finishRun(failing("toggle"))
+			for i := range 70 {
+				r.observe(200+i, "x", fmt.Sprintf("%040x", i+1), true)
+			}
+			r.mustReread()
+			if v := r.wantState("blocked"); v.WaitReason != "merge-ledger-full" {
+				t.Fatalf("wait reason = %q", v.WaitReason)
+			}
+			wantPage(t, r, acceptance.ReasonLedgerFull)
+			if !slices.Equal(r.labels(), []string{"lightsout:acceptance-blocked"}) {
+				t.Errorf("labels = %v", r.labels())
+			}
+		}},
+		{"suite not eligible", 3, 0, func(t *testing.T, r *rig) {
+			t.Helper()
+			r.mergeAll()
+			r.intents.set(holdout.IntentState{Approved: "intent-2", ScenarioIDs: []string{"persist", "toggle"}})
+			r.plans.edit(func(v *intake.PlanView) { v.Intent.Revision = "intent-2" })
+			if _, err := r.ho.Propose(t.Context(), "qe", r.bundle(r.rev, "intent-2", nil)); err != nil {
+				t.Fatal(err)
+			}
+			r.mustReread()
+			wantReceipt(t, r, "not ready for a run")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			tc.run(t, r)
+			surfaces := leakSurfaces(t, r)
+			wantSurfaceCounts(t, surfaces, tc.wantRows, tc.wantResults)
+			wantNoSecrets(t, surfaces)
+		})
+	}
+}
+
+// wantSurfaceCounts asserts the scan saw the rows and run results the path leaves, so an empty surface cannot pass.
+func wantSurfaceCounts(t *testing.T, surfaces map[string]string, wantRows, wantResults int) {
+	t.Helper()
+	rows, results := 0, 0
+	for k := range surfaces {
+		switch {
+		case strings.HasPrefix(k, "row "):
+			rows++
+		case strings.HasPrefix(k, "the run result of "):
+			results++
+		}
+	}
+	if rows != wantRows || results != wantResults {
+		t.Errorf("scanned %d rows and %d run results, want %d and %d", rows, results, wantRows, wantResults)
+	}
 }

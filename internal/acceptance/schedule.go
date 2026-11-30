@@ -40,7 +40,8 @@ type pass struct {
 	foreign *place
 	// parked says nothing may be written for the feature this pass (see park).
 	parked bool
-	// live is the live intent, read at most once and only when a pass is about to be observed.
+	// live is the live intent, read at most once per pass: by the intent reset (step 3) when the view's intent differs
+	// from the row's, or by passStands. keepPassOpen's wait reason depends on whether it was read.
 	live *holdout.IntentState
 
 	held   heldRow
@@ -220,7 +221,8 @@ func (p *pass) run(ctx context.Context) error {
 		return nil
 	}
 	p.row.SwitchKey = view.Key
-	if err := p.readMerges(ctx); err != nil {
+	err = p.readMerges(ctx)
+	if err != nil {
 		return err
 	}
 	p.ready = view.AcceptanceReady(p.merged) && view.HandedOff() && view.Intent != nil
@@ -233,7 +235,15 @@ func (p *pass) run(ctx context.Context) error {
 	if len(p.offenders) > 0 {
 		return p.blockMergedWithoutPass(ctx)
 	}
-	p.resetOnIntentChange()
+	held, err := p.resetOnIntentChange(ctx)
+	if err != nil {
+		return err
+	}
+	if held && p.row.State == stateBlocked {
+		// A block held for want of the live intent stays on the poll: no correction can start while the view runs ahead
+		// of the run's intent, so dispatch would only drop it from the open set.
+		return p.syncLabel(ctx)
+	}
 	return p.dispatch(ctx)
 }
 
@@ -381,7 +391,7 @@ func (p *pass) blockLedgerFull(ctx context.Context) error {
 			p.row.Paged = slices.Clone(p.row.Paged[n:])
 		}
 	}
-	if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "ledger-full", renderWait(waitLedgerFull, nil)); err != nil {
+	if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "ledger-full", renderWait(waitLedgerFull, nil, p.scope(), "ledger-full")); err != nil {
 		return err
 	}
 	p.record(from, "merge-ledger-full", p.row.Current, nil)
@@ -420,7 +430,8 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 		for i, n := range p.offenders {
 			parts[i] = strconv.Itoa(n)
 		}
-		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "merged-without-pass-"+strings.Join(parts, "-"), renderMergedWithoutPass(p.offenders)); err != nil {
+		event := boundedEvent(strings.Join(parts, "-"))
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), event, renderMergedWithoutPass(p.offenders, p.scope(), event)); err != nil {
 			return err
 		}
 		from := r.State
@@ -438,17 +449,27 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 }
 
 // resetOnIntentChange is step 3: when the approved scenarios changed, what was learned about the old ones does not
-// carry over. The budget, the refunds and the frozen suite revision start again; the history stays.
-func (p *pass) resetOnIntentChange() {
+// carry over. The budget, the refunds and the frozen suite revision start again; the history stays. The reset happens
+// only when the live intent confirms the new approval (INT-9, SEC-10); a view that runs ahead of it changes nothing and
+// reports held, and a failed read fails the pass.
+func (p *pass) resetOnIntentChange(ctx context.Context) (held bool, err error) {
 	r := &p.row
 	if p.view.Intent == nil || r.IntentRevision == "" || r.IntentRevision == p.view.Intent.Revision {
-		return
+		return false, nil
+	}
+	live, err := p.liveIntent(ctx)
+	if err != nil {
+		return false, err
+	}
+	if live.Pending || live.Approved != p.view.Intent.Revision {
+		return true, nil
 	}
 	from := r.State
 	r.archive()
 	r.Repairs, r.Refunded, r.Pinned = 0, nil, ""
 	r.State, r.WaitReason, r.IntentRevision, r.PassedPlanRevision = stateWaiting, "", "", ""
 	p.record(from, basisIntentChanged, nil, nil)
+	return false, nil
 }
 
 // dispatch is step 4: the case the feature is in.
@@ -505,20 +526,30 @@ func (p *pass) dispatch(ctx context.Context) error {
 
 // passStands says the run's pass is good now: it is for the plan and the approved scenarios in force, the plan is
 // ready, no repair is waiting and the live intent still is the one the run was pinned to (PIP-3, INT-9, SEC-10). The
-// live intent is read only when every other condition holds.
+// live intent is read here only when every other condition holds, and not again if the intent reset (step 3) already
+// read it in this pass; keepPassOpen's wait reason depends on whether it was read.
 func (p *pass) passStands(ctx context.Context, run *runRow) (bool, error) {
 	if !p.ready || p.view.Repo != p.repo || p.view.Number != p.number || run.PlanRevision != p.view.Revision ||
 		p.view.Intent == nil || run.Record.IntentRevision != p.view.Intent.Revision || p.hasNewRepair(run) {
 		return false, nil
 	}
+	live, err := p.liveIntent(ctx)
+	if err != nil {
+		return false, err
+	}
+	return !live.Pending && live.Approved == run.Record.IntentRevision, nil
+}
+
+// liveIntent reads the intent in force once per pass.
+func (p *pass) liveIntent(ctx context.Context) (holdout.IntentState, error) {
 	if p.live == nil {
 		cur, err := p.s.d.Intents.Current(ctx, p.suite())
 		if err != nil {
-			return false, fmt.Errorf("read live intent: %w", err)
+			return holdout.IntentState{}, fmt.Errorf("read live intent: %w", err)
 		}
 		p.live = &cur
 	}
-	return !p.live.Pending && p.live.Approved == run.Record.IntentRevision, nil
+	return *p.live, nil
 }
 
 // observePass tells the observers of the run's pass, in the transaction that records it, and remembers the run.
@@ -618,7 +649,7 @@ func (p *pass) wait(ctx context.Context, reason string, blocking []string) error
 	}
 	p.after = p.now().Add(p.s.cfg.PollEvery)
 	if changed && reason != waitNotReady {
-		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "wait-"+reason, renderWait(reason, blocking)); err != nil {
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "wait-"+reason, renderWait(reason, blocking, p.scope(), "wait-"+reason)); err != nil {
 			return err
 		}
 	}
@@ -677,6 +708,10 @@ func (p *pass) start(ctx context.Context, basis string) error {
 	r := &p.row
 	if p.view.Intent == nil {
 		return p.wait(ctx, waitNotReady, nil) // fail closed: nothing below may dereference a missing intent
+	}
+	// A row adopts a new intent revision only through the reset (INT-9, SEC-10): a view ahead of the row waits for it.
+	if r.IntentRevision != "" && r.IntentRevision != p.view.Intent.Revision {
+		return p.wait(ctx, waitIntent, nil)
 	}
 	st, err := p.suiteStatus(ctx)
 	if err != nil {
@@ -1032,8 +1067,10 @@ func (p *pass) failed(ctx context.Context, res holdout.RunResult) error {
 		run.Results = append(run.Results, x)
 	}
 	r.Pinned = res.Revision
+	// The Then text is public only when the view's intent is the one the run was pinned to: on a held row the view may
+	// run ahead of the live intent, and its unconfirmed text must not reach a receipt or a repair (INT-9, SEC-10).
 	var scenarios []specplan.Scenario
-	if p.view.Intent != nil {
+	if p.view.Intent != nil && p.view.Intent.Revision == run.Record.IntentRevision {
 		scenarios = p.view.Intent.Scenarios
 	}
 	fbs := feedbackFor(run.RunID, run.Results, scenarios)

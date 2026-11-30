@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"slices"
@@ -81,12 +82,18 @@ type intents struct {
 	mu  sync.Mutex
 	st  holdout.IntentState
 	err error
+	// flip, when set, replaces the state after the next Current returns the current one (a one-shot change between reads).
+	flip *holdout.IntentState
 }
 
 func (i *intents) Current(context.Context, holdout.SuiteID) (holdout.IntentState, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.st, i.err
+	st := i.st
+	if i.flip != nil {
+		i.st, i.flip = *i.flip, nil
+	}
+	return st, i.err
 }
 
 func (i *intents) set(st holdout.IntentState) {
@@ -349,7 +356,7 @@ func (c *countingHoldouts) RunResult(ctx context.Context, cred holdout.Credentia
 // countingForge counts the writes to the forge.
 type countingForge struct {
 	*fake.Forge
-	comments, adds, removes atomic.Int64
+	comments, adds, removes, lists atomic.Int64
 
 	hookMu sync.Mutex
 	onGet  func(i *forge.Issue, err *error)
@@ -375,7 +382,15 @@ func (c *countingForge) GetIssue(ctx context.Context, repo forge.RepoID, n int) 
 
 func (c *countingForge) CreateComment(ctx context.Context, repo forge.RepoID, issue int, body string) (forge.Comment, error) {
 	c.comments.Add(1)
+	if len(body) > 65536 { // GitHub's comment limit
+		return forge.Comment{}, fmt.Errorf("comment body is %d bytes, over 65536: %w", len(body), forge.ErrInvalid)
+	}
 	return c.Forge.CreateComment(ctx, repo, issue, body)
+}
+
+func (c *countingForge) ListComments(ctx context.Context, repo forge.RepoID, issue int) ([]forge.Comment, error) {
+	c.lists.Add(1)
+	return c.Forge.ListComments(ctx, repo, issue)
 }
 
 func (c *countingForge) AddLabels(ctx context.Context, repo forge.RepoID, n int, labels ...string) error {

@@ -46,9 +46,13 @@ A re-read, in order:
    the same merge facts fresh, so an offender no re-read has processed yet, a closed issue, or a Verify-passed merge the
    passed candidate does not contain all void it; the last also starts a new run (basis `feature-merge`). A ledger that
    overflowed (more than 64 merges) blocks with `merge-ledger-full` and pages the owner once (`acceptance-ledger-full`).
-3. **Intent reset.** If the approved scenario revision differs from the row's, the budget (`repairs`, `refunded`) and
+3. **Intent reset.** The reset happens only when the live intent confirms the new approval (not pending, approved
+   revision equal to the view's), for a row in any state; a view that runs ahead of it changes nothing. If the approved scenario revision differs from the row's, the budget (`repairs`, `refunded`) and
    the pinned suite revision start again, the current run goes to the history and the feature waits (audit basis
-   `intent-changed`).
+   `intent-changed`). A reset also lifts a repair-cap or runner-unavailable block; a view that runs ahead of the
+   live intent leaves the block, its reason, its budget and its label as they were, and a held block stays on the
+   poll until the live intent confirms (INT-9, SEC-10). Merged-without-pass and merge-ledger-full are checked first and stay
+   (`TestRepair_CapLiftedByNewIntent`).
 4. **Cases.** No run, or a pass at an older plan revision, and ready: start (`initial` or `plan-change`). Running or
    retrying: poll. Repairing and ready: start on either trigger below. Blocked: start only on a suite correction.
    Passed at the current plan revision: a pass is **observed only when it stands, once per run** (below); otherwise
@@ -213,6 +217,13 @@ all through `markdown.Escape`. Every transition is an `ActionStateTransition` re
 with the build version (#103), subject `{issue, repo, node ID}` and attributes `from, basis, run_id, attempt, candidate,
 artifact, switch_config, suite_revision, intent_revision, plan_revision, repairs` (and `failed` for a failure).
 
+Every receipt is capped at 60000 bytes, below GitHub's comment limit. Table rows are fitted whole with a "not shown"
+trailer, cells and ID lists end in "and N more", and a long merged-without-pass marker event is hashed (`boundedEvent`).
+`postReceipt` refuses a body over the cap before any forge call; the renderers make that unreachable
+(`TestRender_ReceiptsFitLimit`, `TestReceipt_OversizedFailureDoesNotWedge`, `TestPostReceipt_RefusesOversizedBody`).
+`postReceipt` counts only an unedited
+comment of the factory (`TestPostReceipt_MarkerDenials`).
+
 ## Ports
 
 `Plans`, `Intents`, `Merges`, `Holdouts`, `Credentials`, `Candidates`, `Dispatcher`, `Repairs`, `Pager`, `Halt`, `Forge`,
@@ -237,7 +248,14 @@ An observer must do no external I/O and be idempotent by `(Node, RunID)`. Union 
 `TestLeak_FailedAcceptancePublishesNothingPrivate` plants a canary in the private file bytes, paths, entry names, private
 case IDs and the driver's error text, fails the scenarios through two repairs and the block, and asserts the canary and
 the private paths are absent from every comment and label, the check runs, the log, both audit chains, every row payload
-and every job, repair request and page.
+and every job, repair request and page, and the repair prompt a coder is given.
+
+`TestLeak_OtherPathsPublishNothingPrivate` scans the same surfaces after five other paths: a suite correction, a runner
+that opened the suite and died, a merge without a pass, a full ledger and a suite that is not eligible. Each path first
+asserts that its own surface is populated. The Postgres scan in `internal/secregress`
+(`TestSEC11_FailedAcceptanceLeaksNothing`) covers the main fail, repair and block path and asserts that a run result
+carries symptoms (migration 0012). It runs where `LIGHTSOUT_TEST_POSTGRES_URL` is set, as in CI. The five other paths and
+the repair prompt run on the memory store only (follow-up WI-24ea).
 
 ## Residuals and owners
 
@@ -247,6 +265,7 @@ and every job, repair request and page.
   refused `late`, so it is never evidence; the refusal is in the audit log only.
 - **Blocked features leave the open set.** A suite correction or a new plan revision does not wake a blocked feature by
   itself; the wiring of that wake is WI-24b.
+- **The production `Driver`'s artifact output** joins the leak surfaces with WI-24c.
 - A dispatch is re-sent when a re-read adopts a run whose attempt is not opened yet (idempotent by contract).
 - Owned elsewhere: **WI-24a** INT-7 (the requalification that clears `not-attested`); **WI-24b** the serve wiring
   (`RequireDurable`, `MergeObservers`, the loop's `Acceptance` and `Task`); **WI-24c** the production `Dispatcher` (a

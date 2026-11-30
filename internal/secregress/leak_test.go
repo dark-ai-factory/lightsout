@@ -585,6 +585,13 @@ func (r *leakRig) wantSurfacesPopulated(surfaces map[string]string, results map[
 	if len(results) < 3 {
 		r.t.Errorf("%d run results, want at least 3", len(results))
 	}
+	symptoms := false
+	for id := range results {
+		symptoms = symptoms || len(results[id].Symptoms) > 0
+	}
+	if !symptoms {
+		r.t.Error("no run result has a symptom: the symptoms column (migration 0012) was not exercised")
+	}
 }
 
 // driveToBlock takes the feature through a driver error that carries the canary, two failing runs with repairs and the
