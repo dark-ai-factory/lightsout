@@ -57,7 +57,7 @@ When due, `RereadTrain`:
    train leaves out a carried feature as `train-full`, never a newly accepted one), and reads their plans for the switch keys. A head
    proposal one of whose members is left out as `no-switch-key` or `plan-mismatch` can never run: it is dropped for good
    (`proposal-dropped`, reason `member-unusable`) so it does not hold up the queue; one left out as `train-full` waits. A plan that is
-   not the feature's own (its number or node differs) leaves the feature out (`plan-mismatch`). When no newly accepted feature, proposal
+   not the feature's own (its repository, number or node differs) leaves the feature out (`plan-mismatch`). When no newly accepted feature, proposal
    or merge is left, the train is skipped, not built empty. A feature left out as `no-switch-key` or `plan-mismatch` never becomes usable
    by waiting: it is dropped from the queue, audited (`feature-dropped`, with the reason) and not paged, and a replan or a new Acceptance
    run adds it again. A queue that is still full after the terminal and these unusable entries are dropped is freed by the eviction step (below), which runs after that drop;

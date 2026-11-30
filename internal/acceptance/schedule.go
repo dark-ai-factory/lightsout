@@ -186,9 +186,15 @@ func (p *pass) suiteStatus(ctx context.Context) (holdout.SuiteStatus, error) {
 // run is steps 1 to 4: what state the feature is in and what to do about it.
 func (p *pass) run(ctx context.Context) error {
 	if p.foreign != nil {
-		if done, err := p.transfer(ctx); done || err != nil {
+		return p.transfer(ctx) // always ends the pass: the reset commits alone
+	}
+	if p.row.Transferred != nil {
+		// The receipt follows the commit of the reset and is posted before any run. The body is the note alone, so a retry
+		// after a conflict or a crash renders the same bytes and the post is skipped. A closed issue still gets it.
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), eventTransferred, renderTransferred(*p.row.Transferred)); err != nil {
 			return err
 		}
+		p.row.Transferred = nil
 	}
 	if p.issue.State == forge.IssueClosed {
 		// A closed issue stops here: no run, no repair, no page (PIP-15). Reopening it wakes the acceptance subject again: the issues event wakes it beside the issue's own.
@@ -252,17 +258,23 @@ func (p *pass) run(ctx context.Context) error {
 // That happens only after a human re-approved at the new place, and whoever can transfer an issue can close it and
 // open a new one, so the reset gives no new power. The repair budget resets, as on an intent change. Offenders persist
 // per repository, so the PIP-3 block stays terminal in v1; only the run sequence is kept, so a run ID is never reused.
-func (p *pass) transfer(ctx context.Context) (done bool, err error) {
+// The reset commits a frozen note of the prior state and posts nothing; the next pass posts the receipt at the new place
+// before any run (owner decision, #263), so it informs the approvals that follow here (plan, pull requests, holdout
+// suite) and the owner. It comes after the scenario approval that moved the feature.
+func (p *pass) transfer(ctx context.Context) error {
 	view, err := p.readView(ctx)
 	switch {
 	case errors.Is(err, intake.ErrStaleDraft):
 		p.park()
-		return true, nil
+		return nil
 	case err != nil:
-		return true, fmt.Errorf("read plan: %w", err)
+		return fmt.Errorf("read plan: %w", err)
 	case view.Kind != intake.TypeFeature || view.Repo != p.repo || view.Number != p.number:
 		p.park()
-		return true, nil
+		return nil
+	}
+	if gerr := p.s.guard(ctx); gerr != nil {
+		return gerr // a halted pass writes nothing
 	}
 	old := p.row
 	carried := slices.Clone(old.Carried)
@@ -286,6 +298,22 @@ func (p *pass) transfer(ctx context.Context) (done bool, err error) {
 	if len(carried) > maxLedger {
 		carried, overflow = carried[:maxLedger], true
 	}
+	fromName := ""
+	if old.Transferred != nil {
+		// A second hop: the intermediate place is only a stop, and the note names the first hop's repository.
+		fromName = old.Transferred.FromName
+	} else {
+		repo, err := p.s.d.Forge.GetRepo(ctx, forge.RepoID(old.Repo))
+		switch {
+		case err == nil:
+			fromName = repo.Owner + "/" + repo.Name
+		case errors.Is(err, forge.ErrNotFound), errors.Is(err, forge.ErrForbidden), errors.Is(err, forge.ErrInvalid), errors.Is(err, forge.ErrUnsupported):
+			// Permanent answers (forge contract): the receipt names the old repository by ID.
+		default:
+			return fmt.Errorf("get old repository %s: %w", old.Repo, err)
+		}
+	}
+	blockedHere := len(carriedIn(carried, p.repo)) > 0
 	parts := make([]string, len(carried))
 	for i, c := range carried {
 		parts[i] = c.Repo + "#" + strconv.Itoa(c.PR)
@@ -295,11 +323,28 @@ func (p *pass) transfer(ctx context.Context) (done bool, err error) {
 		Carried: carried, CarriedOverflow: overflow,
 	}
 	p.before, p.foreign = nil, nil // the reset row is written whatever it looks like
-	p.record(old.State, basisTransferred, nil, map[string]string{
-		"from_repo": old.Repo, "from_issue": strconv.Itoa(old.Issue), "prior_state": old.State,
+	attrs := map[string]string{
+		"from_repo": old.Repo, "from_issue": strconv.Itoa(old.Issue), "prior_state": old.State, "prior_wait_reason": old.WaitReason,
 		"repairs_dropped": strconv.Itoa(old.Repairs), "offenders_carried": strings.Join(parts, ","),
-	})
-	return false, nil
+	}
+	note := &transferNote{
+		FromRepo: old.Repo, FromName: fromName, FromIssue: old.Issue, PriorState: old.State, PriorWait: old.WaitReason,
+		PriorRepairs: old.Repairs, Limit: p.s.cfg.Repairs, Carried: len(carried) > 0, Overflow: overflow, BlockedHere: blockedHere,
+	}
+	if pend := old.Transferred; pend != nil {
+		// The receipt of the earlier hop was never posted, so nothing ran at the intermediate place: the state the
+		// owner needs to see is the one before that hop, and the intermediate place is only a stop on the way.
+		attrs["via_repo"], attrs["via_issue"] = old.Repo, strconv.Itoa(old.Issue)
+		attrs["from_repo"], attrs["from_issue"] = pend.FromRepo, strconv.Itoa(pend.FromIssue)
+		attrs["prior_state"], attrs["prior_wait_reason"] = pend.PriorState, pend.PriorWait
+		attrs["repairs_dropped"] = strconv.Itoa(pend.PriorRepairs)
+		note.FromRepo, note.FromName, note.FromIssue = pend.FromRepo, pend.FromName, pend.FromIssue
+		note.PriorState, note.PriorWait, note.PriorRepairs = pend.PriorState, pend.PriorWait, pend.PriorRepairs
+	}
+	p.record(old.State, basisTransferred, nil, attrs)
+	p.row.Transferred = note
+	p.after = p.now() // the next pass posts the receipt, so it runs promptly
+	return nil
 }
 
 // carriedIn is the pull request numbers of the carried offenders that merged in repo.

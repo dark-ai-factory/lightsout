@@ -60,20 +60,40 @@ func goodScenarios() []specplan.Scenario {
 // ---- fakes ----
 
 // verifier maps credentials to workloads for the holdout store.
-type verifier struct{ repo forge.RepoID }
+type verifier struct{ pl *place }
+
+// place is the repository and suite the holdout workloads name. The rig moves it when a feature is transferred.
+type place struct {
+	mu    sync.Mutex
+	repo  forge.RepoID
+	suite holdout.SuiteID
+}
+
+func (p *place) get() (forge.RepoID, holdout.SuiteID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.repo, p.suite
+}
+
+func (p *place) set(repo forge.RepoID, suite holdout.SuiteID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.repo, p.suite = repo, suite
+}
 
 func (v verifier) Verify(_ context.Context, c holdout.Credential) (holdout.Workload, error) {
+	repo, _ := v.pl.get()
 	if asg, ok := strings.CutPrefix(string(c), "runner:"); ok {
-		return holdout.Workload{Role: holdout.RoleAcceptanceRunner, Repo: v.repo, Principal: "runner", Session: "s-" + asg, Assignment: asg}, nil
+		return holdout.Workload{Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: "runner", Session: "s-" + asg, Assignment: asg}, nil
 	}
 	if asg, ok := strings.CutPrefix(string(c), "coder-runner:"); ok { // a coder that borrowed a runner's assignment
-		return holdout.Workload{Role: "coder", Repo: v.repo, Principal: "coder", Session: "s-c-" + asg, Assignment: asg}, nil
+		return holdout.Workload{Role: "coder", Repo: repo, Principal: "coder", Session: "s-c-" + asg, Assignment: asg}, nil
 	}
 	switch c {
 	case "scheduler":
-		return holdout.Workload{Role: holdout.RoleAcceptanceScheduler, Repo: v.repo, Principal: "acceptance-scheduler", Session: "s-sch"}, nil
+		return holdout.Workload{Role: holdout.RoleAcceptanceScheduler, Repo: repo, Principal: "acceptance-scheduler", Session: "s-sch"}, nil
 	case "coder", "pr-reviewer":
-		return holdout.Workload{Role: holdout.Role(c), Repo: v.repo, Principal: string(c), Session: "s-" + string(c)}, nil
+		return holdout.Workload{Role: holdout.Role(c), Repo: repo, Principal: string(c), Session: "s-" + string(c)}, nil
 	}
 	return holdout.Workload{}, errors.New("unverified")
 }
@@ -360,6 +380,41 @@ type countingForge struct {
 
 	hookMu sync.Mutex
 	onGet  func(i *forge.Issue, err *error)
+	// onComment, when set, runs before each CreateComment (the state of the world when a receipt is created).
+	onComment func(body string)
+	// repoErr, when set, makes GetRepo of that repository answer that error (wrapped).
+	repoErr map[forge.RepoID]error
+}
+
+// failRepo makes GetRepo of repo answer err until it is called again with nil.
+func (c *countingForge) failRepo(repo forge.RepoID, err error) {
+	c.hookMu.Lock()
+	defer c.hookMu.Unlock()
+	if err == nil {
+		delete(c.repoErr, repo)
+		return
+	}
+	if c.repoErr == nil {
+		c.repoErr = map[forge.RepoID]error{}
+	}
+	c.repoErr[repo] = err
+}
+
+// setOnComment sets the hook that runs before each CreateComment.
+func (c *countingForge) setOnComment(fn func(body string)) {
+	c.hookMu.Lock()
+	defer c.hookMu.Unlock()
+	c.onComment = fn
+}
+
+func (c *countingForge) GetRepo(ctx context.Context, repo forge.RepoID) (forge.Repo, error) {
+	c.hookMu.Lock()
+	err := c.repoErr[repo]
+	c.hookMu.Unlock()
+	if err != nil {
+		return forge.Repo{}, fmt.Errorf("repo %s: %w", repo, err)
+	}
+	return c.Forge.GetRepo(ctx, repo)
 }
 
 // redirect sets a hook that rewrites each GetIssue answer (a forge that answers at another place, or a stale one).
@@ -382,6 +437,12 @@ func (c *countingForge) GetIssue(ctx context.Context, repo forge.RepoID, n int) 
 
 func (c *countingForge) CreateComment(ctx context.Context, repo forge.RepoID, issue int, body string) (forge.Comment, error) {
 	c.comments.Add(1)
+	c.hookMu.Lock()
+	fn := c.onComment
+	c.hookMu.Unlock()
+	if fn != nil {
+		fn(body)
+	}
 	if len(body) > 65536 { // GitHub's comment limit
 		return forge.Comment{}, fmt.Errorf("comment body is %d bytes, over 65536: %w", len(body), forge.ErrInvalid)
 	}
@@ -413,6 +474,7 @@ type rig struct {
 	repo    forge.RepoID
 	issue   forge.Issue
 	suite   holdout.SuiteID
+	pl      *place
 	ho      *holdout.Store
 	hc      *countingHoldouts
 	intents *intents
@@ -467,6 +529,7 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 		t.Fatal(err)
 	}
 	r.suite = holdout.SuiteID{Repo: r.repo, Issue: r.issue.Number}
+	r.pl = &place{repo: r.repo, suite: r.suite}
 
 	r.audit, err = audit.New(r.st.Denials(), now)
 	if err != nil {
@@ -474,7 +537,7 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 	}
 	r.intents = &intents{st: holdout.IntentState{Approved: intentV1, ScenarioIDs: []string{"persist", "toggle"}}}
 	r.ho, err = holdout.New(holdout.Config{
-		Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.repo}, r.suite}, Intents: r.intents, Audit: r.audit, Clock: now,
+		Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -523,17 +586,15 @@ type staticRepos []string
 func (s staticRepos) Repositories() []string { return s }
 
 // qeVerifier adds the QE and the scenario reviewer of the suite to the verifier.
-type qeVerifier struct {
-	verifier
-	suite holdout.SuiteID
-}
+type qeVerifier struct{ verifier }
 
 func (v qeVerifier) Verify(ctx context.Context, c holdout.Credential) (holdout.Workload, error) {
+	repo, suite := v.pl.get()
 	switch c {
 	case "qe":
-		return holdout.Workload{Role: holdout.RoleQE, Repo: v.repo, Assignment: v.suite.Assignment(), Principal: "qe-agent", Session: "s-qe"}, nil
+		return holdout.Workload{Role: holdout.RoleQE, Repo: repo, Assignment: suite.Assignment(), Principal: "qe-agent", Session: "s-qe"}, nil
 	case "reviewer":
-		return holdout.Workload{Role: holdout.RoleScenarioReviewer, Repo: v.repo, Assignment: v.suite.Assignment(), Principal: "rev-agent", Session: "s-rev"}, nil
+		return holdout.Workload{Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: "rev-agent", Session: "s-rev"}, nil
 	}
 	return v.verifier.Verify(ctx, c)
 }
@@ -583,6 +644,27 @@ func (r *rig) approve(b holdout.Bundle) holdout.Revision {
 	}
 	r.review(rev, b.IntentRevision)
 	return rev
+}
+
+// readyAt re-points the rig to the place a feature was transferred to, so the helpers act there: holdout workloads
+// name the new repository and suite, a fresh bundle is approved for it, the plan view names it and is handed off, and
+// both plan pull requests merged with a pass.
+func (r *rig) readyAt(b forge.RepoID, moved forge.Issue) {
+	r.t.Helper()
+	r.repo, r.issue = b, moved
+	r.suite = holdout.SuiteID{Repo: b, Issue: moved.Number}
+	r.pl.set(b, r.suite)
+	r.rev = r.approve(r.bundle("", intentV1, nil))
+	r.plans.edit(func(v *intake.PlanView) {
+		v.Repo, v.Number, v.Revision = b, moved.Number, "plan-r2"
+		v.Committed = &intake.CommittedSpec{PlanRevision: "plan-r2", SHA: sha1, Ref: "refs/lightsout/spec/dark-mode"}
+		plan := *v.Plan
+		plan.Issue = moved.Number
+		v.Plan = &plan
+		v.Bindings = []intake.Binding{{PR: "a", Change: "chg-a", Number: 201}, {PR: "b", Change: "chg-b", Number: 202}}
+	})
+	r.mergePR(201, "a", strings.Repeat("7", 40), true)
+	r.mergePR(202, "b", strings.Repeat("8", 40), true)
 }
 
 func (r *rig) review(rev holdout.Revision, intent string) {

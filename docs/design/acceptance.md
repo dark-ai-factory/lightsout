@@ -176,7 +176,7 @@ place being asked about.
   label and no receipt. The number stays in the open set (`after = now + PollEvery`) while the issue is open and leaves
   it when it is closed. The same park covers a first read whose plan names another place, before any merge is read.
 - **Reset.** Once the plan names the new place the row starts over the way a new issue would, and one audit record is
-  written, basis `transferred`, with `from_repo`, `from_issue`, `prior_state`, `repairs_dropped` and
+  written, basis `transferred`, with `from_repo`, `from_issue`, `prior_state`, `prior_wait_reason`, `repairs_dropped` and
   `offenders_carried` (`repo#pr` list). **Only `seq` is kept**, so a run ID is never reused. The repair budget resets, as on an
   intent change; repairs, refunds, the pinned suite revision, pages, history, the current run and the observed run
   reset. Offenders persist **per repository**: the merged-without-pass offenders of the old place are carried as
@@ -189,9 +189,47 @@ place being asked about.
   observed before any row existed is not orphaned in the old ledger, and a merge observed while a reset is running bumps
   the row's version, so the reset's compare-and-swap on the feature row conflicts and the pass retries and carries it. A
   row naming another place is woken, so it blocks promptly. A merge with a pass leaves the row untouched.
+- **Transferred receipt.** Persist, then post. The pass that resets the row (under the halt guard) reads the old
+  repository's name with `GetRepo` (a `not found`, `forbidden`, `invalid` or `unsupported` answer is permanent and leaves
+  it empty, so the receipt names the repository by ID; any other error, such as an incomplete answer or a rate limit,
+  is retryable and fails the pass with nothing written), commits the reset with a frozen
+  `transferred` note on the feature row (prior state, wait reason and repairs, the old place, the repair limit, whether
+  offenders were carried, whether the carry overflowed) and posts nothing; `after` is now, so the next pass follows
+  promptly. That next pass posts the receipt before it dispatches any run, then clears the note in memory, so the clear
+  commits with whatever else that pass decides (for example the first run's start), not in a commit of its own, and it
+  does so even when the issue at the new place is closed. If the feature moves again before the receipt posted, nothing ran
+  at the intermediate place, so the reset keeps the unposted note's old place and prior state (the place, state, wait
+  reason and repairs of the first hop) and recomputes the rest; the audit record restates the first hop's `from_repo`,
+  `from_issue`, `prior_state`, `prior_wait_reason` and `repairs_dropped` (the intermediate row dropped no repairs) and
+  adds `via_repo` and `via_issue` for the intermediate place, so a reader must not add up `repairs_dropped` across
+  records that carry `via_repo`. The second hop does not read the intermediate repository's name. The marker scope is `<node>@<repo>#<n>` (the new place), the
+  event `transferred`. The body is rendered from the note alone, so a retry after a store conflict, or a re-read after a
+  crash, renders the same bytes and the post is skipped; a receipt is never posted twice, and a late merge at the old
+  place cannot change it. A halted pass defers and writes nothing, so the reset, and then the receipt, land after the
+  resume. The receipt informs the approvals that follow at the new place (plan, pull requests, holdout suite) and the
+  owner; it comes after the scenario approval that moved the feature (intake shows the prior state before that approval:
+  WI-24dba). The non-overflow receipt opens with "Acceptance starts over at this place." and then reads "This feature was transferred from issue N in `owner/name`" (or "in the repository with ID `id`"
+  when the name cannot be read), then one of: "which was blocked at the repair limit after N repairs", "was being repaired
+  after N repairs", "had passed acceptance", "was blocked because a pull request merged without a published Verify pass",
+  "was blocked because no runner reported", "was blocked because too many merges were attributed to it", "was blocked",
+  "had an acceptance run in progress" or "was waiting for acceptance", with ", after N repairs" appended where repairs
+  were used. Then "Its scenarios were approved again here, so the repair budget starts again (N repairs)", and, when
+  offenders were carried, that they still block in the repository they merged in. When the carry overflowed, it says
+  instead that the feature stays blocked here because too many merges were attributed to it at an earlier place, until
+  the owner resolves it; it does not say the budget starts again. When a carried offender merged in the repository the
+  feature has returned to, the receipt instead says "The feature stays blocked here because a pull request merged in this
+  repository without a published Verify pass. The feature stays dark.", with no "starts over" and no "starts again"
+  (overflow text wins if both apply). It never renders other row text. Transferred issues
+  also carry the old place's receipts; the marker scope tells them apart.
 - **Why this gives no new power.** The reset happens only after a human re-approved at the new place, and whoever can
   transfer an issue can close it and open a new one. Carrying offenders and the sequence means a transfer cannot be used
-  to shed a block or reuse a run.
+  to shed a block or reuse a run. Owner decision (2026-11-30, #263): the reset of the repair budget stands because a
+  human re-approves at the new place, and the transferred receipt shows the prior state to the approvals that follow. A carried
+  merged-without-pass offender blocks only in the repository it merged in, and a pass at the new place never qualifies
+  the feature at the old one: `Qualification` for the old place reports `no-plan` or `not-passed`, and the union
+  scheduler leaves out a feature whose plan names another repository. Pinned by
+  `TestTransfer_CappedFeatureStartsFreshBudget`, `TestTransfer_NewPlacePassNeverQualifiesOldPlace` and
+  `TestUnion_TransferredFeatureNotEligibleInOldRepo`.
 - **Place in keys.** The merge ledger is `m:<node>@<repo>#<n>` with its place in the payload (a row naming another
   place is an error), so a late `MergeObserved` for the old place cannot touch the new ledger. Page keys are
   `acceptance-page:merged-without-pass:<node>@<repo>#<n>:<PR>` and `acceptance-page:ledger-full:<node>@<repo>#<n>`;

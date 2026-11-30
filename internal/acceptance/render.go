@@ -307,6 +307,69 @@ func renderMergedWithoutPass(prs []int, scope, event string) string {
 	return prefix + joinFit(parts, ", ", bodyBudget(scope, event, prefix, suffix)) + suffix
 }
 
+// repairsText reads "1 repair" and "N repairs".
+func repairsText(n int) string {
+	if n == 1 {
+		return "1 repair"
+	}
+	return strconv.Itoa(n) + " repairs"
+}
+
+// renderTransferred is the first receipt at the place a transfer moved the feature to (owner decision, #263). It is
+// fixed text keyed on the frozen note: the prior row's state and wait reason, a place and counts. It informs the
+// approvals that follow at the new place (plan, pull requests, holdout suite) and the owner; it comes after the
+// scenario approval that moved the feature. It reads nothing but the note, so a retry renders the same bytes. It never
+// renders any other row text.
+func renderTransferred(n transferNote) string {
+	place := "issue " + strconv.Itoa(n.FromIssue) + " in the repository with ID " + markdown.Code(n.FromRepo, 200)
+	if n.FromName != "" {
+		place = "issue " + strconv.Itoa(n.FromIssue) + " in " + markdown.Code(n.FromName, 200)
+	}
+	used := true
+	var prior string
+	switch n.PriorState {
+	case stateBlocked:
+		switch n.PriorWait {
+		case waitRepairCap:
+			prior, used = "was blocked at the repair limit after "+repairsText(n.PriorRepairs), false
+		case waitRunnerGone:
+			prior = "was blocked because no runner reported"
+		case waitMergedNoPass:
+			prior = "was blocked because a pull request merged without a published Verify pass"
+		case waitLedgerFull:
+			prior = "was blocked because too many merges were attributed to it"
+		default:
+			prior = "was blocked"
+		}
+	case stateRepairing:
+		prior, used = "was being repaired after "+repairsText(n.PriorRepairs), false
+	case statePassed:
+		prior = "had passed acceptance"
+	case stateRunning, stateRetrying:
+		prior = "had an acceptance run in progress"
+	default:
+		prior = "was waiting for acceptance"
+	}
+	if used && n.PriorRepairs > 0 {
+		prior += ", after " + repairsText(n.PriorRepairs)
+	}
+	from := "This feature was transferred from " + place + ", which " + prior + "."
+	if n.Overflow {
+		// The merge list did not fit, so it is no longer complete and the feature blocks here; nothing starts again.
+		return from + "\n\nThe feature stays blocked here because too many merges were attributed to it at an earlier place, until the owner resolves it. The feature stays dark.\n"
+	}
+	if n.BlockedHere {
+		// A carried offender merged in this repository: the feature blocks here in the same pass, so nothing starts over.
+		return from + "\n\nThe feature stays blocked here because a pull request merged in this repository without a published Verify pass. The feature stays dark.\n"
+	}
+	body := "Acceptance starts over at this place. " + from + "\n\n" +
+		"Its scenarios were approved again here, so the repair budget starts again (" + repairsText(n.Limit) + ")."
+	if n.Carried {
+		body += " Pull requests that merged without a published Verify pass at an earlier place still block the feature in the repository they merged in."
+	}
+	return body + " The feature stays dark.\n"
+}
+
 // renderWait is the receipt for the marker line of scope and event.
 func renderWait(reason string, blocking []string, scope, event string) string {
 	switch reason {

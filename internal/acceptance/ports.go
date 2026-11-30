@@ -119,6 +119,8 @@ type Halt interface {
 // Forge is what the scheduler reads from and writes to the forge: the feature issue, its receipts and its label.
 type Forge interface {
 	GetIssue(ctx context.Context, repo forge.RepoID, number int) (forge.Issue, error)
+	// GetRepo names the old repository in the transferred receipt.
+	GetRepo(ctx context.Context, repo forge.RepoID) (forge.Repo, error)
 	ListComments(ctx context.Context, repo forge.RepoID, issue int) ([]forge.Comment, error)
 	CreateComment(ctx context.Context, repo forge.RepoID, issue int, body string) (forge.Comment, error)
 	AddLabels(ctx context.Context, repo forge.RepoID, number int, labels ...string) error

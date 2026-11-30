@@ -265,7 +265,7 @@ func TestTransfer_ResetsAcceptanceRoundTrip(t *testing.T) { // SEC-10, NFR-5, PI
 	r.startedRun()
 	r.failAndRepair()
 	old := r.row()
-	if old.Repairs != 1 || old.Seq != 1 {
+	if old.Repairs != 1 || old.Seq != 1 || old.WaitReason != "awaiting-repair" {
 		t.Fatalf("row = %+v", old)
 	}
 	fid := "f:" + r.issue.NodeID
@@ -295,7 +295,7 @@ func TestTransfer_ResetsAcceptanceRoundTrip(t *testing.T) { // SEC-10, NFR-5, PI
 	if len(recs) != 1 {
 		t.Fatalf("%d transferred records, want exactly one", len(recs))
 	}
-	if recs[0]["from_repo"] != string(r.repo) || recs[0]["from_issue"] != strconv.Itoa(r.issue.Number) || recs[0]["prior_state"] != "repairing" || recs[0]["repairs_dropped"] != "1" {
+	if recs[0]["from_repo"] != string(r.repo) || recs[0]["from_issue"] != strconv.Itoa(r.issue.Number) || recs[0]["prior_state"] != "repairing" || recs[0]["prior_wait_reason"] != old.WaitReason || recs[0]["repairs_dropped"] != "1" {
 		t.Errorf("attrs = %v", recs[0])
 	}
 	var row struct {
@@ -521,9 +521,22 @@ func TestTransfer_OffenderCarriedPerRepo(t *testing.T) { // SEC-10, PIP-3
 	back := r.transfer(b, moved.Number, r.repo)
 	r.movePlan(r.repo, back.Number)
 	r.mustRereadAt(r.repo, back.Number)
+	r.mustRereadAt(r.repo, back.Number)
 	if v = r.row(); v.State != "blocked" || v.WaitReason != "merged-without-pass" {
 		t.Fatalf("back at the first place: %+v", v)
 	}
+	var returned []string
+	for _, g := range r.transferredReceipts(r.issue.NodeID, r.repo, back.Number) {
+		if strings.HasSuffix(strings.SplitN(g, "\n", 2)[0], ":transferred -->") {
+			returned = append(returned, g)
+		}
+	}
+	if len(returned) != 1 {
+		t.Fatalf("%d transferred receipts on the return, want one", len(returned))
+	}
+	mustContain(t, "the return receipt", returned[0], "The feature stays blocked here because a pull request merged in this repository without a published Verify pass.")
+	mustNotContain(t, "the return receipt", returned[0], "starts over")
+	mustNotContain(t, "the return receipt", returned[0], "starts again")
 	recs := r.transferredRecords()
 	if len(recs) != 2 || !strings.Contains(recs[1]["offenders_carried"], string(r.repo)+"#12") {
 		t.Errorf("transferred records = %v", recs)
@@ -557,6 +570,7 @@ func TestTransfer_CarriedOverflowBlocks(t *testing.T) { // SEC-10, PIP-3
 	b := r.otherRepo()
 	moved := r.transfer(r.repo, r.issue.Number, b)
 	r.movePlan(b, moved.Number)
+	r.mustRereadAt(b, moved.Number)
 	r.mustRereadAt(b, moved.Number)
 	v := r.row()
 	if v.State != "blocked" || v.WaitReason != "merge-ledger-full" {
@@ -682,11 +696,13 @@ func TestPassed_ObservedOncePerRun(t *testing.T) { // PIP-3
 
 // ---- WI-24d round 1: transfers and the old place's ledger ----
 
-// backAtFirst transfers the feature from b back to the first repository, moves the plan there and re-reads it.
+// backAtFirst transfers the feature from b back to the first repository, moves the plan there and re-reads it twice:
+// the first commits the reset, the second posts the receipt and decides.
 func (r *rig) backAtFirst(b forge.RepoID, m int) forge.Issue {
 	r.t.Helper()
 	back := r.transfer(b, m, r.repo)
 	r.movePlan(r.repo, back.Number)
+	r.mustRereadAt(r.repo, back.Number)
 	r.mustRereadAt(r.repo, back.Number)
 	return back
 }

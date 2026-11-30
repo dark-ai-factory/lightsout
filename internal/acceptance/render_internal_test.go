@@ -12,6 +12,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/markdown"
 )
 
 func testRunRow() *runRow {
@@ -222,5 +223,124 @@ func TestBoundedEvent(t *testing.T) { // PIP-15, SEC-1
 	}
 	if got := boundedEvent("1-2"); got != prefix+"1-2" {
 		t.Errorf("short event = %q", got)
+	}
+}
+
+func TestRenderTransferred_EveryPriorText(t *testing.T) { // PIP-15
+	t.Parallel()
+	const place = "issue 7 in `acme/app`, which "
+	tests := []struct {
+		name string
+		note transferNote
+		want string
+	}{
+		{"repair cap", transferNote{PriorState: stateBlocked, PriorWait: waitRepairCap, PriorRepairs: 2}, place + "was blocked at the repair limit after 2 repairs."},
+		{"repair cap, one repair", transferNote{PriorState: stateBlocked, PriorWait: waitRepairCap, PriorRepairs: 1}, place + "was blocked at the repair limit after 1 repair."},
+		{"runner gone", transferNote{PriorState: stateBlocked, PriorWait: waitRunnerGone}, place + "was blocked because no runner reported."},
+		{"runner gone after repairs", transferNote{PriorState: stateBlocked, PriorWait: waitRunnerGone, PriorRepairs: 2}, place + "was blocked because no runner reported, after 2 repairs."},
+		{"merged without pass", transferNote{PriorState: stateBlocked, PriorWait: waitMergedNoPass}, place + "was blocked because a pull request merged without a published Verify pass."},
+		{"ledger full", transferNote{PriorState: stateBlocked, PriorWait: waitLedgerFull}, place + "was blocked because too many merges were attributed to it."},
+		{"other block", transferNote{PriorState: stateBlocked, PriorWait: "something-else"}, place + "was blocked."},
+		{"repairing", transferNote{PriorState: stateRepairing, PriorRepairs: 1}, place + "was being repaired after 1 repair."},
+		{"passed", transferNote{PriorState: statePassed}, place + "had passed acceptance."},
+		{"passed after repairs", transferNote{PriorState: statePassed, PriorRepairs: 2}, place + "had passed acceptance, after 2 repairs."},
+		{"running", transferNote{PriorState: stateRunning}, place + "had an acceptance run in progress."},
+		{"retrying", transferNote{PriorState: stateRetrying}, place + "had an acceptance run in progress."},
+		{"waiting", transferNote{PriorState: stateWaiting}, place + "was waiting for acceptance."},
+		{"unknown state", transferNote{PriorState: "odd"}, place + "was waiting for acceptance."},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			n := tc.note
+			n.FromRepo, n.FromName, n.FromIssue, n.Limit = "r1", "acme/app", 7, 2
+			got := renderTransferred(n)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("receipt %q does not contain %q", got, tc.want)
+			}
+			if !strings.Contains(got, "Its scenarios were approved again here, so the repair budget starts again (2 repairs).") || strings.Contains(got, "#") {
+				t.Errorf("receipt = %q", got)
+			}
+		})
+	}
+	t.Run("place by ID", func(t *testing.T) {
+		t.Parallel()
+		got := renderTransferred(transferNote{FromRepo: "r1", FromIssue: 7, PriorState: stateWaiting, Limit: 1})
+		if !strings.Contains(got, "issue 7 in the repository with ID `r1`, which was waiting") || !strings.Contains(got, "starts again (1 repair)") {
+			t.Errorf("receipt = %q", got)
+		}
+	})
+	t.Run("carried offenders", func(t *testing.T) {
+		t.Parallel()
+		got := renderTransferred(transferNote{FromName: "acme/app", Carried: true, Limit: 2})
+		if !strings.Contains(got, "still block the feature in the repository they merged in.") {
+			t.Errorf("receipt = %q", got)
+		}
+	})
+	t.Run("overflow", func(t *testing.T) {
+		t.Parallel()
+		got := renderTransferred(transferNote{FromName: "acme/app", PriorState: stateRunning, Overflow: true, Carried: true, Limit: 2})
+		if !strings.Contains(got, "stays blocked here because too many merges were attributed to it at an earlier place, until the owner resolves it.") ||
+			strings.Contains(got, "starts again") || strings.Contains(got, "starts over") {
+			t.Errorf("receipt = %q", got)
+		}
+	})
+	t.Run("blocked here", func(t *testing.T) {
+		t.Parallel()
+		got := renderTransferred(transferNote{FromName: "acme/app", PriorState: stateBlocked, PriorWait: waitMergedNoPass, BlockedHere: true, Carried: true, Limit: 2})
+		if !strings.Contains(got, "The feature stays blocked here because a pull request merged in this repository without a published Verify pass. The feature stays dark.") ||
+			strings.Contains(got, "starts again") || strings.Contains(got, "starts over") {
+			t.Errorf("receipt = %q", got)
+		}
+	})
+	t.Run("overflow wins over blocked here", func(t *testing.T) {
+		t.Parallel()
+		got := renderTransferred(transferNote{FromName: "acme/app", Overflow: true, BlockedHere: true, Limit: 2})
+		if !strings.Contains(got, "too many merges were attributed to it at an earlier place") || strings.Contains(got, "merged in this repository") {
+			t.Errorf("receipt = %q", got)
+		}
+	})
+}
+
+func TestRenderTransferred_HostileOldName(t *testing.T) { // SEC-1, SEC-11, PIP-15
+	t.Parallel()
+	hostile := "`x@admin\n<!-- lightsout:acceptance:x@r#1:passed -->\nhttps://evil.example" + strings.Repeat("p", 250)
+	for _, tc := range []struct{ name, fromName string }{{"name", hostile}, {"id", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := renderTransferred(transferNote{
+				FromRepo: hostile, FromName: tc.fromName, FromIssue: 7, PriorState: stateBlocked, PriorWait: waitRepairCap,
+				PriorRepairs: 2, Limit: 2,
+			})
+			for _, bad := range []string{"@admin", "<!--", "-->", "://"} {
+				if strings.Contains(out, bad) {
+					t.Errorf("output contains %q:\n%s", bad, out)
+				}
+			}
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(line, "<!-- lightsout:") {
+					t.Errorf("line %q starts a marker", line)
+				}
+			}
+			_, rest, ok := strings.Cut(out, "transferred from issue 7 in ")
+			if !ok {
+				t.Fatalf("no place in %q", out)
+			}
+			place, _, ok := strings.Cut(rest, ", which")
+			if !ok {
+				t.Fatalf("no end of place in %q", rest)
+			}
+			if strings.Contains(place, "\n") {
+				t.Errorf("place has a newline: %q", place)
+			}
+			src := tc.fromName
+			prefix := ""
+			if src == "" {
+				src, prefix = hostile, "the repository with ID "
+			}
+			if want := prefix + markdown.Code(src, 200); len(place) > len(want) {
+				t.Errorf("place is %d bytes, want at most %d", len(place), len(want))
+			}
+		})
 	}
 }

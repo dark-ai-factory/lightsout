@@ -87,37 +87,56 @@ func mkTreeFiles(t *testing.T, files map[string]string) fs.FS {
 
 // ---- fakes ----
 
-type fakeAccepted struct {
-	mu sync.Mutex
-	by map[int]acceptance.Qualification
+// acceptedKey is the place a qualification answers for: Acceptance answers by repository and number.
+type acceptedKey struct {
+	repo   forge.RepoID
+	number int
 }
 
-func (f *fakeAccepted) Qualification(_ context.Context, _ forge.RepoID, number int) (acceptance.Qualification, error) {
+type fakeAccepted struct {
+	mu sync.Mutex
+	// repo is where set writes.
+	repo forge.RepoID
+	by   map[acceptedKey]acceptance.Qualification
+}
+
+func (f *fakeAccepted) Qualification(_ context.Context, repo forge.RepoID, number int) (acceptance.Qualification, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	q, ok := f.by[number]
+	q, ok := f.by[acceptedKey{repo, number}]
 	if !ok {
 		return acceptance.Qualification{Reason: acceptance.QualNotPassed}, nil
 	}
 	return q, nil
 }
 
-func (f *fakeAccepted) set(number int, q acceptance.Qualification) {
+// set writes the answer at the rig's repository.
+func (f *fakeAccepted) set(number int, q acceptance.Qualification) { f.setAt(f.repo, number, q) }
+
+// setAt writes the answer at another place.
+func (f *fakeAccepted) setAt(repo forge.RepoID, number int, q acceptance.Qualification) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.by[number] = q
+	f.by[acceptedKey{repo, number}] = q
 }
 
 type fakePlans struct {
 	mu      sync.Mutex
+	repo    forge.RepoID
 	keys    map[string]string
 	numbers map[string]int
+	// repos overrides the repository a feature's plan names (a feature transferred elsewhere).
+	repos map[string]forge.RepoID
 }
 
 func (f *fakePlans) Plan(_ context.Context, node string) (intake.PlanView, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return intake.PlanView{Node: node, Number: f.numbers[node], Kind: intake.TypeFeature, Key: f.keys[node]}, nil
+	repo := f.repo
+	if o, ok := f.repos[node]; ok {
+		repo = o
+	}
+	return intake.PlanView{Node: node, Repo: repo, Number: f.numbers[node], Kind: intake.TypeFeature, Key: f.keys[node]}, nil
 }
 
 type fakeCands struct {
@@ -804,8 +823,8 @@ func newRigWith(t *testing.T, o rigOpts) *rig {
 	if r.repo, err = r.fg.AddRepo(ctx, "app", false); err != nil {
 		t.Fatal(err)
 	}
-	r.accepted = &fakeAccepted{by: map[int]acceptance.Qualification{}}
-	r.plans = &fakePlans{keys: map[string]string{}, numbers: map[string]int{}}
+	r.accepted = &fakeAccepted{repo: r.repo, by: map[acceptedKey]acceptance.Qualification{}}
+	r.plans = &fakePlans{repo: r.repo, keys: map[string]string{}, numbers: map[string]int{}, repos: map[string]forge.RepoID{}}
 	r.cands = &fakeCands{cand: union.Candidate{SHA: sha(3), ArtifactDigest: digest(1)}}
 	r.anc = &fakeAncestry{deny: map[[2]string]bool{}}
 	r.pol = &fakePolicies{view: defaultPolicy()}

@@ -80,7 +80,7 @@ func TestRepair_FailureKeepsFeatureDark(t *testing.T) { // PIP-15
 	for i := range ft.NumMethod() {
 		methods = append(methods, ft.Method(i).Name)
 	}
-	if want := []string{"AddLabels", "CreateComment", "GetIssue", "ListComments", "RemoveLabel"}; !slices.Equal(methods, want) {
+	if want := []string{"AddLabels", "CreateComment", "GetIssue", "GetRepo", "ListComments", "RemoveLabel"}; !slices.Equal(methods, want) {
 		t.Errorf("forge port = %v, want %v", methods, want)
 	}
 	if got := r.repairs.all(); len(got) != 1 || got[0].Key != "acceptance-repair:"+v.Current.RunID || got[0].Round != 1 {

@@ -216,15 +216,15 @@ func (r *reread) evictFull(ctx context.Context, passed map[string]acceptance.Qua
 }
 
 // planOf reads the plan of a feature and returns its switch key, or the reason the feature cannot join a train: it is
-// not a feature with a key, or its plan is not the plan of the issue it was accepted under (the node and number of the
-// plan must be the feature's own, SEC-10).
+// not a feature with a key, or its plan is not the plan of the issue it was accepted under (the plan must name this
+// repository, the number and the node; a transfer moves the plan elsewhere, SEC-10).
 func (r *reread) planOf(ctx context.Context, node string, number int) (key, reason string, err error) {
 	view, err := r.s.d.Plans.Plan(ctx, node)
 	if err != nil {
 		return "", "", fmt.Errorf("read a feature's plan: %w", err)
 	}
 	switch {
-	case view.Number != number || (view.Node != "" && view.Node != node):
+	case view.Repo != r.repo || view.Number != number || (view.Node != "" && view.Node != node):
 		return "", reasonLeftOutPlanMismatch, nil
 	case view.Kind != intake.TypeFeature || view.Key == "":
 		return "", reasonLeftOutNoKey, nil

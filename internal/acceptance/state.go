@@ -53,6 +53,9 @@ const (
 	basisTransferred     = "transferred"
 )
 
+// eventTransferred is the event of the receipt a transfer posts at the new place.
+const eventTransferred = "transferred"
+
 // Run verdicts.
 const (
 	verdictRunning = "running"
@@ -107,6 +110,25 @@ type featureRow struct {
 	ObservedRun string   `json:"observed_run"`
 	Current     *runRow  `json:"current"`
 	History     []runRow `json:"history"`
+	// Transferred is the frozen note of a reset the transferred receipt has not been posted for yet. The reset commits it,
+	// and the next pass posts the receipt from it alone and clears it in the commit that follows, so a retry renders the
+	// same bytes. Rows without it decode as before.
+	Transferred *transferNote `json:"transferred,omitempty"`
+}
+
+// transferNote is what the transferred receipt says, frozen when the reset commits (PIP-15).
+type transferNote struct {
+	FromRepo     string `json:"from_repo"`
+	FromName     string `json:"from_name"` // owner/name of the old repository, or "" when it could not be read
+	FromIssue    int    `json:"from_issue"`
+	PriorState   string `json:"prior_state"`
+	PriorWait    string `json:"prior_wait"`
+	PriorRepairs int    `json:"prior_repairs"`
+	Limit        int    `json:"limit"` // the repair budget at the reset
+	Carried      bool   `json:"carried"`
+	Overflow     bool   `json:"overflow"`
+	// BlockedHere says a carried offender merged in this repository, so the feature blocks here at once.
+	BlockedHere bool `json:"blocked_here"`
 }
 
 // carriedPR is one offender carried across a transfer.
