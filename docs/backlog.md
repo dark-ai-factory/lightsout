@@ -548,7 +548,7 @@ any whose dependencies aren't done.
 | WI-24c | Production acceptance Dispatcher, Driver and Candidates, with runner hardening ([#159](https://github.com/elliott-davis/lightsout/issues/159)) | PIP-3, SEC-6, SEC-11, AGT-2 | WI-24 | todo |
 | WI-24d | Acceptance fixes left at the round cap: live edits, transfers, wakes and lock order ([#160](https://github.com/elliott-davis/lightsout/issues/160)) | SEC-10, INT-9, PIP-3, P6, NFR-5 | WI-24 | done (9b698a2) |
 | WI-24da | Verify PR re-read wakes the verify subject and other PRs out of lock order ([#262](https://github.com/dark-ai-factory/lightsout/issues/262)) | NFR-5 | WI-24d | todo |
-| WI-24db | Whether a transfer may reset the repair cap and shed a carried block (owner decision) ([#263](https://github.com/dark-ai-factory/lightsout/issues/263)) | PIP-15, P6, SEC-10 | WI-24d | todo |
+| WI-24db | Transfer keeps the repair-cap reset (show prior cap state at the new place) and per-repo offenders (test that a new-place pass never qualifies the old place); owner decided 2026-11-30 ([#263](https://github.com/dark-ai-factory/lightsout/issues/263)) | PIP-15, P6, SEC-10 | WI-24d | todo |
 | WI-24dc | Acceptance open-set lifecycle for parked transfers and passes that do not stand ([#264](https://github.com/dark-ai-factory/lightsout/issues/264)) | PIP-3, P6, NFR-5 | WI-24d | todo |
 | WI-24dd | Kept-open pass: passed -> waiting goes unaudited, and the label still says passed ([#265](https://github.com/dark-ai-factory/lightsout/issues/265)) | NFR-4, AGT-6, PIP-3 | WI-24d | todo |
 | WI-24de | Union evicts a feature whose intent is only pending ([#266](https://github.com/dark-ai-factory/lightsout/issues/266)) | PIP-3, PIP-11, INT-9 | WI-24d | todo |
