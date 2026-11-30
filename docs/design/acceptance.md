@@ -39,7 +39,7 @@ A re-read, in order:
    no run, repair or page), the plan (a stale draft or a kind other than feature leaves the open set), the rows.
 2. **Merge readiness.** For each bound plan pull request, what verify recorded. A plan pull request, or a ledger entry,
    merged **without a Verify pass** blocks the feature (`merged-without-pass`): no run, one page per offender
-   (`acceptance-merged-without-pass`, key `acceptance-page:merged-without-pass:<node>:<PR>`), a receipt naming the
+   (`acceptance-merged-without-pass`, key `acceptance-page:merged-without-pass:<node>@<repo>#<n>:<PR>`), a receipt naming the
    pull request numbers. The block is **terminal in v1**: a new plan revision
    does not excuse the merge (PIP-3, SEC-10), and a stronger block already there (repair cap, runner unavailable, ledger
    full) keeps its reason, with the offenders recorded beside it. The owner's way out is a follow-up. Qualification reads
@@ -51,14 +51,27 @@ A re-read, in order:
    `intent-changed`).
 4. **Cases.** No run, or a pass at an older plan revision, and ready: start (`initial` or `plan-change`). Running or
    retrying: poll. Repairing and ready: start on either trigger below. Blocked: start only on a suite correction.
-   Passed at the current plan revision: nothing.
+   Passed at the current plan revision: a pass is **observed only when it stands, once per run** (below); otherwise
+   it stays open on the poll.
+
+A pass **stands** when the plan is ready (complete, handed off, with an approved intent), the plan view names this
+place, the run is for the plan revision and the approved scenario revision in force, no repair is waiting, and the live
+intent (`Deps.Intents`, the rule intake applies to Handoff, IssueGrant and Open) is not pending and is the revision
+the run was pinned to. A pass that does not stand keeps state `passed`, stays in the open set with
+`after = now + PollEvery`, and sets `wait_reason` to `intent-not-approved` (no intent, or a live intent that is pending
+or different) or `plan-not-ready`, with no receipt. The first look at which it stands tells the pass observers inside the
+`finish` transaction and records the run in `observed_run`; a later look at the same run only leaves the open set, so a
+run is observed once even when the plan flickers. A deferral of the observer rolls `observed_run` back with the rest.
 
 ### Pins and candidate selection
 
 `Start` asks the holdout store's `Status` for the suite; not eligible (including a correction proposed and not reviewed)
 is `wait suite-not-eligible` with a receipt listing the blocking public scenario IDs. The **run ID** is
-`acc-` plus 40 hex digits of SHA-256 over a domain-prefixed, length-prefixed (node, plan revision, suite head, seq), and
-the assignment is `acceptance-run:<run>:<attempt>`. `RunResult(run)` comes first: **not found** means ask the `Candidates`
+`acc-` plus 40 hex digits of SHA-256 over a domain-prefixed, length-prefixed (node, plan revision, suite head, seq,
+SHA-256 of the sorted `contains` set). The merge set is in the hash, so a crash followed by a repair merge finds a
+different run ID and can never adopt a stale run whose candidate predates the merge (PIP-15). The run row keeps its
+`seq` and `head`, and Qualification recomputes the ID from the row's own inputs: a mismatch (a plan revision, a merge set
+or a sequence rewritten to fit another plan) is `ErrCorrupt`, an error and never a qualification. The assignment is `acceptance-run:<run>:<attempt>`. `RunResult(run)` comes first: **not found** means ask the `Candidates`
 port (a default-branch commit that contains every merge in `Contains` (the plan's merge commits and the ledger's
 Verify-passed commits), has a verified artifact and serves the switch on, the earliest such commit; none is
 `ErrCandidateUnavailable` and the feature waits) and issue attempt 1; **found** means a crash came after the grant, so
@@ -113,7 +126,10 @@ See step 3: the intent revision is the unit a budget belongs to. A new approved 
 report is checked against the bindings (an unknown or duplicate ID, a pass with a symptom, a failure without a defined
 symptom: `ErrBadReport`, nothing recorded; a bound scenario the driver left out failed with `not-run`); (5)
 `RecordOutcome` (retried in process up to three times on errors other than denied, invalid and conflict, because
-`Open` is one-shot, with no sleep); (6) `Waker.Wake`. A failing driver gets `ErrDriver`, never wrapped, with the static log
+`Open` is one-shot, with no sleep); (6) `Waker.Wake`, **after every record attempt, even a failed one**: the scheduler
+reads the outcome from the holdout store (P6). A retry that is refused (denied or conflict) after a transient failure
+is `ErrOutcomeUncertain`, not a denial: the earlier attempt may have committed. A refusal on the first attempt is returned
+as it is. A failed record and a failed wake are joined. A failing driver gets `ErrDriver`, never wrapped, with the static log
 message `acceptance_driver_failed`, after every bound scenario was recorded failed with `unexpected-error`.
 
 **The Runner and the Driver run outside the candidate's sandbox.** Candidate code never sees the Reader, a credential or
@@ -136,9 +152,60 @@ external effects of a re-read come **before** the function it returns and each i
 attempt), the repair request and the page by key, receipts by marker); the function does the compare-and-swap of the
 feature row, the open set and the audit records, in that order. A holdout write is never made inside a `store.Tx`.
 
+## Qualification checks
+
+Qualification reads everything fresh (PIP-3). Beyond the run and the merge facts it checks the **place**: the issue read
+from the forge and the plan view must both name the (repo, number) asked about, or the answer is `no-plan`, before any
+merge fact is read; a feature row stored at another place is `not-passed` (a read never resets). It checks the
+**live intent** through `Deps.Intents`: a pending edit, or an approved revision other than the plan view's and the run's,
+is `intent-changed` even when the plan view is stale (INT-9, SEC-10). A failure to read it is an error, not a
+qualification.
+
+## Transfers
+
+Intake is the authority on place. After a transfer its feature row keeps the old repository, number and bindings until
+a human re-approves at the new place, so acceptance must not reset, or read merges, until `Plans.Plan(node)` names the
+place being asked about.
+
+- **Park.** A re-read at a place whose stored feature row names another place (`foreign`) reads the plan. A stale draft,
+  a plan that is not a feature, or a plan naming another place **parks**: no feature row, no audit, no observation, no
+  label and no receipt. The number stays in the open set (`after = now + PollEvery`) while the issue is open and leaves
+  it when it is closed. The same park covers a first read whose plan names another place, before any merge is read.
+- **Reset.** Once the plan names the new place the row starts over the way a new issue would, and one audit record is
+  written, basis `transferred`, with `from_repo`, `from_issue`, `prior_state`, `repairs_dropped` and
+  `offenders_carried` (`repo#pr` list). **Only `seq` is kept**, so a run ID is never reused. The repair budget resets, as on an
+  intent change; repairs, refunds, the pinned suite revision, pages, history, the current run and the observed run
+  reset. Offenders persist **per repository**: the merged-without-pass offenders of the old place are carried as
+  `(repo, pr)` and block again whenever the feature is in the repository they merged in, so the PIP-3 block stays terminal
+  in v1. The carried list is capped like the ledger (64); more sets `carried_overflow`, which blocks with `merge-ledger-full`.
+  The carry reads the old place's ledger too, not only the row: its entries without a Verify pass are carried even when
+  no re-read ever folded them (a transfer between two re-reads, or a closed issue), and an overflowed old ledger sets
+  `carried_overflow`. `MergeObserved` records every merge without a Verify pass, and every overflow of the ledger it
+  wrote, on the feature row itself at whatever place the row names, creating the row when it is missing. So a merge
+  observed before any row existed is not orphaned in the old ledger, and a merge observed while a reset is running bumps
+  the row's version, so the reset's compare-and-swap on the feature row conflicts and the pass retries and carries it. A
+  row naming another place is woken, so it blocks promptly. A merge with a pass leaves the row untouched.
+- **Why this gives no new power.** The reset happens only after a human re-approved at the new place, and whoever can
+  transfer an issue can close it and open a new one. Carrying offenders and the sequence means a transfer cannot be used
+  to shed a block or reuse a run.
+- **Place in keys.** The merge ledger is `m:<node>@<repo>#<n>` with its place in the payload (a row naming another
+  place is an error), so a late `MergeObserved` for the old place cannot touch the new ledger. Page keys are
+  `acceptance-page:merged-without-pass:<node>@<repo>#<n>:<PR>` and `acceptance-page:ledger-full:<node>@<repo>#<n>`;
+  node-scoped receipt markers (`wait-*`, `ledger-full`, `merged-without-pass-*`) use `<node>@<repo>#<n>` as their scope,
+  so a transfer pages and posts again. Run-scoped receipts and pages are unchanged.
+- **The old place.** A re-read of the old number drops it from its open set when the forge says not found, answers at
+  another place, or the number is a pull request, and writes nothing. A stale forge that still answers at the old place
+  finds the feature row at the new one and parks.
+- **Row formats.** The WI-24d row formats changed under payload version 1: the place-keyed ledger
+  `m:<node>@<repo>#<n>`, run rows that carry `seq` and `head`, a run ID that hashes `contains`, and `observed_run`. No
+  migration exists because acceptance is not wired into a production binary yet (WI-24b). Rows from before WI-24d would
+  read as `ErrCorrupt` (runs) or be ignored (ledgers), so the wiring item must start from an empty acceptance store.
+- **Orphans.** Old-place ledger rows are never collected, and a run in flight at the old place is never cancelled: its
+  result is ignored, because no row at the old place reads it.
+
 ## Receipts, labels and audit
 
-A receipt is idempotent by the marker line `<!-- lightsout:acceptance:<run or node>:<event> -->`: it is posted unless a
+A receipt is idempotent by the marker line `<!-- lightsout:acceptance:<run or node@repo#n>:<event> -->`: it is posted unless a
 comment of the factory starts with the marker and equals the body. The issue carries exactly one
 `lightsout:acceptance-<state>` label. Receipts render only public scenario IDs, the approved Then text, the fixed
 symptom texts, the run ID, the candidate SHA, the artifact and switch-config digests and the suite and intent revisions,
@@ -148,15 +215,15 @@ artifact, switch_config, suite_revision, intent_revision, plan_revision, repairs
 
 ## Ports
 
-`Plans`, `Merges`, `Holdouts`, `Credentials`, `Candidates`, `Dispatcher`, `Repairs`, `Pager`, `Halt`, `Forge`,
+`Plans`, `Intents`, `Merges`, `Holdouts`, `Credentials`, `Candidates`, `Dispatcher`, `Repairs`, `Pager`, `Halt`, `Forge`,
 `RepoSource` (scheduler); `RunnerStore`, `Driver`, `Waker`, `RunnerCredentials`, `Halt` (runner). `StoreWaker` wakes the
 acceptance subject in one transaction. `*intake.Service`, `*verify.Verifier`, `*holdout.Store` and `*halt.Gate` satisfy
-`Plans`, `Merges`, `Holdouts` and `Halt`.
+`Plans` and `Intents`, `Merges`, `Holdouts` and `Halt`.
 
 ## Pass observers (WI-26, PIP-3, PIP-11)
 
 `Deps.PassObservers` (optional) are told, through `PassObserver.FeaturePassed(ctx, tx, PassObservation)`, of each feature that
-passed **for good**: only the `p.remove = true` branch of `passed()` records an observation, so a pass for an older plan or intent,
+passed **for good**: only a pass that **stands** (see step 4) records an observation, so a pass for an older plan or intent,
 a pass with a repair no run covers, a failure and a repair never do. `Finish` calls every observer after the feature row and the
 open-set row are put and **before** the audit records, in the same transaction, so what an observer keeps cannot disagree with the
 feature row. An observer error rolls the transaction back. An error that wraps `ErrObserverDeferred` becomes a

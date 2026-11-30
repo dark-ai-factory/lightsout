@@ -258,7 +258,8 @@ type rigOpts struct {
 	iverbs   []loop.IssueVerb
 	second   bool // a second repository, with an issue, that is also in scope
 	fence    loop.Fence
-	recheck  time.Duration // the fence recheck of the router and the events
+	recheck  time.Duration                 // the fence recheck of the router and the events
+	wrap     func(store.Store) store.Store // wraps the store the events and the loop use
 }
 
 func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
@@ -336,7 +337,11 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.events, err = loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues, Verify: o.verify, Acceptance: o.accept, Union: o.union, Fence: o.fence},
+	loopStore := r.st
+	if o.wrap != nil {
+		loopStore = o.wrap(r.st)
+	}
+	r.events, err = loop.NewEvents(loop.EventsDeps{Store: loopStore, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues, Verify: o.verify, Acceptance: o.accept, Union: o.union, Fence: o.fence},
 		loop.EventsConfig{Forge: forgeName, InstallationID: installation, FenceRecheck: o.recheck})
 	if err != nil {
 		t.Fatal(err)
@@ -364,7 +369,7 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 	if cfg.Owner == "" {
 		cfg.Owner = "w1"
 	}
-	r.lp, err = loop.New(loop.Deps{Store: r.st, Now: now, Sleep: r.sleep.Sleep, Jitter: r.jit.Next, Logger: log, Handlers: handlers}, cfg)
+	r.lp, err = loop.New(loop.Deps{Store: loopStore, Now: now, Sleep: r.sleep.Sleep, Jitter: r.jit.Next, Logger: log, Handlers: handlers}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

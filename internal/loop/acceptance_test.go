@@ -208,3 +208,55 @@ func TestEvents_IssuesEventWakesAcceptanceSubject(t *testing.T) { // PIP-3
 		}
 	})
 }
+
+// subjectLog wraps a store so each transaction records the subjects it reads, in order.
+type subjectLog struct {
+	store.Store
+	mu   sync.Mutex
+	keys []store.SubjectKey
+}
+
+func (l *subjectLog) Tx(ctx context.Context, fn func(ctx context.Context, tx store.Txn) error) error {
+	return l.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		return fn(ctx, &subjectTxn{Txn: tx, log: l})
+	})
+}
+
+type subjectTxn struct {
+	store.Txn
+	log *subjectLog
+}
+
+func (t *subjectTxn) GetSubject(ctx context.Context, key store.SubjectKey) (store.Subject, error) {
+	t.log.mu.Lock()
+	t.log.keys = append(t.log.keys, key)
+	t.log.mu.Unlock()
+	return t.Txn.GetSubject(ctx, key)
+}
+
+func TestEvents_IssueSubjectBeforeAcceptance(t *testing.T) { // NFR-5, P6
+	t.Parallel()
+	var sl *subjectLog
+	fr := &acceptanceReader{}
+	r := newRig(t, memOnly, func(o *rigOpts) {
+		o.accept = fr
+		o.wrap = func(st store.Store) store.Store { sl = &subjectLog{Store: st}; return sl }
+	})
+	r.deliverHint("d1", r.issuesHint(forge.EventSubject{ID: "9", Number: "5"}))
+	// Only the delivery's own transaction is of interest: stop before the re-reads run.
+	if _, err := r.lp.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	want := []string{"issue", "acceptance"}
+	var got []string
+	for _, k := range sl.keys {
+		if k.ID == "n5" {
+			got = append(got, k.Type)
+		}
+	}
+	if len(got) < 2 || !slices.Equal(got[:2], want) {
+		t.Fatalf("subjects taken for n5 = %v, want the issue's before the acceptance subject (%v first)", got, want)
+	}
+}

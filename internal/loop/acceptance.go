@@ -16,6 +16,12 @@ const subjectAcceptance = "acceptance"
 
 // AcceptanceSubject is the subject whose re-read the acceptance scheduler owns for one feature issue: type
 // "acceptance", ID "n<number>". The repository is part of the key and the number never changes within it.
+//
+// Subject order (NFR-5, P6). A re-read always takes its own subject first (Events settles it before running the act).
+// After that, every transaction that takes more than one subject (today Events.handleEvent for an issue event and
+// verify's repository pass applyRepo) takes the others in this order: pull request subjects, then issue subjects, then
+// acceptance subjects, each group in ascending number. The rule is not yet global: verify's pull request re-read can still take the verify subject or other pull request subjects after its
+// own, and a resulting deadlock (40P01) is retried through store.ErrRetry.
 func AcceptanceSubject(forgeName string, repo forge.RepoID, number int) store.SubjectKey {
 	return store.SubjectKey{Forge: forgeName, Repo: string(repo), Type: subjectAcceptance, ID: "n" + strconv.Itoa(number)}
 }

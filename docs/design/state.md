@@ -324,7 +324,7 @@ A deduplicated delivery (receipts are keyed by body digest) must never lose a re
 
 - **Keys by number.** An `issues` hint whose `subject.number` is a canonical positive decimal is keyed `issue/n<number>` (the repository is already part of the key): an issue number is immutable and never reused within a repository, a transfer gives a new number, and so a new key. An `issues` hint with only an ID keeps the ID key as before. `sub_issues` hints are their own type, `sub-issue`, which stays a placeholder (WI-19d).
 - **Re-read.** With `EventsDeps.Issues` (a `loop.IssueRereader`) set, a re-read of `issue/n<number>` calls `RereadIssue(repo, number)` and runs the function it returns as the re-read's action. Any other ID (a database-ID key from before intake was enabled, a settled placeholder) settles as a no-op with the debug log `issue_reread_legacy_key`, never an error, so such subjects drain and no other number is touched. With `Issues` nil the placeholder is unchanged. Issues opened before enablement enter on their next event.
-- **`loop.WantReread(ctx, tx, key)`** is `Events`' own coalescing in package form: `wanted++`, and enqueue a re-read only when none is outstanding, the subject written before the work item. A state machine that needs another look at a subject after its own write calls it, **before** it reads or writes any row it also locks, so every transaction takes the subject first.
+- **`loop.WantReread(ctx, tx, key)`** is `Events`' own coalescing in package form: `wanted++`, and enqueue a re-read only when none is outstanding, the subject written before the work item. A state machine that needs another look at a subject after its own write calls it, **before** it reads or writes any row it also locks, so every transaction takes the subject first. **Subject order (NFR-5, P6).** A re-read always takes its own subject first (`Events` settles it before running the act). After that, every transaction that takes more than one subject (today `Events.handleEvent` for an issue event and verify's repository pass `applyRepo`) takes the others in this order: pull request subjects, then issue subjects, then acceptance subjects, each group in ascending number. The rule is not yet global: verify's pull request re-read can still take the verify subject or other pull request subjects after its own, and a resulting deadlock (40P01) is retried through `store.ErrRetry`.
 - **Plain comments.** When `Issues` is set and `Route` says a comment holds no command (`no-command`, and only that reply), the re-read of the comment also calls `WantReread` for the comment's issue, so the ideator's conversation reaches intake. Bad syntax, an unknown verb, bad arguments, a rate-limited or a refused comment never do.
 
 ### Decision routing (comments)
@@ -357,7 +357,7 @@ A deduplicated delivery (receipts are keyed by body digest) must never lose a re
 the repository for all three ID shapes:
 
 - `f:<issue node ID>`: a feature's acceptance state (state, repair budget, the run in flight, the last eight runs);
-- `m:<issue node ID>`: the feature's merge ledger (at most 64 merges, each with its Verify pass flag);
+- `m:<issue node ID>@<repo>#<issue number>`: the feature's merge ledger at one place (at most 64 merges, each with its Verify pass flag);
 - `open:<repo>`: the repository's open set, the features whose acceptance needs another look and when (at most 256).
 
 The payloads are versioned JSON decoded strictly (`docs/design/acceptance.md`). The loop routes `{acceptance, n<number>}`

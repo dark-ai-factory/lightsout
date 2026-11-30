@@ -33,10 +33,22 @@ type pass struct {
 	view   intake.PlanView
 	node   string
 
+	// viewRead says the plan was read in this pass: the transfer check and the normal flow share one read.
+	viewRead bool
+	viewErr  error
+	// foreign is the place the stored feature row names when it is not this one: the feature was transferred.
+	foreign *place
+	// parked says nothing may be written for the feature this pass (see park).
+	parked bool
+	// live is the live intent, read at most once and only when a pass is about to be observed.
+	live *holdout.IntentState
+
 	held   heldRow
 	row    featureRow
 	before []byte // the row as read, encoded
 	ledger ledgerRow
+	// oldLedger is the merge ledger of the place a transferred feature came from, read for the reset (see transfer).
+	oldLedger ledgerRow
 
 	merged    map[string]bool
 	offenders []int
@@ -65,7 +77,9 @@ func (s *Service) RereadAcceptance(ctx context.Context, repo forge.RepoID, numbe
 	if err != nil {
 		return nil, fmt.Errorf("get issue: %w", err)
 	}
-	if issue.IsPullRequest || issue.NodeID == "" {
+	if issue.IsPullRequest || issue.NodeID == "" || issue.Repo != repo || issue.Number != number {
+		// Not a feature at this place: a pull request, or the issue was transferred and the forge answers at its new
+		// place (SEC-10).
 		return s.dropFromOpen(repo, number), nil
 	}
 	p := &pass{s: s, repo: repo, number: number, issue: issue, node: issue.NodeID, merged: map[string]bool{}}
@@ -91,18 +105,49 @@ func (p *pass) load(ctx context.Context, tx store.Txn) error {
 	if p.held, err = getRow(ctx, tx, featureRowID(p.node)); err != nil {
 		return err
 	}
-	if p.row, err = decodeFeature(p.held, p.repo, p.node, p.number); err != nil {
+	if p.row, p.foreign, err = decodeFeature(p.held, p.repo, p.node, p.number); err != nil {
 		return err
 	}
-	lheld, err := getRow(ctx, tx, ledgerRowID(p.node))
+	if p.foreign != nil {
+		old := forge.RepoID(p.foreign.Repo)
+		oheld, oerr := getRow(ctx, tx, ledgerRowID(p.node, old, p.foreign.Issue))
+		if oerr != nil {
+			return oerr
+		}
+		if p.oldLedger, err = decodeLedger(oheld, old, p.foreign.Issue); err != nil {
+			return err
+		}
+	}
+	lheld, err := getRow(ctx, tx, ledgerRowID(p.node, p.repo, p.number))
 	if err != nil {
 		return err
 	}
-	if p.ledger, err = decodeLedger(lheld); err != nil {
+	if p.ledger, err = decodeLedger(lheld, p.repo, p.number); err != nil {
 		return err
 	}
 	p.before, err = json.Marshal(p.row)
 	return err
+}
+
+// scope names the feature at its place in page keys and receipt markers, so a transfer starts them again.
+func (p *pass) scope() string { return p.node + "@" + string(p.repo) + "#" + strconv.Itoa(p.number) }
+
+// park is the outcome of a pass that must not decide anything: intake's plan does not name this place (yet). It writes
+// no feature row, no audit, no observation, no label and no receipt. The number stays in the open set while the issue
+// is open, so the next poll looks again, and leaves it when the issue is closed.
+func (p *pass) park() {
+	p.parked = true
+	p.remove = p.issue.State == forge.IssueClosed
+	p.after = p.now().Add(p.s.cfg.PollEvery)
+}
+
+// readView reads the plan once per pass.
+func (p *pass) readView(ctx context.Context) (intake.PlanView, error) {
+	if !p.viewRead {
+		p.view, p.viewErr = p.s.d.Plans.Plan(ctx, p.node)
+		p.viewRead = true
+	}
+	return p.view, p.viewErr
 }
 
 // now is the scheduler's clock in UTC.
@@ -139,6 +184,11 @@ func (p *pass) suiteStatus(ctx context.Context) (holdout.SuiteStatus, error) {
 
 // run is steps 1 to 4: what state the feature is in and what to do about it.
 func (p *pass) run(ctx context.Context) error {
+	if p.foreign != nil {
+		if done, err := p.transfer(ctx); done || err != nil {
+			return err
+		}
+	}
 	if p.issue.State == forge.IssueClosed {
 		// A closed issue stops here: no run, no repair, no page (PIP-15). Reopening it wakes the acceptance subject again: the issues event wakes it beside the issue's own.
 		if p.held.exists && p.row.State != stateBlocked && p.row.WaitReason != waitClosed {
@@ -150,7 +200,7 @@ func (p *pass) run(ctx context.Context) error {
 	if p.row.WaitReason == waitClosed {
 		p.row.WaitReason = ""
 	}
-	view, err := p.s.d.Plans.Plan(ctx, p.node)
+	view, err := p.readView(ctx)
 	if errors.Is(err, intake.ErrStaleDraft) {
 		p.remove = true
 		return nil
@@ -158,10 +208,15 @@ func (p *pass) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read plan: %w", err)
 	}
-	p.view = view
 	if view.Kind != intake.TypeFeature {
 		// A fix or a task is never run or qualified here (WI-22a).
 		p.remove = true
+		return nil
+	}
+	if view.Repo != p.repo || view.Number != p.number {
+		// Intake's feature row still names another place (a transfer not re-approved yet): nothing is read or decided
+		// for this one, and the merges of the plan's pull requests are not read in this repository (SEC-10).
+		p.park()
 		return nil
 	}
 	p.row.SwitchKey = view.Key
@@ -169,16 +224,83 @@ func (p *pass) run(ctx context.Context) error {
 		return err
 	}
 	p.ready = view.AcceptanceReady(p.merged) && view.HandedOff() && view.Intent != nil
-	if p.ledger.Overflow {
+	if p.ledger.Overflow || p.row.CarriedOverflow {
 		return p.blockLedgerFull(ctx)
 	}
-	// A recorded offender stays one whatever the fresh facts say: a replan that rebinds the pull request does not excuse it.
-	p.offenders = unionInts(p.offenders, p.row.Offenders)
+	// A recorded offender stays one whatever the fresh facts say: a replan that rebinds the pull request does not excuse
+	// it. So does one carried over a transfer, in the repository it merged in.
+	p.offenders = unionInts(p.offenders, p.row.Offenders, carriedIn(p.row.Carried, p.repo))
 	if len(p.offenders) > 0 {
 		return p.blockMergedWithoutPass(ctx)
 	}
 	p.resetOnIntentChange()
 	return p.dispatch(ctx)
+}
+
+// transfer is the start of a pass over a feature row that names another place. Intake is the authority on place:
+// until its plan names this one the pass parks (done). Once it does, acceptance starts over the way a new issue would.
+// That happens only after a human re-approved at the new place, and whoever can transfer an issue can close it and
+// open a new one, so the reset gives no new power. The repair budget resets, as on an intent change. Offenders persist
+// per repository, so the PIP-3 block stays terminal in v1; only the run sequence is kept, so a run ID is never reused.
+func (p *pass) transfer(ctx context.Context) (done bool, err error) {
+	view, err := p.readView(ctx)
+	switch {
+	case errors.Is(err, intake.ErrStaleDraft):
+		p.park()
+		return true, nil
+	case err != nil:
+		return true, fmt.Errorf("read plan: %w", err)
+	case view.Kind != intake.TypeFeature || view.Repo != p.repo || view.Number != p.number:
+		p.park()
+		return true, nil
+	}
+	old := p.row
+	carried := slices.Clone(old.Carried)
+	for _, pr := range old.Offenders {
+		carried = append(carried, carriedPR{Repo: old.Repo, PR: pr})
+	}
+	for _, e := range p.oldLedger.Entries {
+		if !e.HadPass {
+			// Never folded into the row (the old place was not re-read, or closed): the ledger is where it was kept.
+			carried = append(carried, carriedPR{Repo: old.Repo, PR: e.PR})
+		}
+	}
+	slices.SortFunc(carried, func(a, b carriedPR) int {
+		if c := strings.Compare(a.Repo, b.Repo); c != 0 {
+			return c
+		}
+		return a.PR - b.PR
+	})
+	carried = slices.Compact(carried)
+	overflow := old.CarriedOverflow || p.oldLedger.Overflow
+	if len(carried) > maxLedger {
+		carried, overflow = carried[:maxLedger], true
+	}
+	parts := make([]string, len(carried))
+	for i, c := range carried {
+		parts[i] = c.Repo + "#" + strconv.Itoa(c.PR)
+	}
+	p.row = featureRow{
+		V: payloadVersion, Node: p.node, Repo: string(p.repo), Issue: p.number, State: stateWaiting, Seq: old.Seq,
+		Carried: carried, CarriedOverflow: overflow,
+	}
+	p.before, p.foreign = nil, nil // the reset row is written whatever it looks like
+	p.record(old.State, basisTransferred, nil, map[string]string{
+		"from_repo": old.Repo, "from_issue": strconv.Itoa(old.Issue), "prior_state": old.State,
+		"repairs_dropped": strconv.Itoa(old.Repairs), "offenders_carried": strings.Join(parts, ","),
+	})
+	return false, nil
+}
+
+// carriedIn is the pull request numbers of the carried offenders that merged in repo.
+func carriedIn(carried []carriedPR, repo forge.RepoID) []int {
+	var out []int
+	for _, c := range carried {
+		if c.Repo == string(repo) {
+			out = append(out, c.PR)
+		}
+	}
+	return out
 }
 
 // readMerges is step 2: what verify recorded for each plan pull request and what the ledger holds.
@@ -245,7 +367,7 @@ func (p *pass) blockLedgerFull(ctx context.Context) error {
 	from := p.row.State
 	p.row.State, p.row.WaitReason = stateBlocked, waitLedgerFull
 	// The block is first set here, so the owner is paged once: nothing else would tell them the feature stopped.
-	key := "acceptance-page:ledger-full:" + p.node
+	key := "acceptance-page:ledger-full:" + p.scope()
 	if !slices.Contains(p.row.Paged, key) {
 		if err := p.s.guard(ctx); err != nil {
 			return err
@@ -259,7 +381,7 @@ func (p *pass) blockLedgerFull(ctx context.Context) error {
 			p.row.Paged = slices.Clone(p.row.Paged[n:])
 		}
 	}
-	if err := p.s.postReceipt(ctx, p.repo, p.number, p.node, "ledger-full", renderWait(waitLedgerFull, nil)); err != nil {
+	if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "ledger-full", renderWait(waitLedgerFull, nil)); err != nil {
 		return err
 	}
 	p.record(from, "merge-ledger-full", p.row.Current, nil)
@@ -277,7 +399,7 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 	terminal := r.State == stateBlocked && (r.WaitReason == waitRepairCap || r.WaitReason == waitRunnerGone || r.WaitReason == waitLedgerFull)
 	changed := !slices.Equal(r.Offenders, p.offenders) || !terminal && (r.State != stateBlocked || r.WaitReason != waitMergedNoPass)
 	for _, n := range p.offenders {
-		key := "acceptance-page:merged-without-pass:" + p.node + ":" + strconv.Itoa(n)
+		key := "acceptance-page:merged-without-pass:" + p.scope() + ":" + strconv.Itoa(n)
 		if slices.Contains(r.Paged, key) {
 			continue
 		}
@@ -298,7 +420,7 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 		for i, n := range p.offenders {
 			parts[i] = strconv.Itoa(n)
 		}
-		if err := p.s.postReceipt(ctx, p.repo, p.number, p.node, "merged-without-pass-"+strings.Join(parts, "-"), renderMergedWithoutPass(p.offenders)); err != nil {
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "merged-without-pass-"+strings.Join(parts, "-"), renderMergedWithoutPass(p.offenders)); err != nil {
 			return err
 		}
 		from := r.State
@@ -354,9 +476,69 @@ func (p *pass) dispatch(ctx context.Context) error {
 	case r.Current.Verdict == verdictFailed:
 		return p.afterFailure(ctx)
 	}
-	// Passed at the current plan revision: nothing to do (e).
-	p.remove = true
+	// Passed at the current plan revision with no new repair (e). The pass is observed once per run, and only while it
+	// stands; until then the feature stays open on the poll.
+	run := r.Current
+	stands, err := p.passStands(ctx, run)
+	if err != nil {
+		return err
+	}
+	if r.ObservedRun == run.RunID {
+		// Observed already: never again for this run. A pass that no longer stands stays in the open set so it is
+		// looked at again; one that stands leaves it (PIP-3, INT-9).
+		if stands {
+			p.remove = true
+			r.WaitReason = ""
+		} else {
+			p.keepPassOpen(run)
+		}
+		return p.syncLabel(ctx)
+	}
+	if stands {
+		p.observePass(run)
+		r.WaitReason = ""
+	} else {
+		p.keepPassOpen(run)
+	}
 	return p.syncLabel(ctx)
+}
+
+// passStands says the run's pass is good now: it is for the plan and the approved scenarios in force, the plan is
+// ready, no repair is waiting and the live intent still is the one the run was pinned to (PIP-3, INT-9, SEC-10). The
+// live intent is read only when every other condition holds.
+func (p *pass) passStands(ctx context.Context, run *runRow) (bool, error) {
+	if !p.ready || p.view.Repo != p.repo || p.view.Number != p.number || run.PlanRevision != p.view.Revision ||
+		p.view.Intent == nil || run.Record.IntentRevision != p.view.Intent.Revision || p.hasNewRepair(run) {
+		return false, nil
+	}
+	if p.live == nil {
+		cur, err := p.s.d.Intents.Current(ctx, p.suite())
+		if err != nil {
+			return false, fmt.Errorf("read live intent: %w", err)
+		}
+		p.live = &cur
+	}
+	return !p.live.Pending && p.live.Approved == run.Record.IntentRevision, nil
+}
+
+// observePass tells the observers of the run's pass, in the transaction that records it, and remembers the run.
+func (p *pass) observePass(run *runRow) {
+	p.remove = true
+	p.observed = &PassObservation{
+		Repo: p.repo, Node: p.node, Number: p.number, RunID: run.RunID, CandidateSHA: run.Record.CandidateSHA,
+		PlanRevision: p.view.Revision, IntentRevision: run.Record.IntentRevision,
+	}
+	p.row.ObservedRun = run.RunID
+}
+
+// keepPassOpen keeps a pass that does not stand in the open set on the poll, with the reason in the row and no receipt.
+func (p *pass) keepPassOpen(run *runRow) {
+	reason := waitNotReady
+	if p.view.Intent == nil || p.live != nil && (p.live.Pending || p.live.Approved != run.Record.IntentRevision) {
+		reason = waitIntent
+	}
+	p.row.WaitReason = reason
+	p.after = p.now().Add(p.s.cfg.PollEvery)
 }
 
 // startOrWait starts a run when the plan is ready and says why not otherwise.
@@ -436,7 +618,7 @@ func (p *pass) wait(ctx context.Context, reason string, blocking []string) error
 	}
 	p.after = p.now().Add(p.s.cfg.PollEvery)
 	if changed && reason != waitNotReady {
-		if err := p.s.postReceipt(ctx, p.repo, p.number, p.node, "wait-"+reason, renderWait(reason, blocking)); err != nil {
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "wait-"+reason, renderWait(reason, blocking)); err != nil {
 			return err
 		}
 	}
@@ -546,6 +728,8 @@ func (p *pass) start(ctx context.Context, basis string) error {
 			r.Refunded = slices.Clone(r.Refunded[n:])
 		}
 	}
+	// The head is kept apart from the record: an adopted record is the holdout store's own and the hash is not.
+	run.Seq, run.Head = seq, st.Head
 	r.archive()
 	r.Seq = seq
 	r.Current = &run
@@ -809,16 +993,20 @@ func (p *pass) passed(ctx context.Context, res holdout.RunResult) error {
 		return err
 	}
 	p.record(from, "passed", run, nil)
-	if run.PlanRevision != p.view.Revision || p.view.Intent == nil || run.Record.IntentRevision != p.view.Intent.Revision || p.hasNewRepair(run) {
-		// The pass is for an older plan, or a repair merged while it ran: the feature stays in the open set and the
-		// next look runs the plan change or the rerun.
+	if run.PlanRevision != p.view.Revision || p.hasNewRepair(run) || p.view.Intent != nil && run.Record.IntentRevision != p.view.Intent.Revision {
+		// The pass is for an older plan or intent, or a repair merged while it ran: the feature stays in the open set
+		// and the next look runs the plan change or the rerun.
 		p.after = p.now()
+		return p.syncLabel(ctx)
+	}
+	stands, err := p.passStands(ctx, run)
+	if err != nil {
+		return err
+	}
+	if stands {
+		p.observePass(run)
 	} else {
-		p.remove = true
-		p.observed = &PassObservation{
-			Repo: p.repo, Node: p.node, Number: p.number, RunID: run.RunID, CandidateSHA: run.Record.CandidateSHA,
-			PlanRevision: p.view.Revision, IntentRevision: run.Record.IntentRevision,
-		}
+		p.keepPassOpen(run)
 	}
 	return p.syncLabel(ctx)
 }
@@ -925,6 +1113,9 @@ func (p *pass) record(from, basis string, run *runRow, extra map[string]string) 
 func (p *pass) finish() func(ctx context.Context, tx store.Txn) error {
 	now := p.now()
 	return func(ctx context.Context, tx store.Txn) error {
+		if p.parked {
+			return p.putOpen(ctx, tx, now)
+		}
 		held, err := getRow(ctx, tx, featureRowID(p.node))
 		if err != nil {
 			return err
@@ -1003,9 +1194,9 @@ func (p *pass) putOpen(ctx context.Context, tx store.Txn, now time.Time) error {
 	return putRow(ctx, tx, openRowID(p.repo), p.repo, open, held)
 }
 
-// unionInts is the sorted union of two sets of numbers.
-func unionInts(a, b []int) []int {
-	u := slices.Concat(a, b)
+// unionInts is the sorted union of sets of numbers.
+func unionInts(sets ...[]int) []int {
+	u := slices.Concat(sets...)
 	slices.Sort(u)
 	return slices.Compact(u)
 }

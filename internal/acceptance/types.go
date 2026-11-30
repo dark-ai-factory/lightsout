@@ -21,6 +21,11 @@ var (
 	ErrBadReport = errors.New("acceptance: malformed driver report")
 	// ErrDriver says the driver failed. It carries no cause: the driver's error text may hold private content.
 	ErrDriver = errors.New("acceptance: driver failed")
+	// ErrOutcomeUncertain says a record retry was refused after a transient failure, so an earlier attempt may have
+	// committed. The scheduler was woken and reads the outcome from the holdout store.
+	ErrOutcomeUncertain = errors.New("acceptance: outcome record is uncertain")
+	// ErrCorrupt says an acceptance row disagrees with its own inputs.
+	ErrCorrupt = errors.New("acceptance: row does not match its inputs")
 )
 
 // Job is what the dispatcher hands the runner for one attempt. It holds public data only.

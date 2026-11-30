@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -49,6 +50,7 @@ const (
 	basisIntentChanged   = "intent-changed"
 	basisFeatureMerge    = "feature-merge"
 	basisSuperseded      = "suite-superseded"
+	basisTransferred     = "transferred"
 )
 
 // Run verdicts.
@@ -95,14 +97,36 @@ type featureRow struct {
 	Paged []string `json:"paged"`
 	// Offenders are the pull requests whose merge without a Verify pass blocked the feature. The block is terminal in v1:
 	// a new plan revision does not excuse them.
-	Offenders []int    `json:"offenders"`
-	Current   *runRow  `json:"current"`
-	History   []runRow `json:"history"`
+	Offenders []int `json:"offenders"`
+	// Carried are the merged-without-pass offenders of the places the feature was transferred away from, as
+	// (repository, pull request). Only those of the repository the feature is in now count. CarriedOverflow says the
+	// list did not fit, so it is no longer complete and the feature blocks (fail closed).
+	Carried         []carriedPR `json:"carried"`
+	CarriedOverflow bool        `json:"carried_overflow"`
+	// ObservedRun is the run whose pass the pass observers were told of, so a run is observed once (PIP-3).
+	ObservedRun string   `json:"observed_run"`
+	Current     *runRow  `json:"current"`
+	History     []runRow `json:"history"`
+}
+
+// carriedPR is one offender carried across a transfer.
+type carriedPR struct {
+	Repo string `json:"repo"`
+	PR   int    `json:"pr"`
+}
+
+// place is where a feature row says its issue is.
+type place struct {
+	Repo  string
+	Issue int
 }
 
 // runRow is one run of Acceptance.
 type runRow struct {
-	RunID        string           `json:"run_id"`
+	RunID string `json:"run_id"`
+	// Seq and Head are two of the inputs the run ID hashes: Qualification recomputes the ID from them (SEC-10, PIP-3).
+	Seq          int              `json:"seq"`
+	Head         holdout.Revision `json:"head"`
 	Basis        string           `json:"basis"`
 	Record       recordRow        `json:"record"`
 	PlanRevision string           `json:"plan_revision"`
@@ -144,9 +168,11 @@ func (f *featureRow) archive() {
 	f.Current = nil
 }
 
-// ledgerRow is the payload of "m:<issue node ID>": the merges attributed to the feature.
+// ledgerRow is the payload of "m:<issue node ID>@<repo>#<number>": the merges attributed to the feature at that place.
 type ledgerRow struct {
-	V int `json:"v"`
+	V     int    `json:"v"`
+	Repo  string `json:"repo"`
+	Issue int    `json:"issue"`
 	// Overflow says a merge did not fit: the ledger is no longer complete, so the feature blocks (fail closed).
 	Overflow bool          `json:"overflow"`
 	Entries  []ledgerEntry `json:"entries"`
@@ -213,8 +239,14 @@ func (o *openRow) validate() error {
 }
 
 // Row IDs.
-func featureRowID(node string) string    { return "f:" + node }
-func ledgerRowID(node string) string     { return "m:" + node }
+func featureRowID(node string) string { return "f:" + node }
+
+// ledgerRowID names the merge ledger of a feature at one place: a transfer starts a new ledger, and a late merge
+// observation for the old place cannot touch it (SEC-10, PIP-3). It stays within [store.MaxKeyBytes].
+func ledgerRowID(node string, repo forge.RepoID, number int) string {
+	return "m:" + node + "@" + string(repo) + "#" + strconv.Itoa(number)
+}
+
 func openRowID(repo forge.RepoID) string { return "open:" + string(repo) }
 
 func decodeStrict(raw []byte, v any) error {
@@ -268,24 +300,31 @@ func putRow(ctx context.Context, tx store.Txn, id string, repo forge.RepoID, pay
 	return nil
 }
 
-// decodeFeature reads a feature row, or returns a fresh one when the row does not exist.
-func decodeFeature(h heldRow, repo forge.RepoID, node string, number int) (featureRow, error) {
+// decodeFeature reads a feature row, or returns a fresh one when the row does not exist. A row of the same node at
+// another place is returned unchanged with that place as foreign: the feature was transferred, and the caller decides
+// when to start over. A row of another node is an error.
+func decodeFeature(h heldRow, repo forge.RepoID, node string, number int) (featureRow, *place, error) {
 	if !h.exists {
-		return featureRow{V: payloadVersion, Node: node, Repo: string(repo), Issue: number, State: stateWaiting}, nil
+		return featureRow{V: payloadVersion, Node: node, Repo: string(repo), Issue: number, State: stateWaiting}, nil, nil
 	}
 	var f featureRow
 	if err := decodeStrict(h.row.Payload, &f); err != nil {
-		return featureRow{}, fmt.Errorf("acceptance row %s payload: %w", h.row.ID, err)
+		return featureRow{}, nil, fmt.Errorf("acceptance row %s payload: %w", h.row.ID, err)
 	}
 	switch {
 	case f.V != payloadVersion:
-		return featureRow{}, fmt.Errorf("acceptance row %s: payload version %d", h.row.ID, f.V)
-	case f.Node != node || f.Repo != string(repo) || f.Issue != number:
-		return featureRow{}, fmt.Errorf("acceptance row %s names another feature", h.row.ID)
+		return featureRow{}, nil, fmt.Errorf("acceptance row %s: payload version %d", h.row.ID, f.V)
+	case f.Node != node:
+		return featureRow{}, nil, fmt.Errorf("acceptance row %s names another feature", h.row.ID)
 	case !validState(f.State):
-		return featureRow{}, fmt.Errorf("acceptance row %s: unknown state", h.row.ID)
+		return featureRow{}, nil, fmt.Errorf("acceptance row %s: unknown state", h.row.ID)
+	case len(f.Carried) > maxLedger:
+		return featureRow{}, nil, fmt.Errorf("acceptance row %s: too many carried offenders", h.row.ID)
 	}
-	return f, nil
+	if f.Repo != string(repo) || f.Issue != number {
+		return f, &place{Repo: f.Repo, Issue: f.Issue}, nil
+	}
+	return f, nil, nil
 }
 
 func validState(s string) bool {
@@ -296,9 +335,11 @@ func validState(s string) bool {
 	return false
 }
 
-func decodeLedger(h heldRow) (ledgerRow, error) {
+// decodeLedger reads the merge ledger of the feature at a place, or a fresh one. A stored row that names another place
+// is an error.
+func decodeLedger(h heldRow, repo forge.RepoID, number int) (ledgerRow, error) {
 	if !h.exists {
-		return ledgerRow{V: payloadVersion}, nil
+		return ledgerRow{V: payloadVersion, Repo: string(repo), Issue: number}, nil
 	}
 	var l ledgerRow
 	if err := decodeStrict(h.row.Payload, &l); err != nil {
@@ -306,6 +347,9 @@ func decodeLedger(h heldRow) (ledgerRow, error) {
 	}
 	if l.V != payloadVersion {
 		return ledgerRow{}, fmt.Errorf("acceptance row %s: payload version %d", h.row.ID, l.V)
+	}
+	if l.Repo != string(repo) || l.Issue != number {
+		return ledgerRow{}, fmt.Errorf("acceptance row %s names another place", h.row.ID)
 	}
 	if len(l.Entries) > maxLedger {
 		return ledgerRow{}, fmt.Errorf("acceptance row %s: too many entries", h.row.ID)

@@ -20,6 +20,11 @@ type Plans interface {
 	Plan(ctx context.Context, featureNode string) (intake.PlanView, error)
 }
 
+// Intents reports an issue's live scenario intent: the rule intake applies to Handoff, IssueGrant and Open. *intake.Service is one.
+type Intents interface {
+	Current(ctx context.Context, suite holdout.SuiteID) (holdout.IntentState, error)
+}
+
 // Merges reads what verify recorded of a merged pull request. *verify.Verifier is one.
 type Merges interface {
 	MergedPullRequest(ctx context.Context, repo forge.RepoID, number int) (verify.MergeRecord, bool, error)

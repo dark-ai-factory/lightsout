@@ -46,6 +46,7 @@ type Deps struct {
 	Store       store.Store
 	Forge       Forge
 	Plans       Plans
+	Intents     Intents
 	Merges      Merges
 	Holdouts    Holdouts
 	Credentials Credentials
@@ -81,6 +82,8 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: nil forge")
 	case d.Plans == nil:
 		return nil, errors.New("acceptance: nil plans")
+	case d.Intents == nil:
+		return nil, errors.New("acceptance: nil intents")
 	case d.Merges == nil:
 		return nil, errors.New("acceptance: nil merges")
 	case d.Holdouts == nil:

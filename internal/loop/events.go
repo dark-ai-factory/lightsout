@@ -209,18 +209,21 @@ func (e *Events) handleEvent(ctx context.Context, item store.WorkItem) (Outcome,
 			acc = &k
 		}
 	}
+	// The subjects are taken in the order the whole install uses (see [AcceptanceSubject]): the pull request's, then
+	// the event's own (the issue's), then the acceptance subject (NFR-5, P6).
 	return Apply(func(ctx context.Context, tx store.Txn) error {
 		if pr != nil {
 			if err := e.want(ctx, tx, *pr); err != nil {
 				return err
 			}
 		}
-		if acc != nil {
-			if err := e.want(ctx, tx, *acc); err != nil {
-				return err
-			}
+		if err := e.want(ctx, tx, key); err != nil {
+			return err
 		}
-		return e.want(ctx, tx, key)
+		if acc != nil {
+			return e.want(ctx, tx, *acc)
+		}
+		return nil
 	}), nil
 }
 

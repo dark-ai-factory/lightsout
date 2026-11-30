@@ -386,29 +386,36 @@ func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoI
 	for i := range fresh {
 		subjects = append(subjects, fresh[i].merge.PR)
 	}
-	var errs []error
-	seen := map[int]bool{}
-	for _, pr := range subjects {
-		if seen[pr] {
-			continue
+	// The subjects are taken in the install's one order (see [loop.AcceptanceSubject]): pull requests, then issues,
+	// then acceptance subjects, each in ascending number, so two transactions that wake overlapping sets cannot
+	// deadlock (NFR-5, P6).
+	slices.Sort(subjects)
+	subjects = slices.Compact(subjects)
+	var features []int
+	for i := range fresh {
+		if om := &fresh[i]; om.obs.Feature != "" && om.obs.FeatureNumber > 0 {
+			features = append(features, om.obs.FeatureNumber)
 		}
-		seen[pr] = true
+	}
+	slices.Sort(features)
+	features = slices.Compact(features)
+	var errs []error
+	for _, pr := range subjects {
 		if werr := loop.WantReread(ctx, tx, PRSubject(v.cfg.Forge, repo, pr)); werr != nil {
 			errs = append(errs, fmt.Errorf("wake pull request %d: %w", pr, werr))
 		}
 	}
-	for i := range fresh {
-		om := &fresh[i]
-		if om.obs.Feature != "" && om.obs.FeatureNumber > 0 {
-			if werr := loop.WantReread(ctx, tx, loop.IssueSubject(v.cfg.Forge, repo, om.obs.FeatureNumber)); werr != nil {
-				errs = append(errs, fmt.Errorf("wake the feature issue: %w", werr))
-			}
-			// MergeObserved (in observe, before applyRepo) already woke acceptance and wrote its ledger, with HadPass
-			// taken from the forge's published check run. This is a second wake, in the transaction that records the
-			// merge, so a re-read that raced ahead of that row commit is woken again (PIP-3).
-			if werr := loop.WantReread(ctx, tx, loop.AcceptanceSubject(v.cfg.Forge, repo, om.obs.FeatureNumber)); werr != nil {
-				errs = append(errs, fmt.Errorf("wake the feature acceptance: %w", werr))
-			}
+	for _, n := range features {
+		if werr := loop.WantReread(ctx, tx, loop.IssueSubject(v.cfg.Forge, repo, n)); werr != nil {
+			errs = append(errs, fmt.Errorf("wake the feature issue: %w", werr))
+		}
+	}
+	// MergeObserved (in observe, before applyRepo) already woke acceptance and wrote its ledger, with HadPass taken from
+	// the forge's published check run. This is a second wake, in the transaction that records the merge, so a re-read
+	// that raced ahead of that row commit is woken again (PIP-3).
+	for _, n := range features {
+		if werr := loop.WantReread(ctx, tx, loop.AcceptanceSubject(v.cfg.Forge, repo, n)); werr != nil {
+			errs = append(errs, fmt.Errorf("wake the feature acceptance: %w", werr))
 		}
 	}
 	if joined := errors.Join(errs...); joined != nil {

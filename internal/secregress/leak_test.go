@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -267,8 +268,8 @@ func newLeakRig(t *testing.T, mk storeMaker) *leakRig {
 		t.Fatal(err)
 	}
 	suite := holdout.SuiteID{Repo: r.repo, Issue: r.issue.Number}
-	r.ho = newHoldoutStore(t, r.st, r.now, workloads{repo: r.repo, other: "fake:other", suite: suite},
-		intents{holdout.IntentState{Approved: intentV1, ScenarioIDs: publicScenarioIDs()}})
+	liveIntents := intents{holdout.IntentState{Approved: intentV1, ScenarioIDs: publicScenarioIDs()}}
+	r.ho = newHoldoutStore(t, r.st, r.now, workloads{repo: r.repo, other: "fake:other", suite: suite}, liveIntents)
 	approveCanaryBundle(t, r.ho, suite)
 
 	r.merges = &merges{by: map[int]verify.MergeRecord{}}
@@ -276,7 +277,7 @@ func newLeakRig(t *testing.T, mk storeMaker) *leakRig {
 	r.disp, r.repairs, r.pager, r.driver = &dispatcher{}, &repairs{}, &pager{}, &driver{}
 	log := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	view := intake.PlanView{
-		Node: r.issue.NodeID, Number: r.issue.Number, State: "planned", Key: "dark-mode", Kind: intake.TypeFeature, Revision: planR1,
+		Node: r.issue.NodeID, Repo: r.repo, Number: r.issue.Number, State: "planned", Key: "dark-mode", Kind: intake.TypeFeature, Revision: planR1,
 		Plan:      &specplan.Plan{Kind: "feature", Key: "dark-mode", Issue: r.issue.Number, Complete: true, PRs: []specplan.PR{{ID: "a"}, {ID: "b"}}},
 		Bindings:  []intake.Binding{{PR: "a", Change: "chg-a", Number: 101}, {PR: "b", Change: "chg-b", Number: 102}},
 		Committed: &intake.CommittedSpec{PlanRevision: planR1, SHA: sha1, Ref: "refs/lightsout/spec/dark-mode"},
@@ -285,7 +286,7 @@ func newLeakRig(t *testing.T, mk storeMaker) *leakRig {
 	}
 	creds := credentials{}
 	r.svc, err = acceptance.New(acceptance.Deps{
-		Store: r.st, Forge: r.fg, Plans: plans{view}, Merges: r.merges, Holdouts: r.ho, Credentials: creds, Candidates: r.cands,
+		Store: r.st, Forge: r.fg, Plans: plans{view}, Intents: liveIntents, Merges: r.merges, Holdouts: r.ho, Credentials: creds, Candidates: r.cands,
 		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: running{}, Repos: staticRepos{string(r.repo)}, Clock: r.now, Logger: log,
 	}, acceptance.Config{
 		Forge: fake.ForgeName, FactoryActorID: r.fg.FactoryActor().ID, BuildVersion: "test-build", Repairs: acceptanceRepairs(t),
@@ -655,10 +656,13 @@ func (r *leakRig) surfaces(results map[string]holdout.RunResult) map[string]stri
 	for i := range ns {
 		out[fmt.Sprintf("denial-chain entry %d", i)] = fmt.Sprintf("%+v", &ns[i])
 	}
-	for _, id := range []string{"f:" + r.issue.NodeID, "m:" + r.issue.NodeID, "open:" + string(r.repo)} {
-		if row, ok := r.rowRaw(id); ok {
-			out["row "+id] = string(row.Payload)
+	ledgerID := "m:" + r.issue.NodeID + "@" + string(r.repo) + "#" + strconv.Itoa(r.issue.Number) // acceptance's place-keyed ledger ID
+	for _, id := range []string{"f:" + r.issue.NodeID, ledgerID, "open:" + string(r.repo)} {
+		row, ok := r.rowRaw(id)
+		if !ok {
+			r.t.Fatalf("row %s is missing: the scenario writes it", id)
 		}
+		out["row "+id] = string(row.Payload)
 	}
 	js, qs := r.disp.all(), r.repairs.all()
 	for i := range js {

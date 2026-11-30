@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/loop"
 	"github.com/elliott-davis/lightsout/internal/store"
@@ -238,14 +240,24 @@ type rowCase struct {
 
 func strictCases() []rowCase {
 	feature := func(r *rig) string { return "f:" + r.issue.NodeID }
-	ledger := func(r *rig) string { return "m:" + r.issue.NodeID }
+	ledger := func(r *rig) string { return acceptance.LedgerRowID(r.issue.NodeID, r.repo, r.issue.Number) }
 	open := func(r *rig) string { return "open:" + string(r.repo) }
+	ledgerJSON := func(repo string, issue int, extra string, v int) string {
+		return fmt.Sprintf(`{"v":%d,"repo":%q,"issue":%d,"overflow":false,"entries":[]%s}`, v, repo, issue, extra)
+	}
 	return []rowCase{
 		{"feature row, an unknown member", feature, func(r *rig) string { return featureJSON(r, `,"extra":1`, 1) }, 1},
+		{"feature row, an unknown member of carried", feature, func(r *rig) string {
+			return strings.Replace(featureJSON(r, ``, 1), `"carried":null`, `"carried":[{"repo":"x","pr":1,"extra":1}]`, 1)
+		}, 1},
 		{"feature row, a wrong payload version", feature, func(r *rig) string { return featureJSON(r, ``, 2) }, 1},
 		{"feature row, a wrong schema version", feature, func(r *rig) string { return featureJSON(r, ``, 1) }, 2},
-		{"merge ledger, an unknown member", ledger, func(*rig) string { return `{"v":1,"overflow":false,"entries":[],"extra":1}` }, 1},
-		{"merge ledger, a wrong payload version", ledger, func(*rig) string { return `{"v":2,"overflow":false,"entries":[]}` }, 1},
+		{"merge ledger, an unknown member", ledger, func(r *rig) string {
+			return ledgerJSON(string(r.repo), r.issue.Number, `,"extra":1`, 1)
+		}, 1},
+		{"merge ledger, a wrong payload version", ledger, func(r *rig) string { return ledgerJSON(string(r.repo), r.issue.Number, ``, 2) }, 1},
+		{"merge ledger, another place's repository", ledger, func(r *rig) string { return ledgerJSON("other/repo", r.issue.Number, ``, 1) }, 1},
+		{"merge ledger, another place's issue", ledger, func(r *rig) string { return ledgerJSON(string(r.repo), r.issue.Number+7, ``, 1) }, 1},
 		{"open set, an unknown member", open, func(*rig) string { return `{"v":1,"entries":[],"extra":1}` }, 1},
 		{"open set, a wrong payload version", open, func(*rig) string { return `{"v":2,"entries":[]}` }, 1},
 		{"open set, entries out of order", open, func(*rig) string {
@@ -313,7 +325,8 @@ func (r *rig) readersOf(name string) map[string]error {
 
 func featureJSON(r *rig, extra string, v int) string {
 	return fmt.Sprintf(`{"v":%d,"node":%q,"repo":%q,"issue":%d,"switch_key":"","state":"waiting","wait_reason":"","seq":0,"repairs":0,"refunded":null,`+
-		`"pinned":"","intent_revision":"","passed_plan_revision":"","paged":null,"offenders":null,"current":null,"history":null%s}`,
+		`"pinned":"","intent_revision":"","passed_plan_revision":"","paged":null,"offenders":null,"carried":null,"carried_overflow":false,`+
+		`"observed_run":"","current":null,"history":null%s}`,
 		v, r.issue.NodeID, string(r.repo), r.issue.Number, extra)
 }
 
@@ -322,4 +335,154 @@ func (r *rig) mergePRNoObserve(pr int, commit string) {
 	r.merges.mu.Lock()
 	defer r.merges.mu.Unlock()
 	r.merges.by[pr] = mergeRecordOf(commit, r.now())
+}
+
+// countingWaker counts the wakes and forwards to the real waker.
+type countingWaker struct {
+	acceptance.Waker
+	wakes atomic.Int64
+}
+
+func (w *countingWaker) Wake(ctx context.Context, repo forge.RepoID, issue int) error {
+	w.wakes.Add(1)
+	return w.Waker.Wake(ctx, repo, issue)
+}
+
+// commitThenFailStore makes the real record, then reports a transient failure on its first call.
+type commitThenFailStore struct {
+	acceptance.RunnerStore
+	records atomic.Int64
+}
+
+func (s *commitThenFailStore) RecordOutcome(ctx context.Context, c holdout.Credential, id string, n int, out holdout.Outcome) error {
+	err := s.RunnerStore.RecordOutcome(ctx, c, id, n, out)
+	if s.records.Add(1) == 1 && err == nil {
+		return errors.New("connection reset after commit")
+	}
+	return err
+}
+
+func (r *rig) runnerWith(rs acceptance.RunnerStore, w acceptance.Waker) *acceptance.Runner {
+	r.t.Helper()
+	rn, err := acceptance.NewRunner(acceptance.RunnerDeps{
+		Store: rs, Driver: r.driver, Waker: w, Credentials: r.creds, Logger: slog.New(slog.NewJSONHandler(r.logs, nil)),
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return rn
+}
+
+func TestRunner_RetryAfterCommittedRecordWakes(t *testing.T) { // P6, PIP-15
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	rs := &commitThenFailStore{RunnerStore: r.ho}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	r.driver.script(allPass())
+	err := r.runnerWith(rs, w).Run(t.Context(), r.disp.all()[0])
+	if !errors.Is(err, acceptance.ErrOutcomeUncertain) || errors.Is(err, holdout.ErrDenied) {
+		t.Fatalf("error = %v, want ErrOutcomeUncertain and not a denial", err)
+	}
+	if w.wakes.Load() != 1 {
+		t.Errorf("%d wakes, want 1", w.wakes.Load())
+	}
+	res, rerr := r.ho.RunResult(t.Context(), "scheduler", r.disp.all()[0].RunID)
+	if rerr != nil || !res.Final || !res.Passed {
+		t.Fatalf("result = %+v, %v; want the committed outcome", res, rerr)
+	}
+	// The scheduler reads the committed outcome from the store.
+	r.mustReread()
+	r.wantState("passed")
+}
+
+// lateStore lets the report deadline pass and the scheduler settle the run before the record reaches the store.
+type lateStore struct {
+	acceptance.RunnerStore
+	late func(ctx context.Context)
+}
+
+func (s *lateStore) RecordOutcome(ctx context.Context, c holdout.Credential, id string, n int, out holdout.Outcome) error {
+	s.late(ctx)
+	return s.RunnerStore.RecordOutcome(ctx, c, id, n, out)
+}
+
+func TestRunner_DeniedRecordStillWakes(t *testing.T) { // P6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &lateStore{RunnerStore: r.ho, late: func(ctx context.Context) {
+		r.clock.Advance(2 * time.Hour)
+		if _, err := r.ho.SettleRun(ctx, "scheduler", job.RunID); err != nil {
+			t.Errorf("settle: %v", err)
+		}
+	}}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	r.driver.script(allPass())
+	err := r.runnerWith(rs, w).Run(t.Context(), job)
+	if !errors.Is(err, holdout.ErrDenied) || errors.Is(err, acceptance.ErrOutcomeUncertain) {
+		t.Fatalf("error = %v, want a bare denial", err)
+	}
+	if w.wakes.Load() != 1 {
+		t.Errorf("%d wakes after a denied record, want 1", w.wakes.Load())
+	}
+}
+
+// invalidStore refuses every record permanently.
+type invalidStore struct {
+	acceptance.RunnerStore
+	records atomic.Int64
+}
+
+func (s *invalidStore) RecordOutcome(context.Context, holdout.Credential, string, int, holdout.Outcome) error {
+	s.records.Add(1)
+	return holdout.ErrInvalid
+}
+
+func TestRunner_DriverFailureRecordFailsStillWakes(t *testing.T) { // P6, PIP-15
+	t.Parallel()
+	t.Run("transient failure after the commit, then a refused retry", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		r.startedRun()
+		job := r.disp.all()[0]
+		rs := &commitThenFailStore{RunnerStore: r.ho}
+		w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+		r.driver.script(driverStep{err: errors.New("the driver crashed")})
+		err := r.runnerWith(rs, w).Run(t.Context(), job)
+		if !errors.Is(err, acceptance.ErrOutcomeUncertain) || errors.Is(err, acceptance.ErrDriver) {
+			t.Fatalf("error = %v, want ErrOutcomeUncertain", err)
+		}
+		if n := w.wakes.Load(); n != 1 {
+			t.Errorf("%d wakes, want 1", n)
+		}
+		res, rerr := r.ho.RunResult(t.Context(), "scheduler", job.RunID)
+		if rerr != nil || !res.Final || res.Passed {
+			t.Fatalf("result = %+v, %v; want a final failure", res, rerr)
+		}
+		if diff := cmp.Diff(res.Scenarios, res.FailedScenarios); diff != "" {
+			t.Errorf("failed scenarios (-bound +failed):\n%s", diff)
+		}
+		for _, id := range res.Scenarios {
+			if res.Symptoms[id] != holdout.SymptomError {
+				t.Errorf("symptom of %s = %q, want %q", id, res.Symptoms[id], holdout.SymptomError)
+			}
+		}
+	})
+	t.Run("permanent record failure", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		r.startedRun()
+		rs := &invalidStore{RunnerStore: r.ho}
+		w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+		r.driver.script(driverStep{err: errors.New("the driver crashed")})
+		err := r.runnerWith(rs, w).Run(t.Context(), r.disp.all()[0])
+		if !errors.Is(err, holdout.ErrInvalid) || errors.Is(err, acceptance.ErrDriver) {
+			t.Fatalf("error = %v, want ErrInvalid and not ErrDriver", err)
+		}
+		if n := w.wakes.Load(); n != 1 {
+			t.Errorf("%d wakes, want 1", n)
+		}
+	})
 }

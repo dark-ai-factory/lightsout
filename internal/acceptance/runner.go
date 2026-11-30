@@ -91,11 +91,11 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		// Static message only: the error text may hold private content (SEC-11).
 		r.d.Logger.ErrorContext(ctx, "acceptance_driver_failed")
 		out := failAll(ids, holdout.SymptomError)
-		if gerr := r.record(ctx, cred, job, out); gerr != nil {
-			return gerr
-		}
-		if gerr := r.wake(ctx, job); gerr != nil {
-			return gerr
+		// The scheduler is woken even when the record failed: it reads the outcome from the holdout store (P6).
+		rerr := r.record(ctx, cred, job, out)
+		werr := r.wake(ctx, job)
+		if rerr != nil || werr != nil {
+			return errors.Join(rerr, werr)
 		}
 		return ErrDriver
 	}
@@ -103,10 +103,12 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	if err != nil {
 		return err
 	}
-	if err := r.record(ctx, cred, job, out); err != nil {
-		return err
+	rerr := r.record(ctx, cred, job, out)
+	werr := r.wake(ctx, job)
+	if rerr != nil || werr != nil {
+		return errors.Join(rerr, werr)
 	}
-	return r.wake(ctx, job)
+	return nil
 }
 
 func (r *Runner) wake(ctx context.Context, job Job) error {
@@ -117,13 +119,24 @@ func (r *Runner) wake(ctx context.Context, job Job) error {
 }
 
 // record stores the outcome, trying again on a transient failure without waiting (the attempt can be opened once).
+// When a retry is refused after a transient failure, the earlier attempt may have committed, so the refusal says
+// nothing about the outcome: it is [ErrOutcomeUncertain], not a denial (P6, PIP-15).
 func (r *Runner) record(ctx context.Context, cred holdout.Credential, job Job, out holdout.Outcome) error {
 	var err error
+	transient := false
 	for range recordAttempts {
 		err = r.d.Store.RecordOutcome(ctx, cred, job.RunID, job.Attempt, out)
-		if err == nil || errors.Is(err, holdout.ErrDenied) || errors.Is(err, holdout.ErrInvalid) || errors.Is(err, holdout.ErrConflict) {
+		if err == nil {
+			return nil
+		}
+		refused := errors.Is(err, holdout.ErrDenied) || errors.Is(err, holdout.ErrConflict)
+		if refused && transient {
+			return ErrOutcomeUncertain
+		}
+		if refused || errors.Is(err, holdout.ErrInvalid) {
 			break
 		}
+		transient = true
 	}
 	return err
 }

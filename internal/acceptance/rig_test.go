@@ -131,11 +131,14 @@ type fakeMerges struct {
 	mu  sync.Mutex
 	by  map[int]verify.MergeRecord
 	err error
+	// repos are the repositories MergedPullRequest was asked about, in order.
+	repos []forge.RepoID
 }
 
-func (f *fakeMerges) MergedPullRequest(_ context.Context, _ forge.RepoID, n int) (verify.MergeRecord, bool, error) {
+func (f *fakeMerges) MergedPullRequest(_ context.Context, repo forge.RepoID, n int) (verify.MergeRecord, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.repos = append(f.repos, repo)
 	rec, ok := f.by[n]
 	return rec, ok, f.err
 }
@@ -347,6 +350,27 @@ func (c *countingHoldouts) RunResult(ctx context.Context, cred holdout.Credentia
 type countingForge struct {
 	*fake.Forge
 	comments, adds, removes atomic.Int64
+
+	hookMu sync.Mutex
+	onGet  func(i *forge.Issue, err *error)
+}
+
+// redirect sets a hook that rewrites each GetIssue answer (a forge that answers at another place, or a stale one).
+func (c *countingForge) redirect(fn func(i *forge.Issue, err *error)) {
+	c.hookMu.Lock()
+	defer c.hookMu.Unlock()
+	c.onGet = fn
+}
+
+func (c *countingForge) GetIssue(ctx context.Context, repo forge.RepoID, n int) (forge.Issue, error) {
+	i, err := c.Forge.GetIssue(ctx, repo, n)
+	c.hookMu.Lock()
+	fn := c.onGet
+	c.hookMu.Unlock()
+	if fn != nil {
+		fn(&i, &err)
+	}
+	return i, err
 }
 
 func (c *countingForge) CreateComment(ctx context.Context, repo forge.RepoID, issue int, body string) (forge.Comment, error) {
@@ -460,7 +484,7 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 		MaxAttempts: 3, PollEvery: time.Minute, HaltRecheck: 30 * time.Second,
 	}
 	deps := acceptance.Deps{
-		Store: r.st, Forge: r.fg, Plans: r.plans, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
+		Store: r.st, Forge: r.fg, Plans: r.plans, Intents: r.intents, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
 		Dispatcher: r.disp, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: now, Logger: log,
 	}
 	if mut != nil {
@@ -557,7 +581,7 @@ func (r *rig) review(rev holdout.Revision, intent string) {
 // planView is a feature plan that is planned, complete with two pull requests, bound, handed off and approved.
 func (r *rig) planView() intake.PlanView {
 	return intake.PlanView{
-		Node: r.issue.NodeID, Number: r.issue.Number, State: "planned", Key: "dark-mode", Kind: intake.TypeFeature, Revision: planR1,
+		Node: r.issue.NodeID, Repo: r.repo, Number: r.issue.Number, State: "planned", Key: "dark-mode", Kind: intake.TypeFeature, Revision: planR1,
 		Plan:      &specplan.Plan{Kind: "feature", Key: "dark-mode", Issue: r.issue.Number, Complete: true, PRs: []specplan.PR{{ID: "a"}, {ID: "b"}}},
 		Bindings:  []intake.Binding{{PR: "a", Change: "chg-a", Number: 101}, {PR: "b", Change: "chg-b", Number: 102}},
 		Committed: &intake.CommittedSpec{PlanRevision: planR1, SHA: sha1, Ref: "refs/lightsout/spec/dark-mode"},

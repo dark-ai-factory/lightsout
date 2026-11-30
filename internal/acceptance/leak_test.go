@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elliott-davis/lightsout/internal/acceptance"
 	"github.com/elliott-davis/lightsout/internal/coder"
 )
 
@@ -96,10 +97,12 @@ func leakSurfaces(t *testing.T, r *rig) map[string]string {
 	for i := range ns {
 		out[fmt.Sprintf("denial-chain entry %d", i)] = fmt.Sprintf("%+v", &ns[i])
 	}
-	for _, id := range []string{"f:" + r.issue.NodeID, "m:" + r.issue.NodeID, "open:" + string(r.repo)} {
-		if row, ok := r.rowRaw(id); ok {
-			out["row "+id] = string(row.Payload)
+	for _, id := range []string{"f:" + r.issue.NodeID, acceptance.LedgerRowID(r.issue.NodeID, r.repo, r.issue.Number), "open:" + string(r.repo)} {
+		row, ok := r.rowRaw(id)
+		if !ok {
+			t.Fatalf("row %s is missing: the scenario writes it", id)
 		}
+		out["row "+id] = string(row.Payload)
 	}
 	js, qs := r.disp.all(), r.repairs.all()
 	for i := range js {
