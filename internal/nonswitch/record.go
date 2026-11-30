@@ -5,6 +5,7 @@ package nonswitch
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 
 	"github.com/elliott-davis/lightsout/internal/contract"
@@ -79,6 +80,30 @@ type Record struct {
 	Expand    *ExpandRef
 	// ContractTrain is the train the contract phase was assigned to, or "" when none or not a contract phase.
 	ContractTrain string
+}
+
+// ErrNotExpandRecord means a record is not a well-formed expand record. Its text is fixed: no record string is echoed.
+var ErrNotExpandRecord = errors.New("nonswitch: the record is not a well-formed expand record")
+
+// CheckExpand checks, from the record alone, that it is a well-formed expand-phase record: a passing record of a
+// named change and PR, whose declaration is valid, is for that change and PR, is the one the record's digest and
+// approval revision cover, and is the expand phase of a migration (PIP-9, SEC-1). It says nothing about whether the
+// factory made the record: that needs the factory's own persisted copy.
+func (r Record) CheckExpand() error {
+	m := r.Declaration.Migration
+	switch {
+	case m == nil || m.Phase != PhaseExpand,
+		r.Change == "" || r.PR < 1,
+		r.Declaration.Validate() != nil,
+		r.Declaration.Change != r.Change, r.Declaration.PR != r.PR,
+		r.DeclarationDigest != r.Declaration.Digest(),
+		r.Disposition != Pass, r.Generation < 1,
+		!fullSHA.MatchString(r.HeadSHA), !fullSHA.MatchString(r.CandidateSHA), !fullSHA.MatchString(r.BaselineSHA),
+		r.BaselineSHA == r.CandidateSHA,
+		r.ApprovalRevision != expectedApprovalRevision(&r):
+		return ErrNotExpandRecord
+	}
+	return nil
 }
 
 type jsonGateRef struct {

@@ -4,6 +4,7 @@
 package nonswitch
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -385,7 +386,25 @@ func expandEvidence(t *testing.T) *ExpandEvidence {
 	ex.rehistory(t)
 	d := ex.eval()
 	wantDisp(t, d, Pass)
-	return &ExpandEvidence{Record: *d.Record, MergeSHA: mergeSHA, Train: "train-1", Qualification: qualSum, Qualified: true}
+	return &ExpandEvidence{Record: *d.Record, MergeSHA: d.Record.CandidateSHA, Train: "train-1", Qualification: qualSum, Qualified: true}
+}
+
+func TestEvaluate_ContractRefusesExpandMergeOfAnotherCandidate(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	e := contractEnv(t)
+	e.in.Expand = expandEvidence(t)
+	e.in.Expand.MergeSHA = mergeSHA
+	e.in.ContractTrain = "train-2"
+	if e.in.Expand.Record.CandidateSHA == mergeSHA {
+		t.Fatal("the fixture's candidate is the merge")
+	}
+	d := e.eval()
+	if d.Disposition == Pass {
+		t.Errorf("disposition = %s, want it not to pass", d.Disposition)
+	}
+	if o, ok := find(d, IDMigration); ok && o.Disposition == Pass {
+		t.Errorf("migration obligation = %+v, want it not to pass", o)
+	}
 }
 
 func TestEvaluate_ContractWaitsForExpandTrain(t *testing.T) { // PIP-9
@@ -409,7 +428,7 @@ func TestEvaluate_ContractWaitsForExpandTrain(t *testing.T) { // PIP-9
 	wantDisp(t, d, Pass)
 	wantOb(t, d, IDMigration, Pass, ReasonNone)
 	want := &ExpandRef{
-		Change: "change-5", PR: 5, MergeSHA: mergeSHA, Train: "train-1", Qualification: qualSum,
+		Change: "change-5", PR: 5, MergeSHA: e.in.Expand.Record.CandidateSHA, Train: "train-1", Qualification: qualSum,
 		RecordDigest: e.in.Expand.Record.Digest(),
 	}
 	if diff := cmp.Diff(want, d.Record.Expand); diff != "" {
@@ -851,7 +870,7 @@ func TestEvaluate_RealExpandRecordQualifiesContract(t *testing.T) { // PIP-9
 		t.Fatalf("ApprovalRevision = %q", d.Record.ApprovalRevision)
 	}
 	e := contractEnv(t)
-	e.in.Expand = &ExpandEvidence{Record: *d.Record, MergeSHA: mergeSHA, Train: "train-1", Qualification: qualSum, Qualified: true}
+	e.in.Expand = &ExpandEvidence{Record: *d.Record, MergeSHA: d.Record.CandidateSHA, Train: "train-1", Qualification: qualSum, Qualified: true}
 	e.in.ContractTrain = "train-2"
 	wantDisp(t, e.eval(), Pass)
 }
@@ -986,4 +1005,40 @@ func TestEvaluate_UndeclaredPassExcludesOracleVerdict(t *testing.T) { // PIP-9
 	// WI-18 must still require oracle.Decision Pass for an undeclared change: this pins that nonswitch does not.
 	wantDisp(t, d, Pass)
 	wantOb(t, d, IDCoverage, Pass, ReasonNone)
+}
+
+func TestRecord_CheckExpand(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	good := expandEvidence(t).Record
+	if err := good.CheckExpand(); err != nil {
+		t.Fatalf("CheckExpand(valid expand record) = %v", err)
+	}
+	cases := map[string]func(r *Record){
+		"no migration":                  func(r *Record) { r.Declaration.Migration = nil },
+		"contract phase":                func(r *Record) { r.Declaration.Migration.Phase = PhaseContract },
+		"no change":                     func(r *Record) { r.Change = "" },
+		"no PR":                         func(r *Record) { r.PR = 0 },
+		"invalid declaration":           func(r *Record) { r.Declaration.Rationale = "" },
+		"declaration of another change": func(r *Record) { r.Declaration.Change = "other" },
+		"declaration of another PR":     func(r *Record) { r.Declaration.PR++ },
+		"digest mismatch":               func(r *Record) { r.DeclarationDigest = "sha256:" + strings.Repeat("0", 64) },
+		"disposition blocked":           func(r *Record) { r.Disposition = Blocked },
+		"generation 0":                  func(r *Record) { r.Generation = 0 },
+		"approval revision":             func(r *Record) { r.ApprovalRevision = "sha256:" + strings.Repeat("0", 64) },
+		"no head":                       func(r *Record) { r.HeadSHA = "" },
+		"short candidate":               func(r *Record) { r.CandidateSHA = r.CandidateSHA[:20] },
+		"no baseline":                   func(r *Record) { r.BaselineSHA = "" },
+		"baseline is candidate":         func(r *Record) { r.BaselineSHA = r.CandidateSHA },
+	}
+	for name, mut := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := good
+			r.Declaration = cloneDeclaration(&good.Declaration)
+			mut(&r)
+			if err := r.CheckExpand(); !errors.Is(err, ErrNotExpandRecord) {
+				t.Errorf("CheckExpand = %v, want ErrNotExpandRecord", err)
+			}
+		})
+	}
 }

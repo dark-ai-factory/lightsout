@@ -209,6 +209,8 @@ func (v *Verifier) newMerges(ctx context.Context, repo forge.RepoID, merges []fo
 
 // MergeRecord is what the verify row holds of a merged pull request.
 type MergeRecord struct {
+	// Head is the pull request's head at merge.
+	Head string
 	// Commit is the merged commit on the default branch.
 	Commit string
 	// At is when the forge merged it.
@@ -233,7 +235,7 @@ func (v *Verifier) MergedPullRequest(ctx context.Context, repo forge.RepoID, num
 		if perr != nil {
 			return fmt.Errorf("verify row %s: malformed merge time", row.ID)
 		}
-		rec, ok = MergeRecord{Commit: st.Merged.Commit, At: at.UTC(), HadPass: st.Merged.HadPass}, true
+		rec, ok = MergeRecord{Head: st.Merged.Head, Commit: st.Merged.Commit, At: at.UTC(), HadPass: st.Merged.HadPass}, true
 		return nil
 	})
 	if err != nil {

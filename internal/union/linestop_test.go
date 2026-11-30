@@ -18,7 +18,6 @@ import (
 	"github.com/elliott-davis/lightsout/internal/candidate"
 
 	"github.com/elliott-davis/lightsout/internal/loop"
-	"github.com/elliott-davis/lightsout/internal/nonswitch"
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/memstore"
 	"github.com/elliott-davis/lightsout/internal/union"
@@ -476,7 +475,7 @@ func TestLineStop_DamagedScheduleRebuiltViaPoll(t *testing.T) { // REC-4
 	if err = r.observe(r.feats["a"], "run-y"); !errors.Is(err, union.ErrCorrupt) {
 		t.Errorf("the observer on a damaged schedule = %v, want ErrCorrupt", err)
 	}
-	if _, err = r.svc.AssignContractTrain(t.Context(), r.repo, "c", sha(14)); !errors.Is(err, union.ErrCorrupt) {
+	if _, err = r.assign(t.Context(), "c", sha(14)); !errors.Is(err, union.ErrCorrupt) {
 		t.Errorf("AssignContractTrain on a damaged schedule = %v, want ErrCorrupt", err)
 	}
 }
@@ -629,7 +628,7 @@ func TestRecovery_ProbeDoesNotHoldContractAssignment(t *testing.T) { // PIP-9
 	r.ci(failsWhen("featA"))
 	r.until(40, "the failed train began a recovery", func() bool { return r.sched().Recovery != "" })
 	// Train 3 is the next to run: it will be the recovery's first probe.
-	assigned, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c1", expandMerge)
+	assigned, err := r.assign(t.Context(), "c1", expandMerge)
 	if err != nil || !strings.HasSuffix(assigned, ":3") {
 		t.Fatalf("assigned %q, %v", assigned, err)
 	}
@@ -637,13 +636,13 @@ func TestRecovery_ProbeDoesNotHoldContractAssignment(t *testing.T) { // PIP-9
 	if p := r.train(3); p.Kind != "probe" || p.State == "aborted" {
 		t.Fatalf("train 3 = %+v: the assignment aborted it, or it is no probe", p)
 	}
-	again, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c1", expandMerge)
+	again, err := r.assign(t.Context(), "c1", expandMerge)
 	if err != nil || again == assigned {
 		t.Fatalf("assigned %q again, %v: a probe holds no change", again, err)
 	}
 	// A qualified train that is a replacement is no evidence of an expand either, and the evidence stays train 1's.
 	r.settled()
-	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, nonswitch.Record{Change: "x"}, expandMerge)
+	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge)
 	if err != nil || ev.Train != trainID(r, 1) || !ev.Qualified {
 		t.Errorf("evidence = %+v, %v", ev, err)
 	}

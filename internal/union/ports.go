@@ -15,6 +15,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/intake"
 	"github.com/elliott-davis/lightsout/internal/runrecord"
+	"github.com/elliott-davis/lightsout/internal/verify"
 )
 
 // ErrCandidateUnavailable is what [Candidates] wraps when no commit fits. The scheduler waits and asks again.
@@ -28,6 +29,11 @@ type Accepted interface {
 // Plans reads a feature's plan, for its switch key. *intake.Service is one.
 type Plans interface {
 	Plan(ctx context.Context, featureNode string) (intake.PlanView, error)
+}
+
+// Merges reads what Verify recorded of a merged pull request: the factory's own merge record, never forge or commit text. *verify.Verifier is one.
+type Merges interface {
+	MergedPullRequest(ctx context.Context, repo forge.RepoID, number int) (verify.MergeRecord, bool, error)
 }
 
 // CandidateRequest says what a train candidate must contain.

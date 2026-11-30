@@ -716,14 +716,11 @@ func expandBound(in *Input) bool {
 	rm := ex.Record.Declaration.Migration
 	m := in.Declaration.Migration
 	switch {
-	case rm == nil || rm.Phase != PhaseExpand || rm.ID != m.ID,
+	case ex.Record.CheckExpand() != nil, rm.ID != m.ID,
 		ex.Record.Forge != in.Target.Forge || ex.Record.Repo != in.Target.Repo,
-		ex.Record.Change == "" || ex.Record.PR < 1,
 		ex.Record.Change == in.Change || ex.Record.PR == in.Target.PR,
-		ex.Record.Declaration.Validate() != nil, ex.Record.Declaration.Change != ex.Record.Change,
-		ex.Record.Declaration.PR != ex.Record.PR, ex.Record.DeclarationDigest != ex.Record.Declaration.Digest(),
+		ex.Record.CandidateSHA != ex.MergeSHA,
 		!fullSHA.MatchString(ex.MergeSHA), !validToken(ex.Train), !qualification.MatchString(ex.Qualification),
-		ex.Record.Disposition != Pass, ex.Record.Generation < 1, ex.Record.ApprovalRevision != expectedApprovalRevision(&ex.Record),
 		in.ContractTrain != "" && in.ContractTrain == ex.Train:
 		return false
 	}

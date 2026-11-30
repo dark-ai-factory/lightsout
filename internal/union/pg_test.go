@@ -21,7 +21,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
-	"github.com/elliott-davis/lightsout/internal/nonswitch"
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/pgstore"
 )
@@ -285,7 +284,7 @@ func TestPG_ConcurrentAssignmentsAgree(t *testing.T) { // PIP-9
 		g.Go(func() error {
 			return retried(t, func() error {
 				var err error
-				trains[i], err = r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge)
+				trains[i], err = r.assign(ctx, "contract-change", expandMerge)
 				return err
 			})
 		})
@@ -325,7 +324,7 @@ func TestPG_ConcurrentExpandEvidenceAgree(t *testing.T) { // PIP-9
 	trains := make([]string, 8)
 	for i := range trains {
 		g.Go(func() error {
-			ev, err := r.svc.ExpandEvidence(ctx, r.repo, nonswitch.Record{Change: "e", PR: 1}, expandMerge)
+			ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge)
 			trains[i] = ev.Train
 			return err
 		})

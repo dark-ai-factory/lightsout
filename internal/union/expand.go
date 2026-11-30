@@ -25,6 +25,14 @@ var (
 	// ErrExpandUnproven means the forge does not confirm that the train bound to the expand merge contains it. It is
 	// retryable and is not [ErrCorrupt]: the answer may be a lagging forge, so the bound row is kept as it is.
 	ErrExpandUnproven = errors.New("union: the forge does not confirm that the expand train contains the merge")
+	// ErrExpandNotMerged means Verify has no merge record of the expand change. That is also the answer for a pull
+	// request that closed unmerged or that Verify does not know. It is retryable only while the pull request can
+	// still merge, so callers must bound their retries. Nothing was written.
+	ErrExpandNotMerged = errors.New("union: the factory has no merge record of the expand change")
+	// ErrExpandMergeUnbound means the merge is not the expand change's recorded merge. It is final: the record is not
+	// an expand record of this forge and repo, or Verify recorded another commit, another head, or a merge without
+	// the factory's pass. Nothing was written.
+	ErrExpandMergeUnbound = errors.New("union: the merge is not the expand change's recorded merge")
 )
 
 // errExpandBound is the internal signal that an expand row appeared since it was read: the lookup runs again, and the
@@ -149,16 +157,62 @@ func (s *Service) persistExpand(ctx context.Context, repo forge.RepoID, merge st
 	return hit, err
 }
 
+// bindExpandMerge ties the merge to the expand change's record through Verify's own merge record (PIP-9, SEC-1). The
+// record must be a well-formed expand record ([nonswitch.Record.CheckExpand]) of this forge and repo, and Verify must have recorded the merge as the merged
+// commit of the record's PR, at the record's head, with the factory's pass. It runs outside any transaction and reads
+// no store row. Its messages are fixed text: record strings are never echoed.
+func (s *Service) bindExpandMerge(ctx context.Context, repo forge.RepoID, expand nonswitch.Record, merge string) error {
+	unbound := func(what string) error { return fmt.Errorf("%w: %s", ErrExpandMergeUnbound, what) }
+	switch {
+	case expand.Forge != s.cfg.Forge || expand.Repo != repo:
+		return unbound("the record is of another forge or repository")
+	case !commitSHA.MatchString(expand.HeadSHA):
+		return unbound("the record has a bad head")
+	case expand.CandidateSHA != merge:
+		// Verify's pass means the merged commit is a candidate of the PR, and a record is per candidate.
+		return unbound("the record is of another candidate")
+	case expand.CheckExpand() != nil:
+		return unbound("the record is not a well-formed expand record")
+	}
+	rec, ok, err := s.d.Merges.MergedPullRequest(ctx, repo, expand.PR)
+	if err != nil {
+		return fmt.Errorf("read the merge of the expand change: %w", err)
+	}
+	switch {
+	case !ok:
+		return ErrExpandNotMerged
+	case rec.Commit != merge:
+		return unbound("the recorded merge is another commit")
+	case rec.Head != expand.HeadSHA:
+		return unbound("the recorded merge is of another head")
+	case !rec.HadPass:
+		return unbound("the recorded merge had no pass of the factory")
+	}
+	return nil
+}
+
 // AssignContractTrain assigns the contract-phase change to a train strictly later than the qualified train that
-// contains its expand merge (PIP-9). It returns the train's ID. The assignment is the next sequence number after every
-// train, finished or running, so no train holds both phases. It is durable and idempotent by change: the assign row
-// is authoritative, and the schedule's list is a cache. A standing assignment never moves to another expand merge; one
-// that no longer stands (its train was skipped or aborted, or is a probe or a replacement) is assigned again. Each
-// assignment is audited. When the expand merge is not in a qualified train yet, including while it is in a running
-// one, the merge is queued for the next train and the error is [ErrExpandNotQualified].
-func (s *Service) AssignContractTrain(ctx context.Context, repo forge.RepoID, change, expandMergeSHA string) (string, error) {
+// contains its expand merge (PIP-9). It returns the train's ID. The change is contract.Change, and its declaration
+// must be a valid contract-phase declaration of the same migration as the expand record, in another change and pull
+// request than the expand's; anything else is [ErrExpandMergeUnbound]. The assignment is the next sequence number
+// after every train, finished or running, so no train holds both phases. It is durable and idempotent by change: the
+// assign row is authoritative, and the schedule's list is a cache. A standing assignment never moves to another expand
+// merge; one that no longer stands (its train was skipped or aborted, or is a probe or a replacement) is assigned
+// again. Each assignment is audited. When the expand merge is not in a qualified train yet, including while it is in a
+// running one, the merge is queued for the next train and the error is [ErrExpandNotQualified]. Before anything else
+// the contract declaration is checked and the merge is bound to the expand change's record through Verify's merge
+// record, even for a standing assignment: an unbound merge is [ErrExpandMergeUnbound], one Verify has not recorded yet
+// is [ErrExpandNotMerged], and neither queues or writes anything.
+func (s *Service) AssignContractTrain(ctx context.Context, repo forge.RepoID, contract nonswitch.Declaration, expand nonswitch.Record, expandMergeSHA string) (string, error) {
+	change := contract.Change
 	if !validID(change) || !commitSHA.MatchString(expandMergeSHA) {
 		return "", errors.New("union: a change ID and a full expand merge commit are required")
+	}
+	if err := checkContractOf(contract, expand); err != nil {
+		return "", err
+	}
+	if err := s.bindExpandMerge(ctx, repo, expand, expandMergeSHA); err != nil {
+		return "", err
 	}
 	for range maxAssignTries {
 		train, err := s.assignOnce(ctx, repo, change, expandMergeSHA)
@@ -167,6 +221,24 @@ func (s *Service) AssignContractTrain(ctx context.Context, repo forge.RepoID, ch
 		}
 	}
 	return "", fmt.Errorf("assign a contract train: %w", store.ErrConflict)
+}
+
+// checkContractOf says the contract declaration is the contract phase of the expand record's migration, in another
+// change and pull request (PIP-9, SEC-1). Its messages are fixed text.
+func checkContractOf(contract nonswitch.Declaration, expand nonswitch.Record) error {
+	unbound := func(what string) error { return fmt.Errorf("%w: %s", ErrExpandMergeUnbound, what) }
+	em := expand.Declaration.Migration
+	switch {
+	case contract.Validate() != nil:
+		return unbound("the contract declaration is invalid")
+	case contract.Migration == nil || contract.Migration.Phase != nonswitch.PhaseContract:
+		return unbound("the declaration is not a contract-phase declaration")
+	case em == nil || contract.Migration.ID != em.ID:
+		return unbound("the contract is of another migration than the expand")
+	case contract.PR == expand.PR || contract.Change == expand.Change:
+		return unbound("the contract is the expand change")
+	}
+	return nil
 }
 
 func (s *Service) assignOnce(ctx context.Context, repo forge.RepoID, change, merge string) (string, error) {
@@ -358,8 +430,13 @@ func (s *Service) writeAssignment(ctx context.Context, repo forge.RepoID, sched 
 		if n := len(sched.ContractAssignments) - MaxAssignments; n > 0 {
 			sched.ContractAssignments = slices.Clone(sched.ContractAssignments[n:])
 		}
+		// A change has one expand merge, so its unresolved entries for any merge are dropped: a leftover would force
+		// every later train to contain that merge and would hold a MaxExpand slot. Its resolved entry for the assigned
+		// merge is dropped too, because this transaction writes that merge's expand row (above, when it is missing),
+		// and that row is the durable evidence. Its resolved entries for other merges stay: they are the evidence
+		// resolvedExpand reads and the ErrCorrupt tripwire for a lost expand row.
 		sched.ExpandPending = slices.DeleteFunc(sched.ExpandPending, func(e expandEntry) bool {
-			return e.Change == rec.Change && e.ExpandMerge == rec.ExpandMerge
+			return e.Change == rec.Change && (e.Train == "" || e.ExpandMerge == rec.ExpandMerge)
 		})
 		sched.normalize()
 		sched.V = payloadVersion
@@ -398,7 +475,19 @@ func (s *Service) appendAssigned(ctx context.Context, tx store.Txn, repo forge.R
 
 // queueExpand queues the expand merge for the next train, once, and says it is not qualified yet.
 func (s *Service) queueExpand(ctx context.Context, repo forge.RepoID, sched scheduleRow, held heldRow, change, merge string) error {
+	// The latest request for a change wins, and queueExpand runs only when no assignment stands.
+	before := len(sched.ExpandPending)
+	sched.ExpandPending = slices.DeleteFunc(sched.ExpandPending, func(e expandEntry) bool {
+		return e.Change == change && e.Train == "" && e.ExpandMerge != merge
+	})
+	dropped := len(sched.ExpandPending) != before
 	if slices.ContainsFunc(sched.ExpandPending, func(e expandEntry) bool { return e.Change == change && e.ExpandMerge == merge }) {
+		if !dropped {
+			return ErrExpandNotQualified
+		}
+		if err := s.writeSchedule(ctx, repo, sched, held); err != nil {
+			return err
+		}
 		return ErrExpandNotQualified
 	}
 	if sched.unresolvedExpand() >= s.cfg.MaxExpand {
@@ -446,10 +535,19 @@ func (s *Service) writeSchedule(ctx context.Context, repo forge.RepoID, sched sc
 // loads the train through [Service.loadTrain] and asks the forge whether it contains the merge, at the manifest's
 // exact source. A bound train the forge does not confirm is [ErrExpandUnproven], which is retryable. A blocked train,
 // a probe or a replacement that contains the merge is not evidence. With none, Train is empty, and nonswitch stays pending.
+// [ErrExpandNotMerged] means Verify has not recorded the expand merge yet. A NonswitchInputs adapter must treat it as no
+// expand evidence (a nil Expand, so nonswitch reports Pending and asks to ship the expand in a train), not as a read
+// failure, while still bounding how long it waits on a PR that cannot merge.
+// First, the merge must be Verify's recorded merge of rec.PR, at rec.HeadSHA, with the factory's pass, and rec must be
+// an expand-phase record of this forge and repo: otherwise it is [ErrExpandMergeUnbound], or [ErrExpandNotMerged] when
+// Verify has no merge record yet. Nothing is written for either.
 func (s *Service) ExpandEvidence(ctx context.Context, repo forge.RepoID, rec nonswitch.Record, mergeSHA string) (nonswitch.ExpandEvidence, error) {
 	ev := nonswitch.ExpandEvidence{Record: rec, MergeSHA: mergeSHA}
 	if !commitSHA.MatchString(mergeSHA) {
 		return ev, errors.New("union: a full expand merge commit is required")
+	}
+	if err := s.bindExpandMerge(ctx, repo, rec, mergeSHA); err != nil {
+		return ev, err
 	}
 	for range maxAssignTries {
 		var sched scheduleRow

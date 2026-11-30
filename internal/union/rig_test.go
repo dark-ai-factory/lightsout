@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"log/slog"
 	"maps"
@@ -30,11 +32,14 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge/fake"
 	"github.com/elliott-davis/lightsout/internal/forge/gittree"
 	"github.com/elliott-davis/lightsout/internal/intake"
+	"github.com/elliott-davis/lightsout/internal/nonswitch"
+	"github.com/elliott-davis/lightsout/internal/review"
 	"github.com/elliott-davis/lightsout/internal/runrecord"
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/memstore"
 	"github.com/elliott-davis/lightsout/internal/store/storetest"
 	"github.com/elliott-davis/lightsout/internal/union"
+	"github.com/elliott-davis/lightsout/internal/verify"
 )
 
 const forgeName = "github"
@@ -595,12 +600,114 @@ type rig struct {
 	pager    *fakePager
 	changes  *fakeChanges
 	inv      *fakeInverses
+	merges   *fakeMerges
 	svc      *union.Service
 	logs     *bytes.Buffer
 	cfg      union.Config
 
 	feats map[string]*feature
 	flags map[string]string
+
+	expandMu  sync.Mutex
+	expandPRs map[string]int
+}
+
+// mergeKey is a pull request of a repository.
+type mergeKey struct {
+	repo forge.RepoID
+	pr   int
+}
+
+// fakeMerges is Verify's merge record, by repository and pull request number.
+type fakeMerges struct {
+	mu    sync.Mutex
+	by    map[mergeKey]verify.MergeRecord
+	err   error
+	calls int
+}
+
+func (f *fakeMerges) MergedPullRequest(_ context.Context, repo forge.RepoID, n int) (verify.MergeRecord, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	rec, ok := f.by[mergeKey{repo, n}]
+	return rec, ok, f.err
+}
+
+func (f *fakeMerges) put(repo forge.RepoID, pr int, rec verify.MergeRecord) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.by[mergeKey{repo, pr}] = rec
+}
+
+func (f *fakeMerges) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeMerges) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
+// expandFor is the expand change's record of the merge. Each distinct merge gets a stable pull request, and Verify's
+// record of that pull request names the merge, a head of its own and the factory's pass.
+func (r *rig) expandFor(merge string) nonswitch.Record {
+	r.expandMu.Lock()
+	pr, ok := r.expandPRs[merge]
+	if !ok {
+		pr = 100 + len(r.expandPRs)
+		r.expandPRs[merge] = pr
+	}
+	r.expandMu.Unlock()
+	sum := sha256.Sum256([]byte("head:" + merge))
+	head := hex.EncodeToString(sum[:])[:40]
+	r.merges.put(r.repo, pr, verify.MergeRecord{Head: head, Commit: merge, At: r.now(), HadPass: true})
+	base := sha256.Sum256([]byte("base:" + merge))
+	return sealed(nonswitch.Record{
+		Forge: forgeName, Repo: r.repo, Change: fmt.Sprintf("expand-%d", pr), PR: pr, HeadSHA: head,
+		CandidateSHA: merge, BaselineSHA: hex.EncodeToString(base[:])[:40],
+		Declaration: validDeclaration(fmt.Sprintf("expand-%d", pr), pr, nonswitch.PhaseExpand),
+		Disposition: nonswitch.Pass, Generation: 1,
+	})
+}
+
+// validDeclaration is a valid declaration of the migration m1 in the phase.
+func validDeclaration(change string, pr int, phase nonswitch.Phase) nonswitch.Declaration {
+	return nonswitch.Declaration{
+		Change: change, PR: pr, Category: nonswitch.CategorySchema,
+		Rationale: "adds a column; a column cannot sit behind a switch",
+		Paths:     []string{"db/migrations/**"},
+		Effects:   []string{"orders gains a nullable column"},
+		Callers:   []string{"svc-a"}, RolloutOrder: []string{"svc-a"},
+		Recovery:  nonswitch.Recovery{Kind: nonswitch.RecoveryRollback, Steps: []string{"drop the column"}},
+		Migration: &nonswitch.Migration{ID: "m1", Phase: phase},
+	}
+}
+
+// sealed sets the record's declaration digest and approval revision from its other fields.
+func sealed(rec nonswitch.Record) nonswitch.Record {
+	rec.DeclarationDigest = rec.Declaration.Digest()
+	rec.ApprovalRevision = review.ApprovalManifest{
+		Forge: rec.Forge, Repo: string(rec.Repo), PR: rec.PR, Generation: rec.Generation, HeadSHA: rec.HeadSHA,
+		ImpactRevision: rec.ImpactRevision, RecoveryRevision: rec.RecoveryRevision, Callers: rec.Declaration.Callers,
+		RolloutOrder: rec.Declaration.RolloutOrder,
+	}.Digest()
+	return rec
+}
+
+// contractFor is a valid contract-phase declaration of the migration m1 for the change, in a pull request of its own.
+func contractFor(change string) nonswitch.Declaration {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(change))
+	return validDeclaration(change, 5000+int(h.Sum32()%1000), nonswitch.PhaseContract)
+}
+
+// assign assigns the change a contract train after the merge, whose expand record Verify recorded.
+func (r *rig) assign(ctx context.Context, change, merge string) (string, error) {
+	return r.svc.AssignContractTrain(ctx, r.repo, contractFor(change), r.expandFor(merge), merge)
 }
 
 func (r *rig) now() time.Time { return r.clock.Now().UTC() }
@@ -642,7 +749,10 @@ func newRig(t *testing.T) *rig {
 
 func newRigWith(t *testing.T, o rigOpts) *rig {
 	t.Helper()
-	r := &rig{t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}, feats: map[string]*feature{}, flags: baseFlags()}
+	r := &rig{
+		t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}, feats: map[string]*feature{}, flags: baseFlags(),
+		merges: &fakeMerges{by: map[mergeKey]verify.MergeRecord{}}, expandPRs: map[string]int{},
+	}
 	var err error
 	if o.store != nil {
 		r.st = o.store(t, r.clock.Now)
@@ -684,7 +794,7 @@ func newRigWith(t *testing.T, o rigOpts) *rig {
 	deps := union.Deps{
 		Store: r.st, Repos: staticRepos{string(r.repo)}, Accepted: r.accepted, Plans: r.plans, Candidates: r.cands, Ancestry: r.anc,
 		Policies: r.pol, Cadence: r.cad, Trees: r.trees, Verifier: r.ver, Dispatcher: r.disp, Results: r.results, Halt: r.halt,
-		Forge: r.fg, Costs: r.costs, Pager: r.pager, Changes: r.changes, Inverses: r.inv, Rand: newCounterRand(),
+		Forge: r.fg, Merges: r.merges, Costs: r.costs, Pager: r.pager, Changes: r.changes, Inverses: r.inv, Rand: newCounterRand(),
 	}
 	if o.noCosts {
 		deps.Costs = nil
@@ -704,7 +814,7 @@ func (r *rig) deps() union.Deps {
 	return union.Deps{
 		Store: r.st, Repos: staticRepos{string(r.repo)}, Accepted: r.accepted, Plans: r.plans, Candidates: r.cands, Ancestry: r.anc,
 		Policies: r.pol, Cadence: r.cad, Trees: r.trees, Verifier: r.ver, Dispatcher: r.disp, Results: r.results, Halt: r.halt,
-		Forge: r.fg, Costs: r.costs, Pager: r.pager, Changes: r.changes, Inverses: r.inv, Rand: newCounterRand(),
+		Forge: r.fg, Merges: r.merges, Costs: r.costs, Pager: r.pager, Changes: r.changes, Inverses: r.inv, Rand: newCounterRand(),
 	}
 }
 

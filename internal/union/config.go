@@ -122,7 +122,9 @@ type Deps struct {
 	Results    Results
 	Halt       Halt
 	Forge      Forge
-	Costs      Costs
+	// Merges binds an expand merge to the expand change's record (PIP-9).
+	Merges Merges
+	Costs  Costs
 	// Pager is required: a line stop pages the owner (REC-4).
 	Pager Pager
 	// Changes and Inverses are optional: without them an unflagged recovery stops with changes-unavailable or
@@ -162,6 +164,7 @@ func New(d Deps, cfg Config) (*Service, error) {
 		{"results", d.Results == nil},
 		{"halt", d.Halt == nil},
 		{"forge", d.Forge == nil},
+		{"merges", d.Merges == nil},
 		{"pager", d.Pager == nil},
 		{"clock", cfg.Clock == nil},
 		{"logger", cfg.Logger == nil},

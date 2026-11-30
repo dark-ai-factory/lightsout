@@ -175,7 +175,7 @@ with no such manifest is an error, never qualified (`TestTrain_ZeroMatrixRowIsNe
 ## Ports
 
 `Accepted` (`*acceptance.Service`), `Plans` (`*intake.Service`), `Candidates`, `Ancestry`, `Policies`, `Cadence`, `Dispatcher`, `Results`, `Halt`
-(`*halt.Gate`), `Forge`, `Costs` (`*cost.Meter`, optional), `Pager` (**required** since WI-27: a line stop pages the owner), `Changes` and `Inverses` (optional,
+(`*halt.Gate`), `Forge`, `Merges` (`*verify.Verifier`, **required** since WI-26hc: the merge record of an expand change), `Costs` (`*cost.Meter`, optional), `Pager` (**required** since WI-27: a line stop pages the owner), `Changes` and `Inverses` (optional,
 recovery.md), `Rand` (optional, nil is `crypto/rand`), `RepoSource`, `candidate.TreeReader` and `candidate.ArtifactVerifier`. `New`
 refuses a nil required dependency.
 
@@ -249,7 +249,13 @@ refuses a nil required dependency.
     set of values is the release defaults, not all-on). It is consumed when its train finishes qualified or blocked, or when the candidate
     rejects it (step 7), even if that train then aborts. An abort for any other reason never consumes it. `Qualified(manifest)` is true only for the exact manifest of a qualified train, re-read and decoded from its row, so a
     configuration no train ran as its exact one, one feature alone, say, is never qualified (PIP-5).
-14. **Expand before contract (PIP-9).** `AssignContractTrain` assigns the next sequence after every finished or running train, only when
+14. **Expand before contract (PIP-9).** Both `ExpandEvidence` and `AssignContractTrain` first bind the merge to the expand change's record
+    through Verify's own merge record (`Merges`, never forge or commit text). The record must be a well-formed expand record (nonswitch's `CheckExpand`: a passing, valid, digest- and approval-consistent
+    expand-phase record of its own change and PR) of this forge and repository, and `AssignContractTrain` also receives the contract change's declaration, which
+    must be a valid contract-phase declaration of the same migration, in another change and PR. Verify must have recorded the merge as the merged commit of the record's PR, at the record's head and candidate, with the factory's pass.
+    A merge Verify has not recorded yet is `ErrExpandNotMerged`; it is also the answer for a PR that closed unmerged or that Verify does not know, so it is retryable only while the PR can still merge, and callers must bound their retries. Callers feeding nonswitch must map it to "no expand evidence yet" (Pending), not to an error. Any other mismatch is `ErrExpandMergeUnbound`, which is final.
+    Nothing is queued or written before the bind passes, even for a standing assignment. An assignment drops the unresolved queue entries of its change and its resolved entry for the assigned merge, whose expand row the same transaction writes. The change's resolved entries for other merges are evidence and stay,
+    and a change holds at most one unresolved queued merge: the latest request wins. `AssignContractTrain` assigns the next sequence after every finished or running train, only when
     the expand merge is contained in a qualified train; otherwise the merge is queued, the next train carries it, and the error is
     `ErrExpandNotQualified` (also while the merge is in a running train). A probe or a replacement is no evidence of an expand (a train of a
     recovery holds no change, and a replacement does not resolve a queued merge). A train that starts checks that an assignment for it names a
@@ -319,11 +325,13 @@ subject of each repository whose `After` has passed or that has no schedule row 
   deletes a corrupt `expand` or `assign` row with store tooling. Deleting an expand row also requires deleting every assign row whose `expand_merge` is that merge: `existing` refuses an assign row whose
   expand row is missing or names another train, so a rebind would otherwise leave those changes permanently `ErrCorrupt`. Those changes are then
   assigned again from scratch, with a new `contract-train-assigned` record and no `replaced_train`. The operator must first check that the deleted
-  assignments' contract trains have not already run with the change. Expand rows grow one per merge and assign rows one per change, like `qual` rows.
+  assignments' contract trains have not already run with the change. Expand rows grow one per merged-with-pass PR presented with a well-formed expand record, and assign rows one per change, like `qual` rows.
   Assignments and resolved queue entries written before WI-26h have no assign or expand row and are not migrated: a list-only assignment is
   assigned again, and a resolved entry whose train left the index is `ErrCorrupt`. That is acceptable because no production code wired
-  `internal/union` before WI-26h, so no such state exists. Binding an expand row is not audited (WI-26hb), and `ExpandEvidence` does not tie
-  `mergeSHA` to the expand record (WI-26hc, required before it is wired to untrusted input).
+  `internal/union` before WI-26h, so no such state exists. Binding an expand row is not audited (WI-26hb). The merge is bound to the record's PR, head
+  and pass (WI-26hc). The record's authenticity (the factory's persisted expand and contract records, given that the digest is unkeyed) and the
+  evaluator's check that the assignment's expand merge equals `ex.MergeSHA` are open in WI-26hca and are WI-26b preconditions: it must pass the factory's
+  persisted records, never caller text.
 - **The envelope digest is unkeyed.** It detects damage and a partial edit of a manifest row, not an attacker who can rewrite the manifest
   row, the train row and the digest together. Closing that needs a key the store does not hold (a signature by the factory) and is not in v1.
 - **The calendar reading.** "Working days" is Monday to Friday in UTC for an interval of a day or more. WI-26c: the user confirms it (time

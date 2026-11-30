@@ -28,7 +28,7 @@ func TestVerify_MergedPullRequest_WithPass(t *testing.T) { // PIP-3
 		}
 		r.tick(pr)
 		rec, ok, err := r.v.MergedPullRequest(t.Context(), r.repo, pr)
-		if err != nil || !ok || rec.Commit != cand || !rec.HadPass || rec.At.IsZero() {
+		if err != nil || !ok || rec.Commit != cand || rec.Head != m.HeadSHA || !rec.HadPass || rec.At.IsZero() {
 			t.Fatalf("MergedPullRequest = %+v, %v, %v; want the merge with a pass", rec, ok, err)
 		}
 	})

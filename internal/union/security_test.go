@@ -792,7 +792,7 @@ func TestTrain_RowCandidateMustMatchManifests(t *testing.T) { // PIP-5, PIP-9
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r, _ := oneFeatureTrain(t)
-			if _, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+			if _, err := r.assign(t.Context(), "c", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 				t.Fatal(err)
 			}
 			r.startTrain()

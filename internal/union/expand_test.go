@@ -23,6 +23,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/memstore"
 	"github.com/elliott-davis/lightsout/internal/union"
+	"github.com/elliott-davis/lightsout/internal/verify"
 )
 
 var expandMerge = sha(14)
@@ -39,10 +40,9 @@ func TestExpandEvidence_EarliestQualifiedNotBlocked(t *testing.T) { // PIP-9
 	t.Parallel()
 	r, a := oneFeatureTrain(t)
 	ctx := t.Context()
-	rec := nonswitch.Record{Change: "expand-change", PR: 7}
 	// Nothing qualified yet: no evidence, and no error.
-	ev, err := r.svc.ExpandEvidence(ctx, r.repo, rec, expandMerge)
-	if err != nil || ev.Train != "" || ev.Qualified || ev.Record.Change != "expand-change" || ev.MergeSHA != expandMerge {
+	ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge)
+	if err != nil || ev.Train != "" || ev.Qualified || ev.Record.Change != r.expandFor(expandMerge).Change || ev.MergeSHA != expandMerge {
 		t.Fatalf("evidence = %+v, %v", ev, err)
 	}
 	// t1 contains the merge and is blocked.
@@ -52,7 +52,7 @@ func TestExpandEvidence_EarliestQualifiedNotBlocked(t *testing.T) { // PIP-9
 	if t1.State != "blocked" {
 		t.Fatalf("t1 = %s", t1.State)
 	}
-	if ev, err = r.svc.ExpandEvidence(ctx, r.repo, rec, expandMerge); err != nil || ev.Train != "" || ev.Qualified {
+	if ev, err = r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge); err != nil || ev.Train != "" || ev.Qualified {
 		t.Errorf("a blocked train is evidence: %+v, %v", ev, err)
 	}
 	// t2 contains it too and qualifies: it is the answer.
@@ -64,16 +64,16 @@ func TestExpandEvidence_EarliestQualifiedNotBlocked(t *testing.T) { // PIP-9
 	if t2.State != "qualified" {
 		t.Fatalf("t2 = %s", t2.State)
 	}
-	ev, err = r.svc.ExpandEvidence(ctx, r.repo, rec, expandMerge)
+	ev, err = r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge)
 	if err != nil || ev.Train != t2.ID || ev.Qualification != t2.Legs["exact"] || !ev.Qualified {
 		t.Fatalf("evidence = %+v, %v; want the qualified train %s", ev, err, t2.ID)
 	}
 	// A commit that train does not contain is not covered by it.
 	r.anc.denyPair(sha(15), sha(3))
-	if ev, _ = r.svc.ExpandEvidence(ctx, r.repo, rec, sha(15)); ev.Train != "" {
+	if ev, _ = r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(sha(15)), sha(15)); ev.Train != "" {
 		t.Errorf("evidence for a commit the candidate lacks: %+v", ev)
 	}
-	if _, err = r.svc.ExpandEvidence(ctx, r.repo, rec, "main"); err == nil {
+	if _, err = r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), "main"); err == nil {
 		t.Error("a branch name was accepted as a merge")
 	}
 }
@@ -83,10 +83,10 @@ func TestExpand_PendingExpandTriggersTrain(t *testing.T) { // PIP-9
 	r := newRig(t)
 	ctx := t.Context()
 	// No feature at all: only an expand merge waiting.
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+	if _, err := r.assign(ctx, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 		t.Fatalf("err = %v, want ErrExpandNotQualified", err)
 	}
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+	if _, err := r.assign(ctx, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 		t.Fatalf("err = %v", err)
 	}
 	if n := len(r.sched().ExpandPending); n != 1 {
@@ -100,7 +100,7 @@ func TestExpand_PendingExpandTriggersTrain(t *testing.T) { // PIP-9
 		t.Errorf("train = %+v: with no feature every leg is the release defaults", v)
 	}
 	// While the merge is in a running train it is still not qualified.
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+	if _, err := r.assign(ctx, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 		t.Fatalf("err = %v while the train runs", err)
 	}
 	r.ci(allSuccess)
@@ -112,14 +112,14 @@ func TestExpand_PendingExpandTriggersTrain(t *testing.T) { // PIP-9
 		t.Errorf("expand queue = %+v, want the entry resolved by the train", e)
 	}
 	// Now the contract phase gets a train strictly later than the expand train.
-	assigned, err := r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge)
+	assigned, err := r.assign(ctx, "contract-change", expandMerge)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if assigned != "t:"+repoHex(r.repo)+":2" || assigned == done.ID {
 		t.Errorf("assigned = %q, want the train after %s", assigned, done.ID)
 	}
-	again, err := r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge)
+	again, err := r.assign(ctx, "contract-change", expandMerge)
 	if err != nil || again != assigned {
 		t.Errorf("assigning again = %q, %v: it is idempotent by change", again, err)
 	}
@@ -131,7 +131,7 @@ func TestExpand_PendingExpandTriggersTrain(t *testing.T) { // PIP-9
 	}
 	// An unqualified expand merge elsewhere is not assigned, and a bad input is refused.
 	for _, bad := range []struct{ change, sha string }{{"", expandMerge}, {"c", "main"}, {"c", ""}} {
-		if _, err = r.svc.AssignContractTrain(ctx, r.repo, bad.change, bad.sha); err == nil || errors.Is(err, union.ErrExpandNotQualified) {
+		if _, err = r.assign(ctx, bad.change, bad.sha); err == nil || errors.Is(err, union.ErrExpandNotQualified) {
 			t.Errorf("AssignContractTrain(%q, %q) = %v", bad.change, bad.sha, err)
 		}
 	}
@@ -147,7 +147,7 @@ func TestAssignContractTrain_RefusesSameOrUnqualifiedExpandTrain(t *testing.T) {
 		t.Fatalf("state = %s", v.State)
 	}
 	// The only train that contains the expand merge is blocked: no assignment, and the merge waits.
-	train, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	train, err := r.assign(ctx, "c1", expandMerge)
 	if !errors.Is(err, union.ErrExpandNotQualified) || train != "" {
 		t.Fatalf("assigned %q, %v to a change whose expand train is blocked", train, err)
 	}
@@ -163,7 +163,7 @@ func TestAssignContractTrain_RefusesSameOrUnqualifiedExpandTrain(t *testing.T) {
 	if q.State != "qualified" {
 		t.Fatalf("state = %s", q.State)
 	}
-	train, err = r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	train, err = r.assign(ctx, "c1", expandMerge)
 	if err != nil || train == q.ID || !strings.HasSuffix(train, ":3") {
 		t.Fatalf("assigned %q, %v; want a train after %s", train, err, q.ID)
 	}
@@ -171,7 +171,7 @@ func TestAssignContractTrain_RefusesSameOrUnqualifiedExpandTrain(t *testing.T) {
 	r.clock.Advance(2 * time.Hour)
 	r.mustReread()
 	r.wantState(3, "skipped")
-	next, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	next, err := r.assign(ctx, "c1", expandMerge)
 	if err != nil || !strings.HasSuffix(next, ":4") {
 		t.Errorf("reassigned = %q, %v, want train 4", next, err)
 	}
@@ -181,7 +181,7 @@ func TestAssignContractTrain_RefusesSameOrUnqualifiedExpandTrain(t *testing.T) {
 	r.ci(allSuccess)
 	r.mustReread()
 	r.wantState(4, "running")
-	if kept, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge); err != nil || kept != next {
+	if kept, err := r.assign(ctx, "c1", expandMerge); err != nil || kept != next {
 		t.Errorf("assignment of a train that ran = %q, %v, want %q", kept, err, next)
 	}
 }
@@ -223,7 +223,7 @@ func evictTrain1(t *testing.T, r *rig) trainView {
 	ctx := t.Context()
 	a := r.newFeature("a", "featA")
 	b := r.newFeature("b", "featB")
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+	if _, err := r.assign(ctx, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 		t.Fatalf("err = %v, want ErrExpandNotQualified", err)
 	}
 	r.pass(a, "run-a")
@@ -255,17 +255,17 @@ func TestExpand_EvidenceSurvivesIndexEviction(t *testing.T) { // PIP-9
 	r := newRig(t)
 	ctx := t.Context()
 	v1 := evictTrain1(t, r)
-	ev, err := r.svc.ExpandEvidence(ctx, r.repo, nonswitch.Record{Change: "expand-change", PR: 7}, expandMerge)
+	ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge)
 	if err != nil || !ev.Qualified || ev.Train != v1.ID || ev.Qualification != v1.Legs["exact"] {
 		t.Fatalf("evidence = %+v, %v; want train 1 %s", ev, err, v1.ID)
 	}
 	// The contract change is assigned after it, though the index no longer holds the expand train.
-	train, err := r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge)
+	train, err := r.assign(ctx, "contract-change", expandMerge)
 	if err != nil || train != trainID(r, r.sched().Seq+1) {
 		t.Fatalf("assigned %q, %v", train, err)
 	}
 	// And still, once the change is assigned and the queue entry is gone.
-	ev, err = r.svc.ExpandEvidence(ctx, r.repo, nonswitch.Record{Change: "expand-change", PR: 7}, expandMerge)
+	ev, err = r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge)
 	if err != nil || !ev.Qualified || ev.Train != v1.ID {
 		t.Errorf("evidence after the assignment = %+v, %v", ev, err)
 	}
@@ -278,7 +278,7 @@ func TestTrain_EvictedExpandTrainIsNotBothPhases(t *testing.T) { // PIP-9
 	a := r.newFeature("a", "featA")
 	r.pass(a, "run-a")
 	r.ci(allSuccess)
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "c", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+	if _, err := r.assign(ctx, "c", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 		t.Fatal(err)
 	}
 	r.startTrain()
@@ -286,7 +286,7 @@ func TestTrain_EvictedExpandTrainIsNotBothPhases(t *testing.T) { // PIP-9
 	if v1.State != "qualified" {
 		t.Fatalf("train 1 = %s", v1.State)
 	}
-	assigned, err := r.svc.AssignContractTrain(ctx, r.repo, "c", expandMerge)
+	assigned, err := r.assign(ctx, "c", expandMerge)
 	if err != nil || assigned != trainID(r, 2) {
 		t.Fatalf("assigned %q, %v", assigned, err)
 	}
@@ -319,11 +319,11 @@ func TestExpand_ResolvedEntriesDoNotFillQueue(t *testing.T) { // PIP-9
 	merge := func(i int) string { return fmt.Sprintf("%040x", i) }
 	r.anc.denyPair(merge(3), sha(3)) // no train contains the third merge
 	for i := 1; i <= 2; i++ {
-		if _, err := r.svc.AssignContractTrain(ctx, r.repo, fmt.Sprintf("c%d", i), merge(i)); !errors.Is(err, union.ErrExpandNotQualified) {
+		if _, err := r.assign(ctx, fmt.Sprintf("c%d", i), merge(i)); !errors.Is(err, union.ErrExpandNotQualified) {
 			t.Fatalf("queue %d: %v", i, err)
 		}
 	}
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "c3", merge(3)); !errors.Is(err, union.ErrExpandFull) {
+	if _, err := r.assign(ctx, "c3", merge(3)); !errors.Is(err, union.ErrExpandFull) {
 		t.Fatalf("a third waiting merge: err = %v, want ErrExpandFull", err)
 	}
 	r.startTrain()
@@ -332,7 +332,7 @@ func TestExpand_ResolvedEntriesDoNotFillQueue(t *testing.T) { // PIP-9
 		t.Fatalf("train = %s", v.State)
 	}
 	// Both are resolved now: they wait for nothing, and the queue takes more.
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "c3", merge(3)); !errors.Is(err, union.ErrExpandNotQualified) {
+	if _, err := r.assign(ctx, "c3", merge(3)); !errors.Is(err, union.ErrExpandNotQualified) {
 		t.Errorf("after the train resolved the queue: err = %v, want the merge queued", err)
 	}
 }
@@ -344,7 +344,7 @@ func TestExpand_ResolvedEntriesAreBounded(t *testing.T) { // PIP-9
 	n := union.MaxResolvedExpand + 20
 	merge := func(i int) string { return fmt.Sprintf("%040x", i) }
 	for i := 1; i <= n; i++ {
-		if _, err := r.svc.AssignContractTrain(ctx, r.repo, fmt.Sprintf("c%d", i), merge(i)); !errors.Is(err, union.ErrExpandNotQualified) {
+		if _, err := r.assign(ctx, fmt.Sprintf("c%d", i), merge(i)); !errors.Is(err, union.ErrExpandNotQualified) {
 			t.Fatalf("queue %d: %v", i, err)
 		}
 	}
@@ -405,7 +405,6 @@ func outrunTrain1(t *testing.T, r *rig, v1 trainView) {
 
 func TestExpandEvidence_StableAcrossEviction(t *testing.T) { // PIP-9
 	t.Parallel()
-	rec := nonswitch.Record{Change: "expand-change", PR: 7}
 	tests := map[string]func(t *testing.T, r *rig, a *feature) (v1 trainView, before func() string){
 		"before assignment": func(t *testing.T, r *rig, _ *feature) (trainView, func() string) {
 			t.Helper()
@@ -413,7 +412,7 @@ func TestExpandEvidence_StableAcrossEviction(t *testing.T) { // PIP-9
 			r.ci(allSuccess)
 			v1 := r.finishTrain()
 			// The first lookup binds the merge to train 1 for good.
-			ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge)
+			ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge)
 			if err != nil || ev.Train != v1.ID {
 				t.Fatalf("evidence = %+v, %v", ev, err)
 			}
@@ -421,7 +420,7 @@ func TestExpandEvidence_StableAcrossEviction(t *testing.T) { // PIP-9
 		},
 		"queued merge": func(t *testing.T, r *rig, _ *feature) (trainView, func() string) {
 			t.Helper()
-			if _, err := r.svc.AssignContractTrain(t.Context(), r.repo, "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+			if _, err := r.assign(t.Context(), "contract-change", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 				t.Fatal(err)
 			}
 			r.startTrain()
@@ -433,7 +432,7 @@ func TestExpandEvidence_StableAcrossEviction(t *testing.T) { // PIP-9
 			r.startTrain()
 			r.ci(allSuccess)
 			v1 := r.finishTrain()
-			train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "contract-change", expandMerge)
+			train, err := r.assign(t.Context(), "contract-change", expandMerge)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -447,7 +446,7 @@ func TestExpandEvidence_StableAcrossEviction(t *testing.T) { // PIP-9
 			v1, assigned := setup(t, r, a)
 			outrunTrain1(t, r, v1)
 			for range 2 {
-				ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge)
+				ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge)
 				if err != nil || !ev.Qualified || ev.Train != v1.ID || ev.Qualification != v1.Legs["exact"] {
 					t.Fatalf("evidence = %+v, %v; want train 1 %s and its exact manifest", ev, err, v1.ID)
 				}
@@ -456,7 +455,7 @@ func TestExpandEvidence_StableAcrossEviction(t *testing.T) { // PIP-9
 				}
 			}
 			if got := assigned(); got != "" {
-				again, err := r.svc.AssignContractTrain(t.Context(), r.repo, "contract-change", expandMerge)
+				again, err := r.assign(t.Context(), "contract-change", expandMerge)
 				if err != nil || again != got {
 					t.Errorf("assigning again = %q, %v, want %q", again, err, got)
 				}
@@ -469,12 +468,12 @@ func TestAssignContractTrain_IdempotentPastAssignmentCap(t *testing.T) { // PIP-
 	t.Parallel()
 	r, v1 := qualifyTrain1(t)
 	ctx := t.Context()
-	first, err := r.svc.AssignContractTrain(ctx, r.repo, "c-first", expandMerge)
+	first, err := r.assign(ctx, "c-first", expandMerge)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range union.MaxAssignments {
-		if _, err = r.svc.AssignContractTrain(ctx, r.repo, fmt.Sprintf("c-%d", i), expandMerge); err != nil {
+		if _, err = r.assign(ctx, fmt.Sprintf("c-%d", i), expandMerge); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -495,7 +494,7 @@ func TestAssignContractTrain_IdempotentPastAssignmentCap(t *testing.T) { // PIP-
 		t.Fatalf("train = %s, want the assigned %s", v2.ID, first)
 	}
 	records := len(r.audits("contract-train-assigned"))
-	again, err := r.svc.AssignContractTrain(ctx, r.repo, "c-first", expandMerge)
+	again, err := r.assign(ctx, "c-first", expandMerge)
 	if err != nil || again != first || again != trainID(r, v1.Seq+1) {
 		t.Errorf("assigning again = %q, %v, want %q", again, err, first)
 	}
@@ -529,7 +528,7 @@ func TestAssignContractTrain_DamagedAssignRowIsCorrupt(t *testing.T) { // PIP-9,
 			t.Parallel()
 			r, _ := qualifyTrain1(t)
 			if name != "no expand row" {
-				if _, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c1", expandMerge); err != nil {
+				if _, err := r.assign(t.Context(), "c1", expandMerge); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -538,7 +537,7 @@ func TestAssignContractTrain_DamagedAssignRowIsCorrupt(t *testing.T) { // PIP-9,
 			if name == "no expand row" {
 				merge = sha(13)
 			}
-			train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c1", merge)
+			train, err := r.assign(t.Context(), "c1", merge)
 			if !errors.Is(err, union.ErrCorrupt) || train != "" {
 				t.Errorf("assigned %q, %v, want ErrCorrupt", train, err)
 			}
@@ -550,13 +549,13 @@ func TestAssignContractTrain_TrainBeyondScheduleIsCorrupt(t *testing.T) { // PIP
 	t.Parallel()
 	r, _ := qualifyTrain1(t)
 	ctx := t.Context()
-	if train, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge); err != nil || train != trainID(r, 2) {
+	if train, err := r.assign(ctx, "c1", expandMerge); err != nil || train != trainID(r, 2) {
 		t.Fatalf("assigned %q, %v", train, err)
 	}
 	audits := len(r.audits("contract-train-assigned"))
 	r.tamper(assignRowOf(r, "c1"), func(m jsonObject) { m.set("train", trainID(r, 9)) })
 	before, _ := r.rowRaw(assignRowOf(r, "c1"))
-	train, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	train, err := r.assign(ctx, "c1", expandMerge)
 	if !errors.Is(err, union.ErrCorrupt) || train != "" {
 		t.Fatalf("assigned %q, %v, want ErrCorrupt", train, err)
 	}
@@ -585,7 +584,7 @@ func TestAssignContractTrain_ConcurrentBindWrongManifestIsCorrupt(t *testing.T) 
 			r.plant(expandRowOf(r, expandMerge), map[string]any{"v": 1, "merge": expandMerge, "seq": 1, "train": trainID(r, 1), "manifest": digest(5)})
 		})
 	})
-	train, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	train, err := r.assign(ctx, "c1", expandMerge)
 	if !errors.Is(err, union.ErrCorrupt) || train != "" {
 		t.Fatalf("assigned %q, %v, want ErrCorrupt", train, err)
 	}
@@ -601,7 +600,7 @@ func TestAssignContractTrain_ConcurrentBindWrongManifestIsCorrupt(t *testing.T) 
 	}
 	// Control: no hook, a normal assignment.
 	r2, _ := qualifyTrain1(t)
-	if train, err := r2.svc.AssignContractTrain(ctx, r2.repo, "c1", expandMerge); err != nil || train != trainID(r2, 2) {
+	if train, err := r2.assign(ctx, "c1", expandMerge); err != nil || train != trainID(r2, 2) {
 		t.Errorf("control assigned %q, %v", train, err)
 	}
 }
@@ -611,13 +610,13 @@ func TestAssignContractTrain_AnotherExpandMerge(t *testing.T) { // PIP-9
 	r, v1 := qualifyTrain1(t)
 	ctx := t.Context()
 	m2 := sha(13)
-	first, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	first, err := r.assign(ctx, "c1", expandMerge)
 	if err != nil || first != trainID(r, 2) {
 		t.Fatalf("assigned %q, %v", first, err)
 	}
 	// A standing assignment never moves to another expand merge.
 	r.anc.denyPair(m2, v1.Candidate.SHA)
-	if train, aerr := r.svc.AssignContractTrain(ctx, r.repo, "c1", m2); aerr == nil || errors.Is(aerr, union.ErrCorrupt) || errors.Is(aerr, union.ErrExpandNotQualified) || train != "" {
+	if train, aerr := r.assign(ctx, "c1", m2); aerr == nil || errors.Is(aerr, union.ErrCorrupt) || errors.Is(aerr, union.ErrExpandNotQualified) || train != "" {
 		t.Fatalf("assigned %q, %v for another expand merge, want the plain refusal", train, aerr)
 	}
 	if got := r.sched().ContractAssignments; len(got) != 1 || got[0].Train != first {
@@ -627,11 +626,11 @@ func TestAssignContractTrain_AnotherExpandMerge(t *testing.T) { // PIP-9
 	r.clock.Advance(2 * time.Hour)
 	r.mustReread()
 	r.wantState(2, "skipped")
-	if train, aerr := r.svc.AssignContractTrain(ctx, r.repo, "c1", m2); !errors.Is(aerr, union.ErrExpandNotQualified) || train != "" {
+	if train, aerr := r.assign(ctx, "c1", m2); !errors.Is(aerr, union.ErrExpandNotQualified) || train != "" {
 		t.Fatalf("assigned %q, %v before M2 has evidence", train, aerr)
 	}
 	r.anc.allowPair(m2, v1.Candidate.SHA)
-	next, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", m2)
+	next, err := r.assign(ctx, "c1", m2)
 	if err != nil || next != trainID(r, 3) {
 		t.Fatalf("reassigned %q, %v, want train 3", next, err)
 	}
@@ -647,7 +646,7 @@ func TestAssignContractTrain_ListEntryWithoutRowIgnored(t *testing.T) { // PIP-9
 	r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
 		m.set("contract_assignments", []any{map[string]any{"change": "c", "expand_merge": expandMerge, "expand_train": v1.ID, "train": trainID(r, 9)}})
 	})
-	train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge)
+	train, err := r.assign(t.Context(), "c", expandMerge)
 	if err != nil || train != trainID(r, 2) {
 		t.Fatalf("assigned %q, %v, want train 2: the list is a cache without a row", train, err)
 	}
@@ -660,7 +659,7 @@ func TestAssignContractTrain_DamagedAssignedTrainIsCorrupt(t *testing.T) { // PI
 	t.Parallel()
 	r, _ := qualifyTrain1(t)
 	ctx := t.Context()
-	train, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	train, err := r.assign(ctx, "c1", expandMerge)
 	if err != nil || train != trainID(r, 2) {
 		t.Fatalf("assigned %q, %v", train, err)
 	}
@@ -684,7 +683,7 @@ func TestAssignContractTrain_DamagedAssignedTrainIsCorrupt(t *testing.T) { // PI
 		t.Fatal("the assigned train has a single manifest")
 	}
 	r.tamper(manifestRowOf(r, other), func(m jsonObject) { m.set("digest", "sha256:"+strings.Repeat("1", 64)) })
-	if got, aerr := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge); !errors.Is(aerr, union.ErrCorrupt) || got != "" {
+	if got, aerr := r.assign(ctx, "c1", expandMerge); !errors.Is(aerr, union.ErrCorrupt) || got != "" {
 		t.Errorf("assigned %q, %v, want ErrCorrupt", got, aerr)
 	}
 }
@@ -696,24 +695,22 @@ func TestExpandEvidence_ProvesAncestry(t *testing.T) { // PIP-9, SEC-11
 		t.Helper()
 		r, v1 := qualifyTrain1(t)
 		r.anc.denyPair(x, v1.Candidate.SHA)
-		rec := nonswitch.Record{Change: "e", PR: 1}
 		// Control: nothing contains X.
-		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, x); err != nil || ev.Train != "" || ev.Qualified {
+		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(x), x); err != nil || ev.Train != "" || ev.Qualified {
 			t.Fatalf("control: evidence = %+v, %v", ev, err)
 		}
 		return r, v1
 	}
-	rec := nonswitch.Record{Change: "e", PR: 1}
 	t.Run("assignment list entry", func(t *testing.T) {
 		t.Parallel()
 		r, v1 := setup(t)
 		r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
 			m.set("contract_assignments", []any{map[string]any{"change": "c", "expand_merge": x, "expand_train": v1.ID, "train": trainID(r, 5)}})
 		})
-		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, x); err != nil || ev.Train != "" {
+		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(x), x); err != nil || ev.Train != "" {
 			t.Errorf("evidence = %+v, %v", ev, err)
 		}
-		if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", x); !errors.Is(err, union.ErrExpandNotQualified) || train != "" {
+		if train, err := r.assign(t.Context(), "c", x); !errors.Is(err, union.ErrExpandNotQualified) || train != "" {
 			t.Errorf("assigned %q, %v", train, err)
 		}
 	})
@@ -723,10 +720,10 @@ func TestExpandEvidence_ProvesAncestry(t *testing.T) { // PIP-9, SEC-11
 		r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
 			m.set("expand_pending", []any{map[string]any{"change": "c", "expand_merge": x, "train": v1.ID, "manifest": v1.Legs["exact"]}})
 		})
-		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, x); !errors.Is(err, union.ErrCorrupt) || ev.Train != "" || ev.Qualified {
+		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(x), x); !errors.Is(err, union.ErrCorrupt) || ev.Train != "" || ev.Qualified {
 			t.Errorf("evidence = %+v, %v, want ErrCorrupt", ev, err)
 		}
-		if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", x); !errors.Is(err, union.ErrCorrupt) || train != "" {
+		if train, err := r.assign(t.Context(), "c", x); !errors.Is(err, union.ErrCorrupt) || train != "" {
 			t.Errorf("assigned %q, %v, want ErrCorrupt: resolved with no expand row", train, err)
 		}
 	})
@@ -734,11 +731,11 @@ func TestExpandEvidence_ProvesAncestry(t *testing.T) { // PIP-9, SEC-11
 		t.Parallel()
 		r, v1 := setup(t)
 		r.plant(expandRowOf(r, x), map[string]any{"v": 1, "merge": x, "seq": 1, "train": v1.ID, "manifest": v1.Legs["exact"]})
-		ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, x)
+		ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(x), x)
 		if !errors.Is(err, union.ErrExpandUnproven) || errors.Is(err, union.ErrCorrupt) || ev.Train != "" {
 			t.Errorf("evidence = %+v, %v, want ErrExpandUnproven", ev, err)
 		}
-		train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", x)
+		train, err := r.assign(t.Context(), "c", x)
 		if !errors.Is(err, union.ErrExpandUnproven) || train != "" {
 			t.Errorf("assigned %q, %v, want ErrExpandUnproven", train, err)
 		}
@@ -750,7 +747,7 @@ func TestExpandEvidence_ProvesAncestry(t *testing.T) { // PIP-9, SEC-11
 		t.Parallel()
 		r, _ := qualifyTrain1(t)
 		r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) { m.first("finished").set("candidate", sha(9)) })
-		if _, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge); !errors.Is(err, union.ErrCorrupt) {
+		if _, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge); !errors.Is(err, union.ErrCorrupt) {
 			t.Errorf("err = %v, want ErrCorrupt", err)
 		}
 	})
@@ -760,8 +757,7 @@ func TestExpandEvidence_UnprovenIsRetryable(t *testing.T) { // PIP-9
 	t.Parallel()
 	r, v1 := qualifyTrain1(t)
 	ctx := t.Context()
-	rec := nonswitch.Record{Change: "e", PR: 1}
-	if ev, err := r.svc.ExpandEvidence(ctx, r.repo, rec, expandMerge); err != nil || ev.Train != v1.ID {
+	if ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge); err != nil || ev.Train != v1.ID {
 		t.Fatalf("evidence = %+v, %v", ev, err)
 	}
 	before, ok := r.rowRaw(expandRowOf(r, expandMerge))
@@ -769,14 +765,14 @@ func TestExpandEvidence_UnprovenIsRetryable(t *testing.T) { // PIP-9
 		t.Fatal("no expand row")
 	}
 	r.anc.denyPair(expandMerge, v1.Candidate.SHA)
-	if _, err := r.svc.ExpandEvidence(ctx, r.repo, rec, expandMerge); !errors.Is(err, union.ErrExpandUnproven) {
+	if _, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge); !errors.Is(err, union.ErrExpandUnproven) {
 		t.Errorf("err = %v, want ErrExpandUnproven", err)
 	}
-	if _, err := r.svc.AssignContractTrain(ctx, r.repo, "c", expandMerge); !errors.Is(err, union.ErrExpandUnproven) {
+	if _, err := r.assign(ctx, "c", expandMerge); !errors.Is(err, union.ErrExpandUnproven) {
 		t.Errorf("assign err = %v, want ErrExpandUnproven", err)
 	}
 	r.anc.allowPair(expandMerge, v1.Candidate.SHA)
-	if ev, err := r.svc.ExpandEvidence(ctx, r.repo, rec, expandMerge); err != nil || ev.Train != v1.ID {
+	if ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(expandMerge), expandMerge); err != nil || ev.Train != v1.ID {
 		t.Errorf("after the forge confirms: %+v, %v", ev, err)
 	}
 	after, _ := r.rowRaw(expandRowOf(r, expandMerge))
@@ -809,15 +805,14 @@ func TestExpandEvidence_DamagedExpandRowIsCorrupt(t *testing.T) { // PIP-9, SEC-
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r, _ := qualifyTrain1(t)
-			rec := nonswitch.Record{Change: "e", PR: 1}
-			if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge); err != nil || !ev.Qualified {
+			if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge); err != nil || !ev.Qualified {
 				t.Fatalf("evidence = %+v, %v", ev, err)
 			}
 			mut(r)
-			if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge); !errors.Is(err, union.ErrCorrupt) || ev.Train != "" {
+			if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge); !errors.Is(err, union.ErrCorrupt) || ev.Train != "" {
 				t.Errorf("ExpandEvidence = %+v, %v, want ErrCorrupt", ev, err)
 			}
-			if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge); !errors.Is(err, union.ErrCorrupt) || train != "" {
+			if train, err := r.assign(t.Context(), "c", expandMerge); !errors.Is(err, union.ErrCorrupt) || train != "" {
 				t.Errorf("AssignContractTrain = %q, %v, want ErrCorrupt", train, err)
 			}
 		})
@@ -843,7 +838,7 @@ func TestAssignContractTrain_StandingAssignmentRechecksExpandTrain(t *testing.T)
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r, _ := qualifyTrain1(t)
-			if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c-standing", expandMerge); err != nil || train != trainID(r, 2) {
+			if train, err := r.assign(t.Context(), "c-standing", expandMerge); err != nil || train != trainID(r, 2) {
 				t.Fatalf("assigned %q, %v, want train 2", train, err)
 			}
 			records := len(r.audits("contract-train-assigned"))
@@ -852,7 +847,7 @@ func TestAssignContractTrain_StandingAssignmentRechecksExpandTrain(t *testing.T)
 				t.Fatal("no assign row")
 			}
 			mut(r)
-			if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c-standing", expandMerge); !errors.Is(err, union.ErrCorrupt) || train != "" {
+			if train, err := r.assign(t.Context(), "c-standing", expandMerge); !errors.Is(err, union.ErrCorrupt) || train != "" {
 				t.Errorf("AssignContractTrain = %q, %v, want ErrCorrupt", train, err)
 			}
 			if got := len(r.audits("contract-train-assigned")); got != records {
@@ -868,7 +863,6 @@ func TestAssignContractTrain_StandingAssignmentRechecksExpandTrain(t *testing.T)
 
 func TestExpand_DurableRowWrittenOnce(t *testing.T) { // PIP-9
 	t.Parallel()
-	rec := nonswitch.Record{Change: "e", PR: 1}
 	// unchanged runs every writer again and checks that the row stayed exactly as the first writer left it.
 	unchanged := func(t *testing.T, r *rig) {
 		t.Helper()
@@ -876,10 +870,10 @@ func TestExpand_DurableRowWrittenOnce(t *testing.T) { // PIP-9
 		if !ok {
 			t.Fatal("no expand row")
 		}
-		if _, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge); err != nil {
+		if _, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c-again", expandMerge); err != nil {
+		if _, err := r.assign(t.Context(), "c-again", expandMerge); err != nil {
 			t.Fatal(err)
 		}
 		// A later train that carries the merge again does not move it.
@@ -900,7 +894,7 @@ func TestExpand_DurableRowWrittenOnce(t *testing.T) { // PIP-9
 	t.Run("queue", func(t *testing.T) {
 		t.Parallel()
 		r, _ := oneFeatureTrain(t)
-		if _, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+		if _, err := r.assign(t.Context(), "c", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
 			t.Fatal(err)
 		}
 		r.startTrain()
@@ -915,7 +909,7 @@ func TestExpand_DurableRowWrittenOnce(t *testing.T) { // PIP-9
 	t.Run("ExpandEvidence", func(t *testing.T) {
 		t.Parallel()
 		r, _ := qualifyTrain1(t)
-		if _, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge); err != nil {
+		if _, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge); err != nil {
 			t.Fatal(err)
 		}
 		unchanged(t, r)
@@ -923,7 +917,7 @@ func TestExpand_DurableRowWrittenOnce(t *testing.T) { // PIP-9
 	t.Run("assignment", func(t *testing.T) {
 		t.Parallel()
 		r, _ := qualifyTrain1(t)
-		if _, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge); err != nil {
+		if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
 			t.Fatal(err)
 		}
 		unchanged(t, r)
@@ -935,7 +929,7 @@ func TestExpand_DurableRowWrittenOnce(t *testing.T) { // PIP-9
 		r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
 			m.set("expand_pending", []any{map[string]any{"change": "c", "expand_merge": expandMerge, "train": v1.ID, "manifest": v1.Legs["exact"]}})
 		})
-		if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge); !errors.Is(err, union.ErrCorrupt) || train != "" {
+		if train, err := r.assign(t.Context(), "c", expandMerge); !errors.Is(err, union.ErrCorrupt) || train != "" {
 			t.Errorf("assigned %q, %v, want ErrCorrupt", train, err)
 		}
 	})
@@ -945,7 +939,7 @@ func TestAssignContractTrain_Audited(t *testing.T) { // NFR-4
 	t.Parallel()
 	r, v1 := qualifyTrain1(t)
 	ctx := t.Context()
-	first, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	first, err := r.assign(ctx, "c1", expandMerge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -959,13 +953,13 @@ func TestAssignContractTrain_Audited(t *testing.T) { // NFR-4
 	if diff := cmp.Diff(want, recs[0].Attrs); diff != "" || recs[0].Subject.ID != "contract:c1" || recs[0].Outcome != "ok" {
 		t.Errorf("record = %+v (attrs diff %s)", recs[0], diff)
 	}
-	if _, err = r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge); err != nil || len(r.audits("contract-train-assigned")) != 1 {
+	if _, err = r.assign(ctx, "c1", expandMerge); err != nil || len(r.audits("contract-train-assigned")) != 1 {
 		t.Errorf("a repeat: %v, %d records", err, len(r.audits("contract-train-assigned")))
 	}
 	r.clock.Advance(2 * time.Hour)
 	r.mustReread()
 	r.wantState(2, "skipped")
-	next, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+	next, err := r.assign(ctx, "c1", expandMerge)
 	if err != nil || next == first {
 		t.Fatalf("reassigned %q, %v", next, err)
 	}
@@ -991,12 +985,11 @@ func TestAssignContractTrain_RewoundScheduleRefused(t *testing.T) { // PIP-9, SE
 	t.Run("expand row bound to the train above the schedule", func(t *testing.T) {
 		t.Parallel()
 		r, v1 := qualifyTrain1(t)
-		rec := nonswitch.Record{Change: "e", PR: 1}
-		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge); err != nil || ev.Train != v1.ID {
+		if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge); err != nil || ev.Train != v1.ID {
 			t.Fatalf("evidence = %+v, %v", ev, err)
 		}
 		rewind(r, 0)
-		train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge)
+		train, err := r.assign(t.Context(), "c", expandMerge)
 		if !errors.Is(err, union.ErrCorrupt) || train != "" {
 			t.Errorf("assigned %q, %v, want ErrCorrupt", train, err)
 		}
@@ -1011,7 +1004,7 @@ func TestAssignContractTrain_RewoundScheduleRefused(t *testing.T) { // PIP-9, SE
 		t.Parallel()
 		r, _ := qualifyTrain1(t)
 		ctx := t.Context()
-		first, err := r.svc.AssignContractTrain(ctx, r.repo, "c1", expandMerge)
+		first, err := r.assign(ctx, "c1", expandMerge)
 		if err != nil || first != trainID(r, 2) {
 			t.Fatalf("assigned %q, %v", first, err)
 		}
@@ -1026,7 +1019,7 @@ func TestAssignContractTrain_RewoundScheduleRefused(t *testing.T) { // PIP-9, SE
 		}
 		records := len(r.audits("contract-train-assigned"))
 		rewind(r, 1)
-		train, err := r.svc.AssignContractTrain(ctx, r.repo, "c2", expandMerge)
+		train, err := r.assign(ctx, "c2", expandMerge)
 		if !errors.Is(err, union.ErrCorrupt) || train != "" {
 			t.Errorf("assigned %q, %v, want ErrCorrupt", train, err)
 		}
@@ -1053,11 +1046,11 @@ func TestAssignContractTrain_IndexDenial(t *testing.T) { // PIP-9, SEC-11
 			t.Parallel()
 			r, _ := qualifyTrain1(t)
 			r.tamper("train:"+repoHex(r.repo)+":1", mut)
-			ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, nonswitch.Record{Change: "e", PR: 1}, expandMerge)
+			ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge)
 			if !errors.Is(err, union.ErrCorrupt) || ev.Qualified {
 				t.Errorf("evidence = %+v, %v, want ErrCorrupt", ev, err)
 			}
-			train, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge)
+			train, err := r.assign(t.Context(), "c", expandMerge)
 			if !errors.Is(err, union.ErrCorrupt) || train != "" {
 				t.Errorf("assigned %q, %v, want ErrCorrupt", train, err)
 			}
@@ -1125,11 +1118,497 @@ func TestExpandEvidence_RetriesCreateConflict(t *testing.T) { // PIP-9
 		t.Fatalf("train 1 = %s", v1.State)
 	}
 	cs.armed = true
-	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, nonswitch.Record{Change: "e", PR: 1}, expandMerge)
+	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge)
 	if err != nil || !ev.Qualified || ev.Train != v1.ID {
 		t.Fatalf("evidence = %+v, %v, want train 1", ev, err)
 	}
 	if _, ok := r.rowRaw(expandRowOf(r, expandMerge)); !ok {
 		t.Error("no expand row")
+	}
+}
+
+// ---- WI-26hc: the expand merge is bound to the expand change's Verify merge record (PIP-9, SEC-1) ----
+
+// wantNothingWritten checks that nothing about the change and the merge was queued or written.
+func wantNothingWritten(t *testing.T, r *rig, change, merge string) {
+	t.Helper()
+	for _, e := range r.sched().ExpandPending {
+		if e.Change == change || e.ExpandMerge == merge {
+			t.Errorf("queued %+v", e)
+		}
+	}
+	if _, ok := r.rowRaw(expandRowOf(r, merge)); ok {
+		t.Error("an expand row was written")
+	}
+	if _, ok := r.rowRaw(assignRowOf(r, change)); ok {
+		t.Error("an assign row was written")
+	}
+	if n := len(r.audits("contract-train-assigned")); n != 0 {
+		t.Errorf("%d contract-train-assigned records, want 0", n)
+	}
+}
+
+// bothRefuse calls both entry points with the record and expects want from each, with no evidence.
+func bothRefuse(t *testing.T, r *rig, change string, rec nonswitch.Record, merge string, want error) {
+	t.Helper()
+	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, merge)
+	if !errors.Is(err, want) || ev.Qualified || ev.Train != "" {
+		t.Errorf("ExpandEvidence = %+v, %v, want %v", ev, err, want)
+	}
+	if train, aerr := r.svc.AssignContractTrain(t.Context(), r.repo, contractFor(change), rec, merge); !errors.Is(aerr, want) || train != "" {
+		t.Errorf("AssignContractTrain = %q, %v, want %v", train, aerr, want)
+	}
+}
+
+func TestExpandEvidence_RefusesMergeNotRecordedForRecord(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	other := sha(8)
+	tests := map[string]func(rec nonswitch.Record, merge string) verify.MergeRecord{
+		"another commit": func(rec nonswitch.Record, _ string) verify.MergeRecord {
+			return verify.MergeRecord{Head: rec.HeadSHA, Commit: other, HadPass: true}
+		},
+		"another head": func(_ nonswitch.Record, merge string) verify.MergeRecord {
+			return verify.MergeRecord{Head: other, Commit: merge, HadPass: true}
+		},
+		"no pass": func(rec nonswitch.Record, merge string) verify.MergeRecord {
+			return verify.MergeRecord{Head: rec.HeadSHA, Commit: merge, HadPass: false}
+		},
+	}
+	for name, bad := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			t.Run("fresh", func(t *testing.T) {
+				t.Parallel()
+				r := newRig(t)
+				rec := r.expandFor(expandMerge)
+				r.merges.put(r.repo, rec.PR, bad(rec, expandMerge))
+				bothRefuse(t, r, "c1", rec, expandMerge, union.ErrExpandMergeUnbound)
+				wantNothingWritten(t, r, "c1", expandMerge)
+			})
+			t.Run("after the merge was bound", func(t *testing.T) {
+				t.Parallel()
+				wantBoundMergeNotShortcut(t, bad)
+			})
+		})
+	}
+}
+
+func TestExpandEvidence_RefusesMalformedExpandRecord(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	tests := map[string]func(rec *nonswitch.Record){
+		"wrong forge":    func(rec *nonswitch.Record) { rec.Forge = "gitlab" },
+		"wrong repo":     func(rec *nonswitch.Record) { rec.Repo = "other" },
+		"pr zero":        func(rec *nonswitch.Record) { rec.PR = 0 },
+		"invalid change": func(rec *nonswitch.Record) { rec.Change = "bad change!" },
+		"bad head":       func(rec *nonswitch.Record) { rec.HeadSHA = "main" },
+		"short head": func(rec *nonswitch.Record) {
+			rec.HeadSHA = rec.HeadSHA[:20]
+			*rec = sealed(*rec)
+		},
+		"short candidate":       func(rec *nonswitch.Record) { rec.CandidateSHA = rec.CandidateSHA[:20] },
+		"no baseline":           func(rec *nonswitch.Record) { rec.BaselineSHA = "" },
+		"short baseline":        func(rec *nonswitch.Record) { rec.BaselineSHA = rec.BaselineSHA[:20] },
+		"baseline is candidate": func(rec *nonswitch.Record) { rec.BaselineSHA = rec.CandidateSHA },
+		"no migration":          func(rec *nonswitch.Record) { rec.Declaration.Migration = nil },
+		"contract phase": func(rec *nonswitch.Record) {
+			rec.Declaration.Migration = &nonswitch.Migration{ID: "m1", Phase: nonswitch.PhaseContract}
+		},
+		"declaration of another PR":     func(rec *nonswitch.Record) { rec.Declaration.PR++ },
+		"declaration of another change": func(rec *nonswitch.Record) { rec.Declaration.Change = "other-change" },
+		"digest mismatch":               func(rec *nonswitch.Record) { rec.DeclarationDigest = digest(3) },
+		"disposition blocked":           func(rec *nonswitch.Record) { rec.Disposition = nonswitch.Blocked },
+		"generation 0":                  func(rec *nonswitch.Record) { rec.Generation = 0 },
+		"approval revision mismatch":    func(rec *nonswitch.Record) { rec.ApprovalRevision = digest(4) },
+		"invalid declaration": func(rec *nonswitch.Record) {
+			rec.Declaration.Rationale = ""
+			*rec = sealed(*rec)
+		},
+	}
+	for name, mut := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			rec := r.expandFor(expandMerge)
+			mut(&rec)
+			calls := r.merges.callCount()
+			bothRefuse(t, r, "c1", rec, expandMerge, union.ErrExpandMergeUnbound)
+			if n := r.merges.callCount(); n != calls {
+				t.Errorf("Verify was asked %d times for a malformed record", n-calls)
+			}
+			wantNothingWritten(t, r, "c1", expandMerge)
+		})
+	}
+}
+
+func TestExpandEvidence_NotMergedYetIsRetryable(t *testing.T) { // PIP-9
+	t.Parallel()
+	r := newRig(t)
+	rec := r.expandFor(expandMerge)
+	rec = withPR(rec, 900) // Verify has no record of this pull request yet.
+	bothRefuse(t, r, "c1", rec, expandMerge, union.ErrExpandNotMerged)
+	wantNothingWritten(t, r, "c1", expandMerge)
+	r.merges.put(r.repo, 900, verify.MergeRecord{Head: rec.HeadSHA, Commit: expandMerge, At: r.now(), HadPass: true})
+	if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge); err != nil || ev.Qualified {
+		t.Errorf("ExpandEvidence after the merge was recorded = %+v, %v, want no evidence yet", ev, err)
+	}
+	if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, contractFor("c1"), rec, expandMerge); !errors.Is(err, union.ErrExpandNotQualified) || train != "" {
+		t.Errorf("AssignContractTrain after the merge was recorded = %q, %v, want it queued", train, err)
+	}
+	if e := r.sched().ExpandPending; len(e) != 1 || e[0].Change != "c1" {
+		t.Errorf("queue = %+v", e)
+	}
+}
+
+func TestExpandEvidence_MergesPortErrorFailsClosed(t *testing.T) { // PIP-9
+	t.Parallel()
+	r := newRig(t)
+	rec := r.expandFor(expandMerge)
+	boom := errors.New("verify store is down")
+	r.merges.setErr(boom)
+	ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, rec, expandMerge)
+	if !errors.Is(err, boom) || errors.Is(err, union.ErrExpandNotMerged) || errors.Is(err, union.ErrExpandMergeUnbound) || ev.Qualified {
+		t.Errorf("ExpandEvidence = %+v, %v, want the wrapped port error", ev, err)
+	}
+	train, err := r.svc.AssignContractTrain(t.Context(), r.repo, contractFor("c1"), rec, expandMerge)
+	if !errors.Is(err, boom) || errors.Is(err, union.ErrExpandNotMerged) || errors.Is(err, union.ErrExpandMergeUnbound) || errors.Is(err, union.ErrExpandNotQualified) || train != "" {
+		t.Errorf("AssignContractTrain = %q, %v, want the wrapped port error", train, err)
+	}
+	wantNothingWritten(t, r, "c1", expandMerge)
+}
+
+func TestExpand_ArbitraryCommitsGrowNothing(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	rec := r.expandFor(sha(1)) // Verify recorded sha(1) for this record, nothing else.
+	unmerged := rec
+	unmerged = withPR(unmerged, 900)
+	n := union.DefaultMaxExpand + 44
+	for i := range n {
+		merge := fmt.Sprintf("%040x", 0xabc000+i)
+		for _, rc := range []nonswitch.Record{rec, unmerged} {
+			if _, err := r.svc.ExpandEvidence(ctx, r.repo, rc, merge); !errors.Is(err, union.ErrExpandMergeUnbound) && !errors.Is(err, union.ErrExpandNotMerged) {
+				t.Fatalf("ExpandEvidence(%d) = %v", i, err)
+			}
+			if _, err := r.svc.AssignContractTrain(ctx, r.repo, contractFor(fmt.Sprintf("c%d", i)), rc, merge); !errors.Is(err, union.ErrExpandMergeUnbound) && !errors.Is(err, union.ErrExpandNotMerged) {
+				t.Fatalf("AssignContractTrain(%d) = %v", i, err)
+			}
+		}
+		if _, ok := r.rowRaw(expandRowOf(r, merge)); ok {
+			t.Fatalf("an expand row exists for arbitrary commit %d", i)
+		}
+	}
+	if e := r.sched().ExpandPending; len(e) != 0 {
+		t.Fatalf("%d queue entries after arbitrary commits", len(e))
+	}
+	if _, err := r.assign(ctx, "legit", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+		t.Errorf("a legitimate expand merge = %v, want it queued", err)
+	}
+	if e := r.sched().ExpandPending; len(e) != 1 {
+		t.Errorf("queue = %+v", e)
+	}
+}
+
+func TestExpandEvidence_RefusesRecordOfAnotherCandidate(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	r := newRig(t)
+	rec := r.expandFor(expandMerge) // Verify holds the correct merge record of its PR.
+	rec.CandidateSHA = sha(7)
+	rec = sealed(rec)
+	calls := r.merges.callCount()
+	bothRefuse(t, r, "c1", rec, expandMerge, union.ErrExpandMergeUnbound)
+	if n := r.merges.callCount(); n != calls {
+		t.Errorf("Verify was asked %d times for a record of another candidate", n-calls)
+	}
+	wantNothingWritten(t, r, "c1", expandMerge)
+}
+
+func TestExpandEvidence_RefusesMergeRecordedUnderAnotherRepo(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	r := newRig(t)
+	rec := r.expandFor(expandMerge)
+	delete(r.merges.by, mergeKey{r.repo, rec.PR}) // none under this repo
+	r.merges.put("other/repo", rec.PR, verify.MergeRecord{Head: rec.HeadSHA, Commit: expandMerge, At: r.now(), HadPass: true})
+	bothRefuse(t, r, "c1", rec, expandMerge, union.ErrExpandNotMerged)
+	wantNothingWritten(t, r, "c1", expandMerge)
+}
+
+func TestAssignContractTrain_KeepsResolvedQueueEntries(t *testing.T) { // PIP-9
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	m1, m2 := expandMerge, sha(13)
+	for change, merge := range map[string]string{"c1": m1, "c2": m2} {
+		if _, err := r.assign(ctx, change, merge); !errors.Is(err, union.ErrExpandNotQualified) {
+			t.Fatalf("%s = %v, want it queued", change, err)
+		}
+	}
+	r.startTrain()
+	r.ci(allSuccess)
+	v1 := r.finishTrain()
+	if v1.State != "qualified" {
+		t.Fatalf("train = %s", v1.State)
+	}
+	// Train 1 resolved M1 for c1: a resolved entry, and its expand row once the evidence is read.
+	if ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(m1), m1); err != nil || !ev.Qualified {
+		t.Fatalf("evidence of M1 = %+v, %v", ev, err)
+	}
+	resolved := func() bool {
+		for _, e := range r.sched().ExpandPending {
+			if e.Change == "c1" && e.ExpandMerge == m1 && e.Train == v1.ID {
+				return true
+			}
+		}
+		return false
+	}
+	if !resolved() {
+		t.Fatalf("no resolved entry c1/M1/%s: %+v", v1.ID, r.sched().ExpandPending)
+	}
+	if _, ok := r.rowRaw(expandRowOf(r, m1)); !ok {
+		t.Fatal("no expand row of M1")
+	}
+	// c1 is assigned again for M2, whose expand is in a qualified train.
+	if _, err := r.assign(ctx, "c1", m2); err != nil {
+		t.Fatal(err)
+	}
+	if !resolved() {
+		t.Errorf("the resolved entry of M1 was dropped: %+v", r.sched().ExpandPending)
+	}
+	// Without its expand row, the resolved entry is corruption, not an unknown merge.
+	r.tamper(expandRowOf(r, m1), func(m jsonObject) { m.set("merge", sha(5)) })
+	if ev, err := r.svc.ExpandEvidence(ctx, r.repo, r.expandFor(m1), m1); !errors.Is(err, union.ErrCorrupt) || ev.Qualified {
+		t.Errorf("ExpandEvidence(M1) = %+v, %v, want ErrCorrupt", ev, err)
+	}
+}
+
+// withPR is the record of another pull request, still well-formed.
+func withPR(rec nonswitch.Record, pr int) nonswitch.Record {
+	rec.PR, rec.Declaration.PR = pr, pr
+	return sealed(rec)
+}
+
+func TestAssignContractTrain_RefusesContractOfAnotherMigration(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	tests := map[string]func(c *nonswitch.Declaration, expand nonswitch.Record){
+		"another migration ID":      func(c *nonswitch.Declaration, _ nonswitch.Record) { c.Migration.ID = "m2" },
+		"expand phase":              func(c *nonswitch.Declaration, _ nonswitch.Record) { c.Migration.Phase = nonswitch.PhaseExpand },
+		"no migration":              func(c *nonswitch.Declaration, _ nonswitch.Record) { c.Migration = nil },
+		"same PR as the expand":     func(c *nonswitch.Declaration, e nonswitch.Record) { c.PR = e.PR },
+		"same change as the expand": func(c *nonswitch.Declaration, e nonswitch.Record) { c.Change = e.Change },
+		"invalid declaration":       func(c *nonswitch.Declaration, _ nonswitch.Record) { c.Rationale = "" },
+	}
+	for name, mut := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			rec := r.expandFor(expandMerge)
+			c := contractFor("c1")
+			mut(&c, rec)
+			calls := r.merges.callCount()
+			train, err := r.svc.AssignContractTrain(t.Context(), r.repo, c, rec, expandMerge)
+			if !errors.Is(err, union.ErrExpandMergeUnbound) || train != "" {
+				t.Errorf("AssignContractTrain = %q, %v, want ErrExpandMergeUnbound", train, err)
+			}
+			if n := r.merges.callCount(); n != calls {
+				t.Errorf("Verify was asked %d times for a contract of another migration", n-calls)
+			}
+			wantNothingWritten(t, r, c.Change, expandMerge)
+		})
+	}
+}
+
+func TestAssignContractTrain_AcceptsValidRecordAndContract(t *testing.T) { // PIP-9, SEC-1
+	t.Parallel()
+	r, done := qualifyTrain1(t)
+	rec := r.expandFor(expandMerge)
+	if err := rec.CheckExpand(); err != nil {
+		t.Fatalf("the rig's expand record is not well-formed: %v", err)
+	}
+	train, err := r.svc.AssignContractTrain(t.Context(), r.repo, contractFor("c1"), rec, expandMerge)
+	if err != nil || train == "" || train == done.ID {
+		t.Errorf("AssignContractTrain = %q, %v, want a train after %s", train, err, done.ID)
+	}
+}
+
+// unresolvedExpand counts the queue entries no train resolved.
+func unresolvedExpand(r *rig) (n int) {
+	for _, e := range r.sched().ExpandPending {
+		if e.Train == "" {
+			n++
+		}
+	}
+	return n
+}
+
+// wantQueueOf checks the entries of the change: none, or one unresolved entry for the merge.
+func wantQueueOf(t *testing.T, r *rig, change, merge string) {
+	t.Helper()
+	n := 0
+	for _, e := range r.sched().ExpandPending {
+		if e.Change != change {
+			continue
+		}
+		n++
+		if merge == "" || e.ExpandMerge != merge || e.Train != "" {
+			t.Errorf("an unexpected entry of %s: %+v", change, e)
+		}
+	}
+	if (merge == "") != (n == 0) || n > 1 {
+		t.Errorf("%d entries of %s, want merge %q", n, change, merge)
+	}
+}
+
+func TestAssignContractTrain_ReassignDropsStaleQueueEntry(t *testing.T) { // PIP-9
+	t.Parallel()
+	for _, withC2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("other change queued=%v", withC2), func(t *testing.T) {
+			t.Parallel()
+			r, v1 := qualifyTrain1(t)
+			ctx := t.Context()
+			m1, m2 := expandMerge, sha(13)
+			r.anc.denyPair(m2, v1.Candidate.SHA)
+			first, err := r.assign(ctx, "c1", m1)
+			if err != nil || first != trainID(r, 2) {
+				t.Fatalf("assigned %q, %v", first, err)
+			}
+			// Its train is skipped: the assignment no longer stands, and M2 has no evidence, so it is queued.
+			r.clock.Advance(2 * time.Hour)
+			r.mustReread()
+			r.wantState(2, "skipped")
+			if _, err = r.assign(ctx, "c1", m2); !errors.Is(err, union.ErrExpandNotQualified) {
+				t.Fatalf("c1 for M2 = %v, want it queued", err)
+			}
+			c2Merge := ""
+			if withC2 {
+				c2Merge = m2
+				if _, err = r.assign(ctx, "c2", m2); !errors.Is(err, union.ErrExpandNotQualified) {
+					t.Fatalf("c2 for M2 = %v, want it queued", err)
+				}
+			}
+			queued := unresolvedExpand(r)
+			next, err := r.assign(ctx, "c1", m1)
+			if err != nil || next != trainID(r, 3) {
+				t.Fatalf("reassigned %q, %v, want train 3", next, err)
+			}
+			if recs := r.audits("contract-train-assigned"); len(recs) != 2 || recs[1].Attrs["replaced_train"] != first {
+				t.Errorf("audit records = %+v", recs)
+			}
+			wantQueueOf(t, r, "c1", "")
+			wantQueueOf(t, r, "c2", c2Merge)
+			if n := unresolvedExpand(r); n != queued-1 {
+				t.Errorf("%d unresolved entries, want %d: the slot of c1's M2 is free", n, queued-1)
+			}
+			b := r.newFeature("b", "featB")
+			r.pass(b, "run-b")
+			r.clock.Advance(3 * time.Hour)
+			r.mustReread()
+			if has := slices.Contains(r.cands.last().Contains, m2); has != (c2Merge != "") {
+				t.Errorf("the next train's request contains M2 = %v, want %v", has, withC2)
+			}
+		})
+	}
+}
+
+func TestAssignContractTrain_OneUnresolvedMergePerChange(t *testing.T) { // PIP-9
+	t.Parallel()
+	r := newRigWith(t, rigOpts{cfg: func(c *union.Config) { c.MaxExpand = 1 }})
+	ctx := t.Context()
+	m1, m2 := sha(12), sha(13)
+	r.anc.denyPair(m1, sha(3))
+	r.anc.denyPair(m2, sha(3))
+	// With MaxExpand 1, the second request replaces the first instead of filling the queue.
+	for _, m := range []string{m1, m2} {
+		if _, err := r.assign(ctx, "c1", m); !errors.Is(err, union.ErrExpandNotQualified) {
+			t.Fatalf("c1 for %s = %v, want it queued", m, err)
+		}
+	}
+	if e := r.sched().ExpandPending; len(e) != 1 || e[0].Change != "c1" || e[0].ExpandMerge != m2 {
+		t.Fatalf("queue = %+v, want only (c1, M2)", e)
+	}
+	ver := r.schedVersion()
+	if _, err := r.assign(ctx, "c1", m2); !errors.Is(err, union.ErrExpandNotQualified) {
+		t.Fatalf("c1 for M2 again = %v", err)
+	}
+	if e := r.sched().ExpandPending; len(e) != 1 {
+		t.Errorf("queue = %+v, want one entry", e)
+	}
+	if got := r.schedVersion(); got != ver {
+		t.Errorf("the schedule row moved from %v to %v on an idempotent request", ver, got)
+	}
+	// A second change cannot take the one slot, and the full queue still protects it.
+	if _, err := r.assign(ctx, "c2", m1); !errors.Is(err, union.ErrExpandFull) {
+		t.Errorf("c2 for M1 = %v, want ErrExpandFull", err)
+	}
+	r2 := newRig(t)
+	for _, step := range []struct{ change, merge string }{{"c1", m1}, {"c2", m2}, {"c1", m2}} {
+		r2.anc.denyPair(step.merge, sha(3))
+		if _, err := r2.assign(ctx, step.change, step.merge); !errors.Is(err, union.ErrExpandNotQualified) {
+			t.Fatalf("%s for %s = %v", step.change, step.merge, err)
+		}
+	}
+	var pairs []string
+	for _, e := range r2.sched().ExpandPending {
+		pairs = append(pairs, e.Change+"/"+e.ExpandMerge[:2])
+	}
+	if want := []string{"c2/" + m2[:2], "c1/" + m2[:2]}; !slices.Equal(pairs, want) {
+		t.Errorf("queue = %v, want %v: c2's entry is unaffected", pairs, want)
+	}
+}
+
+func TestNew_RequiresMerges(t *testing.T) { // PIP-9
+	t.Parallel()
+	r := newRig(t)
+	d := r.deps()
+	d.Merges = nil
+	if _, err := union.New(d, r.cfg); err == nil {
+		t.Fatal("New accepted nil merges: an expand merge could not be bound to its record")
+	}
+}
+
+// wantBoundMergeNotShortcut checks that a bound expand row and a standing assignment do not skip the bind: a bad
+// merge record refuses both an unrelated change and the standing one, and nothing moves.
+func wantBoundMergeNotShortcut(t *testing.T, bad func(rec nonswitch.Record, merge string) verify.MergeRecord) {
+	t.Helper()
+	r, _ := qualifyTrain1(t)
+	if _, err := r.assign(t.Context(), "c1", expandMerge); err != nil {
+		t.Fatal(err)
+	}
+	if ev, err := r.svc.ExpandEvidence(t.Context(), r.repo, r.expandFor(expandMerge), expandMerge); err != nil || !ev.Qualified {
+		t.Fatalf("legitimate evidence = %+v, %v", ev, err)
+	}
+	// Another expand change's record: its PR recorded another merge. A bound row is no shortcut.
+	rec := r.expandFor(sha(9))
+	rec.CandidateSHA = expandMerge // so the refusal comes from the bad merge record, not the candidate check
+	rec = sealed(rec)
+	r.merges.put(r.repo, rec.PR, bad(rec, expandMerge))
+	before := r.sched()
+	calls := r.merges.callCount()
+	bothRefuse(t, r, "c2", rec, expandMerge, union.ErrExpandMergeUnbound)
+	if n := r.merges.callCount(); n != calls+2 {
+		t.Errorf("Verify was asked %d times, want 2: the refusal must come from its record", n-calls)
+	}
+	// The standing change c1 is no shortcut either: a bad merge record of its own expand change refuses
+	// before the assign row is looked at, and the assignment stays as it was.
+	rawBefore, _ := r.rowRaw(assignRowOf(r, "c1"))
+	auditsBefore := len(r.audits("contract-train-assigned"))
+	rec2 := r.expandFor(expandMerge)
+	r.merges.put(r.repo, rec2.PR, bad(rec2, expandMerge))
+	if train, err := r.svc.AssignContractTrain(t.Context(), r.repo, contractFor("c1"), rec2, expandMerge); !errors.Is(err, union.ErrExpandMergeUnbound) || train != "" {
+		t.Errorf("AssignContractTrain of the standing change = %q, %v, want ErrExpandMergeUnbound", train, err)
+	}
+	if rawAfter, _ := r.rowRaw(assignRowOf(r, "c1")); !cmp.Equal(rawBefore, rawAfter) {
+		t.Error("the standing assign row changed")
+	}
+	if n := len(r.audits("contract-train-assigned")); n != auditsBefore {
+		t.Errorf("%d contract-train-assigned records, want %d", n, auditsBefore)
+	}
+	if _, ok := r.rowRaw(assignRowOf(r, "c2")); ok {
+		t.Error("an assign row was written for the unbound change")
+	}
+	if n := len(r.audits("contract-train-assigned")); n != 1 {
+		t.Errorf("%d contract-train-assigned records, want 1", n)
+	}
+	if diff := cmp.Diff(before, r.sched()); diff != "" {
+		t.Errorf("the schedule changed (-before +after):\n%s", diff)
 	}
 }
