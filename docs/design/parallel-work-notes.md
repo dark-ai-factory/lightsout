@@ -816,3 +816,14 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **Plans are checked against the executor's capabilities (AGT-5).** When a planner may propose an orchestration (parallel parts, specialist roles, delegated tools), the factory either gives it the list of what the runtime supports or validates the plan against it before implementation starts. A plan that names an unsupported shape is rejected at planning time, not discovered by a stuck implementor.
 - **Structure, not prose, for orchestration.** If parallel parts are supported, the plan carries them as structured fields (`parts: [{files, brief}]`) that the runtime dispatches. Then no implementor has to infer its share from narrative text.
+
+## 62. Reviewers split on what the PRD means, and the orchestrator settled it as a follow-up
+
+**What happened.** WI-27a (a2c8b45) made recovery blame only a reproduced failure. It closed at the 3-round cap with six follow-ups (WI-27aa–af, #236–#241), one of them a fix-scope defect still open at the cap.
+- **The disagreements were about the PRD, not the code.** The prd reviewer read an interaction culprit (the later feature fails only with an earlier one) as an inconclusive investigation under REC-1, which should stop the line; the go, standin and sec reviewers accepted ejecting only the later feature. In another round the prd reviewer noted that P4 doesn't say whether the passing bound of a search needs reproduced evidence, which decides whether an inverse may rest on one passing run. AGENTS.md says to stop and ask when the principles don't decide. The orchestrator judged both cases safe either way and shipped them as owner-ruling follow-ups (WI-27aa, WI-27ad), and did the same with the recovered-unproved promotion question (WI-27ab).
+- **No outside opinion, again:** Codex was at its weekly limit and Gemini out for every round, and the stand-in had already reviewed, so the orchestrator decided alone (notes 45–61).
+- **A reviewer's probe leaked into the shared worktree:** the stand-in saw an untracked `zz_flakylo_test.go` in the worktree. It was gone by the next check, and the orchestrator reproduced findings in its own copy of the tracked files instead.
+
+**Product implication.**
+- **Classify a reviewer split as a PRD question when it is one (P1–P7).** The factory tags a disagreement as "spec interpretation" when the reviewers agree on what the code does and differ on what the requirement asks. Such a split goes to the contract owner as a question with each reading's consequence. The factory ships the more conservative reading meanwhile, or records the chosen reading as a provisional decision tied to the question, rather than letting the orchestrator settle it.
+- **Reviewers write probes outside the work tree (SEC-11).** Every reviewer probe goes to a per-reviewer overlay or copy, and the factory fails a round whose worktree gains an untracked file no implementor wrote.
