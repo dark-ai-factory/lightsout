@@ -957,3 +957,13 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **Shared append-only records need allocation, not inference (NFR-4).** A sequence that several writers extend concurrently is numbered by an allocator that reserves the next number atomically, like the factory's audit log, or is keyed by something writer-unique such as the item ID plus a timestamp. Rendering an ordered view is a separate step.
 - **Closing a tracked item checks its references.** Before the factory closes or drops a follow-up, it searches code and docs for the ID and either updates those references or keeps the item open.
+
+## 74. Nits from the new floor did not reach the record step
+
+**What happened.** WI-24cd (7ee37d5) moved the holdout pins check inside `Open` (PIP-15, SEC-10) and closed after 3 rounds with no follow-ups. It was one of the first items run under the note-71 floor, where low findings are fixed or listed once as untracked nits on the item's issue.
+- **The nits got lost on the way to the record step.** Round 1's triage listed three findings as nits for #283 (`unpinned-open-exported`, `switchkey-not-pinned` and `refused-attempt-longer-hold`), and rounds 2 and 3 repeated that they "stay listed as nits". The record step's brief said "Nits (0): none", so nothing was posted on the issue. The recorder found them only in the round summaries' free text. This is the note-70 gap again (round-one items missing from the final list), now for the new nit category.
+- **Two of the three nits were also obligations on other items.** `switchkey-not-pinned` is work for WI-24cj, and the longer hold of a refused attempt is a WI-24ca concern. The design doc already said so, and the recorder copied both into the backlog as notes for those items.
+- **Disposition was decided alone.** The PRD reviewer asked whether a forged-job attempt should count toward `MaxAttempts` (P6). The orchestrator decided no user decision was needed. Codex and Gemini were out (notes 45–73).
+
+**Product implication.**
+- **Nits are a typed list, carried like follow-ups (AGT-5, note 70).** Every finding a triage marks as a nit joins the item's finding list with disposition `nit` in that round. The record step reads that list, and it refuses to record while a round report names a nit key that is missing from it. A nit that names another item becomes a note on that item, not only a line on this one's issue.
