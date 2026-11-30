@@ -850,3 +850,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **Follow-ups go into a ledger when they are queued, not when the item is recorded (AGT-5).** The factory keeps one structured follow-up ledger per item that each round appends to, and the record step files from that ledger. A follow-up dropped between rounds then shows up as a diff, not as an absence nobody notices.
 - **Reserve follow-up IDs at the moment they are first cited.** When a round names a follow-up ID in code, docs or a summary, the factory reserves it (or files the issue) then, so later rounds and the record step can't reuse or reassign the letter.
+
+## 65. A finding rejected as "a later item's concern" went untracked, and a blocking dependency lived only in prose
+
+**What happened.** WI-26hc (7b8bf7d) bound the PIP-9 expand merge to its record's Verify merge in `internal/union` and `internal/nonswitch`. It closed at the 3-round cap with four follow-up issues (WI-26hca–hcd, #252–#255), two of them low fix-scope test findings still open at the cap.
+- **A rejection pointed at an item that never heard of it.** An earlier round rejected `expand-not-merged-unbounded-retry` as a WI-26b concern. Nothing recorded it against WI-26b, so the prd and sec reviewers raised it again, and the orchestrator turned it into a follow-up (WI-26hcc) that needs an owner ruling.
+- **A blocking dependency was prose only.** WI-26b must not wire the expand entry points until WI-26hca closes the record-authenticity gap, but only a description bullet and the WI-26hc title said so; WI-26b's dependency column listed WI-26 and WI-27a. The sec reviewer noticed that the backlog driver schedules from the table, so WI-26b could have run first. The record step added WI-26hca to the column.
+- **Severity split, decided alone.** On record authenticity the go reviewer said none, the stand-in low, and prd and sec medium. Codex and Gemini were at their limits, so the orchestrator split the finding: the cheap self-consistency and migration checks were fixed in the item, and authenticity went to WI-26hca (notes 45–64).
+- **A queued follow-up was promoted to a fix.** Round 1's `expand-candidate-sha-unchecked` came back from the stand-in, and the orchestrator promoted it to a fix once it confirmed Verify already requires the merged commit to be a candidate.
+
+**Product implication.**
+- **"Defer to item X" is a write to item X (AGT-5).** When a round rejects or defers a finding because another item owns it, the factory appends it to that item's ledger and issue, or refuses the deferral. A deferral with no target entry counts as an open finding.
+- **Blocking preconditions are structured dependencies.** When a follow-up must close before another item may proceed, the factory records it in the scheduler's dependency graph, not only in prose, and the scheduler refuses to start the dependent item while it is open.
