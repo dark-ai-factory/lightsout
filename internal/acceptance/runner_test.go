@@ -972,3 +972,63 @@ func TestRunner_NoTimeLeftSkipsDriver(t *testing.T) { // P6
 	}
 	mustContain(t, "the log", r.logs.String(), "acceptance_driver_unavailable")
 }
+
+// scriptedStore returns the scripted errors from RecordOutcome, one per call, then the last one.
+type scriptedStore struct {
+	acceptance.RunnerStore
+	errs    []error
+	records atomic.Int64
+}
+
+func (s *scriptedStore) RecordOutcome(context.Context, holdout.Credential, string, int, holdout.Outcome) error {
+	i := int(s.records.Add(1)) - 1
+	return s.errs[min(i, len(s.errs)-1)]
+}
+
+func TestRunner_StoreHaltRefusalNoRetryNoWake(t *testing.T) { // SEC-6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	rs := &scriptedStore{RunnerStore: r.ho, errs: []error{holdout.ErrHalted}}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	r.driver.script(allPass())
+	err := r.runnerWith(rs, w).Run(t.Context(), r.disp.all()[0])
+	if !errors.Is(err, acceptance.ErrHalted) || !errors.Is(err, holdout.ErrHalted) {
+		t.Fatalf("error = %v, want ErrHalted and holdout.ErrHalted", err)
+	}
+	if rs.records.Load() != 1 || w.wakes.Load() != 0 {
+		t.Errorf("%d record calls and %d wakes, want 1 and 0", rs.records.Load(), w.wakes.Load())
+	}
+}
+
+func TestRunner_StoreHaltAfterTransientIsCleanHalt(t *testing.T) { // SEC-6, P6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	rs := &scriptedStore{RunnerStore: r.ho, errs: []error{errors.New("connection reset"), holdout.ErrHalted}}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	r.driver.script(allPass())
+	err := r.runnerWith(rs, w).Run(t.Context(), r.disp.all()[0])
+	if !errors.Is(err, acceptance.ErrHalted) || errors.Is(err, acceptance.ErrOutcomeUncertain) {
+		t.Fatalf("error = %v, want ErrHalted and not ErrOutcomeUncertain", err)
+	}
+	if rs.records.Load() != 2 || w.wakes.Load() != 0 {
+		t.Errorf("%d record calls and %d wakes, want 2 and 0", rs.records.Load(), w.wakes.Load())
+	}
+}
+
+func TestRunner_DeniedAfterTransientIsUncertain(t *testing.T) { // P6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	rs := &scriptedStore{RunnerStore: r.ho, errs: []error{errors.New("connection reset"), holdout.ErrDenied}}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	r.driver.script(allPass())
+	err := r.runnerWith(rs, w).Run(t.Context(), r.disp.all()[0])
+	if !errors.Is(err, acceptance.ErrOutcomeUncertain) {
+		t.Fatalf("error = %v, want ErrOutcomeUncertain", err)
+	}
+	if rs.records.Load() != 2 || w.wakes.Load() != 1 {
+		t.Errorf("%d record calls and %d wakes, want 2 and 1", rs.records.Load(), w.wakes.Load())
+	}
+}

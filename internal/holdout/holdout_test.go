@@ -129,6 +129,7 @@ type env struct {
 	audit   *failAudit
 	mem     *audit.Memory
 	now     *time.Time
+	halt    *fakeHalt
 }
 
 var workloads = map[holdout.Credential]holdout.Workload{
@@ -160,7 +161,7 @@ var workloads = map[holdout.Credential]holdout.Workload{
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	e := &env{t: t, now: &now}
+	e := &env{t: t, now: &now, halt: &fakeHalt{}}
 	e.mem = audit.NewMemory()
 	log, err := audit.New(e.mem, func() time.Time { return now })
 	if err != nil {
@@ -170,7 +171,7 @@ func newEnv(t *testing.T) *env {
 	e.backend = &countingBackend{Backend: memholdout.New()}
 	e.intents = &fakeIntents{st: approved(intentV1)}
 	e.store, err = holdout.New(holdout.Config{
-		Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		Halt: e.halt, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -201,7 +202,7 @@ func bundle(parent holdout.Revision, intent string) holdout.Bundle {
 func (e *env) storeOn(b holdout.Backend) *holdout.Store {
 	e.t.Helper()
 	st, err := holdout.New(holdout.Config{
-		Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

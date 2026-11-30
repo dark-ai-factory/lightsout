@@ -107,18 +107,24 @@ func newHoEnv(t *testing.T, mod func(*pgstore.Config)) *hoEnv {
 	role := newRole(t, -1)
 	e.st = openAsRole(t, e.owner, role, e.clock.Now, mod)
 	e.runURL = roleURL(t, e.owner, role)
+	e.putHalt(hoInstall, false) // running, so RecordOutcome's halt fence passes
 	e.hs = e.build(e.st)
 	return e
 }
 
 func (e *hoEnv) build(st *pgstore.Store) *holdout.Store {
 	e.t.Helper()
+	return e.buildWith(st, st.Holdouts(), rowHalt{t: e.t, id: hoInstall})
+}
+
+func (e *hoEnv) buildWith(st *pgstore.Store, backend holdout.Backend, halt holdout.HaltState) *holdout.Store {
+	e.t.Helper()
 	log, err := audit.New(st.Denials(), e.clock.Now)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	hs, err := holdout.New(holdout.Config{
-		Backend: st.Holdouts(), Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
+		Halt: halt, Backend: backend, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: true,
 	})
 	if err != nil {
@@ -932,7 +938,7 @@ func TestIssueGrantCommitConflictAudited_PG(t *testing.T) { // NFR-4
 				t.Fatal(err)
 			}
 			liar, err := holdout.New(holdout.Config{
-				Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
+				Halt: rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
 				GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: false,
 			})
 			if err != nil {

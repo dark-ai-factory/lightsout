@@ -381,3 +381,27 @@ WI-24 adds what Acceptance needs of the store (PIP-3, PIP-15, SEC-11). They add 
    append-only triggers (`ENABLE ALWAYS`) and `SELECT`/`INSERT` grants of 0006. There is no `CHECK` on the symptom's
    values (the vocabulary is Go's); the shape check only keeps free text out of the column. Symptom rows are written in
    the same step as their outcome; a load without them gives an empty map.
+
+## Revisions for WI-24ck (2026-11-30)
+WI-24ck fences `RecordOutcome` on the installation's halt state inside the write's own transaction (SEC-6, PIP-3, NFR-5).
+
+1. **`Config.Halt` is required** (`holdout.HaltState`, which `*halt.Gate` implements). `New` refuses a nil one.
+2. **A durable backend's `WriteTx` is a `RowsTx`.** `Rows()` returns a `store.SharedReader`; a `GetForShare` through it
+   holds its lock until the write commits or rolls back, so a halt transition (`FOR UPDATE`) waits for the write. This
+   co-locates a durable holdout backend with the control plane's `state_rows` for the halt row only. It is enforced by the
+   backendtest rule `DurableWriteTxReadsRows` and by a runtime fail-closed check: when the backend is durable (it
+   implements `DurableBackend`, or `RequireDurable` is set), a write
+   transaction that is not a `RowsTx` makes `RecordOutcome` fail with `ErrHalted` before it records anything.
+3. **pgstore serves only `KindHalt`, and only on the write transaction.** View's transaction is REPEATABLE READ and READ
+   ONLY, where `FOR SHARE` errors, so its `ReadTx` is not a `RowsTx`. A read of any other kind is refused with a plain
+   error that is not sticky. A missing row is `store.ErrNotFound`; any other failure is sticky and fails the write.
+4. **Lock order:** suite row `FOR UPDATE`, then the halt row `FOR SHARE` (inside `fn`), then the decision chain's head,
+   then commit. The halt transition takes the halt row `FOR UPDATE` and then the chain head, so the two cannot deadlock.
+5. **`ErrHalted` and the check order.** The halt read is the last check, right before the commit, so every other refusal
+   (including a replay as `recorded`) is decided first. `ErrHalted` does not wrap `ErrDenied`, but the refusal is recorded
+   on the denial chain with reason `halted` (halt state read as halted) or `halt-unknown` (state could not be read: fail
+   closed, and a halt read error that wraps `ErrRetry` is still `halt-unknown`). A refused record leaves the attempt opened and recordable until `ReportBy`. A failure that is
+   refused does not freeze the revision.
+6. **Rejected alternatives.** A halt epoch stamped at check time and compared at commit leaves a gap between the compare
+   and the commit; the share lock closes it. A backend-owned `Fence` port would push halt knowledge into every backend;
+   the `RowsTx` seam keeps it to one read-only row.

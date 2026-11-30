@@ -20,6 +20,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
+	"github.com/elliott-davis/lightsout/internal/store"
 )
 
 // IntentRevision is the approved intent revision of the suite.
@@ -76,7 +77,7 @@ func New(tb testing.TB, repo forge.RepoID, issue int, b holdout.Bundle) *Holdout
 		tb.Fatal(err)
 	}
 	h.Store, err = holdout.New(holdout.Config{
-		Backend: memholdout.New(), Verifier: verifier{h}, Intents: intents{h.scenIDs}, Audit: log, Clock: h.Now,
+		Halt: running{}, Backend: memholdout.New(), Verifier: verifier{h}, Intents: intents{h.scenIDs}, Audit: log, Clock: h.Now,
 		GrantTTL: time.Hour, MaxRunDuration: MaxRunDuration,
 	})
 	if err != nil {
@@ -205,3 +206,9 @@ func (w *Waker) Wakes() int {
 	defer w.mu.Unlock()
 	return w.n
 }
+
+// running is a halt state that is never halted.
+type running struct{}
+
+func (running) HaltedShared(context.Context, store.SharedReader) (bool, error) { return false, nil }
+func (running) HaltedNow(context.Context) (bool, error)                        { return false, nil }

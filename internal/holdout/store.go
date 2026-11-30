@@ -35,6 +35,8 @@ type Config struct {
 	// RequireDurable makes [New] refuse a backend that is not a [DurableBackend] with [ErrNotDurable]. Production
 	// wiring sets it, so the in-memory backend cannot be configured by mistake (INT-6, NFR-4).
 	RequireDurable bool
+	// Halt is required. It fences [Store.RecordOutcome] on the installation's halt state (SEC-6).
+	Halt HaltState
 }
 
 // Store is the holdout store. It is safe for concurrent use if its backend is.
@@ -59,6 +61,8 @@ func New(cfg Config) (*Store, error) {
 		return nil, errors.New("holdout: nil auditor")
 	case cfg.Clock == nil:
 		return nil, errors.New("holdout: nil clock")
+	case cfg.Halt == nil:
+		return nil, errors.New("holdout: nil halt")
 	case cfg.GrantTTL < 0:
 		return nil, errors.New("holdout: negative grant ttl")
 	case cfg.MaxRunDuration <= 0:
@@ -231,6 +235,8 @@ func refusalCode(err error) string {
 		err  error
 		code string
 	}{
+		// First: a halt read error can wrap store.ErrRetry or others, and the audit code must match what the caller sees.
+		{ErrHalted, "halt-unknown"},
 		{ErrInvalid, "invalid"},
 		{ErrNotFound, "not-found"},
 		{ErrConflict, "conflict"},

@@ -30,7 +30,13 @@ func NewGate(st store.Store, installID string) *Gate { return &Gate{st: st, inst
 // transition therefore waits for every transaction that read "running" here to finish, so once a halt commits no
 // fenced transaction that read "running" is still open (SEC-6).
 func (g *Gate) Halted(ctx context.Context, tx store.Txn) (bool, error) {
-	s, _, err := loadShared(ctx, tx, g.installID)
+	return g.HaltedShared(ctx, tx)
+}
+
+// HaltedShared is [Gate.Halted] for a transaction that is not a [store.Txn], such as the holdout backend's write
+// transaction. It has the same share-lock barrier: the row stays locked until r's transaction ends (SEC-6).
+func (g *Gate) HaltedShared(ctx context.Context, r store.SharedReader) (bool, error) {
+	s, _, err := loadShared(ctx, r, g.installID)
 	if err != nil {
 		return false, err
 	}

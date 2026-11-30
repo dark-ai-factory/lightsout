@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/elliott-davis/lightsout/internal/halt"
+	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
 
@@ -111,4 +112,60 @@ func TestGate_CheckAndHalted(t *testing.T) { // SEC-6
 			t.Errorf("Check of another install = %v, want ErrNoState", err)
 		}
 	})
+}
+
+var _ holdout.HaltState = (*halt.Gate)(nil)
+
+// HaltedShared through a plain transaction answers exactly what Halted does, including the errors.
+func TestGate_HaltedSharedMatchesHalted(t *testing.T) { // SEC-6
+	t.Parallel()
+	epoch := strings.Repeat("ab", 32)
+	body := func(generation, halted string) string {
+		return `{"v":1,"epoch":"` + epoch + `","generation":` + generation + `,"halted":` + halted + `,"by":"","decision":"","at":"2026-11-25T12:00:00Z","installRevision":"",` +
+			`"notice":{"revision":"","comment":""}}`
+	}
+	for _, tc := range []struct {
+		name       string
+		seed       bool
+		gen        uint64
+		generation string
+		halted     string
+		want       bool
+		wantErr    error
+	}{
+		{"running", true, 0, "0", "false", false, nil},
+		{"halted", true, 1, "1", "true", true, nil},
+		{"missing row", false, 0, "", "", false, halt.ErrNoState},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := memStore(t, newClockFunc())
+			if tc.seed {
+				rev, err := halt.Revision(installID, epoch, tc.gen)
+				if err != nil {
+					t.Fatal(err)
+				}
+				putHaltRow(t, st, rev, body(tc.generation, tc.halted))
+			}
+			g := halt.NewGate(st, installID)
+			var viaHalted, viaShared bool
+			var errHalted, errShared error
+			if err := st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+				viaHalted, errHalted = g.Halted(ctx, tx)
+				viaShared, errShared = g.HaltedShared(ctx, tx)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if viaHalted != tc.want || viaShared != tc.want {
+				t.Errorf("Halted = %v, HaltedShared = %v, want %v", viaHalted, viaShared, tc.want)
+			}
+			if tc.wantErr != nil && (!errors.Is(errHalted, tc.wantErr) || !errors.Is(errShared, tc.wantErr)) {
+				t.Errorf("errors = %v, %v, want %v", errHalted, errShared, tc.wantErr)
+			}
+			if tc.wantErr == nil && (errHalted != nil || errShared != nil) {
+				t.Errorf("errors = %v, %v", errHalted, errShared)
+			}
+		})
+	}
 }

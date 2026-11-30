@@ -166,6 +166,8 @@ type running struct{}
 
 func (running) HaltedNow(context.Context) (bool, error) { return false, nil }
 
+func (running) HaltedShared(context.Context, store.SharedReader) (bool, error) { return false, nil }
+
 type staticRepos []string
 
 func (s staticRepos) Repositories() []string { return s }

@@ -119,8 +119,8 @@ func Load(ctx context.Context, tx store.Txn, installID string) (State, store.Row
 
 // loadShared is [Load] with a shared lock on the row, held until tx ends. A halt transition waits for every
 // transaction that read the state this way, which is what makes the fence a barrier (SEC-6).
-func loadShared(ctx context.Context, tx store.Txn, installID string) (State, store.Row, error) {
-	return load(ctx, tx.GetForShare, installID)
+func loadShared(ctx context.Context, r store.SharedReader, installID string) (State, store.Row, error) {
+	return load(ctx, r.GetForShare, installID)
 }
 
 // loadForUpdate is [Load] with an exclusive lock, for the transition, which takes the row's lock before it writes

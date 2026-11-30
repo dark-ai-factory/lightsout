@@ -42,6 +42,11 @@ import (
 // that has appended a decision: the write waits on that transaction's head lock, which the caller will not release
 // until it returns, so it fails with [store.ErrRetry] at lock_timeout.
 //
+// The write transaction also serves the installation's halt row, and only that row, through [holdout.RowsTx], so
+// RecordOutcome can fence on the halt state in its own transaction (SEC-6). The lock order is: suite row FOR UPDATE,
+// then the halt row FOR SHARE (inside fn), then the decision chain's head, then commit. That matches the halt
+// transition (halt row FOR UPDATE, then the chain head), so the two cannot deadlock.
+//
 // beforeChainAppend is nil outside tests; a test sets it to run code after the state is verified and before the
 // staged records are appended.
 type HoldoutBackend struct {
@@ -174,7 +179,42 @@ type holdoutWriteTx struct {
 var (
 	_ holdout.WriteTx = (*holdoutWriteTx)(nil)
 	_ holdout.Auditor = (*holdoutWriteTx)(nil)
+	_ holdout.RowsTx  = (*holdoutWriteTx)(nil)
 )
+
+// Rows implements [holdout.RowsTx]. It is on the write transaction only: View's transaction is REPEATABLE READ and
+// READ ONLY, where FOR SHARE errors or raises a serialization failure.
+func (t *holdoutWriteTx) Rows() store.SharedReader { return holdoutRows{t: t.holdoutReadTx} }
+
+// holdoutRows serves the halt row, share-locked until the write's transaction ends.
+type holdoutRows struct{ t *holdoutReadTx }
+
+// GetForShare implements [store.SharedReader]. Any kind but the halt row is refused without touching the
+// transaction. A missing row is [store.ErrNotFound]. Any other failure is sticky and fails the write.
+func (r holdoutRows) GetForShare(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	t := r.t
+	if err := t.ctx.Err(); err != nil {
+		return store.Row{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return store.Row{}, err
+	}
+	if kind != store.KindHalt {
+		return store.Row{}, fmt.Errorf("holdout rows serve only the halt row, not %q", kind)
+	}
+	if err := store.ValidateRowKey(kind, id); err != nil {
+		return store.Row{}, err
+	}
+	row, err := selectRow(ctx, t.tx, kind, id, " FOR SHARE")
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.Row{}, store.ErrNotFound
+	}
+	if err != nil {
+		t.fail("holdout halt read", err)
+		return store.Row{}, t.sticky
+	}
+	return row, nil
+}
 
 // PutFiles implements [holdout.WriteTx]. Unstorable text is refused before any statement runs, and an existing set
 // is a conflict found by a read, so neither aborts the transaction and the function may go on to commit.
@@ -289,6 +329,10 @@ func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn f
 	wtx := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{ctx: ctx, tx: tx, suite: suite}}
 	ferr := fn(&st, wtx)
 	if wtx.sticky != nil {
+		// A caller that wrapped the sticky error (RecordOutcome's fail-closed ErrHalted) keeps its own error.
+		if ferr != nil && errors.Is(ferr, wtx.sticky) {
+			return ferr
+		}
 		return wtx.sticky
 	}
 	if ferr != nil {

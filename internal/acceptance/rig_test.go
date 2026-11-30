@@ -312,6 +312,10 @@ func (h *fakeHalt) HaltedNow(context.Context) (bool, error) {
 	return h.halted.Load(), nil
 }
 
+func (h *fakeHalt) HaltedShared(ctx context.Context, _ store.SharedReader) (bool, error) {
+	return h.HaltedNow(ctx)
+}
+
 // driverStep is one scripted call of the fake driver.
 type driverStep struct {
 	report acceptance.Report
@@ -567,9 +571,10 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.halt = &fakeHalt{}
 	r.intents = &intents{st: holdout.IntentState{Approved: intentV1, ScenarioIDs: []string{"persist", "toggle"}}}
 	r.ho, err = holdout.New(holdout.Config{
-		Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
+		Halt: r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -585,7 +590,6 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 	r.disp = &fakeDispatcher{}
 	r.repairs = &fakeRepairs{}
 	r.pager = &fakePager{}
-	r.halt = &fakeHalt{}
 	r.admit = &fakeAdmission{}
 	r.driver = &fakeDriver{}
 	log := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))

@@ -18,6 +18,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
 	"github.com/elliott-davis/lightsout/internal/intake"
+	lostore "github.com/elliott-davis/lightsout/internal/store"
 )
 
 func (r *rig) intent(i forge.Issue) holdout.IntentState {
@@ -178,7 +179,7 @@ func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
 		"scheduler": {Role: holdout.RoleAcceptanceScheduler, Repo: i.Repo, Principal: "sched", Session: "s-sch"},
 	}
 	store, err := holdout.New(holdout.Config{
-		Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Audit: log, Clock: func() time.Time { return now },
+		Halt: running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Audit: log, Clock: func() time.Time { return now },
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -265,3 +266,10 @@ func TestIntent_UnprocessedEditOrCloseIsPending(t *testing.T) { // INT-9, SEC-10
 		})
 	}
 }
+
+// running is a halt state that is never halted.
+type running struct{}
+
+func (running) HaltedShared(context.Context, lostore.SharedReader) (bool, error) { return false, nil }
+
+func (running) HaltedNow(context.Context) (bool, error) { return false, nil }

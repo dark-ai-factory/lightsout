@@ -63,6 +63,9 @@ reply or the log). The router returns the single `refused` reply.
   reads "halted". The memory store runs one transaction at a time, which gives the same guarantee. See `state.md`
   (Halt fence) for what the router and events do with it. A deferral is written with `Txn.Defer`, which does not count an
   attempt, so a halt of any length neither dead-letters work nor leaves it one failure from `max-attempts`.
+- **Holdout outcomes.** `holdout.Store.RecordOutcome` calls `Gate.HaltedShared` through the holdout write transaction's
+  rows (the halt row only), which gives the same barrier as loop work: a halt commits either before the read, and the
+  record is refused, or after the record commits. The in-memory backend falls back to `HaltedNow` (test only).
 - **Sessions.** `Session.Halt` stops with the reason `halted`. `quota.Scheduler` refuses to start a session while halted,
   checks again after the launch, and its `Fence` halts the sessions it owns (`quota.md`). `halt.Service.FenceTask` (every
   `FenceEvery`, default 2 s) calls every `Fencer` while the state is halted. It reads the store only (no forge call), so a
@@ -128,6 +131,9 @@ acceptable, is the owner's decision. `factory serve` runs it as the `verify-revo
 
 ## Known windows
 
+- `holdout.Open` and `OpenPinned` are not fenced store-side. An Open that lands between the runner's pre-Open check and
+  the dispatch pool's fence releases the bundle, burns an attempt and starts candidate work until the fence cancels it.
+  Follow-up WI-24cka.
 - A halt takes effect when its comment has been delivered, re-read and committed by the loop. A fenced transaction that
   read "running" commits before the halt does (the halt waits for it), so none commits after it. A forge write a handler
   started before the halt (a comment or a push already in flight) is not recalled. The loop has no priority lane, so a

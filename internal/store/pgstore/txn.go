@@ -133,6 +133,16 @@ func (t *txn) GetForUpdate(ctx context.Context, kind store.Kind, id string) (sto
 	return t.getRow(ctx, kind, id, " FOR UPDATE")
 }
 
+// selectRow reads one state row in tx; lock is "", " FOR SHARE" or " FOR UPDATE", a constant of this package. A missing
+// row is pgx.ErrNoRows. The caller validates the key.
+func selectRow(ctx context.Context, tx pgx.Tx, kind store.Kind, id, lock string) (store.Row, error) {
+	r := store.Row{Kind: kind, ID: id}
+	err := tx.QueryRow(ctx,
+		`SELECT repo, version, current_revision, approved_revision, schema_version, payload FROM ONLY state_rows WHERE kind = $1 AND id = $2`+lock,
+		string(kind), id).Scan(&r.Repo, &r.Version, &r.CurrentRevision, &r.ApprovedRevision, &r.SchemaVersion, &r.Payload)
+	return r, err
+}
+
 // getRow reads one row; lock is "", " FOR SHARE" or " FOR UPDATE", a constant of this package.
 func (t *txn) getRow(ctx context.Context, kind store.Kind, id, lock string) (store.Row, error) {
 	if err := t.check(ctx); err != nil {
@@ -141,10 +151,7 @@ func (t *txn) getRow(ctx context.Context, kind store.Kind, id, lock string) (sto
 	if err := store.ValidateRowKey(kind, id); err != nil {
 		return store.Row{}, err
 	}
-	r := store.Row{Kind: kind, ID: id}
-	err := t.tx.QueryRow(ctx,
-		`SELECT repo, version, current_revision, approved_revision, schema_version, payload FROM ONLY state_rows WHERE kind = $1 AND id = $2`+lock,
-		string(kind), id).Scan(&r.Repo, &r.Version, &r.CurrentRevision, &r.ApprovedRevision, &r.SchemaVersion, &r.Payload)
+	r, err := selectRow(ctx, t.tx, kind, id, lock)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.Row{}, store.ErrNotFound
 	}

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"time"
@@ -168,6 +169,7 @@ const (
 	reasonLate         = "late"
 	reasonFencedPass   = "fenced-pass"
 	reasonPins         = "pins"
+	reasonHalted       = "halted"
 )
 
 // reasonError is a runner refusal: it becomes a denial with this audit reason.
@@ -277,6 +279,14 @@ func newReader(suite SuiteID, rev Revision, files []File, bindings []Binding, pi
 // a correction citing this run may replace it (INT-9). An outcome is recorded
 // even if the revision was superseded or went stale meanwhile, because the failure is evidence; approval of a
 // successor waits for opened attempts to record, so a recorded failure always lands on the head of the lineage.
+//
+// A record while the installation is halted, or while the halt state cannot be read, is refused with [ErrHalted]
+// (which does not wrap [ErrDenied]; the refusal is recorded on the denial chain with reason "halted" when the state
+// read as halted and "halt-unknown" when it could not be read), records nothing, and leaves the outcome slot open until the attempt's report deadline: the attempt
+// stays opened and counts toward MaxAttempts. Every other refusal is decided first. On a durable backend the halt
+// row is read in the write's own transaction under a shared lock, so a halt commits either before the read (and the
+// record is refused) or after the record commits. RecordOutcome must not be called while the caller holds the halt
+// row's update lock in another transaction (SEC-6, NFR-5).
 func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string, attempt int, out Outcome) error { // PIP-15, INT-9
 	const op = "record-outcome"
 	w, err := s.authorize(ctx, cred, op, nil, RoleAcceptanceRunner)
@@ -287,7 +297,7 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 	if !ok {
 		return err
 	}
-	return s.runnerStep(ctx, w, op, suite, runID, attempt, false, func(run *RunState, _ WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf) error {
+	return s.runnerStep(ctx, w, op, suite, runID, attempt, false, func(run *RunState, tx WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf) error {
 		switch {
 		case !at.Opened:
 			return reasonError(reasonNotOpened)
@@ -305,6 +315,15 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 		failed, symptoms, valid := cleanOutcome(out, rec.Bundle)
 		if !valid {
 			return reasonError(reasonOutcome)
+		}
+		// Last check, right before the commit, so every other refusal (including a replay) is decided first and
+		// ErrHalted proves nothing was recorded (SEC-6, NFR-5).
+		halted, herr := s.haltedIn(ctx, tx)
+		if herr != nil {
+			return abort(fmt.Errorf("%w: %w", ErrHalted, herr))
+		}
+		if halted {
+			return reasonError(reasonHalted)
 		}
 		attrs := map[string]string{
 			attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt),
@@ -421,7 +440,24 @@ func (s *Store) runnerStep(ctx context.Context, w Workload, op string, suite Sui
 	}
 	if reason != "" {
 		s.deny(ctx, &w, op, &suite, reason)
+		if reason == reasonHalted {
+			return ErrHalted
+		}
 		return ErrDenied
 	}
 	return nil
+}
+
+// haltedIn reads the halt state for a write. On a backend whose write transaction serves rows it reads in that
+// transaction under a shared lock; otherwise a durable backend (one that is a [DurableBackend], or any backend under
+// [Config.RequireDurable]) cannot fence and the call fails closed, and only a non-durable backend falls back to a
+// transaction of its own (SEC-6).
+func (s *Store) haltedIn(ctx context.Context, tx WriteTx) (bool, error) {
+	if rt, ok := tx.(RowsTx); ok {
+		return s.cfg.Halt.HaltedShared(ctx, rt.Rows())
+	}
+	if _, durable := s.cfg.Backend.(DurableBackend); durable || s.cfg.RequireDurable {
+		return false, errors.New("holdout: backend cannot fence on halt")
+	}
+	return s.cfg.Halt.HaltedNow(ctx)
 }

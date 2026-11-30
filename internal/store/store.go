@@ -236,6 +236,11 @@ type Store interface {
 	Close() error
 }
 
+// SharedReader reads a row under a shared lock held until its transaction ends. Every Txn is one; the holdout backend's write transaction is another (SEC-6).
+type SharedReader interface {
+	GetForShare(ctx context.Context, kind Kind, id string) (Row, error)
+}
+
 // Txn is one transaction. Consume and Append come from [authz.Tx].
 //
 // A transaction that authorizes several decisions must Consume every decision ID, in sorted order, before its

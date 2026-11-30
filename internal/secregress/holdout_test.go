@@ -82,7 +82,7 @@ func newHoldoutStore(t *testing.T, st store.Store, now func() time.Time, v holdo
 		t.Fatal(err)
 	}
 	cfg := holdout.Config{
-		Backend: memholdout.New(), Verifier: v, Intents: in, Audit: log, Clock: now,
+		Halt: running{}, Backend: memholdout.New(), Verifier: v, Intents: in, Audit: log, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	}
 	if pg, ok := st.(*pgstore.Store); ok {

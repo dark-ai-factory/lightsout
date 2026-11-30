@@ -143,7 +143,9 @@ type RepoSource interface {
 }
 
 // RunnerStore is the part of the holdout store the runner calls. *holdout.Store is one. The runner opens through
-// OpenPinned so the store refuses a job that is not the grant before the attempt is opened.
+// OpenPinned so the store refuses a job that is not the grant before the attempt is opened. RecordOutcome may
+// return [holdout.ErrHalted]: the store saw a halt (or could not read the halt state) in the write's transaction and
+// recorded nothing (SEC-6).
 type RunnerStore interface {
 	OpenPinned(ctx context.Context, cred holdout.Credential, runID string, attempt int, want holdout.JobPins) (*holdout.Reader, error)
 	RecordOutcome(ctx context.Context, cred holdout.Credential, runID string, attempt int, out holdout.Outcome) error

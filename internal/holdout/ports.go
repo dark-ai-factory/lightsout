@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/store"
 )
 
 // Verifier turns a credential into the workload it authenticates (WI-30 supplies the implementation). Any error
@@ -65,6 +66,26 @@ type WriteTx interface {
 	PutFiles(rev Revision, files []File) error
 }
 
+// HaltState answers whether the installation is halted. *halt.Gate is one (SEC-6).
+type HaltState interface {
+	// HaltedShared reads the halt state through r and keeps it share-locked until r's transaction ends.
+	// An error from reading through r must be returned wrapped with %w, never replaced or formatted with %v: a
+	// backend whose shared reader fails (pgstore's sticky transaction error) has to tell a failed halt read apart
+	// from other failures, and pgstore returns RecordOutcome's ErrHalted only when the error wraps the reader's.
+	HaltedShared(ctx context.Context, r store.SharedReader) (bool, error)
+	// HaltedNow reads the halt state in a transaction of its own.
+	HaltedNow(ctx context.Context) (bool, error)
+}
+
+// RowsTx is a [WriteTx] that can read control-plane rows in the write's own transaction. A GetForShare through Rows
+// holds its lock until the write commits or rolls back, so a halt transition (FOR UPDATE) waits for the write. A
+// backend may serve only the halt row (SEC-6).
+type RowsTx interface {
+	WriteTx
+	// Rows returns the reader. It is valid only until the write ends.
+	Rows() store.SharedReader
+}
+
 // Backend stores suites. The memory implementation (package memholdout) is for tests and development only; a
 // durable one must pass the conformance suite in package backendtest.
 //
@@ -98,7 +119,8 @@ type Backend interface {
 }
 
 // DurableBackend marks a [Backend] that keeps suites, reviews, redemptions, outcomes and blobs across restarts.
-// [Config.RequireDurable] refuses any other.
+// [Config.RequireDurable] refuses any other. A DurableBackend's [WriteTx] implements [RowsTx], and a Rows read
+// failure is a read failure like any other (sticky, fail closed).
 type DurableBackend interface {
 	Backend
 	// Durable is a marker; it does nothing.

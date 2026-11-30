@@ -153,7 +153,7 @@ with the static log message `acceptance_driver_failed` (that path is for drivers
 production driver always classifies); (9) otherwise the report is checked against the bindings (an unknown or duplicate
 ID, a pass with a symptom, a failure without a defined symptom: `ErrBadReport`, nothing recorded; a bound scenario the
 driver left out failed with `not-run`); (10) `RecordOutcome` (retried in process up to three times on errors other than
-denied, invalid and conflict, because `OpenPinned` is one-shot, with no sleep); (11) `Waker.Wake`, **after every record attempt,
+denied, invalid and conflict, because `OpenPinned` is one-shot, with no sleep; `ErrHalted` is not retried); (11) `Waker.Wake`, **after every record attempt,
 even a failed one**: the scheduler reads the outcome from the holdout store (P6). A retry that is refused (denied or
 conflict) after a transient failure is `ErrOutcomeUncertain`, not a denial: the earlier attempt may have committed. A
 refusal on the first attempt is returned as it is. A failed record and a failed wake are joined.
@@ -166,8 +166,14 @@ mismatch, or the driver's switch-key mismatch, still expires at `ReportBy`. An u
 or cancellation observed by the post-driver check (6) record nothing and wake nothing: the opened attempt expires at its report deadline and the scheduler counts
 it toward `MaxAttempts`, charging no repair (PIP-15). Only a report and `ErrCandidateDown` (a report of
 `candidate-unavailable`, from the production driver) record. `Halt` and `Clock` are required in `RunnerDeps`. A halt, fence or cancel that lands after check (6) does not stop
-`RecordOutcome`, because holdout does not consult the halt state; a late failure is refused `late` once the run is
-settled. Store-side halt fencing is follow-up WI-24ck.
+`RecordOutcome` at the runner, but the store stops it (WI-24ck). `RecordOutcome` reads the halt row in its own
+transaction under a shared lock, after every other refusal. A halted state, or one that cannot be read, is
+`holdout.ErrHalted`, audited `halted` or `halt-unknown`. The runner returns `ErrHalted` (joined with `holdout.ErrHalted`),
+records nothing, wakes nothing and does not retry, even after a transient try: an earlier try that had committed would
+have been refused as `recorded`, so `ErrHalted` proves nothing was recorded (P6). The attempt stays opened, counts
+toward `MaxAttempts` (WI-24ca) and expires at `ReportBy`. A late failure is still refused `late` once the run is settled.
+The in-memory backend reads the halt state in a separate transaction (test only); a durable backend must serve the
+halt row in the write's transaction (`holdout.RowsTx`).
 
 **The Runner and the Driver run outside the candidate's sandbox.** Candidate code never sees the Reader, a credential or
 the runner's output (AGT-2). A report has no free-text field. The runner never echoes a driver's error text.
@@ -393,7 +399,8 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
 - **WI-24ca:** halt- or shutdown-fenced attempts and infrastructure failures still count toward `MaxAttempts`. They hold
   the attempt, and the INT-9 approval of a successor suite revision, until `ReportBy`, because holdout has no early
   release. Time to page is up to `MaxAttempts` x `MaxRunDuration` (`TestScheduler_DriverUnavailablePagesWithoutCharging`
-  pins this). A pre-Open `pins` refusal also holds the attempt until `ExpiresAt`.
+  pins this). A pre-Open `pins` refusal also holds the attempt until `ExpiresAt`. A store-side halt refusal of
+  `RecordOutcome` (WI-24ck) burns an attempt the same way.
 - **WI-24cb:** the `Environments`, `Executors`, `Artifacts` and `Verifier` adapters do not exist yet; they need WI-28a,
   WI-30 and WI-25b. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
   candidate at `Endpoint()`, so an adapter must keep these invariants (acceptance criteria): the environment has no
@@ -411,7 +418,6 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   does not pin `SwitchKey`, which the scheduler reads live from the plan view, so a job with a changed key is refused only
   after Open, by the driver's digest check. It burns the attempt until `ReportBy` and can reach a `MaxAttempts` page; it
   never records a pass. Pinning the key belongs with persisting the canonical SwitchConfig.
-- **WI-24ck:** store-side halt fencing, so a halt that lands after the runner's check stops `RecordOutcome`.
 - **The flag dependency closure is not served.** `SwitchConfig` overrides only the feature switch.
 - **The scheduler does not re-prove containment.** It validates the candidate's shape and trusts the `Candidates`
   contract; the Picker proves containment at pick time.

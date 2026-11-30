@@ -84,7 +84,9 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 // An attempt the driver could not run (infrastructure, a panic, the deadline) is [ErrDriverUnavailable], and one cut
 // short by a halt, a fence or a shutdown is [ErrHalted]. All of these record nothing and wake nothing: the attempt
 // expires and the scheduler decides (PIP-15, SEC-6, P6). A driver error of any other kind is [ErrDriver], with no
-// cause, after every bound scenario was recorded as failed with the symptom "unexpected-error".
+// cause, after every bound scenario was recorded as failed with the symptom "unexpected-error". A halt the store
+// observes at record time (the halt landed after the post-driver check) is [ErrHalted] too, joined with
+// [holdout.ErrHalted]: nothing was recorded and nothing is woken (SEC-6).
 func (r *Runner) Run(ctx context.Context, job Job) error {
 	halted, err := r.d.Halt.HaltedNow(ctx)
 	if err != nil {
@@ -169,6 +171,10 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		out := failAll(ids, holdout.SymptomError)
 		// The scheduler is woken even when the record failed: it reads the outcome from the holdout store (P6).
 		rerr := r.record(ctx, cred, job, out)
+		if errors.Is(rerr, ErrHalted) {
+			r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+			return rerr
+		}
 		werr := r.wake(ctx, job)
 		if rerr != nil || werr != nil {
 			return errors.Join(rerr, werr)
@@ -180,6 +186,10 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		return err
 	}
 	rerr := r.record(ctx, cred, job, out)
+	if errors.Is(rerr, ErrHalted) {
+		r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+		return rerr
+	}
 	werr := r.wake(ctx, job)
 	if rerr != nil || werr != nil {
 		return errors.Join(rerr, werr)
@@ -215,6 +225,12 @@ func (r *Runner) record(ctx context.Context, cred holdout.Credential, job Job, o
 		err = r.d.Store.RecordOutcome(ctx, cred, job.RunID, job.Attempt, out)
 		if err == nil {
 			return nil
+		}
+		// The store checks every other refusal, including 'recorded', before the halt, so ErrHalted proves nothing was
+		// recorded even after a transient try: an earlier try that committed would have been refused as recorded.
+		// So it is a clean halt, not uncertain, and is not retried (PIP-15, P6).
+		if errors.Is(err, holdout.ErrHalted) {
+			return errors.Join(ErrHalted, err)
 		}
 		refused := errors.Is(err, holdout.ErrDenied) || errors.Is(err, holdout.ErrConflict)
 		if refused && transient {

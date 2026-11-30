@@ -220,7 +220,7 @@ func TestMaxRunDurationRequired(t *testing.T) { // PIP-15
 	t.Parallel()
 	e := newEnv(t)
 	_, err := holdout.New(holdout.Config{
-		Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now },
 	})
 	if err == nil {

@@ -4,11 +4,19 @@
 package holdout_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/store"
 )
+
+// running is a halt state that is never halted.
+type running struct{}
+
+func (running) HaltedShared(context.Context, store.SharedReader) (bool, error) { return false, nil }
+func (running) HaltedNow(context.Context) (bool, error)                        { return false, nil }
 
 // failOut is a failing outcome for the given public scenario IDs, each with the mismatch symptom (PIP-15).
 func failOut(ids []string) holdout.Outcome {

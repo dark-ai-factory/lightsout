@@ -4,7 +4,8 @@
 // Package backendtest is the conformance suite for [holdout.Backend]. Every backend, the in-memory one and the
 // durable one that follows it (WI-21a), must pass [Run]. It checks the contract documented on the interface:
 // atomic updates, blobs written once, global run and assignment uniqueness, append-only records, storable state
-// and fail-closed lookups.
+// and fail-closed lookups. A [holdout.DurableBackend] must also hand its write function a [holdout.RowsTx], so
+// RecordOutcome can fence on the halt state in the write's own transaction (SEC-6).
 package backendtest
 
 import (
@@ -93,6 +94,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) holdout.Backend, reopen fun
 		"UnrepresentableLookupsAreNotFound": unrepresentableLookups,
 		"StatusTransitionsAreEnforced":      withReopen(statusTransitions),
 		"IntegerRangeIsInvalidNotDBError":   integerRange,
+		"DurableWriteTxReadsRows":           durableWriteTxReadsRows,
 	}
 	for name, fn := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -646,4 +648,23 @@ func concurrentUpdates(t *testing.T, b holdout.Backend) {
 		}
 		return nil
 	})
+}
+
+// durableWriteTxReadsRows checks that a durable backend's write transaction can serve rows (SEC-6). The update
+// returns an error, so nothing commits.
+func durableWriteTxReadsRows(t *testing.T, b holdout.Backend) {
+	t.Helper()
+	if _, ok := b.(holdout.DurableBackend); !ok {
+		t.Skip("not a durable backend")
+	}
+	errStop := errors.New("stop")
+	err := b.Update(t.Context(), suiteA, func(_ *holdout.State, tx holdout.WriteTx) error {
+		if _, ok := tx.(holdout.RowsTx); !ok {
+			t.Errorf("write transaction %T does not implement holdout.RowsTx", tx)
+		}
+		return errStop
+	})
+	if !errors.Is(err, errStop) {
+		t.Errorf("Update = %v, want the stop error", err)
+	}
 }

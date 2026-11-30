@@ -273,7 +273,7 @@ func TestNew_WholeMicroseconds(t *testing.T) { // NFR-4
 	t.Parallel()
 	cfg := func(ttl, maxRun time.Duration) holdout.Config {
 		return holdout.Config{
-			Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+			Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
 			Clock: time.Now, GrantTTL: ttl, MaxRunDuration: maxRun,
 		}
 	}
@@ -292,7 +292,7 @@ func TestNew_RequireDurable(t *testing.T) { // INT-6, NFR-4
 	t.Parallel()
 	cfg := func(b holdout.Backend, require bool) holdout.Config {
 		return holdout.Config{
-			Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+			Halt: running{}, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
 			Clock: time.Now, MaxRunDuration: time.Minute, RequireDurable: require,
 		}
 	}
@@ -402,7 +402,7 @@ func TestRun_AuditFlushedOnlyOnCommit(t *testing.T) { // NFR-4
 	rec := &recordingAudit{}
 	tb := &txAuditBackend{Backend: memholdout.New()}
 	st, err := holdout.New(holdout.Config{
-		Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -450,7 +450,7 @@ func TestRun_CommitConflictIsAudited(t *testing.T) { // NFR-4
 	rec := &recordingAudit{}
 	tb := &txAuditBackend{Backend: memholdout.New()}
 	st, err := holdout.New(holdout.Config{
-		Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -483,7 +483,7 @@ func TestRun_AuditFlushWithoutTxAuditor(t *testing.T) { // NFR-4
 	e := newEnv(t)
 	rec := &recordingAudit{}
 	s2, err := holdout.New(holdout.Config{
-		Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, MaxRunDuration: time.Minute,
 	})
 	if err != nil {
@@ -539,7 +539,7 @@ func TestApprove_AbandonedEntryFlushedAfterIntentLookup(t *testing.T) { // NFR-4
 	*e.now = e.now.Add(30 * time.Minute) // the attempt is past its report deadline
 	log := &orderLog{}
 	st, err := holdout.New(holdout.Config{
-		Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Audit: orderAudit{log},
+		Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Audit: orderAudit{log},
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -670,7 +670,7 @@ func TestAuditSurvivesCancelledCaller(t *testing.T) { // NFR-4
 	e := newEnv(t)
 	la := &liveCtxAudit{inner: e.audit}
 	st, err := holdout.New(holdout.Config{
-		Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: la,
+		Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: la,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
