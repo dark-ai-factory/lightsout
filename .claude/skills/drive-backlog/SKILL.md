@@ -60,7 +60,8 @@ memory. Write every result there, so nothing depends on this conversation surviv
    The outside model is a chain: Codex, then Gemini (`scripts/agy.sh`), then a fresh-context Claude stand-in on a
    different model (`standInModel`, default fable). So a usage limit no longer blocks a run (user decision,
    2026-11-29). `secondOpinion: "agy"` only puts Gemini first. Pass `standIn: false` only if the user asks for
-   outside-only reviews again.
+   outside-only reviews again. Pass tracked flaky tests as `knownFlakes: [{test, pkg, issue}]`, never in `decisions`:
+   they are operational state, not a user decision.
    Tell the user in one line which WI started. Then `ScheduleWakeup` with 1800s as a fallback.
 5. **Done:** when nothing is runnable (everything is done, blocked or waiting), summarize the run (commits,
    follow-ups, open decisions) and stop the loop with `ScheduleWakeup({stop: true})`.
