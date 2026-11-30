@@ -967,3 +967,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 
 **Product implication.**
 - **Nits are a typed list, carried like follow-ups (AGT-5, note 70).** Every finding a triage marks as a nit joins the item's finding list with disposition `nit` in that round. The record step reads that list, and it refuses to record while a round report names a nit key that is missing from it. A nit that names another item becomes a note on that item, not only a line on this one's issue.
+
+## 75. A design doc named a follow-up nobody had filed, and one gap arrived under two keys
+
+**What happened.** WI-24ck (b003ed9) fenced the holdout store's `RecordOutcome` on the halt state (SEC-6) and closed after 3 rounds.
+- **The doc cited an untracked ID.** The design check deferred the store-side window on `Open` and `OpenPinned`, and the implementor wrote "Follow-up WI-24cka" into halt.md's Known windows. No issue or backlog row existed for it. A reviewer caught this in a later round. Without that catch, the SEC-6 gap would have been recorded only in prose that cites a non-existent item.
+- **One gap, two keys.** The design-check deferral (`open-halt-window`) and the review finding (`open-not-fenced-store-side`) describe the same window and the same fix. Both reached the record step as separate follow-ups, and the recorder merged them into one issue (#294).
+- **Severity decided alone again.** The orchestrator raised the reviewers' severity for the window to medium (an unmet SEC-6 v1 clause). Codex and Gemini were both out (notes 45–74), so no outside opinion was taken. Two reviewers ran the PostgreSQL halt tests; the orchestrator did not rerun them.
+
+**Product implication.**
+- **A cited follow-up ID is allocated before it is written down.** When an agent writes a follow-up ID into a design doc or code comment, the factory files the tracked item in the same round, or the reference check (note 73) flags the citation as dangling.
+- **Findings are deduplicated by location and fix, not by key.** Before filing, the record step groups findings that name the same file and the same suggested fix, whichever round or reviewer produced them.
