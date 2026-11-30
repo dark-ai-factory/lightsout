@@ -15,7 +15,7 @@ export const meta = {
 
 // ---------- configuration ----------
 const A = args || {}
-if (!A.wi || !/^WI-\d+[a-z]{0,2}$/.test(A.wi)) throw new Error('args.wi must look like "WI-14" or "WI-03a"')
+if (!A.wi || !/^WI-\d+[a-z]{0,3}$/.test(A.wi)) throw new Error('args.wi must look like "WI-14", "WI-03a" or "WI-26hca"')
 const WI = A.wi
 const SLUG = WI.toLowerCase()
 const REPO = A.repo || '/Users/elliottdavis/src/lightsout'
