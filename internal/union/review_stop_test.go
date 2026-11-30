@@ -77,7 +77,7 @@ func TestLineStop_ReplacementFailureNamesBothChecks(t *testing.T) { // REC-4
 	var probes, replacements int
 	for _, a := range pages[0].Stop.Attempts {
 		switch a.Kind {
-		case "probe":
+		case "probe", "confirming-probe", "solo-probe":
 			if a.Train != rec.Probes[probes].Train || a.Manifest != rec.Probes[probes].Manifest || !slices.Equal(a.Switches, rec.Probes[probes].Switches) {
 				t.Errorf("probe attempt %d = %+v, want %+v", probes, a, rec.Probes[probes])
 			}

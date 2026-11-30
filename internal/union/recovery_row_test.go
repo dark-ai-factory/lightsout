@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/contract"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -62,8 +63,15 @@ func fullRecoveryRow(idChar, textChar string) recoveryRow {
 	for i := range MaxSuspects {
 		rec.Changes = append(rec.Changes, changeRow{Number: 2_000_000_000 + i, Node: id, SHA: hash, Flagged: true})
 	}
-	for range MaxProbesLimit {
+	for i := range maxFailingChecks {
+		rec.SearchGates = append(rec.SearchGates, strings.Repeat(fmt.Sprintf("%x", i%16), 64))
+	}
+	for i := range MaxProbesLimit {
 		p := probeRow{Train: train, Index: MaxSuspects, Verdict: verdictInconclusive, Manifest: "sha256:" + hash}
+		if i == 0 {
+			// The one confirming probe a row may have.
+			p.Role = probeConfirm
+		}
 		for range MaxTrainFeatures {
 			p.Switches = append(p.Switches, text)
 		}
@@ -217,6 +225,242 @@ func TestRecoveryRow_InverseRequestNeedsAChange(t *testing.T) { // REC-3, REC-4
 	} {
 		if _, ok := r.inverseRequest(&rec, 1); ok {
 			t.Errorf("%s: a request was made", name)
+		}
+	}
+}
+
+// searchedRow is a switched recovery row with one feature, the search finished at Hi = 1, and a search probe at 0.
+func searchedRow() recoveryRow {
+	rec := smallRow(recSwitched)
+	rec.Features = []trainFeature{{Node: "n1", Number: 1, RunID: "r1", SwitchKey: "k1"}}
+	rec.Order, rec.Hi = []string{"n1"}, 1
+	rec.SearchGates = []string{strings.Repeat("a", 64)}
+	rec.Probes = []probeRow{{Train: trainName(forgeRepo("r"), 4), Index: 0, Verdict: verdictGood}}
+	return rec
+}
+
+func confirmProbe(seq int) probeRow {
+	return probeRow{Train: trainName(forgeRepo("r"), seq), Index: 1, Verdict: verdictBad, Role: probeConfirm}
+}
+
+func TestRecoveryRow_SearchGatesOverLimitIsCorrupt(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	rec := searchedRow()
+	if err := decodeRow(t, rec); err != nil {
+		t.Fatalf("a good row = %v", err)
+	}
+	rec.SearchGates = nil
+	for i := range maxFailingChecks + 1 {
+		rec.SearchGates = append(rec.SearchGates, fmt.Sprintf("%064x", i))
+	}
+	if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("decode = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestRecoveryRow_MalformedSearchGateIsCorrupt(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	for name, g := range map[string]string{
+		"short":     strings.Repeat("a", 63),
+		"long":      strings.Repeat("a", 65),
+		"uppercase": strings.Repeat("A", 64),
+		"not hex":   strings.Repeat("g", 64),
+		"empty":     "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rec := searchedRow()
+			rec.SearchGates = []string{g}
+			if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("decode = %v, want ErrCorrupt", err)
+			}
+		})
+	}
+}
+
+func TestRecoveryRow_UnknownProbeRoleIsCorrupt(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	rec := searchedRow()
+	p := confirmProbe(5)
+	p.Role = "oracle"
+	rec.Probes = append(rec.Probes, p)
+	if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("decode = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestRecoveryRow_SoloProbeOnUnflaggedRowIsCorrupt(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	change := changeRow{Number: 1, Node: "I_1", SHA: strings.Repeat("a", 40)}
+	solo := probeRow{Train: trainName(forgeRepo("r"), 5), Index: 1, Verdict: verdictGood, Role: probeSolo}
+	unflagged := smallRow(recUnflagged)
+	unflagged.Changes, unflagged.Hi, unflagged.Probes = []changeRow{change}, 1, []probeRow{solo}
+	if err := decodeRow(t, unflagged); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("an unflagged row with a solo probe = %v, want ErrCorrupt", err)
+	}
+	switched := searchedRow()
+	switched.Probes = append(switched.Probes, solo)
+	if err := decodeRow(t, switched); err != nil {
+		t.Errorf("a switched row with a solo probe = %v", err)
+	}
+}
+
+func TestRecoveryRow_ConfirmProbeOffHiIsCorrupt(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	rec := searchedRow()
+	p := confirmProbe(5)
+	p.Index = 0
+	rec.Probes = append(rec.Probes, p)
+	if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a confirming probe off Hi = %v, want ErrCorrupt", err)
+	}
+	// A confirming probe while the search is not done.
+	open := searchedRow()
+	open.Features = append(open.Features, trainFeature{Node: "n2", Number: 2, RunID: "r2", SwitchKey: "k2"}, trainFeature{Node: "n3", Number: 3, RunID: "r3", SwitchKey: "k3"})
+	open.Order, open.Hi = []string{"n1", "n2", "n3"}, 3
+	p = confirmProbe(5)
+	p.Index = 3
+	open.Probes = append(open.Probes, p)
+	if err := decodeRow(t, open); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a confirming probe while Hi-Lo > 1 = %v, want ErrCorrupt", err)
+	}
+	ok := searchedRow()
+	ok.Probes = append(ok.Probes, confirmProbe(5))
+	if err := decodeRow(t, ok); err != nil {
+		t.Errorf("a confirming probe at Hi = %v", err)
+	}
+}
+
+func TestRecoveryRow_DuplicateConfirmProbeIsCorrupt(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	rec := searchedRow()
+	rec.Probes = append(rec.Probes, confirmProbe(5), confirmProbe(6))
+	if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("two confirming probes = %v, want ErrCorrupt", err)
+	}
+	rec = searchedRow()
+	solo := probeRow{Index: 1, Verdict: verdictRefused, Role: probeSolo}
+	rec.Probes = append(rec.Probes, solo, solo)
+	if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("two solo probes = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestRecoveryRow_RefusedVerdictOnlyOnSolo(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	rec := searchedRow()
+	rec.Probes = append(rec.Probes, probeRow{Index: 1, Verdict: verdictRefused, Role: probeSolo})
+	if err := decodeRow(t, rec); err != nil {
+		t.Errorf("a refused solo probe with no train = %v", err)
+	}
+	for name, p := range map[string]probeRow{
+		"a search probe":                 {Train: trainName(forgeRepo("r"), 5), Index: 0, Verdict: verdictRefused},
+		"a confirm probe":                {Train: trainName(forgeRepo("r"), 5), Index: 1, Verdict: verdictRefused, Role: probeConfirm},
+		"a trainless bad":                {Index: 0, Verdict: verdictBad},
+		"a refused solo with a train":    {Train: trainName(forgeRepo("r"), 5), Index: 1, Verdict: verdictRefused, Role: probeSolo},
+		"a refused solo with a manifest": {Index: 1, Verdict: verdictRefused, Role: probeSolo, Manifest: "sha256:" + strings.Repeat("a", 64)},
+	} {
+		bad := searchedRow()
+		bad.Probes = append(bad.Probes, p)
+		if err := decodeRow(t, bad); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: decode = %v, want ErrCorrupt", name, err)
+		}
+	}
+}
+
+func TestRecoveryRow_CulpritWithEarlierOnlySwitched(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	change := &changeRow{Number: 1, Node: "I_1", SHA: strings.Repeat("a", 40)}
+	switched := searchedRow()
+	switched.Culprits = []culpritRow{{Node: "n1", Number: 1, SwitchKey: "k1", Reason: reasonCulpritWithEarlier}}
+	if err := decodeRow(t, switched); err != nil {
+		t.Errorf("a switched culprit with earlier = %v", err)
+	}
+	unflagged := smallRow(recUnflagged)
+	unflagged.Culprits = []culpritRow{{Number: 1, Node: "I_1", Reason: reasonCulpritWithEarlier, Change: change}}
+	if err := decodeRow(t, unflagged); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("an unflagged culprit with earlier = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestRecoveryRow_CulpritUnisolatedOnlySwitched(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	change := &changeRow{Number: 1, Node: "I_1", SHA: strings.Repeat("a", 40)}
+	switched := searchedRow()
+	switched.Culprits = []culpritRow{{Node: "n1", Number: 1, SwitchKey: "k1", Reason: reasonCulpritUnisolated}}
+	if err := decodeRow(t, switched); err != nil {
+		t.Errorf("a switched culprit unisolated = %v", err)
+	}
+	unflagged := smallRow(recUnflagged)
+	unflagged.Culprits = []culpritRow{{Number: 1, Node: "I_1", Reason: reasonCulpritUnisolated, Change: change}}
+	if err := decodeRow(t, unflagged); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("an unflagged culprit unisolated = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestRecoveryRow_PendingConfirmWithNoTrainRunningIsCorrupt(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	rec := searchedRow()
+	p := confirmProbe(5)
+	p.Verdict = verdictPending
+	rec.Probes = append(rec.Probes, p)
+	if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a pending confirming probe with no current train = %v, want ErrCorrupt", err)
+	}
+	rec.Current = p.Train
+	if err := decodeRow(t, rec); err != nil {
+		t.Errorf("a pending confirming probe that is the current train = %v", err)
+	}
+}
+
+// TestGateDigest checks that a gate's digest is of its key alone, and that no two keys share one by moving a boundary
+// between fields (SEC-11).
+func TestGateDigest(t *testing.T) { // SEC-11
+	t.Parallel()
+	gate := func(producer, workflow, check, rev string) contract.GateRef {
+		return contract.GateRef{ProducerID: producer, WorkflowID: contract.WorkflowID(workflow), WorkflowRevision: rev, CheckID: check}
+	}
+	base := gate("app-1", "wf/ci.yml", "unit", "r1")
+	baseDigest := gateDigest(base)
+	if !gateDigestText.MatchString(baseDigest) {
+		t.Fatalf("digest %q is not 64 lowercase hex digits", baseDigest)
+	}
+	for name, g := range map[string]contract.GateRef{
+		"a different producer only":      gate("app-2", "wf/ci.yml", "unit", "r1"),
+		"a different workflow only":      gate("app-1", "wf/other.yml", "unit", "r1"),
+		"a different check only":         gate("app-1", "wf/ci.yml", "e2e", "r1"),
+		"a boundary moved, workflow-end": gate("app-1", "wf/ci.ymlu", "nit", "r1"),
+		"a boundary moved, producer-end": gate("app-1w", "f/ci.yml", "unit", "r1"),
+		"an empty producer":              gate("", "app-1wf/ci.yml", "unit", "r1"),
+	} {
+		if got := gateDigest(g); got == baseDigest || !gateDigestText.MatchString(got) {
+			t.Errorf("%s: digest %q, want one that differs from %q", name, got, baseDigest)
+		}
+	}
+	// The revision is no part of the key.
+	if got := gateDigest(gate("app-1", "wf/ci.yml", "unit", "r2")); got != baseDigest {
+		t.Errorf("a different revision changed the digest: %q != %q", got, baseDigest)
+	}
+	if got := gateDigest(gate("app-1", "wf/ci.yml", "unit", "r1")); got != baseDigest {
+		t.Errorf("identical keys gave %q and %q", got, baseDigest)
+	}
+}
+
+// Every reason a stop is made with is a reason a schedule row may carry: one that is missing makes the schedule decode as
+// damaged.
+func TestStopReasons_EveryReasonIsListed(t *testing.T) { // REC-4
+	t.Parallel()
+	for _, reason := range []string{
+		reasonInconclusiveAllOff, reasonInconclusiveSwitchesOff, reasonProbeInconclusive, reasonProbeCap, reasonProbeRejected,
+		reasonProbeArtifactMissing, reasonReplacementFailed, reasonReplacementArtifactMissing, reasonRecoveryTrainAborted,
+		reasonDependencyCycle, reasonCulpritNotDisabled, reasonTargetTooLarge, reasonNoEligibleManifest, reasonChangesUnavailable,
+		reasonTooManyChanges, reasonNoSuspectChange, reasonEligibleBaseFails, reasonUnattributedChange, reasonFlaggedChange,
+		reasonChangesInconsistent, reasonInverseUnavailable, reasonInverseTimeout, reasonInverseConflictCap,
+		reasonInverseVerifyFailed, reasonInverseClosed, reasonInverseUnverified, reasonTrainRowDamaged, reasonRecoveryRowDamaged,
+		reasonScheduleRewound, reasonScheduleDamaged, reasonPolicyChanged, reasonFailureNotReproduced, reasonProbeUnrelatedFailure,
+	} {
+		if !stopReasonOK(reason) {
+			t.Errorf("the stop reason %q is not in stopReasons", reason)
 		}
 	}
 }

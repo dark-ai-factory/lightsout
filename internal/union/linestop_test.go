@@ -99,13 +99,13 @@ func TestLineStop_PagesOwnerWithAttemptsChecksAndLastEligible(t *testing.T) { //
 	for _, a := range st.Attempts {
 		kinds = append(kinds, a.Kind)
 	}
-	if !slices.Equal(kinds, []string{"probe", "probe", "inverse"}) {
+	if !slices.Equal(kinds, []string{"probe", "probe", "confirming-probe", "inverse"}) {
 		t.Fatalf("attempts = %+v", st.Attempts)
 	}
 	if a := st.Attempts[0]; a.Train != rec.Probes[0].Train || a.Manifest != rec.Probes[0].Manifest || a.Verdict != "good" || a.Change != s.changes[0].Number {
 		t.Errorf("the first attempt = %+v", a)
 	}
-	if a := st.Attempts[2]; a.Change != s.culprit().Number || a.Verdict != "pending" {
+	if a := st.Attempts[3]; a.Change != s.culprit().Number || a.Verdict != "pending" {
 		t.Errorf("the inverse attempt = %+v", a)
 	}
 	wantKey := "union-page:line-stop:" + s.sched().Epoch + ":" + rec.ID
@@ -234,7 +234,7 @@ func TestLineStop_NoRecoveryWhileStopped(t *testing.T) { // REC-4
 	for range 5 {
 		s.tick()
 	}
-	if s.hasRecovery(stopSeq+1) || s.sched().Recovery != "" || len(s.seqsOfKind("probe")) != 2 {
+	if s.hasRecovery(stopSeq+1) || s.sched().Recovery != "" || len(s.seqsOfKind("probe")) != 3 {
 		t.Error("a recovery began while the line was stopped")
 	}
 	if got := s.audits("recovery-started"); len(got) != 1 {
@@ -836,4 +836,44 @@ func lineStopReceipts(r *rig, fs ...*feature) []string {
 		}
 	}
 	return out
+}
+
+func TestLineStop_DamagedConfirmingProbeTrainKeepsTheRecovery(t *testing.T) { // REC-4, REC-2
+	t.Parallel()
+	s := newScene(t, nil)
+	s.until(200, "a confirming probe is running", func() bool {
+		x := s.sched()
+		if x.Current == "" || x.Recovery == "" {
+			return false
+		}
+		for _, p := range s.recovery(2).Probes {
+			if p.Role == "confirm" && p.Verdict == "pending" {
+				return true
+			}
+		}
+		return false
+	})
+	probe := s.sched().Seq
+	s.rawPut("train:"+repoHex(s.repo)+":"+strconv.Itoa(probe), []byte(`{"v":1,"surprise":true}`))
+	s.mustReread()
+	s.tick()
+	x := s.sched()
+	if x.Stop == nil || x.Stop.Reason != "train-row-damaged" {
+		t.Fatalf("schedule = %+v", x)
+	}
+	rec := s.recovery(2)
+	confirm := rec.Probes[soleProbe(t, rec, "confirm")]
+	if confirm.Verdict != "inconclusive" {
+		t.Errorf("confirming probe verdict = %q, want inconclusive", confirm.Verdict)
+	}
+	pages := s.pager.lineStopPages()
+	if len(pages) != 1 {
+		t.Fatalf("pages = %+v, want one", pages)
+	}
+	if !slices.ContainsFunc(pages[0].Stop.Attempts, func(a union.Attempt) bool { return a.Kind == "confirming-probe" }) {
+		t.Errorf("attempts = %+v, want a confirming-probe attempt", pages[0].Stop.Attempts)
+	}
+	if _, _, err := s.svc.LineStop(t.Context(), s.repo); err != nil {
+		t.Errorf("LineStop: %v", err)
+	}
 }

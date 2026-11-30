@@ -47,6 +47,13 @@ const (
 	reasonRecoveryRowDamaged         = "recovery-row-damaged"
 	reasonScheduleRewound            = "schedule-rewound"
 	reasonScheduleDamaged            = "schedule-damaged"
+	// reasonFailureNotReproduced: the confirming run of the configuration at the final bound passed, so the bad result
+	// that set that bound (the failed train's own, or a search probe's) did not reproduce and nothing is blamed
+	// (REC-1, REC-2).
+	reasonFailureNotReproduced = "failure-not-reproduced"
+	// reasonProbeUnrelatedFailure: a probe failed only gates the failed train did not fail, so it says nothing about the
+	// search (REC-1, REC-2).
+	reasonProbeUnrelatedFailure = "probe-unrelated-failure"
 )
 
 // stopReasons are every reason a stop may carry. A schedule row with another is damaged.
@@ -57,7 +64,7 @@ var stopReasons = []string{
 	reasonTooManyChanges, reasonNoSuspectChange, reasonEligibleBaseFails, reasonUnattributedChange, reasonFlaggedChange,
 	reasonChangesInconsistent, reasonInverseUnavailable, reasonInverseTimeout, reasonInverseConflictCap,
 	reasonInverseVerifyFailed, reasonInverseClosed, reasonInverseUnverified, reasonTrainRowDamaged, reasonRecoveryRowDamaged,
-	reasonScheduleRewound, reasonScheduleDamaged, reasonPolicyChanged,
+	reasonScheduleRewound, reasonScheduleDamaged, reasonPolicyChanged, reasonFailureNotReproduced, reasonProbeUnrelatedFailure,
 }
 
 func stopReasonOK(s string) bool { return slices.Contains(stopReasons, s) }
@@ -135,6 +142,13 @@ func (r *reread) applyStop(ctx context.Context, sp stopSpec) error {
 	if sp.rec != nil {
 		stop.FailingChecks = mergeChecks(sp.rec.FailingChecks, sp.checks)
 		stop.Recovery = sp.rec.ID
+		// A probe still running when the line stops is given up, as abortRecoveryTrain does: searchInvariant rejects a
+		// pending confirming probe once Current is clear.
+		for i, p := range sp.rec.Probes {
+			if p.Train == sp.rec.Current && p.Verdict == verdictPending {
+				sp.rec.Probes[i].Verdict = verdictInconclusive
+			}
+		}
 		sp.rec.Phase, sp.rec.Outcome, sp.rec.Current = phaseStopped, sp.reason, ""
 		attempts = sp.rec.Attempts
 	}
@@ -342,7 +356,14 @@ func (r *reread) attemptsOf(ctx context.Context, rec *recoveryRow) ([]Attempt, e
 	var out []Attempt
 	for i := range rec.Probes {
 		p := &rec.Probes[i]
-		a := Attempt{Kind: "probe", Train: p.Train, Manifest: p.Manifest, Switches: slices.Clone(p.Switches), Verdict: p.Verdict}
+		kind := "probe"
+		switch p.Role {
+		case probeConfirm:
+			kind = "confirming-probe"
+		case probeSolo:
+			kind = "solo-probe"
+		}
+		a := Attempt{Kind: kind, Train: p.Train, Manifest: p.Manifest, Switches: slices.Clone(p.Switches), Verdict: p.Verdict}
 		if rec.Kind == recUnflagged && p.Index >= 1 && p.Index <= len(rec.Changes) {
 			a.Change = rec.Changes[p.Index-1].Number
 		}

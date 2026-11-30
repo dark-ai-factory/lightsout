@@ -4,11 +4,15 @@
 package union
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"slices"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/contract"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -49,12 +53,31 @@ const (
 	// Why a feature or change is a culprit.
 	reasonCulprit         = "culprit"
 	reasonDependsOnEjects = "depends-on-ejected"
+	// reasonCulpritWithEarlier: the switch alone, with what it needs, passed (or the candidate refused that
+	// configuration): the failure needs earlier features on too.
+	reasonCulpritWithEarlier = "culprit-with-earlier"
+	// reasonCulpritUnisolated: the candidate refused the configuration with only the culprit and what it needs on, so
+	// the search cannot tell whether the failure needs earlier features.
+	reasonCulpritUnisolated = "culprit-unisolated"
+
+	// outcomeRecoveredUnproved is a change ejection whose evidence the ancestry did not prove again: the line is
+	// unblocked, and nothing is labelled.
+	outcomeRecoveredUnproved = "recovered-unproved"
 
 	verdictGood         = "good"
 	verdictBad          = "bad"
 	verdictInconclusive = "inconclusive"
 	// verdictPending is a probe that has not finished.
 	verdictPending = "pending"
+	// verdictRefused is a solo probe the candidate refused to build: it has no train.
+	verdictRefused = "refused"
+)
+
+// Roles of a probe. The search probes have none.
+const (
+	probeSearch  = ""
+	probeConfirm = "confirm"
+	probeSolo    = "solo"
 )
 
 // recoveryRow is the payload of "rec:<repohex>:<seq>": the recovery of the failed train with that sequence number.
@@ -75,6 +98,9 @@ type recoveryRow struct {
 	Contains      []string `json:"contains"`
 	ExpandMerges  []string `json:"expand_merges"`
 	FailingChecks []string `json:"failing_checks"`
+	// SearchGates are the digests of the gate keys (producer, workflow, check; no revision) of the definitely failing
+	// mandatory gates of the leg the search investigates. A probe is bad only on a definite failure of one of these.
+	SearchGates []string `json:"search_gates,omitempty"`
 	// Proposed says the failed train ran a proposal: Target is then the exact configuration of a replacement.
 	Proposed bool `json:"proposed,omitempty"`
 	// Target are the explicit switch values T of the configuration that failed and that probes derive from: the exact
@@ -138,6 +164,9 @@ type probeRow struct {
 	Verdict  string   `json:"verdict"`
 	Manifest string   `json:"manifest"`
 	Switches []string `json:"switches"`
+	// Role is probeSearch (empty), probeConfirm (a fresh run of the configuration at Hi) or probeSolo (the culprit
+	// switch with only what it needs on).
+	Role string `json:"role,omitempty"`
 }
 
 type culpritRow struct {
@@ -195,7 +224,9 @@ func (r *recoveryRow) normalize() {
 var (
 	recoveryPhases = []string{phaseProbing, phaseInverse, phaseReplacing, phaseRecovered, phaseStopped}
 	inverseStates  = []string{string(InversePending), string(InverseConflict), string(InverseVerifyFailed), string(InverseClosed), string(InverseMerged)}
-	verdictsOK     = []string{verdictGood, verdictBad, verdictInconclusive, verdictPending}
+	verdictsOK     = []string{verdictGood, verdictBad, verdictInconclusive, verdictPending, verdictRefused}
+	probeRoles     = []string{probeSearch, probeConfirm, probeSolo}
+	gateDigestText = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	outcomeText    = regexp.MustCompile(`^[a-z0-9-]{0,64}$`)
 )
 
@@ -235,14 +266,12 @@ func (s *Service) decodeRecovery(h heldRow, repo forge.RepoID, seq int) (recover
 			return bad("bad inverse history")
 		}
 	}
-	for i := range r.Probes {
-		p := &r.Probes[i]
-		if !slices.Contains(verdictsOK, p.Verdict) || p.Index < 0 || len(p.Train) > store.MaxKeyBytes || len(p.Manifest) > store.MaxKeyBytes || len(p.Switches) > MaxTrainFeatures {
-			return bad("bad probe")
-		}
+	if what := r.searchInvariant(); what != "" {
+		return bad(what)
 	}
 	for i := range r.Culprits {
-		if c := &r.Culprits[i]; c.Reason != reasonCulprit && c.Reason != reasonDependsOnEjects {
+		c := &r.Culprits[i]
+		if c.Reason != reasonCulprit && c.Reason != reasonDependsOnEjects && ((c.Reason != reasonCulpritWithEarlier && c.Reason != reasonCulpritUnisolated) || r.Kind != recSwitched) {
 			return bad("bad culprit")
 		}
 	}
@@ -251,6 +280,75 @@ func (s *Service) decodeRecovery(h heldRow, repo forge.RepoID, seq int) (recover
 	}
 	r.normalize()
 	return r, nil
+}
+
+// gateDigest is the lowercase hex SHA-256 of the gate's key (producer, workflow, check; never the revision) under a
+// length-prefixed encoding, so that no two keys share an encoding by moving a boundary (SEC-11).
+func gateDigest(g contract.GateRef) string {
+	h := sha256.New()
+	for _, f := range []string{g.ProducerID, string(g.WorkflowID), g.CheckID} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(f)))
+		h.Write(n[:])
+		h.Write([]byte(f))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// searchGates are the sorted distinct digests of the gates' keys. It is false when more than [maxFailingChecks] remain:
+// the list is never truncated, because a probe could then be judged on a subset of what failed.
+func searchGates(gates []contract.GateRef) ([]string, bool) {
+	out := make([]string, 0, len(gates))
+	for _, g := range gates {
+		out = append(out, gateDigest(g))
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	return out, len(out) <= maxFailingChecks
+}
+
+// searchInvariant checks the search gates and the probes: it returns what is wrong, or "".
+func (r *recoveryRow) searchInvariant() string {
+	if len(r.SearchGates) > maxFailingChecks || slices.ContainsFunc(r.SearchGates, func(g string) bool { return !gateDigestText.MatchString(g) }) {
+		return "bad search gates"
+	}
+	confirms, solos := 0, 0
+	for i := range r.Probes {
+		p := &r.Probes[i]
+		if !slices.Contains(verdictsOK, p.Verdict) || p.Index < 0 || len(p.Train) > store.MaxKeyBytes || len(p.Manifest) > store.MaxKeyBytes || len(p.Switches) > MaxTrainFeatures {
+			return "bad probe"
+		}
+		if !slices.Contains(probeRoles, p.Role) {
+			return "bad probe role"
+		}
+		if p.Role != probeSearch && (p.Index != r.Hi || r.Hi-r.Lo > 1) {
+			return "a confirming or solo probe off the final bound"
+		}
+		switch p.Role {
+		case probeConfirm:
+			confirms++
+		case probeSolo:
+			solos++
+			if r.Kind != recSwitched {
+				return "a solo probe on an unflagged row"
+			}
+		}
+		switch {
+		case p.Verdict == verdictRefused && p.Role != probeSolo:
+			return "a refused probe that is not solo"
+		case p.Verdict == verdictRefused && (p.Train != "" || p.Manifest != ""):
+			return "a refused probe with a train"
+		case p.Train == "" && (p.Verdict != verdictRefused || p.Role != probeSolo):
+			return "a probe with no train"
+		}
+	}
+	if confirms > 1 || solos > 1 {
+		return "a probe role twice"
+	}
+	if r.Current == "" && slices.ContainsFunc(r.Probes, func(p probeRow) bool { return p.Role == probeConfirm && p.Verdict == verdictPending }) {
+		return "a pending confirming probe with no train running"
+	}
+	return ""
 }
 
 // inverseInvariant bounds what the inverse port and the failing ports left in the row: the port's text is untrusted

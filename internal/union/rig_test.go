@@ -184,6 +184,13 @@ func (f *fakeAncestry) denyPair(ancestor, descendant string) {
 	f.deny[[2]string{ancestor, descendant}] = true
 }
 
+// allowPair undoes a denyPair: the ancestor is contained again.
+func (f *fakeAncestry) allowPair(ancestor, descendant string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.deny, [2]string{ancestor, descendant})
+}
+
 type fakePolicies struct {
 	mu   sync.Mutex
 	view union.PolicyView
@@ -597,8 +604,13 @@ func baseFlags() map[string]string {
 }
 
 func unionGate(check, rev string, mandatory bool) contract.Obligation {
+	return unionGateBy("app-1", check, rev, mandatory)
+}
+
+// unionGateBy is [unionGate] for a gate of another producer: the same workflow and check, another key (SEC-11).
+func unionGateBy(producer, check, rev string, mandatory bool) contract.Obligation {
 	return contract.Obligation{Gate: contract.Gate{
-		GateRef: contract.GateRef{ProducerID: "app-1", WorkflowID: "wf/ci.yml", WorkflowRevision: rev, CheckID: check}, Mandatory: mandatory,
+		GateRef: contract.GateRef{ProducerID: producer, WorkflowID: "wf/ci.yml", WorkflowRevision: rev, CheckID: check}, Mandatory: mandatory,
 	}}
 }
 

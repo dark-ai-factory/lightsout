@@ -140,6 +140,14 @@ func (r *reread) beginRecovery(ctx context.Context, lt *loadedTrain, mq candidat
 		if stop, err = r.prepareUnflagged(ctx, lt, rec, prop); err != nil {
 			return err
 		}
+		if stop == "" {
+			// The probes of the search are judged on the gates this leg of the failed train failed.
+			m, _ := lt.matrix.Leg(candidate.LegReleaseDefaults)
+			var fits bool
+			if rec.SearchGates, fits = searchGates(df[m.ID()]); !fits {
+				stop = reasonTargetTooLarge
+			}
+		}
 	}
 	r.audits = append(r.audits, r.featureRecord("recovery-started", t.ID, map[string]string{
 		"kind": kind, attrRecovery: rec.ID, "failing_checks": strconv.Itoa(len(rec.FailingChecks)), "features": strconv.Itoa(len(rec.Features)),
@@ -233,6 +241,8 @@ type recTrainSpec struct {
 	ejects   []string
 	// built runs on the built matrix, before the train begins. A reason it returns refuses the train.
 	built func(t *trainRow, mx candidate.Matrix) string
+	// refusable makes a probe's rejected matrix startRefused rather than a stop: the caller has an answer for it.
+	refusable bool
 }
 
 type startResult int
@@ -292,7 +302,7 @@ func (r *reread) beginRecoveryTrain(ctx context.Context, rec *recoveryRow, sp re
 	var mre *candidate.MatrixRejectError
 	switch {
 	case errors.As(err, &mre):
-		if sp.kind == kindProbe {
+		if sp.kind == kindProbe && !sp.refusable {
 			return startOutcome{res: startStopped}, r.stopLine(ctx, rec, reasonProbeRejected)
 		}
 		return startOutcome{res: startRefused, mre: mre}, nil
@@ -389,7 +399,8 @@ func (r *reread) verdictLeg() candidate.Leg {
 func (r *reread) probeManifest(lt *loadedTrain) string { return lt.row.Legs[string(r.verdictLeg())] }
 
 // judgeProbe judges a probe on its verdict leg alone (REC-1, REC-2). Qualified is good; a definitely failing mandatory
-// gate is bad; anything else, a timeout say, is not an answer, and the line stops. A probe qualifies nothing: no queue,
+// gate of the search (matched by its key, never by the check's name) is bad; anything else, a timeout or a failure of
+// another gate say, is not an answer, and the line stops. A probe qualifies nothing: no queue,
 // no feature row, no index, no label, no receipt, no last run.
 func (r *reread) judgeProbe(ctx context.Context, lt *loadedTrain, view PolicyView) error {
 	m, ok := lt.manifests[r.probeManifest(lt)]
@@ -404,18 +415,25 @@ func (r *reread) judgeProbe(ctx context.Context, lt *loadedTrain, view PolicyVie
 		r.wait()
 		return nil
 	case candidate.VerdictQualified:
-		return r.completeProbe(ctx, lt, q, verdictGood)
+		return r.completeProbe(ctx, lt, q, verdictGood, "")
 	case candidate.VerdictBlocked:
 	}
 	failing := []candidate.FailingConfiguration{{Legs: lt.matrix.LegsOf(m.ID()), Manifest: m.ID(), Gates: q.Failing}}
-	if len(definiteFailures(lt, failing)[m.ID()]) > 0 {
-		return r.completeProbe(ctx, lt, q, verdictBad)
+	definite := definiteFailures(lt, failing)[m.ID()]
+	switch {
+	case len(definite) == 0:
+		return r.completeProbe(ctx, lt, q, verdictInconclusive, reasonProbeInconclusive)
+	case slices.ContainsFunc(definite, func(g contract.GateRef) bool { return slices.Contains(r.rec.SearchGates, gateDigest(g)) }):
+		return r.completeProbe(ctx, lt, q, verdictBad, "")
 	}
-	return r.completeProbe(ctx, lt, q, verdictInconclusive)
+	// A gate the failed train did not fail is no evidence about the failure being searched for (REC-1, REC-2).
+	return r.completeProbe(ctx, lt, q, verdictInconclusive, reasonProbeUnrelatedFailure)
 }
 
-// completeProbe records a probe's verdict and moves the search.
-func (r *reread) completeProbe(ctx context.Context, lt *loadedTrain, q candidate.Qualification, verdict string) error {
+// completeProbe records a probe's verdict and moves the search. reason is the stop of an inconclusive verdict. A
+// confirming probe never moves the bounds: a good one stops the line (the failure did not reproduce), a bad one is the
+// second failed run of the configuration at Hi. A solo probe is evidence for the receipt alone.
+func (r *reread) completeProbe(ctx context.Context, lt *loadedTrain, q candidate.Qualification, verdict, reason string) error {
 	t, rec := &lt.row, r.rec
 	from := t.State
 	t.State, t.Finished, t.Reason = stateBlocked, r.now, "probe-"+verdict
@@ -435,13 +453,17 @@ func (r *reread) completeProbe(ctx context.Context, lt *loadedTrain, q candidate
 		return fmt.Errorf("%w: probe %s is not in its recovery", ErrCorrupt, t.ID)
 	}
 	rec.Probes[i].Verdict = verdict
-	idx := rec.Probes[i].Index
+	idx, role := rec.Probes[i].Index, rec.Probes[i].Role
 	r.wake = true
 	// The stop names the probe's failing checks besides those of the failed train (REC-4).
 	checks := checksOf(q.Failing)
 	switch {
 	case verdict == verdictInconclusive:
-		return r.stopLineChecks(ctx, rec, reasonProbeInconclusive, checks)
+		return r.stopLineChecks(ctx, rec, reason, checks)
+	case role == probeConfirm && verdict == verdictGood:
+		return r.stopLineChecks(ctx, rec, reasonFailureNotReproduced, checks)
+	case role != probeSearch:
+		// A bad confirming probe and a solo probe are recorded and nothing more: Hi stays, and neither stops the line.
 	case idx == 0 && verdict == verdictBad && rec.Kind == recSwitched:
 		// With every switch off the failure is still there: these switches did not cause it.
 		return r.stopLineChecks(ctx, rec, reasonInconclusiveSwitchesOff, checks)
@@ -519,24 +541,26 @@ func (r *reread) ejectFeatures(lt *loadedTrain) error {
 }
 
 // ejectChange records the change an unflagged recovery left out, only now that the replacement qualified: the evidence
-// is proved again with the ancestry, and a change that is not proved stays unresolved and unlabelled (REC-2, REC-3). The
-// audit names the replacement and, for an inverse, the pull request, the merge and the verify run; the receipt and the
-// label are owed.
+// is proved again with the ancestry, and a change that is not proved is recorded as recovered-unproved, audited, and
+// left unlabelled (REC-2, REC-3, P4). The audit names the replacement and, for an inverse, the pull request, the merge
+// and the verify run; the receipt and the label are owed.
 func (r *reread) ejectChange(ctx context.Context, lt *loadedTrain) error {
 	t, rec := &lt.row, r.rec
-	if len(rec.Culprits) == 0 || rec.Culprits[0].Change == nil {
-		return nil
+	var c changeRow
+	hasChange := len(rec.Culprits) > 0 && rec.Culprits[0].Change != nil
+	if hasChange {
+		c = *rec.Culprits[0].Change
 	}
-	c := *rec.Culprits[0].Change
 	var proved bool
 	var err error
-	switch rec.Method {
-	case methodSourceRevision:
+	switch {
+	case !hasChange:
+	case rec.Method == methodSourceRevision:
 		var has bool
 		if has, err = r.s.d.Ancestry.Contains(ctx, r.repo, c.SHA, t.Candidate.SHA); err == nil && !has {
 			proved, err = r.s.d.Ancestry.Contains(ctx, r.repo, t.Candidate.SHA, rec.Candidate.SHA)
 		}
-	case methodInverse:
+	case rec.Method == methodInverse:
 		if rec.Inverse != nil && commitSHA.MatchString(rec.Inverse.MergeSHA) {
 			proved, err = r.s.d.Ancestry.Contains(ctx, r.repo, rec.Inverse.MergeSHA, t.Candidate.SHA)
 		}
@@ -544,18 +568,32 @@ func (r *reread) ejectChange(ctx context.Context, lt *loadedTrain) error {
 	if err != nil {
 		return fmt.Errorf("prove the replacement's evidence: %w", err)
 	}
-	if !proved {
-		return nil
-	}
 	attrs := map[string]string{
-		"number": strconv.Itoa(c.Number), "sha": c.SHA, "failed": rec.Failed, attrRecovery: rec.ID, "method": rec.Method,
+		"number": strconv.Itoa(c.Number), "sha": c.SHA, "failed": rec.Failed, "probe": confirmTrain(rec), attrRecovery: rec.ID, "method": rec.Method,
 		"replacement_sha": t.Candidate.SHA, "replacement_artifact": t.Candidate.Artifact,
 	}
 	if rec.Method == methodInverse && rec.Inverse != nil {
 		attrs["inverse_pr"], attrs["merge_sha"], attrs["verify_run"] = strconv.Itoa(rec.Inverse.PR), rec.Inverse.MergeSHA, rec.Inverse.VerifyRun
 	}
+	if !hasChange || !proved {
+		// The replacement qualified, so the line goes on, but the change is not shown to be out of it: nothing is owed or
+		// labelled, and the outcome says so (P4).
+		rec.Outcome = outcomeRecoveredUnproved
+		r.audits = append(r.audits, r.featureRecord("change-ejection-unproved", t.ID, attrs))
+		return nil
+	}
 	r.audits = append(r.audits, r.featureRecord("change-ejected", t.ID, attrs))
 	return r.owe(rec)
+}
+
+// confirmTrain is the train ID of the bad confirming probe at the final bound, or "".
+func confirmTrain(rec *recoveryRow) string {
+	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool {
+		return p.Role == probeConfirm && p.Index == rec.Hi && p.Verdict == verdictBad
+	}); i >= 0 {
+		return rec.Probes[i].Train
+	}
+	return ""
 }
 
 // owedWrite is a recovery row whose announcements this re-read posted: it is put with Announced set.
@@ -622,15 +660,17 @@ func (r *reread) announceEjection(ctx context.Context, rec *recoveryRow) error {
 	if err != nil {
 		return fmt.Errorf("read the failed train: %w", err)
 	}
-	var probe *trainRow
-	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool { return p.Index == rec.Hi && p.Verdict == verdictBad }); i >= 0 {
-		if pseq, pok := seqOf(r.repo, rec.Probes[i].Train); pok {
-			row, perr := r.s.readTrainRow(ctx, r.repo, pseq)
-			if perr != nil {
-				return fmt.Errorf("read the culprit probe: %w", perr)
-			}
-			probe = &row
-		}
+	probe, perr := r.confirmingProbe(ctx, rec)
+	if perr != nil {
+		return perr
+	}
+	// Only a solo probe that passed has a train to cite: a refused one has none.
+	var solo *trainRow
+	soloI := slices.IndexFunc(rec.Probes, func(p probeRow) bool { return p.Role == probeSolo && p.Verdict == verdictGood })
+	if row, ok, serr := r.readProbe(ctx, rec, soloI, "solo"); serr != nil {
+		return serr
+	} else if ok {
+		solo = &row
 	}
 	for _, c := range rec.Culprits {
 		issue, found, ierr := r.issueOf(ctx, c.Number, c.Node, false)
@@ -640,7 +680,7 @@ func (r *reread) announceEjection(ctx context.Context, rec *recoveryRow) error {
 		if !found {
 			continue
 		}
-		if perr := r.s.postReceipt(ctx, r.repo, c.Number, markerLine(repl.markerID(), "ejected"), renderEjected(c, rec, &failed, probe, &repl)); perr != nil {
+		if perr := r.s.postReceipt(ctx, r.repo, c.Number, markerLine(repl.markerID(), "ejected"), renderEjected(c, rec, &failed, probe, solo, &repl)); perr != nil {
 			return perr
 		}
 		if lerr := r.s.setLabel(ctx, r.repo, issue, labelEjected); lerr != nil {
@@ -648,6 +688,34 @@ func (r *reread) announceEjection(ctx context.Context, rec *recoveryRow) error {
 		}
 	}
 	return nil
+}
+
+// readProbe reads the train of the probe at i: it is false when there is none, as a refused probe has none.
+func (r *reread) readProbe(ctx context.Context, rec *recoveryRow, i int, what string) (trainRow, bool, error) {
+	if i < 0 || i >= len(rec.Probes) {
+		return trainRow{}, false, nil
+	}
+	pseq, ok := seqOf(r.repo, rec.Probes[i].Train)
+	if !ok {
+		return trainRow{}, false, nil
+	}
+	row, err := r.s.readTrainRow(ctx, r.repo, pseq)
+	if err != nil {
+		return trainRow{}, false, fmt.Errorf("read the %s probe: %w", what, err)
+	}
+	return row, true, nil
+}
+
+// confirmingProbe reads the train of the bad confirming probe at the final bound, or nil when there is none.
+func (r *reread) confirmingProbe(ctx context.Context, rec *recoveryRow) (*trainRow, error) {
+	i := slices.IndexFunc(rec.Probes, func(p probeRow) bool {
+		return p.Role == probeConfirm && p.Index == rec.Hi && p.Verdict == verdictBad
+	})
+	row, ok, err := r.readProbe(ctx, rec, i, "confirming")
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &row, nil
 }
 
 // announceChange posts the receipt and the label of the change an unflagged recovery left out.
@@ -660,7 +728,11 @@ func (r *reread) announceChange(ctx context.Context, rec *recoveryRow, repl *tra
 	if err != nil || !ok {
 		return err
 	}
-	if perr := r.s.postReceipt(ctx, r.repo, c.Number, markerLine(repl.markerID(), "change-ejected"), renderChangeEjected(rec, c, repl)); perr != nil {
+	probe, err := r.confirmingProbe(ctx, rec)
+	if err != nil {
+		return err
+	}
+	if perr := r.s.postReceipt(ctx, r.repo, c.Number, markerLine(repl.markerID(), "change-ejected"), renderChangeEjected(rec, c, probe, repl)); perr != nil {
 		return perr
 	}
 	return r.s.setLabel(ctx, r.repo, issue, labelEjected)

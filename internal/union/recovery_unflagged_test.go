@@ -161,8 +161,9 @@ func TestRecovery_UnflaggedCulpritSourceRevision(t *testing.T) { // REC-2
 	if rec.Kind != "unflagged" || rec.Phase != "recovered" || rec.Method != "source-revision" || len(rec.Culprits) != 1 || rec.Culprits[0].Change == nil || rec.Culprits[0].Change.SHA != sha(5) {
 		t.Fatalf("recovery = %+v", rec)
 	}
-	if len(rec.Probes) != 2 || rec.Probes[0].Index != 1 || rec.Probes[0].Verdict != "good" || rec.Probes[1].Index != 2 || rec.Probes[1].Verdict != "bad" {
-		t.Errorf("probes = %+v, want C1 good then C2 bad", rec.Probes)
+	if len(rec.Probes) != 3 || rec.Probes[0].Index != 1 || rec.Probes[0].Verdict != "good" || rec.Probes[1].Index != 2 || rec.Probes[1].Verdict != "bad" ||
+		rec.Probes[2].Index != 2 || rec.Probes[2].Role != "confirm" || rec.Probes[2].Verdict != "bad" {
+		t.Errorf("probes = %+v, want C1 good, C2 bad, then C2 confirmed bad", rec.Probes)
 	}
 	var at []string
 	for _, req := range s.cands.requests() {
@@ -170,7 +171,7 @@ func TestRecovery_UnflaggedCulpritSourceRevision(t *testing.T) { // REC-2
 			at = append(at, req.At)
 		}
 	}
-	if !slices.Equal(at, []string{sha(4), sha(5)}) {
+	if !slices.Equal(at, []string{sha(4), sha(5), sha(5)}) {
 		t.Errorf("the commits probed = %v", at)
 	}
 	for _, seq := range s.seqsOfKind("probe") {
@@ -239,6 +240,7 @@ func TestRecovery_UnflaggedInverse(t *testing.T) { // REC-2, REC-3
 	if got := s.audits("inverse-submitted"); len(got) != 1 {
 		t.Errorf("inverse-submitted audits = %+v", got)
 	}
+	assertReceiptCitesConfirmingProbe(t, s, s.culprit(), rec.Probes[soleProbe(t, rec, "confirm")].Train)
 }
 
 func TestRecovery_UnlistedCommitNotBlamedOnListedChange(t *testing.T) { // REC-2
@@ -429,7 +431,7 @@ func TestRecovery_BaseProbedWhenPolicyMoved(t *testing.T) { // REC-2
 		s.withoutC2()
 		s.untilRecovered()
 		rec := s.recovery(2)
-		if !rec.BaseProbed || len(rec.Probes) != 3 || rec.Probes[0].Index != 0 || rec.Probes[0].Verdict != "good" || rec.Phase != "recovered" {
+		if !rec.BaseProbed || len(rec.Probes) != 4 || rec.Probes[0].Index != 0 || rec.Probes[0].Verdict != "good" || rec.Phase != "recovered" {
 			t.Fatalf("recovery = %+v", rec)
 		}
 		var at []string

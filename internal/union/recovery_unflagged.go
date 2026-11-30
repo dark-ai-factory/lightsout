@@ -251,8 +251,8 @@ func (r *reread) pinnedCandidate(ctx context.Context, sha string) (Candidate, bo
 	return cand, true, nil
 }
 
-// unflaggedProbe starts the probe of the commit: no features, the release defaults of the build at that commit, which
-// must be that commit's own.
+// unflaggedProbe starts the search probe of the commit: no features, the release defaults of the build at that commit,
+// which must be that commit's own.
 func (r *reread) unflaggedProbe(ctx context.Context, rec *recoveryRow, idx int, sha string) error {
 	cand, ok, err := r.pinnedCandidate(ctx, sha)
 	if err != nil {
@@ -261,11 +261,16 @@ func (r *reread) unflaggedProbe(ctx context.Context, rec *recoveryRow, idx int, 
 	if !ok {
 		return r.stopLine(ctx, rec, reasonProbeArtifactMissing)
 	}
-	_, err = r.beginRecoveryTrain(ctx, rec, recTrainSpec{
+	return r.startUnflaggedProbe(ctx, rec, idx, cand, probeSearch)
+}
+
+// startUnflaggedProbe starts the probe of a resolved candidate with the role.
+func (r *reread) startUnflaggedProbe(ctx context.Context, rec *recoveryRow, idx int, cand Candidate, role string) error {
+	_, err := r.beginRecoveryTrain(ctx, rec, recTrainSpec{
 		kind: kindProbe, cand: cand,
 		built: func(t *trainRow, mx candidate.Matrix) string {
 			m, _ := mx.Leg(candidate.LegReleaseDefaults)
-			rec.Probes = append(rec.Probes, probeRow{Train: t.ID, Index: idx, Verdict: verdictPending, Manifest: m.ID(), Switches: []string{}})
+			rec.Probes = append(rec.Probes, probeRow{Train: t.ID, Index: idx, Verdict: verdictPending, Manifest: m.ID(), Switches: []string{}, Role: role})
 			return ""
 		},
 	})
@@ -273,7 +278,9 @@ func (r *reread) unflaggedProbe(ctx context.Context, rec *recoveryRow, idx int, 
 }
 
 // unflaggedCulprit acts on the change the search found: C_Hi, the first commit whose build fails the release defaults
-// (REC-2). A change the factory did not merge, or one that carried a flag, is not one it can answer.
+// (REC-2). A change the factory did not merge, or one that carried a flag, is not one it can answer. The checks that
+// need no probe run first, so a change that cannot be answered spends none. Then a fresh confirming run of the commit's
+// build must fail too: a failure that does not reproduce blames nothing.
 func (r *reread) unflaggedCulprit(ctx context.Context, rec *recoveryRow) error {
 	if rec.Hi < 1 || rec.Hi > len(rec.Changes) {
 		return r.stopLine(ctx, rec, reasonRecoveryRowDamaged)
@@ -295,6 +302,26 @@ func (r *reread) unflaggedCulprit(ctx context.Context, rec *recoveryRow) error {
 	}
 	if !inFailed || inBase {
 		return r.stopLine(ctx, rec, reasonChangesInconsistent)
+	}
+	if !hasProbe(rec, probeConfirm) {
+		if len(rec.Probes) >= r.s.cfg.MaxProbes {
+			return r.stopLine(ctx, rec, reasonProbeCap)
+		}
+		// At the head the commit's build is the failed train's own: it is run again, never asked for.
+		cand := Candidate{SHA: rec.Candidate.SHA, ArtifactDigest: rec.Candidate.Artifact}
+		if rec.Hi < len(rec.Changes) {
+			var ok bool
+			if cand, ok, err = r.pinnedCandidate(ctx, c.SHA); err != nil {
+				return err
+			} else if !ok {
+				return r.stopLine(ctx, rec, reasonProbeArtifactMissing)
+			}
+		}
+		return r.startUnflaggedProbe(ctx, rec, rec.Hi, cand, probeConfirm)
+	}
+	// Only a bad confirming run blames (REC-2): any other verdict on a row that got here is damage.
+	if probeVerdict(rec, probeConfirm) != verdictBad {
+		return r.stopLine(ctx, rec, reasonRecoveryRowDamaged)
 	}
 	rec.Culprits = []culpritRow{{Number: c.Number, Node: c.Node, Reason: reasonCulprit, Change: &c}}
 	cand, ok, err := r.sourceRevision(ctx, rec, c)

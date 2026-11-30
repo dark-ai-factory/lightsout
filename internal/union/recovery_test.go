@@ -35,6 +35,7 @@ type recView struct {
 		Verdict  string   `json:"verdict"`
 		Manifest string   `json:"manifest"`
 		Switches []string `json:"switches"`
+		Role     string   `json:"role"`
 	} `json:"probes"`
 	Culprits []struct {
 		Node      string `json:"node"`
@@ -160,7 +161,8 @@ func TestRecovery_SwitchedBisectsPrefixes(t *testing.T) { // REC-1
 	if rec.Kind != "switched" || rec.Phase != "recovered" || rec.Method != "switch-off" || rec.Outcome != "recovered" {
 		t.Fatalf("recovery = %+v", rec)
 	}
-	if len(rec.Probes) == 0 || len(rec.Probes) > 3 {
+	// The binary search over three switches, a confirming probe at the final bound and the solo probe of the culprit.
+	if len(rec.Probes) == 0 || len(rec.Probes) > 5 {
 		t.Errorf("%d probes for three switches, want a binary search", len(rec.Probes))
 	}
 	if rec.Probes[0].Index != 0 || len(rec.Probes[0].Switches) != 0 || rec.Probes[0].Verdict != "good" {
@@ -278,7 +280,7 @@ func testProbeOrderKeepsDependencies(t *testing.T) {
 	if !slices.Equal(rec.Order, []string{b.issue.NodeID, a.issue.NodeID}) {
 		t.Fatalf("order = %v, want B (required) before A", rec.Order)
 	}
-	if len(rec.Probes) != 2 || rec.Phase != "recovered" || len(rec.Culprits) != 1 || rec.Culprits[0].Node != a.issue.NodeID {
+	if len(rec.Probes) != 3 || rec.Phase != "recovered" || len(rec.Culprits) != 1 || rec.Culprits[0].Node != a.issue.NodeID {
 		t.Fatalf("recovery = %+v", rec)
 	}
 	for _, seq := range r.seqsOfKind("probe") {
@@ -489,7 +491,7 @@ func TestRecovery_EjectedReceiptLinksManifestsChecksAndSwitch(t *testing.T) { //
 	repl := r.train(r.sched().Seq)
 	var probeBad string
 	for _, p := range rec.Probes {
-		if p.Verdict == "bad" {
+		if p.Verdict == "bad" && p.Role == "confirm" {
 			probeBad = p.Train
 		}
 	}

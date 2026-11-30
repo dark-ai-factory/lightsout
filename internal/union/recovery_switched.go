@@ -26,6 +26,10 @@ func (r *reread) prepareSwitched(lt *loadedTrain, df map[string][]contract.GateR
 		}
 		src = m
 	}
+	var fits bool
+	if rec.SearchGates, fits = searchGates(df[src.ID()]); !fits {
+		return reasonTargetTooLarge
+	}
 	target, ok := explicitValues(src)
 	if !ok {
 		return reasonTargetTooLarge
@@ -124,27 +128,52 @@ func candidateDeps(rows []depRow) []candidate.Dependency {
 	return out
 }
 
-// orderFeatures sorts the features so that a feature a firing dependency requires comes before the feature that
-// requires it: a probe turns on a prefix, so a prefix never has a feature on without what it needs. Ties go by node.
-// It is false when the dependencies are a cycle. A dependency fires when its switch has the value it waits for in vals.
-func orderFeatures(feats []trainFeature, deps []candidate.Dependency, vals map[string]string) ([]trainFeature, bool) {
-	n := len(feats)
-	before := make([][]int, n) // before[i]: the features that must come after i
-	indeg := make([]int, n)
+// orderEdges are the ordering constraints between the features: after[i] lists the features that must come after i. A
+// probe turns on a prefix, so a prefix never has a feature on without what it needs. Two rules, both only for two
+// different features and a dependency between two different switches:
+//   - on side: a dependency that fires (its switch has the value it waits for in vals) puts the feature it requires
+//     before the feature that has the switch;
+//   - off side: "X=off requires Y=off" puts X before Y, because the prefix leaves the later features off: Y is still off
+//     whenever X is off, and a prefix with Y on and X off would have a prefix configuration the dependency forbids.
+func orderEdges(feats []trainFeature, deps []candidate.Dependency, vals map[string]string) [][]int {
+	after := make([][]int, len(feats))
+	add := func(from, to int) {
+		if from != to && !slices.Contains(after[from], to) {
+			after[from] = append(after[from], to)
+		}
+	}
 	for _, d := range deps {
-		if d.Switch == d.Requires || vals[d.Switch] != d.When {
+		if d.Switch == d.Requires {
 			continue
 		}
-		for ri := range feats {
-			if feats[ri].SwitchKey != d.Requires {
+		for xi := range feats {
+			if feats[xi].SwitchKey != d.Switch {
 				continue
 			}
-			for si := range feats {
-				if feats[si].SwitchKey == d.Switch && si != ri && !slices.Contains(before[ri], si) {
-					before[ri] = append(before[ri], si)
-					indeg[si]++
+			for yi := range feats {
+				if feats[yi].SwitchKey != d.Requires {
+					continue
+				}
+				if vals[d.Switch] == d.When {
+					add(yi, xi)
+				}
+				if d.When == feats[xi].OffVariant && d.Is == feats[yi].OffVariant {
+					add(xi, yi)
 				}
 			}
+		}
+	}
+	return after
+}
+
+// orderFeatures sorts the features along [orderEdges]. Ties go by node. It is false when the dependencies are a cycle.
+func orderFeatures(feats []trainFeature, deps []candidate.Dependency, vals map[string]string) ([]trainFeature, bool) {
+	n := len(feats)
+	after := orderEdges(feats, deps, vals)
+	indeg := make([]int, n)
+	for _, tos := range after {
+		for _, to := range tos {
+			indeg[to]++
 		}
 	}
 	out := make([]trainFeature, 0, n)
@@ -161,7 +190,7 @@ func orderFeatures(feats []trainFeature, deps []candidate.Dependency, vals map[s
 		}
 		done[pick] = true
 		out = append(out, feats[pick])
-		for _, si := range before[pick] {
+		for _, si := range after[pick] {
 			indeg[si]--
 		}
 	}
@@ -231,25 +260,99 @@ func switchedValues(rec *recoveryRow, base, resolved map[string]string, off []tr
 }
 
 // recoverSwitched moves a switched recovery one step (REC-1): the probe with no switch on, then the binary search over
-// the prefixes of the ordered features, then the replacement without the culprit.
+// the prefixes of the ordered features, then a fresh confirming run of the configuration at the final Hi (blame needs
+// two failed runs of it), then the solo probe when the culprit has earlier features that it does not need, then the
+// replacement without the culprit.
 func (r *reread) recoverSwitched(ctx context.Context, rec *recoveryRow) error {
 	if rec.Current != "" || rec.Phase != phaseProbing {
 		return r.stopLine(ctx, rec, reasonRecoveryTrainAborted)
 	}
+	capped := func() bool { return len(rec.Probes) >= r.s.cfg.MaxProbes }
 	switch {
 	case len(rec.Probes) == 0:
-		return r.switchedProbe(ctx, rec, 0)
+		return r.switchedProbe(ctx, rec, 0, probeSearch)
 	case rec.Hi-rec.Lo > 1:
-		if len(rec.Probes) >= r.s.cfg.MaxProbes {
+		if capped() {
 			return r.stopLine(ctx, rec, reasonProbeCap)
 		}
-		return r.switchedProbe(ctx, rec, (rec.Lo+rec.Hi)/2)
+		return r.switchedProbe(ctx, rec, (rec.Lo+rec.Hi)/2, probeSearch)
+	case !hasProbe(rec, probeConfirm):
+		// Even when a search probe at Hi was bad: only a fresh run of the same configuration blames (REC-1).
+		if capped() {
+			return r.stopLine(ctx, rec, reasonProbeCap)
+		}
+		return r.switchedProbe(ctx, rec, rec.Hi, probeConfirm)
+	}
+	// Blame needs a bad confirming probe: a row that reached here with another verdict is damaged (REC-1).
+	if probeVerdict(rec, probeConfirm) != verdictBad {
+		return r.stopLine(ctx, rec, reasonRecoveryRowDamaged)
+	}
+	if needsSolo(rec) {
+		if !hasProbe(rec, probeSolo) {
+			if capped() {
+				return r.stopLine(ctx, rec, reasonProbeCap)
+			}
+			return r.soloProbe(ctx, rec)
+		}
+		// A solo probe that is still pending or inconclusive says nothing about the isolation.
+		if v := probeVerdict(rec, probeSolo); v != verdictGood && v != verdictBad && v != verdictRefused {
+			return r.stopLine(ctx, rec, reasonRecoveryRowDamaged)
+		}
 	}
 	return r.switchedReplacement(ctx, rec)
 }
 
+// probeVerdict is the verdict of the probe with the role at the final bound, or "" when there is none.
+func probeVerdict(rec *recoveryRow, role string) string {
+	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool { return p.Role == role && p.Index == rec.Hi }); i >= 0 {
+		return rec.Probes[i].Verdict
+	}
+	return ""
+}
+
+// hasProbe reports whether the row records a probe with the role, at the final bound.
+func hasProbe(rec *recoveryRow, role string) bool {
+	return slices.ContainsFunc(rec.Probes, func(p probeRow) bool { return p.Role == role && p.Index == rec.Hi })
+}
+
+// soloVerdict is the verdict of the solo probe, or "" when there is none.
+func soloVerdict(rec *recoveryRow) string {
+	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool { return p.Role == probeSolo }); i >= 0 {
+		return rec.Probes[i].Verdict
+	}
+	return ""
+}
+
+// soloOnSet are the indexes of the ordered features of the solo probe: the culprit and what it needs, transitively
+// (its ancestors under [orderEdges]).
+func soloOnSet(rec *recoveryRow) (ordered []trainFeature, on []int) {
+	ordered = orderedFeatures(rec)
+	after := orderEdges(ordered, candidateDeps(rec.Dependencies), rec.Resolved)
+	ci := rec.Hi - 1
+	in := map[int]bool{ci: true}
+	for changed := true; changed; {
+		changed = false
+		for from, tos := range after {
+			if !in[from] && slices.ContainsFunc(tos, func(to int) bool { return in[to] }) {
+				in[from], changed = true, true
+			}
+		}
+	}
+	return ordered, slices.Sorted(maps.Keys(in))
+}
+
+// needsSolo reports whether the culprit has an earlier feature it does not need: then the failure may need that feature
+// on too, and a probe with only the culprit and what it needs on tells (REC-1).
+func needsSolo(rec *recoveryRow) bool {
+	if rec.Hi < 2 || rec.Hi > len(rec.Order) {
+		return false
+	}
+	_, on := soloOnSet(rec)
+	return len(on)-1 < rec.Hi-1
+}
+
 // switchedProbe starts the probe with the first i features on and the rest at their off variants.
-func (r *reread) switchedProbe(ctx context.Context, rec *recoveryRow, i int) error {
+func (r *reread) switchedProbe(ctx context.Context, rec *recoveryRow, i int, role string) error {
 	ordered := orderedFeatures(rec)
 	vals, reason := switchedValues(rec, rec.Target, rec.Resolved, ordered[i:])
 	if reason != "" {
@@ -265,11 +368,47 @@ func (r *reread) switchedProbe(ctx context.Context, rec *recoveryRow, i int) err
 		exact: &candidate.Proposal{Values: vals}, deps: candidateDeps(rec.Dependencies), contains: rec.Contains,
 		built: func(t *trainRow, mx candidate.Matrix) string {
 			rec.Probes = append(rec.Probes, probeRow{
-				Train: t.ID, Index: i, Verdict: verdictPending, Manifest: mx.Exact().ID(), Switches: slices.Compact(on),
+				Train: t.ID, Index: i, Verdict: verdictPending, Manifest: mx.Exact().ID(), Switches: slices.Compact(on), Role: role,
 			})
 			return ""
 		},
 	})
+	return err
+}
+
+// soloProbe starts the probe with only the culprit and what it needs on, every other feature off. The candidate may
+// refuse that configuration (a requirement it cannot see in the dependencies): that is recorded as refused, and is no
+// stop, because the probe is evidence for the receipt and the reason alone (REC-1).
+func (r *reread) soloProbe(ctx context.Context, rec *recoveryRow) error {
+	ordered, onIdx := soloOnSet(rec)
+	var off []trainFeature
+	var on []string
+	for i, f := range ordered {
+		if slices.Contains(onIdx, i) {
+			on = append(on, f.SwitchKey)
+		} else {
+			off = append(off, f)
+		}
+	}
+	slices.Sort(on)
+	vals, reason := switchedValues(rec, rec.Target, rec.Resolved, off)
+	if reason != "" {
+		return r.stopLine(ctx, rec, reason)
+	}
+	out, err := r.beginRecoveryTrain(ctx, rec, recTrainSpec{
+		kind: kindProbe, feats: rec.Features, cand: Candidate{SHA: rec.Candidate.SHA, ArtifactDigest: rec.Candidate.Artifact},
+		exact: &candidate.Proposal{Values: vals}, deps: candidateDeps(rec.Dependencies), contains: rec.Contains, refusable: true,
+		built: func(t *trainRow, mx candidate.Matrix) string {
+			rec.Probes = append(rec.Probes, probeRow{
+				Train: t.ID, Index: rec.Hi, Verdict: verdictPending, Manifest: mx.Exact().ID(), Switches: slices.Compact(on), Role: probeSolo,
+			})
+			return ""
+		},
+	})
+	if err == nil && out.res == startRefused {
+		rec.Probes = append(rec.Probes, probeRow{Index: rec.Hi, Verdict: verdictRefused, Switches: []string{}, Role: probeSolo})
+		r.wake = true
+	}
 	return err
 }
 
@@ -282,7 +421,16 @@ func (r *reread) switchedReplacement(ctx context.Context, rec *recoveryRow) erro
 		return r.stopLine(ctx, rec, reasonProbeInconclusive)
 	}
 	deps := candidateDeps(rec.Dependencies)
-	culprits := map[string]string{ordered[rec.Hi-1].Node: reasonCulprit}
+	// With a solo probe that passed, the failure needs earlier features on too: the culprit is the one whose addition
+	// completed it, which is all the search can say. A refused solo says nothing, and is told apart.
+	reason := reasonCulprit
+	switch soloVerdict(rec) {
+	case verdictGood:
+		reason = reasonCulpritWithEarlier
+	case verdictRefused:
+		reason = reasonCulpritUnisolated
+	}
+	culprits := map[string]string{ordered[rec.Hi-1].Node: reason}
 	closeDependents(ordered, deps, culprits)
 	for range len(ordered) + 1 {
 		feats, off := splitCulprits(rec, ordered, culprits)
@@ -373,25 +521,51 @@ func nodesOf(feats []trainFeature) []string {
 	return out
 }
 
-// closeDependents adds to the culprits, transitively, every feature with a dependency that requires a culprit switch at
-// a variant that is not its off variant, when the feature is on (it is, in the failed values).
+// closeDependents adds to the culprits, transitively, every feature that needs a culprit: one with a dependency that
+// requires a culprit switch at a variant that is not its off variant, when the feature is on (it is, in the failed
+// values), and one the culprit's off state requires off ("culprit=off requires feature=off"), for it cannot stay on.
 func closeDependents(ordered []trainFeature, deps []candidate.Dependency, culprits map[string]string) {
 	for changed := true; changed; {
 		changed = false
 		for _, d := range deps {
 			for _, c := range ordered {
-				if culprits[c.Node] == "" || c.SwitchKey != d.Requires || d.Is == c.OffVariant {
-					continue
-				}
-				for _, f := range ordered {
-					if culprits[f.Node] == "" && f.SwitchKey == d.Switch && f.OnVariant == d.When {
-						culprits[f.Node] = reasonDependsOnEjects
-						changed = true
-					}
+				if culprits[c.Node] != "" {
+					changed = closeOffSide(ordered, d, c, culprits) || changed
+					changed = closeOnSide(ordered, d, c, culprits) || changed
 				}
 			}
 		}
 	}
+}
+
+// closeOnSide adds the features that are on because of a dependency that requires the culprit c on.
+func closeOnSide(ordered []trainFeature, d candidate.Dependency, c trainFeature, culprits map[string]string) bool {
+	if c.SwitchKey != d.Requires || d.Is == c.OffVariant {
+		return false
+	}
+	grew := false
+	for _, f := range ordered {
+		if culprits[f.Node] == "" && f.SwitchKey == d.Switch && f.OnVariant == d.When {
+			culprits[f.Node] = reasonDependsOnEjects
+			grew = true
+		}
+	}
+	return grew
+}
+
+// closeOffSide adds the features that the culprit c's off state requires off: "c=off requires f=off".
+func closeOffSide(ordered []trainFeature, d candidate.Dependency, c trainFeature, culprits map[string]string) bool {
+	if c.SwitchKey != d.Switch || d.When != c.OffVariant {
+		return false
+	}
+	grew := false
+	for _, f := range ordered {
+		if culprits[f.Node] == "" && f.SwitchKey == d.Requires && d.Is == f.OffVariant {
+			culprits[f.Node] = reasonDependsOnEjects
+			grew = true
+		}
+	}
+	return grew
 }
 
 // growCulprits adds the features a rejection of the replacement points at: a dependency the candidate found unsatisfied

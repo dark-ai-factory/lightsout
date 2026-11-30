@@ -44,7 +44,7 @@ func (w *receipt) fit() string {
 // renderEjected is the receipt on the issue of a feature a switched recovery left out (REC-1): the failed train and its
 // failing manifests and checks, the probe that showed the switch was the cause, the replacement that passed without it,
 // the switch, now off, and where the source stays. Everything from the repository is escaped (SEC-1).
-func renderEjected(c culpritRow, rec *recoveryRow, failed, probe, replacement *trainRow) string {
+func renderEjected(c culpritRow, rec *recoveryRow, failed, probe, solo, replacement *trainRow) string {
 	w := &receipt{}
 	w.linef("**Union: feature ejected**")
 	w.linef("")
@@ -56,7 +56,18 @@ func renderEjected(c culpritRow, rec *recoveryRow, failed, probe, replacement *t
 		w.linef("- culprit probe: train %s", code(probe.ID, 200))
 		w.failingLines("the probe's failing manifest and checks", probe.Failing)
 	} else {
-		w.linef("- culprit probe: none was needed: every probe below it passed, and its own configuration is the failed train's")
+		// Defensive: a recovery that ejects ran a confirming probe that failed.
+		w.linef("- culprit probe: none recorded")
+	}
+	switch c.Reason {
+	case reasonCulpritWithEarlier:
+		if solo != nil {
+			w.linef("- isolation: with only the switch and what it needs on, train %s passed: the failure needs earlier features too", code(solo.ID, 200))
+		} else {
+			w.linef("- isolation: none recorded")
+		}
+	case reasonCulpritUnisolated:
+		w.linef("- isolation: the candidate refused the isolated configuration")
 	}
 	w.linef("- replacement train: %s, exact manifest %s, qualified without the switch on", code(replacement.ID, 200), code(replacement.Legs["exact"], idLimit))
 	w.linef("- the source stays in artifact %s at source %s", code(rec.Candidate.Artifact, 80), code(rec.Candidate.SHA, 80))
@@ -66,13 +77,19 @@ func renderEjected(c culpritRow, rec *recoveryRow, failed, probe, replacement *t
 }
 
 // renderChangeEjected is the receipt on the pull request of a change an unflagged recovery left out (REC-2, REC-3).
-func renderChangeEjected(rec *recoveryRow, c changeRow, replacement *trainRow) string {
+func renderChangeEjected(rec *recoveryRow, c changeRow, probe, replacement *trainRow) string {
 	w := &receipt{}
 	w.linef("**Union: change ejected**")
 	w.linef("")
 	w.linef("- change: #%d at %s", c.Number, code(c.SHA, 80))
 	w.linef("- method: %s", markdown.Escape(rec.Method, keyLimit))
 	w.linef("- failed train: %s", code(rec.Failed, 200))
+	if probe != nil {
+		w.linef("- confirming probe: train %s", code(probe.ID, 200))
+		w.failingLines("the probe's failing manifest and checks", probe.Failing)
+	} else {
+		w.linef("- confirming probe: none recorded")
+	}
 	w.linef("- replacement train: %s, exact manifest %s, qualified", code(replacement.ID, 200), code(replacement.Legs["exact"], idLimit))
 	w.linef("- replacement candidate: %s, artifact %s", code(replacement.Candidate.SHA, 80), code(replacement.Candidate.Artifact, 80))
 	if rec.Method == methodInverse && rec.Inverse != nil {

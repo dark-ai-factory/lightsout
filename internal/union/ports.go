@@ -258,7 +258,8 @@ type StopDetail struct {
 	Attempts                            []Attempt
 }
 
-// Attempt is one thing recovery tried. Kind is probe, replacement or inverse.
+// Attempt is one thing recovery tried. Kind is probe, confirming-probe (a fresh run of the failing configuration),
+// solo-probe (the culprit switch with only what it needs on), replacement or inverse.
 type Attempt struct {
 	Kind, Train, Manifest string
 	Switches              []string

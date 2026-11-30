@@ -302,7 +302,8 @@ func TestRecovery_StopNamesTheChecksOfTheProbe(t *testing.T) { // REC-4
 			switch {
 			case j.Gate.CheckID == "unit" && flagVariant(j, "featB") == "on" && j.Train == trainID(r, 1):
 				return candidate.ConclusionFailure
-			case j.Gate.CheckID == "e2e" && j.Train != trainID(r, 1):
+			case j.Train != trainID(r, 1) && (j.Gate.CheckID == "e2e" || j.Gate.CheckID == "unit"):
+				// The probe fails the gate the failed train failed, and another one besides.
 				return candidate.ConclusionFailure
 			}
 			return candidate.ConclusionSuccess
@@ -331,7 +332,7 @@ func TestRecovery_StopNamesTheChecksOfTheProbe(t *testing.T) { // REC-4
 			switch {
 			case j.Gate.CheckID == "unit" && s.bad[j.Source]:
 				return candidate.ConclusionFailure
-			case j.Gate.CheckID == "e2e" && j.Source == sha(3):
+			case j.Source == sha(3) && (j.Gate.CheckID == "e2e" || j.Gate.CheckID == "unit"):
 				return candidate.ConclusionFailure
 			}
 			return candidate.ConclusionSuccess
@@ -380,7 +381,7 @@ func TestUpgrade_StopNamesTheLastEligibleOfTheIndex(t *testing.T) { // REC-4
 			switch {
 			case j.Gate.CheckID == "unit" && flagVariant(j, "featB") == "on" && j.Train == trainID(r, 2):
 				return candidate.ConclusionFailure
-			case j.Gate.CheckID == "e2e" && j.Train != trainID(r, 2):
+			case j.Train != trainID(r, 2) && (j.Gate.CheckID == "e2e" || j.Gate.CheckID == "unit"):
 				return candidate.ConclusionFailure
 			}
 			return candidate.ConclusionSuccess
