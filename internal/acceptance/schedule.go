@@ -497,6 +497,12 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 // carry over. The budget, the refunds and the frozen suite revision start again; the history stays. The reset happens
 // only when the live intent confirms the new approval (INT-9, SEC-10); a view that runs ahead of it changes nothing and
 // reports held, and a failed read fails the pass.
+//
+// A renewed approval is the decision the repair cap exists to obtain, so it lifts a repair-cap block. A
+// runner-unavailable block is an infrastructure cause that re-approving does not fix: lifting it would only retry into
+// the same failure and hide the page. That block is meant to lift when the runner is healthy again or an operator
+// clears it. v1 has neither exit yet (WI-24eba), so a transfer or a new issue is the way out for now; the budget still
+// resets, and it is used once an exit exists (PIP-15, owner decision, #270).
 func (p *pass) resetOnIntentChange(ctx context.Context) (held bool, err error) {
 	r := &p.row
 	if p.view.Intent == nil || r.IntentRevision == "" || r.IntentRevision == p.view.Intent.Revision {
@@ -512,7 +518,12 @@ func (p *pass) resetOnIntentChange(ctx context.Context) (held bool, err error) {
 	from := r.State
 	r.archive()
 	r.Repairs, r.Refunded, r.Pinned = 0, nil, ""
-	r.State, r.WaitReason, r.IntentRevision, r.PassedPlanRevision = stateWaiting, "", "", ""
+	r.IntentRevision, r.PassedPlanRevision = "", ""
+	if r.State == stateBlocked && r.WaitReason == waitRunnerGone {
+		p.record(from, basisIntentChanged, nil, map[string]string{"wait_reason": waitRunnerGone})
+		return false, nil
+	}
+	r.State, r.WaitReason = stateWaiting, ""
 	p.record(from, basisIntentChanged, nil, nil)
 	return false, nil
 }
@@ -521,6 +532,12 @@ func (p *pass) resetOnIntentChange(ctx context.Context) (held bool, err error) {
 func (p *pass) dispatch(ctx context.Context) error {
 	r := &p.row
 	switch {
+	case r.State == stateBlocked && (r.WaitReason == waitRunnerGone || r.Current != nil && r.Current.Verdict == verdictRunning):
+		// A runner-unavailable block holds whatever the run (it is meant to lift when the runner is healthy again or an
+		// operator clears it; v1 has neither exit, WI-24eba, #270). Any block with an undecided run is held as a
+		// fail-closed backstop: nothing more to do until the owner acts.
+		p.remove = true
+		return p.syncLabel(ctx)
 	case r.Current == nil || r.Current.Verdict == verdictPassed && r.PassedPlanRevision != p.view.Revision:
 		basis := basisInitial
 		if r.Current != nil {
@@ -533,10 +550,6 @@ func (p *pass) dispatch(ctx context.Context) error {
 	case r.Current.Verdict == verdictPassed && p.hasNewRepair(r.Current):
 		// A feature merge with a Verify pass that the passed candidate does not contain voids the pass (PIP-3).
 		return p.startOrWait(ctx, basisFeatureMerge)
-	case r.Current.Verdict == verdictRunning && r.State == stateBlocked:
-		// Blocked with the run undecided (no runner reported): nothing more to do until the owner acts.
-		p.remove = true
-		return p.syncLabel(ctx)
 	case r.Current.Verdict == verdictRunning:
 		return p.poll(ctx)
 	case r.Current.Verdict == verdictFailed:

@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/intake"
 )
@@ -424,27 +425,6 @@ func TestRepair_CapLiftedByNewIntent(t *testing.T) { // PIP-15, INT-9
 			wantHeldUntilConfirmed(t, live)
 		}
 	})
-	t.Run("runner unavailable", func(t *testing.T) {
-		t.Parallel()
-		r := newRig(t)
-		r.startedRun()
-		for range 2 {
-			r.clock.Advance(61 * time.Minute)
-			r.mustReread()
-		}
-		jobs := r.disp.all()
-		if _, err := r.ho.Open(t.Context(), holdout.Credential("runner:"+jobs[2].Assignment), jobs[2].RunID, 3); err != nil {
-			t.Fatal(err)
-		}
-		r.clock.Advance(31 * time.Minute)
-		r.mustReread()
-		if v := r.wantState("blocked"); v.WaitReason != "runner-unavailable" {
-			t.Fatalf("wait reason = %q", v.WaitReason)
-		}
-		r.newIntent(nil)
-		r.mustReread()
-		r.wantLifted(0)
-	})
 }
 
 func TestRepair_IntentResetReadFailureKeepsBlock(t *testing.T) { // PIP-15, INT-9, SEC-10
@@ -524,50 +504,401 @@ func TestRepair_IntentResetViewAheadLeavesRepairing(t *testing.T) { // PIP-15, I
 	})
 }
 
-func TestRepair_IntentResetRunnerUnavailableHeld(t *testing.T) { // PIP-15, INT-9, SEC-10
+// runnerGoneRig is a feature blocked as runner-unavailable: no runner reported for any attempt of the current run. With
+// withRepair a failure and a repair merge come first, so the budget is spent and the suite revision is pinned.
+func runnerGoneRig(t *testing.T, withRepair bool) *rig {
+	t.Helper()
+	r := newRig(t)
+	r.startedRun()
+	if withRepair {
+		r.failAndRepair()
+		r.repairMerge(103, sha4)
+		r.mustReread()
+		r.wantState("running")
+	}
+	for range 2 {
+		r.clock.Advance(61 * time.Minute)
+		r.mustReread()
+	}
+	jobs := r.disp.all()
+	last := jobs[len(jobs)-1]
+	if _, err := r.ho.Open(t.Context(), holdout.Credential("runner:"+last.Assignment), last.RunID, 3); err != nil {
+		t.Fatal(err)
+	}
+	r.clock.Advance(31 * time.Minute)
+	r.mustReread()
+	if v := r.wantState("blocked"); v.WaitReason != "runner-unavailable" {
+		t.Fatalf("wait reason = %q", v.WaitReason)
+	}
+	return r
+}
+
+// runnerGoneCorrection is the correction a renewed approval carries when a failure pinned the suite.
+func (r *rig) runnerGoneCorrection(withRepair bool) *holdout.Correction {
+	if !withRepair {
+		return nil
+	}
+	return &holdout.Correction{Replaces: r.rev, FailedRun: r.disp.all()[0].RunID, Reason: "x"}
+}
+
+// runnerGoneSnapshot is what a held block must not change: jobs, grants, pages and running receipts.
+type runnerGoneSnapshot struct {
+	row                  rowView
+	jobs, pages, running int
+	comments             int
+	grants               int64
+}
+
+func (r *rig) runnerGoneSnap() runnerGoneSnapshot {
+	r.t.Helper()
+	return runnerGoneSnapshot{
+		row: r.row(), jobs: len(r.disp.all()), grants: r.hc.grants.Load(), pages: len(r.pager.all()), running: r.receipts("running"),
+		comments: len(r.comments()),
+	}
+}
+
+// wantRunnerGoneHeld asserts the block stays with nothing started, paged or granted since before.
+func (r *rig) wantRunnerGoneHeld(before runnerGoneSnapshot, wantCurrent bool) rowView {
+	r.t.Helper()
+	v := r.wantState("blocked")
+	if v.WaitReason != "runner-unavailable" || (v.Current != nil) != wantCurrent {
+		r.t.Errorf("wait reason %q current %v, want runner-unavailable and a current run %v", v.WaitReason, v.Current, wantCurrent)
+	}
+	if n := len(r.disp.all()); n != before.jobs {
+		r.t.Errorf("%d jobs, want %d", n, before.jobs)
+	}
+	if n := r.hc.grants.Load(); n != before.grants {
+		r.t.Errorf("%d grants, want %d", n, before.grants)
+	}
+	if n := len(r.pager.all()); n != before.pages {
+		r.t.Errorf("%d pages, want %d", n, before.pages)
+	}
+	if n := r.receipts("running"); n != before.running {
+		r.t.Errorf("%d running receipts, want %d", n, before.running)
+	}
+	if n := len(r.comments()); n != before.comments {
+		r.t.Errorf("%d issue comments, want %d: a held block posts none", n, before.comments)
+	}
+	if !slices.Contains(r.labels(), "lightsout:acceptance-blocked") {
+		r.t.Errorf("labels = %v, want the blocked label kept", r.labels())
+	}
+	return v
+}
+
+// wantRunnerGoneReset asserts the budget reset of a confirmed renewed approval with the block kept.
+func (r *rig) wantRunnerGoneReset(before runnerGoneSnapshot) {
+	r.t.Helper()
+	v := r.wantRunnerGoneHeld(before, false)
+	if v.Repairs != 0 || len(v.Refunded) != 0 || v.Pinned != "" || v.IntentRev != "" {
+		r.t.Errorf("repairs %d refunded %v pinned %q intent %q, want the budget reset", v.Repairs, v.Refunded, v.Pinned, v.IntentRev)
+	}
+	if len(v.History) != len(before.row.History)+1 {
+		r.t.Errorf("history = %d runs, want %d: the dead run archived, earlier runs kept", len(v.History), len(before.row.History)+1)
+	}
+	if n := r.auditBasis("intent-changed"); n != 1 {
+		r.t.Errorf("%d intent-changed records, want 1", n)
+	}
+	var found bool
+	es := r.acceptanceAudit("blocked")
+	for i := range es {
+		a := es[i].Attrs
+		found = found || a["basis"] == "intent-changed" && a["from"] == "blocked" && a["wait_reason"] == "runner-unavailable"
+	}
+	if !found {
+		r.t.Errorf("no intent-changed record from blocked with wait_reason runner-unavailable: %+v", es)
+	}
+	if slices.Contains(r.openSet(), r.issue.Number) {
+		r.t.Errorf("open set = %v, want #%d off the poll", r.openSet(), r.issue.Number)
+	}
+}
+
+func TestRepair_IntentResetRunnerUnavailableHeld(t *testing.T) { // PIP-15, INT-9, P6
 	t.Parallel()
-	t.Run("runner unavailable held until confirmed", func(t *testing.T) { // INT-9, PIP-15, SEC-10
+	t.Run("confirmed intent resets the budget and keeps the block", func(t *testing.T) {
 		t.Parallel()
-		r := newRig(t)
-		r.startedRun()
+		for _, withRepair := range []bool{true, false} {
+			t.Run(fmt.Sprintf("repair=%v", withRepair), func(t *testing.T) {
+				t.Parallel()
+				r := runnerGoneRig(t, withRepair)
+				before := r.runnerGoneSnap()
+				if withRepair && (before.row.Repairs != 1 || before.row.Pinned == "") {
+					t.Fatalf("repairs %d pinned %q, want a spent budget and a pinned suite", before.row.Repairs, before.row.Pinned)
+				}
+				r.newIntent(r.runnerGoneCorrection(withRepair))
+				r.mustReread()
+				r.wantRunnerGoneReset(before)
+			})
+		}
+	})
+	t.Run("held until confirmed, then budget reset with block kept", func(t *testing.T) { // SEC-10
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			live holdout.IntentState
+		}{
+			{"live old approved", holdout.IntentState{Approved: "intent-1", ScenarioIDs: []string{"persist", "toggle"}}},
+			{"live pending", holdout.IntentState{Approved: "intent-2", Pending: true, ScenarioIDs: []string{"persist", "toggle"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r := runnerGoneRig(t, true)
+				before := r.runnerGoneSnap()
+				r.newIntent(r.runnerGoneCorrection(true))
+				r.intents.set(tc.live)
+				r.mustReread()
+				if v := r.wantRunnerGoneHeld(before, true); v.Repairs != before.row.Repairs {
+					t.Errorf("live %+v: repairs %d, want %d kept", tc.live, v.Repairs, before.row.Repairs)
+				}
+				if n := r.auditBasis("intent-changed"); n != 0 {
+					t.Errorf("live %+v: %d intent-changed records, want none", tc.live, n)
+				}
+				r.wantOnPoll(t)
+				r.intents.set(holdout.IntentState{Approved: "intent-2", ScenarioIDs: []string{"persist", "toggle"}})
+				r.mustReread()
+				r.wantRunnerGoneReset(before)
+			})
+		}
+	})
+}
+
+func TestRepair_IntentResetReadFailureKeepsRunnerUnavailable(t *testing.T) { // INT-9, SEC-10
+	t.Parallel()
+	r := runnerGoneRig(t, true)
+	before := r.runnerGoneSnap()
+	r.newIntent(r.runnerGoneCorrection(true))
+	r.intents.mu.Lock()
+	r.intents.err = errors.New("intake is down")
+	r.intents.mu.Unlock()
+	if err := r.reread(); err == nil || !strings.Contains(err.Error(), "read live intent") {
+		t.Fatalf("reread error = %v, want one naming read live intent", err)
+	}
+	v := r.wantRunnerGoneHeld(before, true)
+	if v.Repairs != before.row.Repairs || v.Pinned != before.row.Pinned || v.IntentRev != before.row.IntentRev {
+		t.Errorf("repairs %d pinned %q intent %q, want the budget kept", v.Repairs, v.Pinned, v.IntentRev)
+	}
+	if n := r.auditBasis("intent-changed"); n != 0 {
+		t.Errorf("%d intent-changed records, want none", n)
+	}
+	r.intents.mu.Lock()
+	r.intents.err = nil
+	r.intents.mu.Unlock()
+	r.intents.set(holdout.IntentState{Approved: "intent-2", ScenarioIDs: []string{"persist", "toggle"}})
+	r.mustReread()
+	r.wantRunnerGoneReset(before)
+}
+
+func TestRepair_RunnerUnavailableHeldStartsNothing(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := runnerGoneRig(t, true)
+	before := r.runnerGoneSnap()
+	r.newIntent(r.runnerGoneCorrection(true))
+	r.mustReread()
+	r.wantRunnerGoneReset(before)
+	after := r.runnerGoneSnap()
+	steps := []struct {
+		name string
+		do   func()
+	}{
+		{"reread", func() {}},
+		{"plan revision changes", func() {
+			r.plans.edit(func(v *intake.PlanView) { v.Revision = "plan-2" })
+		}},
+		{"feature merge through Verify", func() { r.repairMerge(104, strings.Repeat("e", 40)) }},
+		{"owner approves again and it is confirmed", func() {
+			r.intents.set(holdout.IntentState{Approved: "intent-3", ScenarioIDs: []string{"persist", "toggle"}})
+			r.plans.edit(func(v *intake.PlanView) { v.Intent.Revision = "intent-3" })
+		}},
+		{"view runs ahead of the live intent", func() {
+			r.plans.edit(func(v *intake.PlanView) { v.Intent.Revision = "intent-4" })
+		}},
+	}
+	for _, st := range steps {
+		st.do()
+		r.mustReread()
+		v := r.wantRunnerGoneHeld(after, false)
+		if v.State == "running" || v.State == "waiting" {
+			t.Errorf("%s: state %q, want the block kept", st.name, v.State)
+		}
+		// The reset cleared the stored intent revision, so a later approval or a view that runs ahead finds nothing to
+		// reset and writes no second intent-changed record.
+		if n := r.auditBasis("intent-changed"); n != 1 {
+			t.Errorf("%s: %d intent-changed records, want 1", st.name, n)
+		}
+	}
+}
+
+// TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection pins that a reviewed QE suite revision does not restart a
+// runner-unavailable block, with or without a current run.
+func TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection(t *testing.T) { // PIP-15, P6, SEC-11
+	t.Parallel()
+	propose := func(r *rig, parent holdout.Revision, intent string, corr *holdout.Correction, suffix string) holdout.Revision {
+		r.t.Helper()
+		b := r.bundle(parent, intent, corr)
+		b.Files[0].Bytes = append(b.Files[0].Bytes, suffix...)
+		rev, err := r.ho.Propose(r.t.Context(), "qe", b)
+		if err != nil {
+			r.t.Fatalf("propose: %v", err)
+		}
+		r.review(rev, intent)
+		return rev
+	}
+	t.Run("same-intent correction before any reset", func(t *testing.T) {
+		t.Parallel()
+		r := runnerGoneRig(t, true)
+		before := r.runnerGoneSnap()
+		corr := &holdout.Correction{Replaces: r.rev, FailedRun: r.disp.all()[0].RunID, Reason: "the test was wrong"}
+		propose(r, r.rev, intentV1, corr, " corrected")
+		r.cands.set(candidateOf(strings.Repeat("9", 40)), nil)
 		for range 2 {
-			r.clock.Advance(61 * time.Minute)
 			r.mustReread()
-		}
-		jobs := r.disp.all()
-		if _, err := r.ho.Open(t.Context(), holdout.Credential("runner:"+jobs[2].Assignment), jobs[2].RunID, 3); err != nil {
-			t.Fatal(err)
-		}
-		r.clock.Advance(31 * time.Minute)
-		r.mustReread()
-		before := r.wantState("blocked")
-		if before.WaitReason != "runner-unavailable" {
-			t.Fatalf("wait reason = %q", before.WaitReason)
-		}
-		runs, grants := len(r.disp.all()), r.hc.grants.Load()
-		r.newIntent(nil)
-		r.intents.set(holdout.IntentState{Approved: "intent-1", ScenarioIDs: []string{"persist", "toggle"}})
-		r.mustReread()
-		if v := r.wantState("blocked"); v.WaitReason != "runner-unavailable" || v.Repairs != before.Repairs {
-			t.Errorf("wait reason %q repairs %d, want runner-unavailable kept", v.WaitReason, v.Repairs)
+			r.wantRunnerGoneHeld(before, true)
 		}
 		if n := r.auditBasis("intent-changed"); n != 0 {
-			t.Errorf("%d intent-changed records, want none", n)
+			t.Errorf("%d intent-changed records, want 0", n)
 		}
-		if !slices.Contains(r.labels(), "lightsout:acceptance-blocked") {
-			t.Errorf("labels = %v, want the blocked label kept", r.labels())
-		}
-		r.wantOnPoll(t)
-		if n := len(r.disp.all()); n != runs {
-			t.Errorf("%d jobs, want %d", n, runs)
-		}
-		if n := r.hc.grants.Load(); n != grants {
-			t.Errorf("%d grants, want %d", n, grants)
-		}
-		r.intents.set(holdout.IntentState{Approved: "intent-2", ScenarioIDs: []string{"persist", "toggle"}})
-		r.mustReread()
-		r.wantLifted(0)
 	})
+	t.Run("new eligible suite revision after the reset", func(t *testing.T) {
+		t.Parallel()
+		r := runnerGoneRig(t, true)
+		before := r.runnerGoneSnap()
+		r.intents.set(holdout.IntentState{Approved: "intent-2", ScenarioIDs: []string{"persist", "toggle"}})
+		r.plans.edit(func(v *intake.PlanView) { v.Intent.Revision = "intent-2" })
+		rev2 := r.approve(r.bundle(r.rev, "intent-2", r.runnerGoneCorrection(true)))
+		r.cands.set(candidateOf(strings.Repeat("9", 40)), nil)
+		r.mustReread()
+		r.wantRunnerGoneReset(before)
+		after := r.runnerGoneSnap()
+		propose(r, rev2, "intent-2", nil, " corrected2")
+		for range 2 {
+			r.mustReread()
+			r.wantRunnerGoneHeld(after, false)
+		}
+	})
+}
+
+// wantMergeHeld asserts a merge without a pass paged the owner pages times and started, granted and labeled nothing
+// else on a runner-unavailable block.
+func (r *rig) wantMergeHeld(after runnerGoneSnapshot, pages int) {
+	r.t.Helper()
+	if n := len(r.pager.all()); n != after.pages+pages {
+		r.t.Errorf("%d pages, want %d", n, after.pages+pages)
+	}
+	if n := len(r.disp.all()); n != after.jobs {
+		r.t.Errorf("%d jobs, want %d", n, after.jobs)
+	}
+	if n := r.hc.grants.Load(); n != after.grants {
+		r.t.Errorf("%d grants, want %d", n, after.grants)
+	}
+	if n := r.receipts("running"); n != after.running {
+		r.t.Errorf("%d running receipts, want %d", n, after.running)
+	}
+	if !slices.Contains(r.labels(), "lightsout:acceptance-blocked") {
+		r.t.Errorf("labels = %v, want the blocked label kept", r.labels())
+	}
+}
+
+// TestRepair_RunnerUnavailableHeldAfterResetDeniesInputs pins that, after a renewed approval reset the budget, the
+// inputs that would otherwise move a feature on still leave a runner-unavailable block where it is.
+func TestRepair_RunnerUnavailableHeldAfterResetDeniesInputs(t *testing.T) { // PIP-15, P6, SEC-11
+	t.Parallel()
+	reset := func(t *testing.T) (*rig, runnerGoneSnapshot) {
+		t.Helper()
+		r := runnerGoneRig(t, true)
+		before := r.runnerGoneSnap()
+		r.newIntent(r.runnerGoneCorrection(true))
+		r.mustReread()
+		r.wantRunnerGoneReset(before)
+		snap := r.runnerGoneSnap()
+		return r, snap
+	}
+	t.Run("merge without a pass", func(t *testing.T) {
+		t.Parallel()
+		r, after := reset(t)
+		r.mergePR(150, "x", sha4, false)
+		r.mustReread()
+		v := r.wantState("blocked")
+		if v.WaitReason != "runner-unavailable" || v.Current != nil {
+			t.Errorf("wait reason %q current %v, want runner-unavailable kept with no run", v.WaitReason, v.Current)
+		}
+		r.wantMergeHeld(after, 1)
+		var found int
+		es := r.acceptanceAudit("")
+		for i := range es {
+			if es[i].Attrs["basis"] == "merged-without-pass" {
+				found++
+				if got := es[i].Attrs["offenders"]; got != "" && !strings.Contains(got, "150") {
+					t.Errorf("offenders = %q, want 150", got)
+				}
+			}
+		}
+		if found != 1 {
+			t.Errorf("%d merged-without-pass records, want 1", found)
+		}
+		r.mustReread()
+		r.wantMergeHeld(after, 1)
+		if n := r.auditBasis("merged-without-pass"); n != 1 {
+			t.Errorf("%d merged-without-pass records after a second reread, want 1", n)
+		}
+	})
+	t.Run("close and reopen", func(t *testing.T) {
+		t.Parallel()
+		r, after := reset(t)
+		if err := r.fg.SetIssueState(t.Context(), r.repo, r.issue.Number, forge.IssueClosed); err != nil {
+			t.Fatal(err)
+		}
+		r.mustReread()
+		if err := r.fg.SetIssueState(t.Context(), r.repo, r.issue.Number, forge.IssueOpen); err != nil {
+			t.Fatal(err)
+		}
+		r.mustReread()
+		r.wantRunnerGoneHeld(after, false)
+	})
+	t.Run("qualification denied", func(t *testing.T) {
+		t.Parallel()
+		r, _ := reset(t)
+		if q := r.qualReason(); q.Passed {
+			t.Errorf("qualification = %+v, want none while blocked", q)
+		}
+	})
+}
+
+// TestRepair_RunnerUnavailableResetThenTransferStarts pins that a transfer is the way out of a runner-unavailable
+// block that a renewed approval reset: the new place starts fresh.
+func TestRepair_RunnerUnavailableResetThenTransferStarts(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := runnerGoneRig(t, true)
+	before := r.runnerGoneSnap()
+	r.newIntent(r.runnerGoneCorrection(true))
+	r.mustReread()
+	r.wantRunnerGoneReset(before)
+	node, oldRepo, n := r.issue.NodeID, r.repo, r.issue.Number
+	jobs := len(r.disp.all())
+	b := r.otherRepo()
+	moved := r.transfer(oldRepo, n, b)
+	r.movePlan(b, moved.Number)
+	r.mustRereadAt(b, moved.Number)
+	r.mustRereadAt(b, moved.Number)
+	if got := r.transferredReceipts(node, b, moved.Number); len(got) == 0 {
+		t.Error("no transferred receipt at the new place")
+	}
+	if got := r.transferredRecords(); len(got) != 1 {
+		t.Errorf("%d transferred records, want 1", len(got))
+	}
+	if v := r.row(); v.State == "blocked" || v.WaitReason == "runner-unavailable" {
+		t.Fatalf("row at the new place = %+v, want the block gone", v)
+	}
+	// The new place has its own suite and its own approved intent.
+	r.intents.set(holdout.IntentState{Approved: intentV1, ScenarioIDs: []string{"persist", "toggle"}})
+	r.plans.edit(func(v *intake.PlanView) { v.Intent.Revision = intentV1 })
+	r.readyAt(b, moved)
+	r.mustReread()
+	v := r.wantState("running")
+	if v.Current == nil || v.Current.Basis != "initial" {
+		t.Errorf("run = %+v, want a new initial run", v.Current)
+	}
+	if got := len(r.disp.all()); got <= jobs {
+		t.Errorf("%d jobs, want a new one beyond %d", got, jobs)
+	}
 }
 
 func TestRepair_IntentResetMergedWithoutPassStays(t *testing.T) { // PIP-15, INT-9, SEC-10

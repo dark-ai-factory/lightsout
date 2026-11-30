@@ -777,6 +777,7 @@ type rowView struct {
 	Repairs    int      `json:"repairs"`
 	Refunded   []string `json:"refunded"`
 	Pinned     string   `json:"pinned"`
+	IntentRev  string   `json:"intent_revision"`
 	Passed     string   `json:"passed_plan_revision"`
 	Current    *struct {
 		RunID      string   `json:"run_id"`

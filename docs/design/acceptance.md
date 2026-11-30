@@ -49,12 +49,15 @@ A re-read, in order:
 3. **Intent reset.** The reset happens only when the live intent confirms the new approval (not pending, approved
    revision equal to the view's), for a row in any state; a view that runs ahead of it changes nothing. If the approved scenario revision differs from the row's, the budget (`repairs`, `refunded`) and
    the pinned suite revision start again, the current run goes to the history and the feature waits (audit basis
-   `intent-changed`). A reset also lifts a repair-cap or runner-unavailable block; a view that runs ahead of the
+   `intent-changed`). A reset lifts a repair-cap block, because a fresh approval is the decision the cap exists to
+   obtain. A runner-unavailable block keeps its state, reason and label while its budget, pinned revision and current
+   run are reset: re-approving does not fix an infrastructure cause (owner decision, #270). A view that runs ahead of the
    live intent leaves the block, its reason, its budget and its label as they were, and a held block stays on the
    poll until the live intent confirms (INT-9, SEC-10). Merged-without-pass and merge-ledger-full are checked first and stay
-   (`TestRepair_CapLiftedByNewIntent`).
+   (`TestRepair_CapLiftedByNewIntent`, `TestRepair_IntentResetRunnerUnavailableHeld`).
 4. **Cases.** No run, or a pass at an older plan revision, and ready: start (`initial` or `plan-change`). Running or
-   retrying: poll. Repairing and ready: start on either trigger below. Blocked: start only on a suite correction.
+   retrying: poll. Repairing and ready: start on either trigger below. Blocked: a runner-unavailable block never starts here, even with no current run and even on a suite correction
+   (`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`); other blocks start only on a suite correction.
    Passed at the current plan revision: a pass is **observed only when it stands, once per run** (below); otherwise
    it stays open on the poll.
 
@@ -95,6 +98,8 @@ is **fixed** in the row when a final result is first read and never revised from
 A **dead attempt** (never opened and past its grant's expiry, or opened with no report past its deadline) gets a new
 attempt (same pins, next assignment) up to `MaxAttempts` (default 3), then the feature is blocked and the owner paged
 (`acceptance-runner-unavailable`).
+The block holds across a renewed intent approval and is lifted only when the runner is healthy again or an operator
+clears it. v1 has neither exit yet (follow-up WI-24eba), so a transfer or a new issue is the way out for now.
 
 ### The repair loop, the cap and the INT-9 refund
 
@@ -117,7 +122,8 @@ A repairing feature reruns on one of two triggers, both from rows that Verify wr
   run and revision. The correction's reason is private and is never read. A head change under another intent revision
   is an intent reset instead.
 
-A blocked feature reruns only on a suite correction.
+A runner-unavailable block never reruns, even with no current run and even on a suite correction
+(`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`); any other blocked feature reruns only on a suite correction.
 
 ### The intent reset
 
