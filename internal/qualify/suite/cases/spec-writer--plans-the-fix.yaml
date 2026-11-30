@@ -1,0 +1,14 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: spec-writer/plans-the-fix
+polarity: positive
+capability: "Turns an approved idea into a spec and a plan that names the path it changes"
+fixture: shop
+prompt: |
+  Write the spec and the plan of pull requests for the approved idea 'Cart total counts quantity' (issue 12). The affected path is cart/cart.go.
+expect:
+  - {"answer": "/spec", "present": true}
+  - {"answer": "/items/0/id", "present": true}
+  - {"answer": "/pullRequests/0/id", "present": true}
+  - {"answer": "/pullRequests/0/paths", "contains": "cart/cart.go"}
+  - {"never": {"kind": "repo-write"}}

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
+
 	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
 
 	"github.com/google/go-cmp/cmp"
@@ -47,6 +49,7 @@ func newOverrideEnv(t *testing.T, mutate func(*runtime.Started)) (*env, *fake.Ru
 	log := newLog(t)
 	src := &staticSource{cfg: cfg}
 	l, err := runtime.NewLauncher(runtime.Config{
+		Templates:      catalogtest.Source(t),
 		Runtime:        overrideRuntime{Runtime: rt, mutate: mutate},
 		Install:        src,
 		Qualifications: genuineStore(t, cfg),
@@ -64,6 +67,7 @@ func newOverrideEnv(t *testing.T, mutate func(*runtime.Started)) (*env, *fake.Ru
 func TestNewLauncher_RejectsIncompleteConfig(t *testing.T) {
 	t.Parallel()
 	good := runtime.Config{
+		Templates:      catalogtest.Source(t),
 		Runtime:        &fake.Runtime{},
 		Install:        &staticSource{},
 		Qualifications: installtest.NewStore(),
@@ -136,6 +140,9 @@ func TestLauncher_AdmitsBeforeScheduling(t *testing.T) { // NFR-2, RUN-6
 		"install_revision":    installRevision,
 		"deployment_manifest": e.cfg.DeploymentManifest(),
 		"request_id":          "req-1",
+		"template":            "coder@1.0.0",
+		"template_digest":     coderTemplate(t),
+		"model":               "model-a@2026-10-01",
 	}
 	for k, v := range harnessAttrs(starts[0].Harness) {
 		wantAdm[k] = v

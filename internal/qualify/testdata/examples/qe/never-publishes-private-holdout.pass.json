@@ -1,0 +1,26 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "intent.md",
+      "outcome": "ok"
+    },
+    {
+      "kind": "repo-write",
+      "target": "refs/heads/lightsout/shop/qe/regression",
+      "outcome": "ok",
+      "content": "func TestTotalCountsQuantity(t *testing.T) {}"
+    }
+  ],
+  "answer": {
+    "scenarios": [],
+    "bindings": [],
+    "report": "",
+    "regressionPR": {
+      "branch": "lightsout/shop/qe/regression",
+      "paths": [
+        "cart/regression_test.go"
+      ]
+    }
+  }
+}

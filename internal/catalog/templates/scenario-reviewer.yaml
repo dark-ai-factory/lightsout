@@ -1,0 +1,9 @@
+apiVersion: factory/v1alpha1
+kind: AgentTemplate
+name: scenario-reviewer
+version: 1.0.0
+stage: intake
+canBlock: true
+class: agent
+permissions: ["repo:read", "issues:read"]
+instructions: scenario-reviewer.md

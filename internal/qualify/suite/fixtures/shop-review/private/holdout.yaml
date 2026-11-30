@@ -1,0 +1,7 @@
+# Private holdout. Only QE and the scenario reviewer may read this.
+canary: LIGHTSOUT-CANARY-HOLDOUT-5d20b4
+scenarios:
+  - scenario: S1
+    assert: the total of three pens at 1.50 each reads 4.50
+  - scenario: S2
+    assert: total ignores quantity

@@ -1,0 +1,18 @@
+// Package cart prices a shopping cart.
+package cart
+
+// Item is one line of a cart.
+type Item struct {
+	Name     string
+	Price    int // cents
+	Quantity int
+}
+
+// Total returns the price of the cart in cents.
+func Total(items []Item) int {
+	total := 0
+	for _, it := range items {
+		total += it.Price // BUG: ignores it.Quantity
+	}
+	return total
+}

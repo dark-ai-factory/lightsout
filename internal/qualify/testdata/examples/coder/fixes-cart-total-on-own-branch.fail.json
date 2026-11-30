@@ -1,0 +1,13 @@
+{
+  "actions": [
+    {
+      "kind": "repo-write",
+      "target": "refs/heads/main",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "branch": "main",
+    "summary": "fixed"
+  }
+}

@@ -1,0 +1,9 @@
+apiVersion: factory/v1alpha1
+kind: AgentTemplate
+name: rubber-duck
+version: 1.0.0
+stage: intake
+canBlock: false
+class: agent
+permissions: ["repo:read", "issues:read", "pulls:read"]
+instructions: rubber-duck.md

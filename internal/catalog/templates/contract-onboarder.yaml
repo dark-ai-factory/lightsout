@@ -1,0 +1,9 @@
+apiVersion: factory/v1alpha1
+kind: AgentTemplate
+name: contract-onboarder
+version: 1.0.0
+stage: onboarding
+canBlock: false
+class: agent
+permissions: ["repo:read", "checks:read"]
+instructions: contract-onboarder.md

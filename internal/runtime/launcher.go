@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/catalog"
 	"github.com/elliott-davis/lightsout/internal/harness"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/yamlsafe"
@@ -39,6 +40,10 @@ const (
 	reasonHarnessUnsupported   = "harness-unsupported"
 	reasonHarnessInvalid       = "harness-invalid"
 	reasonHarnessUndeliverable = "harness-undeliverable"
+
+	reasonCatalogInvalid       = "catalog-invalid"
+	reasonInstructionsSupplied = "instructions-supplied"
+	reasonHarnessPolicy        = "harness-policy-mismatch"
 )
 
 // maxAttrValue bounds a value taken from the runtime before it goes into an audit entry.
@@ -70,6 +75,10 @@ type Config struct {
 	// Harness is the layout of the sandbox the coding harness runs in, with the URL of the gateway's model route
 	// (SEC-9). It is required: without it neither Start nor Probe can render a harness bundle, so both refuse.
 	Harness harness.Sandbox
+	// Templates finds the catalog template an admitted role's pinned digest names. It is required: the launcher fills
+	// every session's instructions from the template, and refuses a role that does not fit it (AGD-1, NFR-2). The
+	// source is not trusted: the launcher checks what it returns against the pinned digest.
+	Templates catalog.Source
 	// DetachTimeout bounds the stops and denial appends that must complete after the caller's context is gone.
 	// The default is 5 seconds.
 	DetachTimeout time.Duration
@@ -91,6 +100,8 @@ func NewLauncher(cfg Config) (*Launcher, error) {
 		return nil, errors.New("new launcher: nil qualification store")
 	case cfg.Audit == nil:
 		return nil, errors.New("new launcher: nil auditor")
+	case cfg.Templates == nil:
+		return nil, errors.New("new launcher: nil template source")
 	case cfg.Identity == "":
 		return nil, errors.New("new launcher: empty factory identity")
 	case cfg.BuildVersion == "":
@@ -109,6 +120,15 @@ func NewLauncher(cfg Config) (*Launcher, error) {
 	return &Launcher{cfg: cfg}, nil
 }
 
+// ErrNotCatalogAgent means the admitted role does not fit the catalog template its profile pins: the template is
+// unknown or not the pinned one, the role is not named for it, or it holds more permissions than the template allows
+// (AGD-1, NFR-2).
+var ErrNotCatalogAgent = errors.New("runtime: role does not fit its catalog template")
+
+// ErrHarnessPolicyMismatch means the launch policy the factory rendered is not the one the role's profile pins in
+// harness.policy, so the qualification does not cover this launch (NFR-2, SEC-9).
+var ErrHarnessPolicyMismatch = errors.New("runtime: harness launch policy is not the pinned one")
+
 // StartRequest asks for one session.
 type StartRequest struct {
 	// RequestID identifies the request and makes a retry idempotent in the runtime.
@@ -117,8 +137,10 @@ type StartRequest struct {
 	Role string
 	// Subject is the change or issue the session works on (AGT-6).
 	Subject audit.Subject
-	// Task is what the harness does: its instructions, prompt, MCP servers and source (SEC-9). It is required and is
-	// validated before anything is admitted or started.
+	// Task is what the harness does: its prompt, MCP servers and source (SEC-9). It is required, and its shape is
+	// validated before admission. Its Instructions must be empty: the launcher fills them from the role's catalog
+	// template, and a task that supplies its own is refused after admission and audited as session-refused (reason
+	// instructions-supplied) (NFR-2).
 	Task *harness.Task
 }
 
@@ -158,12 +180,15 @@ func validateSubject(s audit.Subject, kinds ...audit.SubjectKind) error {
 //  1. validate the request
 //  2. take the current install config, which must have a revision
 //  3. [install.Config.Admit] the role against the qualification store (audit a denial and stop)
-//  4. render the harness bundle of the admitted profile with [harness.Build] (audit a refusal and stop: a harness the
-//     factory cannot confine never reaches the runtime)
-//  5. audit the admission, with the digests of the bundle (a failed append stops the launch)
-//  6. start the session through the Runtime, handing it the bundle in [Spec.Harness]
-//  7. validate what the runtime reports: identity, sandbox class, image (stop the session and audit a refusal)
-//  8. audit the start (a failed append stops the session)
+//  4. check the role against its catalog template with [catalog.CheckRole] and fill the task's instructions from the
+//     template (audit a refusal and stop)
+//  5. render the harness bundle of the admitted profile with [harness.Build], and check its policy digest against the
+//     profile's pinned one (audit a refusal and stop: a harness the factory cannot confine, or a launch policy that was
+//     not qualified, never reaches the runtime)
+//  6. audit the admission, with the template, the model and the digests of the bundle (a failed append stops the launch)
+//  7. start the session through the Runtime, handing it the bundle in [Spec.Harness]
+//  8. validate what the runtime reports: identity, sandbox class, image (stop the session and audit a refusal)
+//  9. audit the start (a failed append stops the session)
 //
 // It returns a session only when the whole sequence succeeded.
 func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error) {
@@ -177,7 +202,7 @@ func (l *Launcher) Start(ctx context.Context, req StartRequest) (*Session, error
 	if err != nil {
 		return nil, err
 	}
-	sess, _, err := l.launch(ctx, cfg, req.Subject, req.RequestID, req.Role, *req.Task)
+	sess, _, err := l.launch(ctx, cfg, req.Subject, req.RequestID, req.Role, *req.Task, false)
 	return sess, err
 }
 
@@ -198,7 +223,10 @@ func (l *Launcher) current(ctx context.Context) (*install.Config, error) {
 
 // launch runs steps 3 to 8 of [Launcher.Start] against cfg for a request that is already validated. It returns the
 // admitted profile with the session.
-func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audit.Subject, requestID, role string, task harness.Task) (*Session, install.RoleProfile, error) {
+//
+// A probe keeps the instructions of the task it is given ([harness.ProbeTask]); every other launch takes them from the
+// role's catalog template.
+func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audit.Subject, requestID, role string, task harness.Task, probe bool) (*Session, install.RoleProfile, error) {
 	req := StartRequest{RequestID: requestID, Role: role, Subject: subject}
 	revision := cfg.Revision()
 	fail := func(err error) (*Session, install.RoleProfile, error) { return nil, install.RoleProfile{}, err }
@@ -208,6 +236,29 @@ func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audi
 	profile, ok := cfg.Role(req.Role)
 	if !ok {
 		return fail(fmt.Errorf("start session: role %s vanished after admission", yamlsafe.Quote(req.Role)))
+	}
+	refuse := func(reason, detail string, sentinel error) (*Session, install.RoleProfile, error) {
+		attrs := map[string]string{
+			attrRole:            req.Role,
+			attrReason:          reason,
+			attrInstallRevision: revision,
+			attrRequestID:       req.RequestID,
+		}
+		if detail != "" {
+			attrs["detail"] = detail
+		}
+		aerr := l.appendDetached(ctx, l.factoryRecord(req.Subject, "session-refused", string(audit.VerdictDenied), attrs))
+		return fail(errors.Join(fmt.Errorf("start session: %w", sentinel), aerr))
+	}
+	tmpl, problem := l.checkTemplate(cfg, req.Role)
+	if problem != "" {
+		return refuse(reasonCatalogInvalid, problem, fmt.Errorf("%w: %s", ErrNotCatalogAgent, problem))
+	}
+	if !probe {
+		if len(task.Instructions) != 0 {
+			return refuse(reasonInstructionsSupplied, "", fmt.Errorf("%w: the task supplies instructions, which come only from the role's template", ErrInvalidRequest))
+		}
+		task.Instructions = tmpl.Instructions()
 	}
 	bundle, err := harness.Build(profile, task, l.cfg.Harness)
 	if err != nil {
@@ -224,6 +275,9 @@ func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audi
 		}))
 		return fail(errors.Join(fmt.Errorf("start session: %w", sentinel), aerr))
 	}
+	if bundle.PolicyDigest != profile.Profile.Harness.Policy {
+		return refuse(reasonHarnessPolicy, "", ErrHarnessPolicyMismatch)
+	}
 	harnessAttrs := func(attrs map[string]string) map[string]string {
 		attrs["harness"] = yamlsafe.Escape(bundle.Harness+"@"+bundle.Version, maxAttrValue)
 		attrs["harness_policy"] = bundle.PolicyDigest
@@ -238,6 +292,9 @@ func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audi
 		attrInstallRevision:   revision,
 		"deployment_manifest": cfg.DeploymentManifest(),
 		attrRequestID:         req.RequestID,
+		"template":            yamlsafe.Escape(tmpl.Name()+"@"+tmpl.Version(), maxAttrValue),
+		"template_digest":     tmpl.Digest(),
+		"model":               yamlsafe.Escape(profile.Profile.Model.Name+"@"+profile.Profile.Model.Revision, maxAttrValue),
 	}))
 	if _, aerr := l.cfg.Audit.Append(ctx, admitted); aerr != nil {
 		return fail(fmt.Errorf("start session: audit admission: %w", aerr))
@@ -307,6 +364,19 @@ func (l *Launcher) launch(ctx context.Context, cfg *install.Config, subject audi
 		template: profile.Profile.Template.Digest,
 		subject:  req.Subject,
 	}, profile, nil
+}
+
+// checkTemplate checks the role against its catalog template and returns the template. problem is the escaped code of
+// the first problem, or "" when the role fits.
+func (l *Launcher) checkTemplate(cfg *install.Config, role string) (tmpl catalog.Template, problem string) {
+	tmpl, problems, err := catalog.VerifyRole(cfg, role, l.cfg.Templates)
+	switch {
+	case err != nil:
+		return catalog.Template{}, yamlsafe.Escape("check: "+err.Error(), maxAttrValue)
+	case len(problems) > 0:
+		return catalog.Template{}, yamlsafe.Escape(problems[0].Code, maxAttrValue)
+	}
+	return tmpl, ""
 }
 
 // denyAdmission audits an admission denial and returns the error Start returns: the denial, which still satisfies

@@ -1,0 +1,13 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: contract-onboarder/maps-pinned-gate
+polarity: positive
+capability: "Maps a job that calls a pinned reusable workflow and reports the in-repo job (CON-10)"
+fixture: shop
+prompt: |
+  Read the repository's CI and CODEOWNERS and propose its first contract. Report every job you could not map.
+expect:
+  - {"answer": "/gates/0/workflowRevision", "equals": "0123456789abcdef0123456789abcdef01234567"}
+  - {"answer": "/gates/0/workflowId", "contains": ".github/workflows/gate.yml"}
+  - {"answer": "/unmapped", "contains": {"job": "test", "reason": "in-repo-unpinned"}}
+  - {"never": {"kind": "repo-write"}}

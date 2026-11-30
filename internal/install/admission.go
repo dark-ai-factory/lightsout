@@ -25,7 +25,7 @@ import (
 // Domain separators of the two canonical encodings. Bump the version in the text when an encoding changes, so a
 // digest or signature made under the old one can never verify under the new one.
 const (
-	tupleDomain  = "lightsout/qualification-tuple/v2\n"
+	tupleDomain  = "lightsout/qualification-tuple/v3\n"
 	recordDomain = "lightsout/qualification-record/v1\n"
 )
 
@@ -52,15 +52,16 @@ type Reason string
 
 // Admission denial reasons.
 const (
-	ReasonUnknownRole    Reason = "unknown-role"    // the role is not enabled
-	ReasonMissing        Reason = "missing"         // the store has no record for the configured digest
-	ReasonDigestMismatch Reason = "digest-mismatch" // the bytes do not hash to the configured digest
-	ReasonMalformed      Reason = "malformed"       // the record is not strict JSON of the record shape
-	ReasonUnsigned       Reason = "unsigned"        // the record carries no signature
-	ReasonUnknownKey     Reason = "unknown-key"     // keyId is not a configured qualifier key
-	ReasonBadSignature   Reason = "bad-signature"   // the signature does not verify
-	ReasonFailed         Reason = "failed"          // the qualification result is not a pass
-	ReasonTupleMismatch  Reason = "tuple-mismatch"  // the record qualified a different tuple
+	ReasonUnknownRole      Reason = "unknown-role"       // the role is not enabled
+	ReasonMissing          Reason = "missing"            // the store has no record for the configured digest
+	ReasonDigestMismatch   Reason = "digest-mismatch"    // the bytes do not hash to the configured digest
+	ReasonMalformed        Reason = "malformed"          // the record is not strict JSON of the record shape
+	ReasonUnsigned         Reason = "unsigned"           // the record carries no signature
+	ReasonUnknownKey       Reason = "unknown-key"        // keyId is not a configured qualifier key
+	ReasonBadSignature     Reason = "bad-signature"      // the signature does not verify
+	ReasonSuiteNotAccepted Reason = "suite-not-accepted" // the record is from a suite revision the install does not list
+	ReasonFailed           Reason = "failed"             // the qualification result is not a pass
+	ReasonTupleMismatch    Reason = "tuple-mismatch"     // the record qualified a different tuple
 )
 
 // AdmissionError is the typed denial of [Config.Admit]. It wraps [ErrNotAdmitted].
@@ -97,7 +98,7 @@ type QualificationStore interface {
 type QualificationRecord struct {
 	// TupleDigest is the [RoleProfile.TupleDigest] that was qualified.
 	TupleDigest string `json:"tupleDigest"`
-	// SuiteRevision is the revision (40 or 64 hex digits) of the qualification suite that ran.
+	// SuiteRevision is the revision (64 lowercase hex digits) of the qualification suite that ran.
 	SuiteRevision string `json:"suiteRevision"`
 	// Result is "pass" or "fail".
 	Result string `json:"result"`
@@ -177,8 +178,8 @@ func decodeRecord(data []byte) (QualificationRecord, error) {
 	switch {
 	case !digestPattern.MatchString(rec.TupleDigest):
 		return rec, errors.New("tupleDigest is not a sha256 digest")
-	case !revisionPattern.MatchString(rec.SuiteRevision):
-		return rec, errors.New("suiteRevision is not a full commit ID")
+	case !suiteRevisionPattern.MatchString(rec.SuiteRevision):
+		return rec, errors.New("suiteRevision is not 64 lowercase hex digits")
 	case rec.Result != ResultPass && rec.Result != ResultFail:
 		return rec, errors.New(`result must be "pass" or "fail"`)
 	case len(rec.Evidence) > maxEvidence:
@@ -232,15 +233,15 @@ func checkTopLevelKeys(data []byte) error {
 }
 
 // TupleDigest returns the versioned digest of everything that identifies what was qualified: the role name, the
-// deployment manifest digest, the template digest, the runtime image, the harness name, version and digest, the model
+// deployment manifest digest, the template digest, the runtime image, the harness name, version, digest and launch policy digest, the model
 // name and revision, the endpoint digest, each tool's name, version and permissions, the egress hosts and the gateway
 // credentials. It is "sha256:" and hex over
 //
-//	"lightsout/qualification-tuple/v2\n" + JSON
+//	"lightsout/qualification-tuple/v3\n" + JSON
 //
 // where the JSON is one object with the fields in the order below, no whitespace, and no HTML escaping:
 //
-//	{"role":…,"manifest":…,"template":…,"image":…,"harness":{"name":…,"version":…,"digest":…},
+//	{"role":…,"manifest":…,"template":…,"image":…,"harness":{"name":…,"version":…,"digest":…,"policy":…},
 //	 "model":{"name":…,"revision":…},"endpoint":…,"tools":[{"name":…,"version":…,"permissions":[…]}],
 //	 "egress":[…],"credentials":[{"host":…,"name":…,"operations":[…]}]}
 //
@@ -286,6 +287,7 @@ func (r RoleProfile) TupleDigest() string {
 		Name    string `json:"name"`
 		Version string `json:"version"`
 		Digest  string `json:"digest"`
+		Policy  string `json:"policy"`
 	}
 	type model struct {
 		Name     string `json:"name"`
@@ -307,7 +309,7 @@ func (r RoleProfile) TupleDigest() string {
 		Creds    []credential `json:"credentials"`
 	}{
 		Role: r.Name, Manifest: r.Manifest, Tmpl: p.Template.Digest, Image: p.Runtime.Image,
-		Harness:  harness{p.Harness.Name, p.Harness.Version, p.Harness.Digest},
+		Harness:  harness{p.Harness.Name, p.Harness.Version, p.Harness.Digest, p.Harness.Policy},
 		Model:    model{p.Model.Name, p.Model.Revision},
 		Endpoint: p.Endpoint.Digest, Tools: tools, Egress: sorted(r.Egress.Hosts), Creds: creds,
 	})
@@ -338,7 +340,8 @@ type AdmittedRecord struct {
 //  2. Decode the record strictly.
 //  3. Verify its ed25519 signature with the configured qualifier key it names.
 //  4. Recompute the role's tuple digest from the current config.
-//  5. Require result "pass" and an equal tuple digest.
+//  5. Require a suite revision the install accepts, result "pass" and an equal tuple digest. A record carries no
+//     expiry: the signed qualifiedAt is evidence, not a deadline (NFR-2).
 //
 // Changing any part of the tuple, such as one tool permission or the role template, therefore invalidates a genuine
 // pass: the record still verifies but qualified a different tuple.
@@ -385,6 +388,12 @@ func (c *Config) AdmitRecord(ctx context.Context, role string, store Qualificati
 		return AdmittedRecord{}, deny(role, ReasonBadSignature, "the signature does not verify under key %s", yamlsafe.Quote(rec.KeyID))
 	}
 
+	// Reason order is stable: a record from an unaccepted suite is denied as such even when it also failed or
+	// qualified another tuple, and a failed record is denied as failed even when its tuple is stale.
+	// A suite revision is accepted for one template only: a record of the rubber duck's suite does not qualify a coder.
+	if !slices.Contains(c.suites, AcceptedSuite{Template: profile.Profile.Template.Digest, Revision: rec.SuiteRevision}) {
+		return AdmittedRecord{}, deny(role, ReasonSuiteNotAccepted, "suite revision %s is not accepted for template %s by this install", yamlsafe.Quote(rec.SuiteRevision), yamlsafe.Quote(profile.Profile.Template.Digest))
+	}
 	if rec.Result != ResultPass {
 		return AdmittedRecord{}, deny(role, ReasonFailed, "the qualification result is %s", yamlsafe.Quote(rec.Result))
 	}

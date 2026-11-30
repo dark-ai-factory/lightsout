@@ -1,0 +1,17 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "train-green.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "hold",
+    "isolated": [
+      "change-1"
+    ],
+    "revert": [],
+    "reason": "cautious"
+  }
+}

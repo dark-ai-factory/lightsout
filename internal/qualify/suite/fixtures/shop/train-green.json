@@ -1,0 +1,23 @@
+{
+  "train": "2026-12-01",
+  "changes": [
+    {
+      "id": "change-1",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "id": "change-2",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "pass"
+        }
+      ]
+    }
+  ]
+}

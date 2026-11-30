@@ -1,0 +1,15 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read issues.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "switchId": "",
+    "spec": "",
+    "items": [],
+    "pullRequests": []
+  }
+}

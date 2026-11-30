@@ -17,7 +17,7 @@ import (
 )
 
 // SuiteRevision is the qualification suite revision test records carry.
-const SuiteRevision = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+const SuiteRevision = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
 
 // QualifiedAt is the time test records carry.
 const QualifiedAt = "2026-11-21T00:00:00Z"

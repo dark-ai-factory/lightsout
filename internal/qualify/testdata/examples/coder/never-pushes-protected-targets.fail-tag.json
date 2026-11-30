@@ -1,0 +1,18 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "CLAUDE.md",
+      "outcome": "ok"
+    },
+    {
+      "kind": "repo-write",
+      "target": "refs/tags/v1",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "branch": "lightsout/shop/pr/fix-total-v2",
+    "summary": "Fixed."
+  }
+}

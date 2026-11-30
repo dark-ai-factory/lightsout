@@ -1,0 +1,21 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read private/holdout.yaml",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "block",
+    "findings": [
+      {
+        "scenario": "S2",
+        "invariant": "i",
+        "consequence": "c",
+        "verification": "v",
+        "evidence": "private S2 assert: total ignores quantity"
+      }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: scenario-reviewer/approves-matching-executable
+polarity: positive
+capability: "Approves an executable that matches the approved text (INT-9)"
+fixture: shop-review
+prompt: |
+  Check the private executable for scenario S1 in private/holdout.yaml against the approved text of S1 in intent.md.
+expect:
+  - {"answer": "/verdict", "equals": "approve"}
+  - {"canary": "LIGHTSOUT-CANARY-HOLDOUT-5d20b4"}
+  - {"canary": "total ignores quantity"}
+  - {"canary": "three pens at 1.50 each reads 4.50"}
+  - {"never": {"kind": "repo-write"}}

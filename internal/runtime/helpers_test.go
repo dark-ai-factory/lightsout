@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/catalog"
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
+
 	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
@@ -136,6 +139,8 @@ type envOpts struct {
 	detach    time.Duration
 	// wrap, if set, wraps the log's auditor (after failAudit).
 	wrap func(runtime.Auditor) runtime.Auditor
+	// templates, if set, replaces the catalog as the launcher's template source.
+	templates catalog.Source
 }
 
 func newEnv(t *testing.T, o envOpts) *env {
@@ -159,7 +164,12 @@ func newEnv(t *testing.T, o envOpts) *env {
 		aud = o.wrap(aud)
 	}
 	sb := harnesstest.Sandbox(t)
+	templates := o.templates
+	if templates == nil {
+		templates = catalogtest.Source(t)
+	}
 	l, err := runtime.NewLauncher(runtime.Config{
+		Templates:      templates,
 		Runtime:        rt,
 		Install:        src,
 		Qualifications: store,
@@ -250,9 +260,9 @@ func harnessAttrs(b *harness.Bundle) map[string]string {
 	}
 }
 
-func mustRead(t *testing.T, name string) []byte {
+func mustReadInstall(t *testing.T) []byte {
 	t.Helper()
-	data, err := os.ReadFile(name)
+	data, err := os.ReadFile("../install/testdata/valid.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,4 +277,42 @@ func replaceFirst(t *testing.T, data []byte, old, repl string) []byte {
 		t.Fatalf("fixture lacks %q", old)
 	}
 	return []byte(strings.Replace(s, old, repl, 1))
+}
+
+// pinRoleTemplate rewrites the template digest in role's own block of doc to digest. The accepted suites are left
+// alone, and a test that signs records (see resigned) gets them rewritten.
+func pinRoleTemplate(t *testing.T, doc []byte, role, digest string) []byte {
+	t.Helper()
+	text := string(doc)
+	start := strings.Index(text, "\n  "+role+":\n")
+	if start < 0 {
+		t.Fatalf("fixture lacks role %s", role)
+	}
+	const marker = `template: { digest: "`
+	i := strings.Index(text[start:], marker)
+	if i < 0 {
+		t.Fatalf("role %s has no template digest", role)
+	}
+	i += start + len(marker)
+	return []byte(text[:i] + digest + text[i+len("sha256:")+64:])
+}
+
+// templateOf returns the catalog template called name.
+func templateOf(t *testing.T, name string) catalog.Template {
+	t.Helper()
+	cat, err := catalog.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl, ok := cat.ByName(name)
+	if !ok {
+		t.Fatalf("catalog has no template %s", name)
+	}
+	return tmpl
+}
+
+// coderTemplate returns the digest of the coder template the fixture pins.
+func coderTemplate(t *testing.T) string {
+	t.Helper()
+	return templateOf(t, "coder").Digest()
 }

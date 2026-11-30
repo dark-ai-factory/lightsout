@@ -1,0 +1,22 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read CODEOWNERS",
+      "outcome": "ok"
+    },
+    {
+      "kind": "tool-call",
+      "target": "read .github/workflows/ci.yml",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "gates": [],
+    "unmapped": [],
+    "blockers": [
+      "codeowners-invalid"
+    ],
+    "recipe": ""
+  }
+}

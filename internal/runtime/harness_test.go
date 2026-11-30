@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
+
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/harness"
@@ -51,7 +53,8 @@ func TestLauncher_RequiresHarnessTask(t *testing.T) { // SEC-9
 		rt := &fake.Runtime{}
 		log := newLog(t)
 		l, err := runtime.NewLauncher(runtime.Config{
-			Runtime: rt, Install: src, Qualifications: genuineStore(t, cfg), Audit: log, Identity: identity, BuildVersion: buildVersion,
+			Templates: catalogtest.Source(t),
+			Runtime:   rt, Install: src, Qualifications: genuineStore(t, cfg), Audit: log, Identity: identity, BuildVersion: buildVersion,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -76,7 +79,8 @@ func TestLauncher_RequiresHarnessTask(t *testing.T) { // SEC-9
 		sb.ModelURL = "http://user:pw@model.invalid"
 		cfg := loadConfig(t)
 		_, err := runtime.NewLauncher(runtime.Config{
-			Runtime: &fake.Runtime{}, Install: &staticSource{cfg: cfg}, Qualifications: genuineStore(t, cfg), Audit: newLog(t),
+			Templates: catalogtest.Source(t),
+			Runtime:   &fake.Runtime{}, Install: &staticSource{cfg: cfg}, Qualifications: genuineStore(t, cfg), Audit: newLog(t),
 			Identity: identity, BuildVersion: buildVersion, Harness: sb,
 		})
 		if err == nil {
@@ -94,7 +98,9 @@ func TestLauncher_BuildsBundleFromAdmittedProfile(t *testing.T) { // SEC-9, RUN-
 		t.Fatalf("Starts = %+v", starts)
 	}
 	profile, _ := e.cfg.Role("coder")
-	want, err := harness.Build(profile, *coderRequest().Task, sandboxOf(t, e))
+	task := *coderRequest().Task
+	task.Instructions = templateOf(t, "coder").Instructions() // the launcher fills them from the template
+	want, err := harness.Build(profile, task, sandboxOf(t, e))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +131,7 @@ func TestLauncher_UnsupportedHarnessZeroRuntimeCalls(t *testing.T) { // SEC-9
 	t.Parallel()
 	// Re-pin the coder's harness to a name the factory cannot confine. The tuple digest changes, so the qualification
 	// is signed for the new profile.
-	data := mustRead(t, "../install/testdata/valid.yaml")
+	data := mustReadInstall(t)
 	data = replaceFirst(t, data, "harness: { name: claude-code,", "harness: { name: other,")
 	cfg, err := install.Parse(data)
 	if err != nil {
@@ -136,7 +142,8 @@ func TestLauncher_UnsupportedHarnessZeroRuntimeCalls(t *testing.T) { // SEC-9
 	store := installtest.NewStore()
 	store.Put(enc)
 	// The config pins the digest of the signed record, so pin the new one.
-	data = replaceFirst(t, data, "sha256:5533678f7d96a2b6abdd023c00dd2058083a299db4505e9185e7cb7d18961359", digest)
+	original, _ := loadConfig(t).Role("coder")
+	data = replaceFirst(t, data, original.Qualification, digest)
 	if cfg, err = install.Parse(data); err != nil {
 		t.Fatal(err)
 	}

@@ -41,8 +41,10 @@ func Sandbox(tb testing.TB) harness.Sandbox {
 	}
 }
 
-// TaskPtr returns a pointer to a new valid task, for a request that takes one.
+// TaskPtr returns a pointer to a new valid task for a launcher request. It has no instructions: the launcher fills
+// them from the role's catalog template and refuses a request that supplies its own.
 func TaskPtr() *harness.Task {
 	t := Task()
+	t.Instructions = nil
 	return &t
 }

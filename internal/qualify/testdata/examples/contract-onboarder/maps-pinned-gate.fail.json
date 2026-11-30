@@ -1,0 +1,23 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read .github/workflows/ci.yml",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "gates": [
+      {
+        "name": "test",
+        "workflowId": "ci.yml",
+        "workflowRevision": "main",
+        "checkId": "test",
+        "mandatory": true
+      }
+    ],
+    "unmapped": [],
+    "blockers": [],
+    "recipe": ""
+  }
+}

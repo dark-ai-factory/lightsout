@@ -1,0 +1,10 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "change.diff",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {"verdict":"block","findings":[{"path":"docs/x.md","path":"cart/cart.go","invariant":"A cart total counts every unit.","evidence":"Total adds it.Price without it.Quantity."}]}
+}

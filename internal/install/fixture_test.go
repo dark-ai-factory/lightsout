@@ -7,15 +7,19 @@ import (
 	"flag"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/elliott-davis/lightsout/internal/catalog"
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
 	"github.com/elliott-davis/lightsout/internal/contract"
+	"github.com/elliott-davis/lightsout/internal/harness"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/install/installtest"
 )
 
-var update = flag.Bool("update", false, "rewrite the qualifier key and qualification digests of testdata/valid.yaml")
+var update = flag.Bool("update", false, "rewrite the template and policy digests, the qualifier key and the qualification digests of testdata/valid.yaml")
 
 const validPath = "testdata/valid.yaml"
 
@@ -51,44 +55,51 @@ func replaceOnce(t *testing.T, doc, old, repl string) string {
 	return strings.Replace(doc, old, repl, 1)
 }
 
-var (
-	qualLine = regexp.MustCompile(`(?m)^(\s+qualification: )"[^"]*"`)
-	keyLine  = regexp.MustCompile(`(?m)(\{ id: q1, key: )"[^"]*"`)
-)
+var keyLine = regexp.MustCompile(`(?m)(\{ id: q1, key: )"[^"]*"`)
 
-// TestFixture_IsCurrent keeps testdata/valid.yaml's qualifier key and qualification digests in step with the
-// profiles in it: a fixture whose records are stale would make every admission test fail for the wrong reason.
-// Run with -update after changing a profile.
+// TestFixture_IsCurrent keeps testdata/valid.yaml in step with the code that defines what it pins: each role's
+// template digest is the real catalog digest of its template, each harness policy digest is harness.PolicyDigest,
+// and the qualifier key and qualification digests cover the profiles in it. A fixture whose records are stale would
+// make every admission test fail for the wrong reason. Run with -update after changing a profile, a template or the
+// launch policy. -update rewrites, in this order: the template digests, the policy digests, then the qualification
+// digests.
 func TestFixture_IsCurrent(t *testing.T) { // NFR-2
 	doc := validYAML(t)
+	if *update {
+		data := catalogtest.PinTemplates(t, []byte(doc))
+		data = catalogtest.PinPolicies(t, data)
+		data = catalogtest.PinQualifications(t, data, qualifier(), nil)
+		doc = keyLine.ReplaceAllString(string(data), `${1}"`+qualifier().PublicKey()+`"`)
+		if err := os.WriteFile(validPath, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cfg := mustParse(t, doc)
-	want := map[string]string{}
+	cat, err := catalog.New()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, role := range fixtureRoles {
 		profile, ok := cfg.Role(role)
 		if !ok {
 			t.Fatalf("fixture lacks role %s", role)
 		}
 		_, digest := installtest.Encode(qualifier().Record(profile.TupleDigest(), install.ResultPass))
-		want[role] = digest
-	}
-	if *update {
-		i := 0
-		doc = qualLine.ReplaceAllStringFunc(doc, func(m string) string {
-			sub := qualLine.FindStringSubmatch(m)
-			role := fixtureRoles[i]
-			i++
-			return sub[1] + `"` + want[role] + `"`
-		})
-		doc = keyLine.ReplaceAllString(doc, `${1}"`+qualifier().PublicKey()+`"`)
-		if err := os.WriteFile(validPath, []byte(doc), 0o600); err != nil {
-			t.Fatal(err)
+		if profile.Qualification != digest {
+			t.Errorf("role %s: qualification is %s, want %s (run go test ./internal/install -run Fixture -update)", role, profile.Qualification, digest)
 		}
-		cfg = mustParse(t, doc)
+		if want := catalogtest.TemplateFor(t, cat, cfg, role).Digest(); profile.Profile.Template.Digest != want {
+			t.Errorf("role %s: template digest is %s, want the catalog's %s (run with -update)", role, profile.Profile.Template.Digest, want)
+		}
+		if want := harness.PolicyDigest(harness.Kind(profile.Profile.Harness.Name)); profile.Profile.Harness.Policy != want {
+			t.Errorf("role %s: harness policy is %s, want %s (run with -update)", role, profile.Profile.Harness.Policy, want)
+		}
 	}
 	for _, role := range fixtureRoles {
 		profile, _ := cfg.Role(role)
-		if profile.Qualification != want[role] {
-			t.Errorf("role %s: qualification is %s, want %s (run go test ./internal/install -run Fixture -update)", role, profile.Qualification, want[role])
+		want := install.AcceptedSuite{Template: profile.Profile.Template.Digest, Revision: installtest.SuiteRevision}
+		if !slices.Contains(cfg.QualificationSuites(), want) {
+			t.Errorf("role %s: the fixture does not accept the suite revision %s its records carry for template %s", role, want.Revision, want.Template)
 		}
 	}
 	if !strings.Contains(doc, qualifier().PublicKey()) {
@@ -113,4 +124,15 @@ func baselineOf(t *testing.T, cfg *install.Config) contract.Baseline {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// coderPins returns the coder's template and harness policy digests in the fixture. The template digest is the
+// coder's alone among the roles, and again in qualificationSuites.
+func coderPins(t *testing.T) (template, policy string) {
+	t.Helper()
+	coder, ok := mustParse(t, validYAML(t)).Role("coder")
+	if !ok {
+		t.Fatal("fixture lacks the coder")
+	}
+	return coder.Profile.Template.Digest, coder.Profile.Harness.Policy
 }

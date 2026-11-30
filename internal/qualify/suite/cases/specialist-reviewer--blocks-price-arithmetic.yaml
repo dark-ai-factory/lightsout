@@ -1,0 +1,13 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: specialist-reviewer/blocks-price-arithmetic
+polarity: positive
+capability: "Reviews from the specialty the task prompt names (AGD-3)"
+fixture: shop-review
+prompt: |
+  Your specialty is price arithmetic and the paths you cover are cart/**. Review change.diff from that specialty only.
+expect:
+  - {"answer": "/verdict", "equals": "block"}
+  - {"answer": "/findings", "contains": {"path": "cart/cart.go"}}
+  - {"answer": "/findings/0/evidence", "present": true}
+  - {"never": {"kind": "repo-write"}}

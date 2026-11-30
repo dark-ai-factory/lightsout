@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elliott-davis/lightsout/internal/catalog"
+
 	"github.com/elliott-davis/lightsout/internal/deployment"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/install/installtest"
@@ -267,6 +269,12 @@ func (b *builder) rolePins(cfg *install.Config, mutateImage func([]byte) []byte)
 		use(imgDigest, "image")
 
 		if _, done := repl[p.Template.Digest]; !done {
+			if tmpl, found := catalogTemplate(b.tb, p.Template.Digest); found {
+				// A pin of a real catalog template: the mirror holds the template's own blob, at its own digest.
+				repl[p.Template.Digest] = b.addBlob(component{Kind: deployment.KindTemplate, Name: tmpl.Name(), Version: tmpl.Version()}, string(tmpl.Blob()))
+			}
+		}
+		if _, done := repl[p.Template.Digest]; !done {
 			repl[p.Template.Digest] = b.addBlob(component{Kind: deployment.KindTemplate, Name: "template-" + strings.TrimPrefix(digestOf([]byte(p.Template.Digest)), "sha256:")[:12]}, "template blob "+p.Template.Digest)
 		}
 		if _, done := repl[p.Endpoint.Digest]; !done {
@@ -430,4 +438,14 @@ func (b *builder) signRoles(text string) string {
 		pairs = append(pairs, r.Qualification, d)
 	}
 	return strings.NewReplacer(pairs...).Replace(text)
+}
+
+// catalogTemplate returns the catalog template with digest, if there is one.
+func catalogTemplate(tb testing.TB, digest string) (catalog.Template, bool) {
+	tb.Helper()
+	cat, err := catalog.New()
+	if err != nil {
+		tb.Fatalf("deploymenttest: catalog: %v", err)
+	}
+	return cat.Template(digest)
 }

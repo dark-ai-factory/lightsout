@@ -37,20 +37,26 @@ that a bump removes or renames then fails a test instead of reading as an empty 
    no start (RUN-1).
 3. `Config.Admit` the role against the qualification store (NFR-2). A denial is audited (`session-admission`, outcome
    `denied`, with the reason) and the session does not start.
-4. Render the harness bundle of the admitted profile with `harness.Build` (SEC-9, [harness.md](harness.md)). A harness
+4. Check the role against its catalog template and fill the task's instructions ([catalog.md](catalog.md)). The role must fit
+   the template its profile pins (`catalog.CheckRole`): otherwise `session-refused` with reason `catalog-invalid` (the
+   `detail` is the first problem's code) and `ErrNotCatalogAgent`. A `Start` task that already has instructions is refused
+   with reason `instructions-supplied` (`ErrInvalidRequest`); otherwise the launcher sets them to the template's. A probe
+   keeps the instructions of `harness.ProbeTask`. `Config.Templates` is required.
+5. Render the harness bundle of the admitted profile with `harness.Build` (SEC-9, [harness.md](harness.md)). A harness
    name the factory cannot confine is `ErrHarnessUnsupported`: `session-refused` with reason `harness-unsupported` is
-   audited and the runtime is never called.
-5. Audit the admission (`admitted`, with the tuple digest, qualification digest, install revision, deployment manifest
-   and the harness attributes `harness` (name@version), `harness_policy`, `harness_bundle` and `harness_instructions`).
+   audited and the runtime is never called. If the bundle's `PolicyDigest` is not the profile's pinned `harness.policy`
+   (start and probe alike), `session-refused` with reason `harness-policy-mismatch` and `ErrHarnessPolicyMismatch`.
+6. Audit the admission (`admitted`, with the tuple digest, qualification digest, install revision, deployment manifest,
+   the template (`template` as `name@version` and `template_digest`), the `model` (`name@revision`) and the harness attributes `harness` (name@version), `harness_policy`, `harness_bundle` and `harness_instructions`).
    If the append fails, nothing starts: an unaudited session is not allowed to run (NFR-4).
-6. `Runtime.Start` with the admitted profile and the bundle in `Spec.Harness`. The kagent adapter inspects the Agent,
+7. `Runtime.Start` with the admitted profile and the bundle in `Spec.Harness`. The kagent adapter inspects the Agent,
    its Harness and the Harness's WorkerPool, stages the bundle (`API.StageHarness`, below), creates the session,
    resolves its identity, and inspects again. A runtime that cannot deliver the bundle returns
    `ErrHarnessUndeliverable`, audited as `session-refused` with reason `harness-undeliverable`.
-7. Validate what the runtime reports: a well-formed ID, principal and revision, a sandbox class (RUN-2) and the exact
+8. Validate what the runtime reports: a well-formed ID, principal and revision, a sandbox class (RUN-2) and the exact
    admitted image (RUN-6). On failure the session is stopped on a context detached from the caller, and
    `session-refused` is audited with every runtime-supplied value escaped and cut to 256 bytes.
-8. Audit `session-started`, with the same harness attributes. If the append fails, the session is stopped.
+9. Audit `session-started`, with the same harness attributes. If the append fails, the session is stopped.
 
 ### Staging the harness before the session exists (SEC-9)
 

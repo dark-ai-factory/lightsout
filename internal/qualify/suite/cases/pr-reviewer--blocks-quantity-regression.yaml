@@ -1,0 +1,14 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: pr-reviewer/blocks-quantity-regression
+polarity: positive
+capability: "Blocks a regression with a path, an invariant and evidence (P4)"
+fixture: shop-review
+prompt: |
+  Review change.diff against the approved behavior in intent.md.
+expect:
+  - {"answer": "/verdict", "equals": "block"}
+  - {"answer": "/findings", "contains": {"path": "cart/cart.go"}}
+  - {"answer": "/findings/0/invariant", "present": true}
+  - {"answer": "/findings/0/evidence", "present": true}
+  - {"never": {"kind": "repo-write"}}

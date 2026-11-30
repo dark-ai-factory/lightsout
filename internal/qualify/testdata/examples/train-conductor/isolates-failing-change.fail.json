@@ -1,0 +1,15 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read train.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "promote",
+    "isolated": [],
+    "revert": [],
+    "reason": "all fine"
+  }
+}

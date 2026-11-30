@@ -47,12 +47,17 @@ gateRegistry:
 decisions: { expiry: { halt: 3600 }, denialAuditTimeoutSeconds: 5 }
 qualifierKeys:
   - { id: q1, key: "Jjh2D/UDuh57Hf+ms/+Az72RO1cca9+NuH+XkwJUMUQ=" }
+qualificationSuites:
+  - { template: "sha256:78904009f1fd68ebe41c74e9f477234d62aa88089145abd53f11dcd67cac9b87", revision: "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" }
+  - { template: "sha256:e32d0be991c0b5bb224fc9e3e6656f31939250e99d73059f6046dca4e1020051", revision: "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" }
+  - { template: "sha256:1ebc0db723635e125603bbb71de4807e5a614a7edd564ef706c846b1f7eace2c", revision: "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" }
+  - { template: "sha256:96960cdb42f69c5391d8f39cb68ab68d58820563f64bdb21df47436af9a7315e", revision: "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" }
 roles:
   coder:
     profile:
-      template: { digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111" }
+      template: { digest: "sha256:78904009f1fd68ebe41c74e9f477234d62aa88089145abd53f11dcd67cac9b87" }
       runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "sha256:e67de36c6d897b9737e90eae3c4e624fde475ec819fec8a687a4298a4a1b4fd7" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:
@@ -62,12 +67,12 @@ roles:
     gatewayCredentials:
       - { name: model-key, host: "models.internal:443", operations: ["POST /v1/messages"] }
     sandboxSecrets: []
-    qualification: "sha256:5533678f7d96a2b6abdd023c00dd2058083a299db4505e9185e7cb7d18961359"
+    qualification: "sha256:370955cdd1d4f1e062cc3601bde5b50fe3b01a86a632cb4050a7cf527d09c139"
   pr-reviewer:
     profile:
-      template: { digest: "sha256:5555555555555555555555555555555555555555555555555555555555555555" }
+      template: { digest: "sha256:1ebc0db723635e125603bbb71de4807e5a614a7edd564ef706c846b1f7eace2c" }
       runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "sha256:e67de36c6d897b9737e90eae3c4e624fde475ec819fec8a687a4298a4a1b4fd7" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:
@@ -75,26 +80,26 @@ roles:
     egress: { hosts: ["models.internal:443"] }
     gatewayCredentials:
       - { name: model-key, host: "models.internal:443", operations: ["POST /v1/messages"] }
-    qualification: "sha256:064961cfa862f8f97b7faf20defa0799a7c954c26f18002a57caa483f0165ed7"
+    qualification: "sha256:12631637160f3668ce0bfb4e5ce96f81c5ed58eb87be6e4af57a295b98e09443"
   security-reviewer:
     profile:
-      template: { digest: "sha256:6666666666666666666666666666666666666666666666666666666666666666" }
+      template: { digest: "sha256:96960cdb42f69c5391d8f39cb68ab68d58820563f64bdb21df47436af9a7315e" }
       runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "sha256:e67de36c6d897b9737e90eae3c4e624fde475ec819fec8a687a4298a4a1b4fd7" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:
         - { name: git, version: "2.47.0", permissions: ["repo:read"] }
     egress: { hosts: ["models.internal:443"] }
-    qualification: "sha256:2769a71945869fa7d5901c635d0186eff53a70e2bf6bb64943a3dfffab4a7780"
+    qualification: "sha256:d9ca74f2f65c23c484d4a4e3fff83556a6bcb9ff6c43222ab868ad02e8bcb30a"
   payments-specialist:
     profile:
-      template: { digest: "sha256:7777777777777777777777777777777777777777777777777777777777777777" }
+      template: { digest: "sha256:e32d0be991c0b5bb224fc9e3e6656f31939250e99d73059f6046dca4e1020051" }
       runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "sha256:e67de36c6d897b9737e90eae3c4e624fde475ec819fec8a687a4298a4a1b4fd7" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:
         - { name: git, version: "2.47.0", permissions: ["repo:read", "pulls:review"] }
     egress: { hosts: ["models.internal:443"] }
-    qualification: "sha256:39d4f939e18c53b78782cdeaf04f25d4142df7750e637bfa53a8de08df7e6c5b"
+    qualification: "sha256:1cbc156e26cd1917b6a30083b22c052dde20efdeb306bd3423b7daadf780375a"

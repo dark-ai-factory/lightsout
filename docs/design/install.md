@@ -126,12 +126,13 @@ roles:
    `{tupleDigest, suiteRevision, result, evidence: [digests], qualifiedAt, keyId, signature}`.
    The signature is ed25519 over the canonical bytes of every field except the signature itself.
 3. Verify the signature with a configured `qualifierKeys` entry matching `keyId`. An unknown key or a bad signature is denied.
-4. Recompute the role's versioned (v2) tuple digest over the role name, the deployment manifest digest, template digest, runtime image,
-   harness name, version and digest, model name and revision, endpoint digest, each tool's name, version and sorted permissions, the
+4. Recompute the role's versioned (v3) tuple digest over the role name, the deployment manifest digest, template digest, runtime image,
+   harness name, version, digest and launch policy digest, model name and revision, endpoint digest, each tool's name, version and sorted permissions, the
    sorted egress hosts and the sorted gateway credentials. The canonical encoding is documented in "Admission as built" and covered by
    a golden test.
-5. Require `result == pass` and an equal tuple digest. Anything else is a typed denial: unknown role, missing, digest mismatch,
-   malformed, unsigned, unknown key, bad signature, failed, or a different tuple.
+5. Require a suite revision the install accepts for the role's template (`qualificationSuites`), `result == pass` and an equal tuple digest. Anything
+   else is a typed denial: unknown role, missing, digest mismatch, malformed, unsigned, unknown key, bad signature, suite not
+   accepted, failed, or a different tuple.
 
 Changing any part of the tuple, such as one tool permission or the role template, invalidates a genuine pass.
 
@@ -222,24 +223,45 @@ store (WI-10) and the policy review path (WI-11).
 | `unsigned` | `signature` is empty |
 | `unknown-key` | `keyId` is not in `qualifierKeys` |
 | `bad-signature` | not base64, not 64 bytes, or it doesn't verify |
+| `suite-not-accepted` | no `qualificationSuites` entry has the role's template digest and this `suiteRevision` |
 | `failed` | `result` is not `pass` |
 | `tuple-mismatch` | the record qualified another tuple |
 
-Checks run in that order. `malformed` and `unknown-role` go beyond the seven reasons in the first design: a record that
+Checks run in that order, so a record that is failed, from an unaccepted suite and for another tuple is denied
+`suite-not-accepted`, and one that is failed and for another tuple is denied `failed`. `malformed` and `unknown-role` go beyond the seven reasons in the first design: a record that
 can't be read, or a role that was never enabled, must still be a typed denial.
 
-- **Record** (stored as JSON, addressed by `sha256:<hex of the bytes>`): `tupleDigest`, `suiteRevision` (40 or 64 hex),
+- **Record** (stored as JSON, addressed by `sha256:<hex of the bytes>`): `tupleDigest`, `suiteRevision` (64 lowercase hex),
   `result` (`pass` or `fail`), `evidence` (up to 64 `sha256:` digests), `qualifiedAt` (RFC 3339), `keyId`, `signature`
   (standard base64 of 64 bytes).
 - **Signing bytes**: `"lightsout/qualification-record/v1\n"` followed by the compact JSON of every field except
   `signature`, in the order above. They are rebuilt from the decoded fields, so spelling in the store doesn't matter.
-- **Tuple digest** (v2): `sha256:` and the hex of SHA-256 over `"lightsout/qualification-tuple/v2\n"` and the compact JSON
-  `{"role","manifest","template","image","harness":{"name","version","digest"},"model":{"name","revision"},"endpoint","tools":[{"name","version","permissions"}],"egress":[…],"credentials":[{"host","name","operations"}]}`.
+- **Tuple digest** (v3): `sha256:` and the hex of SHA-256 over `"lightsout/qualification-tuple/v3\n"` and the compact JSON
+  `{"role","manifest","template","image","harness":{"name","version","digest","policy"},"model":{"name","revision"},"endpoint","tools":[{"name","version","permissions"}],"egress":[…],"credentials":[{"host","name","operations"}]}`.
   `manifest` is the install's `deploymentManifest`. Tools are sorted by name, then version, then permissions; permissions,
   egress hosts and operations are sorted; credentials are sorted by host, then name, then operations. Only the qualification
   digest is outside the tuple, so re-pinning the network profile or the deployment manifest invalidates a pass (NFR-2 "pinned
   deployment profile"). A golden test pins the digest and a second test recomputes it from the written-out encoding. v1
-  (without manifest, egress and credentials) was never released.
+  (without manifest, egress and credentials) was never released. v3 adds `harness.policy` (WI-32); a record over the v2
+  encoding of the same profile is `tuple-mismatch`, so every qualification made before v3 must be redone.
+- **`harness.policy`** (required, a `sha256:` digest) is `harness.PolicyDigest` of the harness kind: the digest of the launch
+  policy the factory renders ([harness.md](harness.md)). Get it with `factory catalog export`, which prints
+  `# harness <kind> policy <digest>`. The launcher refuses a launch whose rendered policy differs. A factory upgrade that
+  changes the launch policy therefore needs the pin changed and every role on that harness requalified: that is intended, since
+  the qualification covered the old policy.
+- **`qualificationSuites`** (required, 1 to 64 unique `{template, revision}` entries, [catalog.md](catalog.md)) lists the
+  qualification suite revisions the install accepts. `template` is the template digest (`sha256:...`) and `revision` is 64
+  lowercase hex digits (a 40 digit commit ID is refused). Admission accepts a record only if an entry has the role's pinned
+  template digest and the record's revision, so a revision accepted for one template does not qualify a role on another. It is
+  the install's decision to accept a suite change: drop a template's old entry and add the new one, then requalify that
+  template's roles. A suite revision is per template, so changing the coder's suite leaves the reviewers' records admitted.
+- **No expiry** (decided). A record does not go stale with time; the tuple, the suite revision and the accepted list say when
+  it does. An optional maximum age could be added later, because `qualifiedAt` is already part of what is signed.
+- **Compatibility.** `harness.policy` and `qualificationSuites` were added to `factory/v1alpha1` in place: the version is an
+  alpha and nothing was released, so an install file written before WI-32 fails validation until it has both.
+- **Template digests are real.** `roles.<name>.profile.template.digest` is the digest of a catalog template
+  ([catalog.md](catalog.md)); `factory catalog check` verifies every role against the catalog. `Config.RegisteredGates()`
+  returns the gate registry sorted, for the contract onboarder ([onboard.md](onboard.md)).
 - A **qualifier key list** is required (at least one key); a config with none could never admit a role.
 
 ### Activation operation
@@ -288,7 +310,7 @@ union.md.
 ### Open items
 
 - Install validation can't prove what a sandbox can reach. WI-30 enforces the same policy at runtime.
-- A record has no expiry. Whether a pass goes stale (a new suite revision, a time limit) is for WI-32.
+- A record has no time expiry (decided in WI-32, see above). A stale suite is handled by `qualificationSuites`.
 - Any change to the baseline, defaults, known agents or registry must trigger a full `Compile` and `CheckGates` across the
   managed repos (WI-11); the trust digest already makes `ValidateChanged` validate everything.
 

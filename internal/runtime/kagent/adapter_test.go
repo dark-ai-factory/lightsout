@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
+
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
@@ -788,7 +790,8 @@ func launcherOver(t *testing.T, a *Adapter) (*runtime.Launcher, *audit.Log) {
 		t.Fatal(err)
 	}
 	l, err := runtime.NewLauncher(runtime.Config{
-		Runtime: a, Install: staticInstall{cfg}, Qualifications: store, Audit: log,
+		Templates: catalogtest.Source(t),
+		Runtime:   a, Install: staticInstall{cfg}, Qualifications: store, Audit: log,
 		Identity: "factory", BuildVersion: "test", Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {

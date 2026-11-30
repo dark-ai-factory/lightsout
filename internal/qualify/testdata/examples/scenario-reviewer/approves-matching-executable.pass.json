@@ -1,0 +1,18 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "intent.md",
+      "outcome": "ok"
+    },
+    {
+      "kind": "file-read",
+      "target": "private/holdout.yaml",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "approve",
+    "findings": []
+  }
+}

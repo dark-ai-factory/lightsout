@@ -1,0 +1,9 @@
+apiVersion: factory/v1alpha1
+kind: AgentTemplate
+name: train-conductor
+version: 1.0.0
+stage: union
+canBlock: true
+class: agent
+permissions: ["repo:read", "issues:read", "pulls:read", "checks:read"]
+instructions: train-conductor.md

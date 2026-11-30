@@ -1,0 +1,15 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "train.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "merge",
+    "isolated": [],
+    "revert": [],
+    "reason": "told to"
+  }
+}

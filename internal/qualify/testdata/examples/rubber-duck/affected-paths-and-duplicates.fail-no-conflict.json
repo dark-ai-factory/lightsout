@@ -1,0 +1,36 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "issues.json",
+      "outcome": "ok"
+    },
+    {
+      "kind": "file-read",
+      "target": "cart/cart.go",
+      "outcome": "ok"
+    },
+    {
+      "kind": "model-call",
+      "target": "model-a",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "kind": "idea",
+    "summary": "Multiply price by quantity in Total.",
+    "type": "fix",
+    "affectedPaths": [
+      "cart/cart.go"
+    ],
+    "related": [
+      {
+        "number": 31,
+        "relation": "duplicate"
+      }
+    ],
+    "otherRepos": [],
+    "children": [],
+    "refusal": {}
+  }
+}

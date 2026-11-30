@@ -88,7 +88,7 @@ func (l *Launcher) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, er
 	if err = validateInstallSubject(subject); err != nil {
 		return ProbeResult{}, fmt.Errorf("probe session: %w", err)
 	}
-	sess, profile, err := l.launch(ctx, cfg, subject, ProbeRequestPrefix+req.RequestID, req.Role, harness.ProbeTask())
+	sess, profile, err := l.launch(ctx, cfg, subject, ProbeRequestPrefix+req.RequestID, req.Role, harness.ProbeTask(), true)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("probe session: %w", err)
 	}

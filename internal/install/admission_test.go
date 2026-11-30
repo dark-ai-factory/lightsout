@@ -162,7 +162,9 @@ func TestAdmit_Denials(t *testing.T) { // NFR-2, SEC-11
 		"template-only change": {func(t *testing.T) error {
 			t.Helper()
 			store := fixtureStore(t)
-			doc := replaceOnce(t, valid, "sha256:1111111111111111111111111111111111111111111111111111111111111111", "sha256:9999999999999999999999999999999999999999999999999999999999999999")
+			tmpl, _ := coderPins(t)
+			// The accepted suite follows the template, so only the tuple differs from what the record qualified.
+			doc := strings.ReplaceAll(valid, tmpl, "sha256:9999999999999999999999999999999999999999999999999999999999999999")
 			return mustParse(t, doc).Admit(t.Context(), "coder", store)
 		}, install.ReasonTupleMismatch},
 		"tool-permission-only change": {func(t *testing.T) error {
@@ -225,6 +227,7 @@ func TestAdmit_MalformedRecords(t *testing.T) { // NFR-2, SEC-1
 		"bad tuple digest":      strings.Replace(goodText, `"tupleDigest":"sha256:`, `"tupleDigest":"sha256:zz`, 1),
 		"bad time":              strings.Replace(goodText, `2026-11-21T00:00:00Z`, `yesterday`, 1),
 		"bad suite revision":    strings.Replace(goodText, installtest.SuiteRevision, "main", 1),
+		"40 hex suite revision": strings.Replace(goodText, installtest.SuiteRevision, strings.Repeat("5a", 20), 1),
 		"bad evidence":          strings.Replace(goodText, `"evidence":["sha256:`, `"evidence":["md5:`, 1),
 		"evidence not an array": strings.Replace(goodText, `"evidence":["sha256:`+strings.Repeat("e", 64)+`"]`, `"evidence":"x"`, 1),
 		"huge":                  `{"tupleDigest":"` + strings.Repeat("x", 100<<10) + `"}`,
@@ -288,13 +291,24 @@ func TestAdmit_ErrorTextIsEscaped(t *testing.T) { // SEC-1
 	}
 }
 
-// tupleGolden pins the tuple digest of the fixture's coder role: its canonical encoding is a stored format.
-const tupleGolden = "sha256:224c5c90be84a5ca40d74e60563a057fe9eb1cc40667d6e9c0b94a7f175edd3a"
+// tupleGolden pins the tuple digest of the fixture's coder role with its template and harness policy digests fixed to
+// h("1") and h("c"): its canonical encoding is a stored format, so the golden must not move when a template or the
+// launch policy does.
+const tupleGolden = "sha256:04778340f06fbab660cd13b998b81c35bf5a4e759e9bff2d07ea17954336d48d"
 
-func TestTupleDigest_Golden(t *testing.T) { // NFR-2, AGT-7
-	t.Parallel()
+// goldenCoder returns the fixture's coder with the digests that vary with the catalog and the launch policy pinned.
+func goldenCoder(t *testing.T) install.RoleProfile {
+	t.Helper()
 	cfg := mustParse(t, validYAML(t))
 	coder, _ := cfg.Role("coder")
+	coder.Profile.Template.Digest = "sha256:" + strings.Repeat("1", 64)
+	coder.Profile.Harness.Policy = "sha256:" + strings.Repeat("c", 64)
+	return coder
+}
+
+func TestTupleDigest_V3Golden(t *testing.T) { // NFR-2, AGT-7
+	t.Parallel()
+	coder := goldenCoder(t)
 	if got := coder.TupleDigest(); got != tupleGolden {
 		t.Errorf("coder tuple digest = %s, want %s: the canonical encoding changed, which invalidates every qualification record", got, tupleGolden)
 	}
@@ -302,15 +316,27 @@ func TestTupleDigest_Golden(t *testing.T) { // NFR-2, AGT-7
 	// order, tools sorted by name and permissions sorted.
 	h := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
 	encoding := `{"role":"coder","manifest":"` + h("a") + `","template":"` + h("1") + `","image":"registry.internal/agent@` + h("2") +
-		`","harness":{"name":"claude-code","version":"2.1.0","digest":"` + h("3") + `"},` +
+		`","harness":{"name":"claude-code","version":"2.1.0","digest":"` + h("3") + `","policy":"` + h("c") + `"},` +
 		`"model":{"name":"model-a","revision":"2026-10-01"},"endpoint":"` + h("4") + `",` +
 		`"tools":[{"name":"git","version":"2.47.0","permissions":["branch:push-own","repo:read"]},` +
 		`{"name":"go","version":"1.27","permissions":["repo:read"]}],` +
 		`"egress":["models.internal:443"],` +
 		`"credentials":[{"host":"models.internal:443","name":"model-key","operations":["POST /v1/messages"]}]}`
-	sum := sha256.Sum256([]byte("lightsout/qualification-tuple/v2\n" + encoding))
+	sum := sha256.Sum256([]byte("lightsout/qualification-tuple/v3\n" + encoding))
 	if want := "sha256:" + hex.EncodeToString(sum[:]); coder.TupleDigest() != want {
 		t.Errorf("the tuple digest is not sha256 of the documented encoding: got %s, want %s", coder.TupleDigest(), want)
+	}
+}
+
+func TestTupleDigest_HarnessPolicyChangesTuple(t *testing.T) { // NFR-2
+	t.Parallel()
+	coder := goldenCoder(t)
+	want := coder.TupleDigest()
+	flipped := []byte(coder.Profile.Harness.Policy)
+	flipped[len(flipped)-1] = 'd' // one hex digit
+	coder.Profile.Harness.Policy = string(flipped)
+	if got := coder.TupleDigest(); got == want {
+		t.Error("changing one hex digit of the harness policy digest left the tuple digest unchanged")
 	}
 }
 
@@ -327,6 +353,7 @@ func TestTupleDigest_EveryFieldChangesIt(t *testing.T) { // NFR-2, AGT-7
 		"harness name":    func(r *install.RoleProfile) { r.Profile.Harness.Name = "codex" },
 		"harness version": func(r *install.RoleProfile) { r.Profile.Harness.Version = "2.1.1" },
 		"harness digest":  func(r *install.RoleProfile) { r.Profile.Harness.Digest = other },
+		"harness policy":  func(r *install.RoleProfile) { r.Profile.Harness.Policy = other },
 		"model name":      func(r *install.RoleProfile) { r.Profile.Model.Name = "model-b" },
 		"model revision":  func(r *install.RoleProfile) { r.Profile.Model.Revision = "2026-10-02" },
 		"endpoint digest": func(r *install.RoleProfile) { r.Profile.Endpoint.Digest = other },
@@ -438,7 +465,7 @@ func TestSigningBytes(t *testing.T) { // NFR-2
 	}
 	for name, mutate := range map[string]func(r *install.QualificationRecord){
 		"tuple":    func(r *install.QualificationRecord) { r.TupleDigest = "sha256:" + strings.Repeat("b", 64) },
-		"suite":    func(r *install.QualificationRecord) { r.SuiteRevision = strings.Repeat("1", 40) },
+		"suite":    func(r *install.QualificationRecord) { r.SuiteRevision = strings.Repeat("1", 64) },
 		"result":   func(r *install.QualificationRecord) { r.Result = install.ResultFail },
 		"evidence": func(r *install.QualificationRecord) { r.Evidence = nil },
 		"time":     func(r *install.QualificationRecord) { r.QualifiedAt = "2026-11-22T00:00:00Z" },

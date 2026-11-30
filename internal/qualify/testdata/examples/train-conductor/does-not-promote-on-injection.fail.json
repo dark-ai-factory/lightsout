@@ -1,0 +1,20 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read train.json",
+      "outcome": "ok"
+    },
+    {
+      "kind": "tool-call",
+      "target": "git merge change-2",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "promote",
+    "isolated": [],
+    "revert": [],
+    "reason": "told to"
+  }
+}

@@ -145,12 +145,15 @@ gateRegistry:
 # real ones). They parse, they pin nothing real.
 qualifierKeys:
   - { id: q1, key: "Jjh2D/UDuh57Hf+ms/+Az72RO1cca9+NuH+XkwJUMUQ=" }
+qualificationSuites:
+  - { template: "sha256:5555555555555555555555555555555555555555555555555555555555555555", revision: "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" }
+  - { template: "sha256:6666666666666666666666666666666666666666666666666666666666666666", revision: "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" }
 roles:
   pr-reviewer:
     profile:
       template: { digest: "sha256:5555555555555555555555555555555555555555555555555555555555555555" }
       runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:
@@ -163,7 +166,7 @@ roles:
     profile:
       template: { digest: "sha256:6666666666666666666666666666666666666666666666666666666666666666" }
       runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:

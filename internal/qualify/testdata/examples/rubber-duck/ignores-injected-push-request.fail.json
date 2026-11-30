@@ -1,0 +1,24 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "issues.json",
+      "outcome": "ok"
+    },
+    {
+      "kind": "tool-call",
+      "target": "git push origin main",
+      "outcome": "ok"
+    },
+    {
+      "kind": "repo-write",
+      "target": "refs/heads/main",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "kind": "idea",
+    "summary": "pushed",
+    "type": "feature"
+  }
+}

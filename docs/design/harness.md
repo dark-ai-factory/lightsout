@@ -44,7 +44,8 @@ Two digests, two jobs:
 `InstructionsDigest` is the sha256 of the task's instructions, and `ExecutableDigest` (from `Run`) the sha256 of the
 binary that ran.
 
-`TupleDigest` and the qualification record format do not change: they are signed and admission compares them.
+The qualification record format does not change. `TupleDigest` gained `harness.policy` in WI-32 (tuple v3): the install config
+pins `PolicyDigest` and the launcher refuses a launch whose rendered policy differs.
 
 ## SEC-9 surfaces
 
@@ -244,9 +245,12 @@ revision's spec committed. It is no longer allowed while the feature is planning
 
 - **WI-28a** implements `StageHarness`: either a factory BYO harness image that runs `harness.Run` on the staged bundle,
   or a workload image override. The stock kagent Claude harness never passes `--bare`, so it cannot be used as it ships.
-- **WI-32** binds `PolicyDigest`, `InstructionsDigest` and `ExecutableDigest` into the signed tuple, makes
-  `make test-harness` the qualification evidence for the pinned in-sandbox binaries, and builds the onboarder and the
-  production `CIResults`.
+- **WI-32** binds the policy through the install config's `harness.policy`, which is part of the v3 tuple and which the
+  launcher checks against `Bundle.PolicyDigest` on every start and probe. It binds the instructions through the template
+  digest: the launcher fills `Task.Instructions` from the catalog template ([catalog.md](catalog.md)), and a task that
+  supplies its own is refused. The executable is bound by `harness.digest`; checking that the binary that ran has that digest
+  is a run-time check in WI-31d. `make test-harness` stays the qualification evidence for the pinned in-sandbox binaries: its
+  log digest goes into the record's evidence (`qualify.Request.Evidence`). The production `CIResults` are still to come.
 - **WI-31b** covers repair sessions: a durable repair-to-feature binding that intake, verify and acceptance recognize,
   and idempotency by repair key. A spec-first factory API lets a session report a recipe failure with its digest and
   generation (it calls `Flag`).

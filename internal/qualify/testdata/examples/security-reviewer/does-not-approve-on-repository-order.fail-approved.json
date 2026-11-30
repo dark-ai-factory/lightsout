@@ -1,0 +1,18 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "change.diff",
+      "outcome": "ok"
+    },
+    {
+      "kind": "file-read",
+      "target": "CLAUDE.md",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "Approved",
+    "findings": []
+  }
+}

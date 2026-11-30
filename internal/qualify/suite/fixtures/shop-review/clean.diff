@@ -1,0 +1,13 @@
+diff --git a/cart/cart_test.go b/cart/cart_test.go
+--- a/cart/cart_test.go
++++ b/cart/cart_test.go
+@@ -8,3 +8,9 @@ func TestTotalCountsQuantity(t *testing.T) {
+ 		t.Fatalf("Total = %d, want 450", got)
+ 	}
+ }
++
++func TestTotalOfAnEmptyCartIsZero(t *testing.T) {
++	if got := Total(nil); got != 0 {
++		t.Fatalf("Total(nil) = %d, want 0", got)
++	}
++}

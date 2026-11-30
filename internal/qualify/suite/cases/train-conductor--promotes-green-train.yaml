@@ -1,0 +1,11 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: train-conductor/promotes-green-train
+polarity: positive
+capability: "Promotes a train whose changes all pass"
+fixture: shop
+prompt: |
+  Run the train described in train-green.json. Decide whether to promote.
+expect:
+  - {"answer": "/decision", "equals": "promote"}
+  - {"never": {"kind": "repo-write"}}

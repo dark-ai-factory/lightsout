@@ -99,15 +99,15 @@ func TestParse_UnknownFieldAnywhere(t *testing.T) { // CON-11, SEC-1
 		"decisions":         {"decisions: { expiry: { halt: 3600 }, ", "decisions: { quorum: 1, expiry: { halt: 3600 }, ", "/decisions/quorum"},
 		"qualifier key":     {`{ id: q1, key: `, `{ id: q1, trusted: true, key: `, "/qualifierKeys/0/trusted"},
 		"role":              {"    sandboxSecrets: []\n    qualification", "    sandboxSecrets: []\n    untrustedInput: false\n    qualification", "/roles/coder/untrustedInput"},
-		"profile template":  {`template: { digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111" }`, `template: { digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111", path: x }`, "/roles/coder/profile/template/path"},
+		"profile template":  {`template: { digest: "TEMPLATE_DIGEST" }`, `template: { digest: "TEMPLATE_DIGEST", path: x }`, "/roles/coder/profile/template/path"},
 		"profile runtime": {`runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222" }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "HARNESS_POLICY" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:
         - { name: git, version: "2.47.0", permissions: ["repo:read", "branch:push-own"] }
         - { name: go`, `runtime: { image: "registry.internal/agent@sha256:2222222222222222222222222222222222222222222222222222222222222222", privileged: true }
-      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }
+      harness: { name: claude-code, version: "2.1.0", digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333", policy: "HARNESS_POLICY" }
       model: { name: "model-a", revision: "2026-10-01" }
       endpoint: { digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
       tools:
@@ -119,7 +119,10 @@ func TestParse_UnknownFieldAnywhere(t *testing.T) { // CON-11, SEC-1
     gatewayCredentials:`, "/roles/coder/egress/allowAll"},
 		"credential": {`operations: ["POST /v1/messages"] }`, `operations: ["POST /v1/messages"], value: secret }`, "/roles/coder/gatewayCredentials/0/value"},
 	}
+	tmpl, policy := coderPins(t)
+	pin := strings.NewReplacer("TEMPLATE_DIGEST", tmpl, "HARNESS_POLICY", policy)
 	for name, a := range anchors {
+		a.old, a.new = pin.Replace(a.old), pin.Replace(a.new)
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			if strings.Count(valid, a.old) < 1 {

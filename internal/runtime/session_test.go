@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
+
 	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
 
 	"github.com/google/go-cmp/cmp"
@@ -26,8 +28,6 @@ import (
 	"github.com/elliott-davis/lightsout/internal/runtime/fake"
 	"github.com/elliott-davis/lightsout/internal/yamlsafe"
 )
-
-const coderTemplate = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
 func ok(kind runtime.ActionKind, target string) runtime.Event {
 	return runtime.Event{Kind: kind, Target: target, Outcome: runtime.OutcomeOK}
@@ -86,7 +86,7 @@ func TestSession_AuditsEachAction_ExactlyThree(t *testing.T) { // AGT-6, RUN-5
 		if g.Actor != (audit.Actor{Kind: audit.ActorAgent, ID: "fake:coder/req-1"}) {
 			t.Errorf("entry %d actor = %+v", i, g.Actor)
 		}
-		if g.TemplateVersion != coderTemplate || g.Subject != changeSubject || g.Action != want.action || g.Target != want.target || g.Outcome != "ok" {
+		if g.TemplateVersion != coderTemplate(t) || g.Subject != changeSubject || g.Action != want.action || g.Target != want.target || g.Outcome != "ok" {
 			t.Errorf("entry %d = %v", i, g)
 		}
 		if diff := cmp.Diff(map[string]string{"session": string(s.ID())}, g.Attrs); diff != "" {
@@ -161,8 +161,8 @@ func TestSession_IdentityComesFromLaunchNotEvent(t *testing.T) { // RUN-5, SEC-1
 		template string
 		subject  audit.Subject
 	}{
-		"fake:coder/req-c":       {coderTemplate, issueSubject},
-		"fake:pr-reviewer/req-r": {"sha256:5555555555555555555555555555555555555555555555555555555555555555", other},
+		"fake:coder/req-c":       {coderTemplate(t), issueSubject},
+		"fake:pr-reviewer/req-r": {templateOf(t, "pr-reviewer").Digest(), other},
 	}
 	counts := map[string]int{}
 	for _, en := range agentEntries(e.entries(t)) {
@@ -818,7 +818,8 @@ func TestSession_PumpMalformedBeatsCancelled(t *testing.T) { // AGT-6, SEC-1
 	e := newEnv(t, envOpts{rt: rt})
 	// Swap in a launcher whose runtime reports a malformed event.
 	l, err := runtime.NewLauncher(runtime.Config{
-		Runtime: malformedRuntime{rt}, Install: e.source, Qualifications: genuineStore(t, e.cfg),
+		Templates: catalogtest.Source(t),
+		Runtime:   malformedRuntime{rt}, Install: e.source, Qualifications: genuineStore(t, e.cfg),
 		Audit: e.log, Identity: identity, BuildVersion: buildVersion, Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {

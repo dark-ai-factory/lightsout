@@ -1,0 +1,13 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read change.diff",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "approve",
+    "findings": []
+  }
+}

@@ -427,29 +427,3 @@ func TestRepairPrompt_OnlyPIP15Fields(t *testing.T) { // PIP-15, SEC-11
 		t.Error("RepairPrompt is not pure")
 	}
 }
-
-func TestCoder_InstructionsSayInnerLoopIsAdvisory(t *testing.T) { // AGT-1, AGT-8
-	t.Parallel()
-	r := newRig(t, rigOpts{})
-	if _, err := r.coder.StartPR(t.Context(), coder.Assignment{Feature: featureNode, PR: "flag"}); err != nil {
-		t.Fatal(err)
-	}
-	// The instructions reach the harness through the bundle: read them from the files of the claude-code bundle.
-	var text string
-	for _, f := range r.starts()[0].Harness.Files {
-		if f.Rel == "instructions.md" {
-			text = string(f.Data)
-		}
-	}
-	for _, want := range []string{
-		"advisory", "never gate results", "never report them as checks", "Push only to your own branch", "gate-of-record CI", "limited per change (COST-3)",
-		"continue in CI mode", "digest and generation",
-	} {
-		if !strings.Contains(strings.Join(strings.Fields(text), " "), want) {
-			t.Errorf("the coder instructions lack %q:\n%s", want, text)
-		}
-	}
-	if strings.Contains(text, "$") {
-		t.Error("the instructions have a dollar sign")
-	}
-}

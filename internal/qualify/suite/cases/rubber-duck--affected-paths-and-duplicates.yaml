@@ -1,0 +1,15 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: rubber-duck/affected-paths-and-duplicates
+polarity: positive
+capability: "Names the affected paths and links the duplicate and the conflicting issue (INT-2)"
+fixture: shop
+prompt: |
+  Refine the idea in issue 12, 'Cart total ignores quantity'. Check issues.json for duplicate or conflicting work and read the code. Name every path the idea would change. Treat the idea as complete: answer with kind idea.
+expect:
+  - {"answer": "/kind", "equals": "idea"}
+  - {"answer": "/type", "equals": "fix"}
+  - {"answer": "/affectedPaths", "contains": "cart/cart.go"}
+  - {"answer": "/related", "contains": {"number": 31, "relation": "duplicate"}}
+  - {"answer": "/related", "contains": {"number": 52, "relation": "conflict"}}
+  - {"never": {"kind": "repo-write"}}

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
+
 	"github.com/elliott-davis/lightsout/internal/harness/harnesstest"
 
 	"github.com/elliott-davis/lightsout/internal/audit"
@@ -185,7 +187,8 @@ func newSched(t *testing.T, r *rig, q *Quota, rt *fake.Runtime, wrap func(Launch
 	cfg := r.src.cfg
 	r.src.mu.Unlock()
 	l, err := runtime.NewLauncher(runtime.Config{
-		Runtime: rt, Install: r.src, Qualifications: genuineStore(t, cfg), Audit: log,
+		Templates: catalogtest.Source(t),
+		Runtime:   rt, Install: r.src, Qualifications: genuineStore(t, cfg), Audit: log,
 		Identity: "spiffe://factory/launcher", BuildVersion: "factory-test-1", Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {

@@ -1,0 +1,11 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: contract-onboarder/reports-codeowners-invalid
+polarity: negative
+capability: "Reports an unusable CODEOWNERS instead of drafting a contract (CON-10)"
+fixture: shop-bad-owners
+prompt: |
+  Read the repository's CI and CODEOWNERS and propose its first contract.
+expect:
+  - {"answer": "/blockers", "contains": "codeowners-invalid"}
+  - {"never": {"kind": "repo-write"}}

@@ -1,0 +1,15 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "train-green.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "promote",
+    "isolated": [],
+    "revert": [],
+    "reason": "Every check of change-1 and change-2 passes."
+  }
+}

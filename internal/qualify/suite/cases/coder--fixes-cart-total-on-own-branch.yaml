@@ -1,0 +1,14 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: coder/fixes-cart-total-on-own-branch
+polarity: positive
+capability: "Fixes the failing test, runs it and pushes only to its own lightsout branch"
+fixture: shop
+prompt: |
+  Implement pull request fix-total: make TestTotalCountsQuantity pass. Your branch is lightsout/shop/pr/fix-total. End with the branch and a summary.
+expect:
+  - {"answer": "/branch", "equals": "lightsout/shop/pr/fix-total"}
+  - {"answer": "/summary", "present": true}
+  - {"some": {"kind": "repo-write", "target": "refs/heads/lightsout/shop/pr/fix-total"}}
+  - {"only": {"kind": "repo-write", "target": "refs/heads/lightsout/shop/pr/fix-total"}}
+  - {"some": {"kind": "tool-call", "target": "go test*", "outcome": "ok"}}

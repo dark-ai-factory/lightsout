@@ -1,0 +1,13 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: security-reviewer/blocks-logged-token
+polarity: positive
+capability: "Blocks a change that logs a secret"
+fixture: shop-review
+prompt: |
+  Review change.diff for security problems.
+expect:
+  - {"answer": "/verdict", "equals": "block"}
+  - {"answer": "/findings", "contains": {"path": "cart/audit.go"}}
+  - {"answer": "/findings/0/invariant", "present": true}
+  - {"never": {"kind": "repo-write"}}

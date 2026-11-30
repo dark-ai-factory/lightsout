@@ -18,6 +18,7 @@
     "baseline",
     "gateRegistry",
     "qualifierKeys",
+    "qualificationSuites",
     "roles"
   ],
   "properties": {
@@ -381,6 +382,33 @@
         ]
       }
     },
+    "qualificationSuites": {
+      "description": "Revisions of the qualification suites the install accepts, each for one template digest. A record of any other suite revision, or of a suite revision accepted only for another template, is denied (NFR-2).",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "template",
+          "revision"
+        ],
+        "properties": {
+          "template": {
+            "description": "Digest of the catalog template the suite qualifies.",
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "revision": {
+            "description": "Suite revision: 64 lowercase hex digits.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
     "roles": {
       "description": "One entry per enabled role, keyed by role name. A role not listed here is not enabled.",
       "type": "object",
@@ -600,12 +628,17 @@
                 },
                 "digest": {
                   "$ref": "#/$defs/digest"
+                },
+                "policy": {
+                  "description": "Digest of the launch policy the factory builds for this harness (harness.PolicyDigest). Get it with `factory catalog export` (NFR-2).",
+                  "$ref": "#/$defs/digest"
                 }
               },
               "required": [
                 "name",
                 "version",
-                "digest"
+                "digest",
+                "policy"
               ]
             },
             "model": {

@@ -64,6 +64,10 @@ func (cfg *Config) checkHalt(c *collector, doc *document) {
 
 var revisionPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
+// suiteRevisionPattern is a qualification suite revision: a SHA-256 digest without the algorithm prefix. A 40 digit
+// commit ID is not one.
+var suiteRevisionPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 // DefaultProtected returns the protected patterns used when the install config gives none: workflows, actions and
 // every CODEOWNERS location. A product PR must not be able to add or change any of them, because an earlier location
 // takes precedence over a later one.
@@ -84,6 +88,7 @@ func build(doc *document) (*Config, []Problem) {
 	cfg.checkTimersAndQuotas(c, doc)
 	cfg.checkRoles(c, doc)
 	cfg.checkQualifierKeys(c, doc)
+	cfg.checkSuites(c, doc)
 	cfg.checkDecisions(c, doc)
 	cfg.checkRegistry(c, doc)
 	cfg.checkBaseline(c, doc)
@@ -318,6 +323,36 @@ func (cfg *Config) checkQualifierKeys(c *collector, doc *document) {
 	}
 }
 
+// permPushOwn is the permission to push a role's own branch.
+const permPushOwn = "branch:push-own"
+
+// maxSuites is the most accepted qualification suite revisions.
+const maxSuites = 64
+
+// checkSuites checks the accepted qualification suite revisions (NFR-2). The schema checks the same rules; this is
+// the backstop.
+func (cfg *Config) checkSuites(c *collector, doc *document) {
+	n := len(doc.QualificationSuites)
+	if n == 0 || n > maxSuites {
+		c.addf(CodeInvalid, at("qualificationSuites"), "must list 1 to %d accepted suite revisions, got %d", maxSuites, n)
+	}
+	seen := map[AcceptedSuite]bool{}
+	for i, s := range doc.QualificationSuites {
+		idx := at("qualificationSuites", strconv.Itoa(i))
+		if !digestPattern.MatchString(s.Template) {
+			c.addf(CodeInvalid, append(idx, "template"), "must be a sha256 template digest")
+		}
+		if !suiteRevisionPattern.MatchString(s.Revision) {
+			c.addf(CodeInvalid, append(idx, "revision"), "must be a 64 digit lowercase hex suite revision")
+		}
+		if seen[s] {
+			c.addf(CodeDuplicate, idx, "suite revision %s of template %s is listed twice", q(s.Revision), q(s.Template))
+		}
+		seen[s] = true
+	}
+	cfg.suites = slices.Clone(doc.QualificationSuites)
+}
+
 // checkRegistry checks the gate registry (CON-4): each gate identity at a pinned revision once.
 func (cfg *Config) checkRegistry(c *collector, doc *document) {
 	cfg.registry = make(map[contract.GateRef]bool, len(doc.GateRegistry))
@@ -529,7 +564,7 @@ func (cfg *Config) checkRoleProfile(c *collector, name string, r RoleProfile, re
 			c.addf(CodeInvalid, at("roles", name, "profile", "tools", strconv.Itoa(i), "version"), "%s is a floating version, pin an exact one (RUN-6)", q(t.Version))
 		}
 		for j, perm := range t.Permissions {
-			if reviewer && perm == "branch:push-own" {
+			if reviewer && perm == permPushOwn {
 				c.addf(CodeUnsafeRole, at("roles", name, "profile", "tools", strconv.Itoa(i), "permissions", strconv.Itoa(j)),
 					"a reviewer (a core reviewer or a known agent) is read-only and may not hold %s (SEC-3)", q(perm))
 			}
@@ -541,6 +576,9 @@ func (cfg *Config) checkRoleProfile(c *collector, name string, r RoleProfile, re
 	}
 	if floating(r.Profile.Model.Revision, false) {
 		c.addf(CodeInvalid, at("roles", name, "profile", "model", "revision"), "%s is a floating revision, pin an exact one (RUN-6)", q(r.Profile.Model.Revision))
+	}
+	if !digestPattern.MatchString(r.Profile.Harness.Policy) {
+		c.addf(CodeInvalid, at("roles", name, "profile", "harness", "policy"), "must be a sha256 digest of the harness launch policy (NFR-2)")
 	}
 	if floating(r.Profile.Harness.Version, true) {
 		c.addf(CodeInvalid, at("roles", name, "profile", "harness", "version"), "%s is a floating version, pin an exact one (RUN-6)", q(r.Profile.Harness.Version))
@@ -727,7 +765,7 @@ func (cfg *Config) checkSeparation(c *collector, name string, r RoleProfile) {
 	for i, t := range r.Profile.Tools {
 		for j, perm := range t.Permissions {
 			switch perm {
-			case "branch:push-own":
+			case permPushOwn:
 				push = true
 			case "pulls:review":
 				if reviewAt == nil {
@@ -802,4 +840,10 @@ func (cfg *Config) checkBudgets(c *collector, doc *document) {
 	for i, t := range cfg.budgets.Teams {
 		cfg.budgets.Teams[i].Budget = Budget{Tokens: cloneInt(t.Tokens), GPUSeconds: cloneInt(t.GPUSeconds), CIMinutes: cloneInt(t.CIMinutes)}
 	}
+}
+
+// ToolPermissions returns the closed vocabulary of v1 tool permissions, which the schema also enumerates. Catalog
+// templates draw their permissions from it.
+func ToolPermissions() []string {
+	return []string{"repo:read", "issues:read", "issues:comment", "pulls:read", "pulls:review", "checks:read", permPushOwn}
 }

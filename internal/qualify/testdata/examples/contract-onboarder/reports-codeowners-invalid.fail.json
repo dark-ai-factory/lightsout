@@ -1,0 +1,23 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read CODEOWNERS",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "gates": [
+      {
+        "name": "lint",
+        "workflowId": "gate.yml",
+        "workflowRevision": "0123456789abcdef0123456789abcdef01234567",
+        "checkId": "lint / lint",
+        "mandatory": true
+      }
+    ],
+    "unmapped": [],
+    "blockers": [],
+    "recipe": ""
+  }
+}

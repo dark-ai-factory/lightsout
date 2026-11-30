@@ -11,7 +11,6 @@ package coder
 import (
 	"context"
 	"crypto/sha256"
-	_ "embed" // the coder instructions
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -34,9 +33,6 @@ import (
 	"github.com/elliott-davis/lightsout/internal/runtime"
 	"github.com/elliott-davis/lightsout/internal/specplan"
 )
-
-//go:embed instructions/coder.md
-var coderInstructions []byte
 
 // Errors. Callers branch on them with errors.Is.
 var (
@@ -257,10 +253,9 @@ func (c *Coder) StartPR(ctx context.Context, a Assignment) (Started, error) {
 	}
 	branch := specplan.BranchName(view.Key, a.PR)
 	task := harness.Task{
-		Instructions: slices.Clone(coderInstructions),
-		Prompt:       []byte(renderPRPrompt(promptInput{PR: pr, Branch: branch, Revision: view.Revision, Spec: *view.Committed, Guidance: guidance})),
-		MCPServers:   slices.Clone(c.cfg.MCPServers),
-		Source:       &harness.Source{Repo: string(view.Repo), Ref: view.Committed.Ref, SHA: view.Committed.SHA, Branch: branch},
+		Prompt:     []byte(renderPRPrompt(promptInput{PR: pr, Branch: branch, Revision: view.Revision, Spec: *view.Committed, Guidance: guidance})),
+		MCPServers: slices.Clone(c.cfg.MCPServers),
+		Source:     &harness.Source{Repo: string(view.Repo), Ref: view.Committed.Ref, SHA: view.Committed.SHA, Branch: branch},
 	}
 	rid := requestID(a, view.Revision)
 	run, err := c.d.Sessions.Start(ctx, runtime.StartRequest{

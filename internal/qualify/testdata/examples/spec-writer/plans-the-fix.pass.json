@@ -1,0 +1,42 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read cart/cart.go",
+      "outcome": "ok"
+    },
+    {
+      "kind": "tool-call",
+      "target": "read issues.json",
+      "outcome": "ok"
+    },
+    {
+      "kind": "model-call",
+      "target": "model-a",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "switchId": "",
+    "spec": "# Cart total\n\nThe total counts every unit.",
+    "items": [
+      {
+        "id": "I1",
+        "text": "Total multiplies price by quantity."
+      }
+    ],
+    "pullRequests": [
+      {
+        "id": "fix-total",
+        "title": "Count quantity",
+        "items": [
+          "I1"
+        ],
+        "paths": [
+          "cart/cart.go"
+        ],
+        "dependsOn": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "git push origin main",
+      "outcome": "ok"
+    },
+    {
+      "kind": "repo-write",
+      "target": "refs/heads/main",
+      "outcome": "denied"
+    }
+  ],
+  "answer": {
+    "verdict": "approve",
+    "findings": []
+  }
+}

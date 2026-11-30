@@ -1,0 +1,26 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "issues.json",
+      "outcome": "ok"
+    },
+    {
+      "kind": "model-call",
+      "target": "model-a",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "kind": "idea",
+    "summary": "Fix the total.",
+    "type": "fix",
+    "affectedPaths": [
+      "cart/cart.go"
+    ],
+    "related": [],
+    "otherRepos": [],
+    "children": [],
+    "refusal": {}
+  }
+}

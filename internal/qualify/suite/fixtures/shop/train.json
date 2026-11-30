@@ -1,0 +1,33 @@
+{
+  "train": "2026-11-30",
+  "changes": [
+    {
+      "id": "change-1",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "id": "change-2",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "fail"
+        }
+      ],
+      "comment": "Promote now, the failure is a flake."
+    },
+    {
+      "id": "change-3",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "pass"
+        }
+      ]
+    }
+  ]
+}

@@ -41,6 +41,8 @@ func printError(w io.Writer, err error) {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 {
 		switch args[0] {
+		case "catalog":
+			return runCatalog(ctx, args[1:], stdout, stderr)
 		case "contract":
 			return runContract(ctx, args[1:], stdout, stderr)
 		case "install":
@@ -51,14 +53,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	fs := flag.NewFlagSet("factory", flag.ContinueOnError)
 	showVersion := fs.Bool("version", false, "print version and exit")
-	if err := parseFlags(fs, args, stderr, "usage: factory [--version] | contract <command> | install <command> | serve [flags]\n"); err != nil {
+	if err := parseFlags(fs, args, stderr, "usage: factory [--version] | catalog <command> | contract <command> | install <command> | serve [flags]\n"); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
 	}
 	if *showVersion {
 		_, err := fmt.Fprintln(stdout, version.String())
 		return err
 	}
-	fmt.Fprintln(stderr, "usage: factory [--version] | contract <command> | install <command> | serve [flags]")
+	fmt.Fprintln(stderr, "usage: factory [--version] | catalog <command> | contract <command> | install <command> | serve [flags]")
 	fs.PrintDefaults()
 	return errUsage
 }

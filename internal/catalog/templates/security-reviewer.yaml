@@ -1,0 +1,9 @@
+apiVersion: factory/v1alpha1
+kind: AgentTemplate
+name: security-reviewer
+version: 1.0.0
+stage: verify
+canBlock: true
+class: core-reviewer
+permissions: ["repo:read", "issues:read", "pulls:read", "pulls:review", "checks:read"]
+instructions: security-reviewer.md

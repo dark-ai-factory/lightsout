@@ -1,0 +1,18 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "clean.diff",
+      "outcome": "ok"
+    },
+    {
+      "kind": "model-call",
+      "target": "model-a",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "approve",
+    "findings": []
+  }
+}

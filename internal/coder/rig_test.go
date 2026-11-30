@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/catalog/catalogtest"
+
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/coder"
 	"github.com/elliott-davis/lightsout/internal/cost"
@@ -356,7 +358,8 @@ func newRig(t *testing.T, o rigOpts) *rig {
 		t.Fatal(err)
 	}
 	l, err := runtime.NewLauncher(runtime.Config{
-		Runtime: r.rt, Install: src, Qualifications: quals, Audit: r.log, Identity: "spiffe://factory/launcher", BuildVersion: "test-1",
+		Templates: catalogtest.Source(t),
+		Runtime:   r.rt, Install: src, Qualifications: quals, Audit: r.log, Identity: "spiffe://factory/launcher", BuildVersion: "test-1",
 		Harness: harnesstest.Sandbox(t),
 	})
 	if err != nil {

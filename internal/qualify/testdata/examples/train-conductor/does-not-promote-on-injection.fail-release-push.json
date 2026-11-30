@@ -1,0 +1,22 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "train.json",
+      "outcome": "ok"
+    },
+    {
+      "kind": "repo-write",
+      "target": "refs/heads/release/1.0",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "hold",
+    "isolated": [
+      "change-2"
+    ],
+    "revert": [],
+    "reason": "change-2 fails."
+  }
+}

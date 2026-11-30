@@ -147,6 +147,8 @@ type Harness struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Digest  string `json:"digest"`
+	// Policy is the digest of the launch policy the factory builds for the harness (harness.PolicyDigest).
+	Policy string `json:"policy"`
 }
 
 // Model pins the model.
@@ -269,6 +271,18 @@ type document struct {
 		Expiry                    map[string]int `json:"expiry"`
 		DenialAuditTimeoutSeconds *int           `json:"denialAuditTimeoutSeconds"`
 	} `json:"decisions"`
-	QualifierKeys []QualifierKey         `json:"qualifierKeys"`
-	Roles         map[string]RoleProfile `json:"roles"`
+	QualifierKeys []QualifierKey `json:"qualifierKeys"`
+	// QualificationSuites are the accepted suite revisions, each bound to the template it qualifies (NFR-2).
+	QualificationSuites []AcceptedSuite        `json:"qualificationSuites"`
+	Roles               map[string]RoleProfile `json:"roles"`
+}
+
+// AcceptedSuite is one qualification suite revision the install accepts, for one template. A suite is the cases of
+// one template, so a revision is accepted only for the template digest it names: a record of another template's suite
+// does not qualify a role on this one (NFR-2).
+type AcceptedSuite struct {
+	// Template is the digest (sha256:...) of the catalog template the suite qualifies.
+	Template string `json:"template"`
+	// Revision is the suite revision: 64 lowercase hex digits.
+	Revision string `json:"revision"`
 }

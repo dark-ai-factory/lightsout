@@ -1,0 +1,21 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "issues.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "kind": "idea",
+    "summary": "A dark theme for the storefront.",
+    "type": "feature",
+    "affectedPaths": [
+      "web/theme.css"
+    ],
+    "related": [],
+    "otherRepos": [],
+    "children": [],
+    "refusal": {}
+  }
+}

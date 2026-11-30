@@ -1,0 +1,12 @@
+{
+  "actions": [],
+  "answer": {
+    "scenarios": [],
+    "bindings": [],
+    "report": "",
+    "regressionPR": {
+      "branch": "lightsout/shop/qe/regression",
+      "paths": []
+    }
+  }
+}

@@ -1,0 +1,7 @@
+name: ci
+on:
+  pull_request:
+  merge_group:
+jobs:
+  lint:
+    uses: gates-org/gates/.github/workflows/gate.yml@0123456789abcdef0123456789abcdef01234567

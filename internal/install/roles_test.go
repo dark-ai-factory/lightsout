@@ -185,7 +185,7 @@ func TestRoles_ProfilesArePinned(t *testing.T) { // RUN-6, AGT-7
 		},
 		"harness digest missing": {
 			func(b string) string {
-				return strings.Replace(b, `, digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333" }`, ` }`, 1)
+				return strings.Replace(b, `, digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333"`, ``, 1)
 			},
 			install.CodeSchema, "/roles/coder/profile/harness",
 		},
@@ -201,7 +201,8 @@ func TestRoles_ProfilesArePinned(t *testing.T) { // RUN-6, AGT-7
 		},
 		"template digest missing": {
 			func(b string) string {
-				return strings.Replace(b, `      template: { digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111" }`+"\n", "", 1)
+				tmpl, _ := coderPins(t)
+				return strings.Replace(b, `      template: { digest: "`+tmpl+`" }`+"\n", "", 1)
 			},
 			install.CodeSchema, "/roles/coder/profile",
 		},

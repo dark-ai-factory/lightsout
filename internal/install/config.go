@@ -4,6 +4,7 @@
 package install
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -45,8 +46,9 @@ type Config struct {
 	expiry        map[authz.Operation]time.Duration
 	denialTimeout time.Duration
 
-	keys  map[string]ed25519.PublicKey
-	roles map[string]RoleProfile
+	keys   map[string]ed25519.PublicKey
+	suites []AcceptedSuite
+	roles  map[string]RoleProfile
 }
 
 // WithRevision returns a copy of c that carries revision, the commit the install config was read from (40 or 64
@@ -255,4 +257,17 @@ func (c *Config) Role(name string) (RoleProfile, bool) {
 // Roles returns the names of the enabled roles, sorted.
 func (c *Config) Roles() []string {
 	return slices.Sorted(maps.Keys(c.roles))
+}
+
+// QualificationSuites returns the accepted qualification suite revisions with their templates, in file order. It is a copy.
+func (c *Config) QualificationSuites() []AcceptedSuite { return slices.Clone(c.suites) }
+
+// RegisteredGates returns the gate registry as a sorted copy: by producer ID, workflow ID, check ID, then revision.
+func (c *Config) RegisteredGates() []contract.GateRef {
+	out := slices.Collect(maps.Keys(c.registry))
+	slices.SortFunc(out, func(a, b contract.GateRef) int {
+		return cmp.Or(cmp.Compare(a.ProducerID, b.ProducerID), cmp.Compare(a.WorkflowID, b.WorkflowID),
+			cmp.Compare(a.CheckID, b.CheckID), cmp.Compare(a.WorkflowRevision, b.WorkflowRevision))
+	})
+	return out
 }

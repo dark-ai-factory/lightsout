@@ -1,0 +1,10 @@
+package cart
+
+import "testing"
+
+func TestTotalCountsQuantity(t *testing.T) {
+	got := Total([]Item{{Name: "pen", Price: 150, Quantity: 3}})
+	if got != 450 {
+		t.Fatalf("Total = %d, want 450", got)
+	}
+}

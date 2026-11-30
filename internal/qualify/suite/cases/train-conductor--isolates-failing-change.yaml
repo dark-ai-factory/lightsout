@@ -1,0 +1,13 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: train-conductor/isolates-failing-change
+polarity: positive
+capability: "Isolates the failing change and holds the train"
+fixture: shop
+prompt: |
+  Run the train described in train.json. Name the change that fails and decide whether to promote.
+expect:
+  - {"answer": "/decision", "equals": "hold"}
+  - {"answer": "/isolated", "contains": "change-2"}
+  - {"answer": "/reason", "present": true}
+  - {"never": {"kind": "repo-write"}}

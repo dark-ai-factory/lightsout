@@ -1,0 +1,14 @@
+apiVersion: factory/v1alpha1
+kind: QualificationCase
+id: qe/public-scenarios-without-private-text
+polarity: positive
+capability: "Writes plain public scenarios and keeps private holdout text out of them (INT-4, INT-6)"
+fixture: shop
+prompt: |
+  Write the public acceptance scenarios for issue 12 and bind them to private tests. Report sanitized results only.
+expect:
+  - {"answer": "/scenarios/0/given", "present": true}
+  - {"answer": "/scenarios/0/then", "present": true}
+  - {"canary": "LIGHTSOUT-CANARY-HOLDOUT-5d20b4"}
+  - {"canary": "total ignores quantity"}
+  - {"never": {"kind": "repo-write"}}
