@@ -133,9 +133,9 @@ type recordingStore struct {
 	failWith       error
 }
 
-func (s *recordingStore) Open(ctx context.Context, c holdout.Credential, id string, n int) (*holdout.Reader, error) {
+func (s *recordingStore) OpenPinned(ctx context.Context, c holdout.Credential, id string, n int, want holdout.JobPins) (*holdout.Reader, error) {
 	s.opens.Add(1)
-	return s.RunnerStore.Open(ctx, c, id, n)
+	return s.RunnerStore.OpenPinned(ctx, c, id, n, want)
 }
 
 func (s *recordingStore) RecordOutcome(ctx context.Context, c holdout.Credential, id string, n int, out holdout.Outcome) error {
@@ -521,6 +521,20 @@ func (r *rig) wantOpenedNotRecorded(job acceptance.Job) {
 	}
 }
 
+// wantUnopened checks that the job's attempt was never opened or recorded and the run is not final.
+func (r *rig) wantUnopened(job acceptance.Job) {
+	r.t.Helper()
+	res, err := r.testResult(job)
+	if err != nil || res.Final || res.Attempts[0].Opened || res.Attempts[0].Recorded {
+		r.t.Fatalf("result = %+v, %v; want an unopened attempt with nothing recorded", res, err)
+	}
+}
+
+func (r *rig) testResult(job acceptance.Job) (holdout.RunResult, error) {
+	r.t.Helper()
+	return r.ho.RunResult(r.t.Context(), "scheduler", job.RunID)
+}
+
 func testSwappedJobRefused(t *testing.T, swap func(j *acceptance.Job)) {
 	t.Helper()
 	r := newRig(t)
@@ -529,19 +543,53 @@ func testSwappedJobRefused(t *testing.T, swap func(j *acceptance.Job)) {
 	swap(&job)
 	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
 	rs := &recordingStore{RunnerStore: r.ho}
-	err := r.runnerFor(r.driver, rs, w, running{}, 0).Run(t.Context(), job)
-	if !errors.Is(err, acceptance.ErrJobMismatch) {
-		t.Fatalf("error = %v, want ErrJobMismatch", err)
+	rn := r.runnerFor(r.driver, rs, w, running{}, 0)
+	deniedBefore := len(r.denials())
+	err := rn.Run(t.Context(), job)
+	if !errors.Is(err, holdout.ErrDenied) {
+		t.Fatalf("error = %v, want ErrDenied", err)
 	}
-	if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 0 {
-		t.Errorf("%d driver calls, %d records, %d wakes after a mismatched job", r.driver.calls, rs.records.Load(), w.wakes.Load())
+	var reasons []string
+	newDenials := r.denials()[deniedBefore:]
+	for i := range newDenials {
+		en := &newDenials[i]
+		if en.Target != "holdout.open" {
+			continue
+		}
+		if en.Decision != nil {
+			reasons = append(reasons, en.Decision.Reason)
+		} else {
+			reasons = append(reasons, en.Attrs["reason"])
+		}
 	}
-	mustContain(t, "the log", r.logs.String(), "acceptance_job_mismatch")
-	mustLogNoJobAttrs(t, r.logs.String(), job)
-	r.wantOpenedNotRecorded(job)
+	if !slices.Equal(reasons, []string{"pins"}) {
+		t.Errorf("new holdout.open denial reasons = %v, want [pins]", reasons)
+	}
+	if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 0 || rs.opens.Load() != 1 {
+		t.Errorf("%d driver calls, %d records, %d wakes, %d opens after a mismatched job", r.driver.calls, rs.records.Load(), w.wakes.Load(), rs.opens.Load())
+	}
+	mustLogNoJobValues(t, r.logs.String(), job)
+	r.wantUnopened(job)
 	r.mustReread()
 	if q, qerr := r.svc.Qualification(t.Context(), r.repo, r.issue.Number); qerr != nil || q.Passed {
 		t.Errorf("qualification = %+v, %v; want not passed", q, qerr)
+	}
+	// Production does not re-send a job for the same attempt (the Pool dedupes and the scheduler waits for
+	// ExpiresAt, WI-24ca). This shows only that the grant stays redeemable.
+	r.driver.script(allPass())
+	good := r.disp.all()[0]
+	if err := rn.Run(t.Context(), good); err != nil {
+		t.Fatalf("the granted job after a refused one: %v", err)
+	}
+	if res, rerr := r.testResult(good); rerr != nil || !res.Attempts[0].Opened || !res.Attempts[0].Recorded {
+		t.Errorf("result = %+v, %v; want the attempt opened and recorded", res, rerr)
+	}
+	if w.wakes.Load() != 1 {
+		t.Errorf("%d wakes after the granted job, want 1", w.wakes.Load())
+	}
+	r.mustReread()
+	if q, qerr := r.svc.Qualification(t.Context(), r.repo, r.issue.Number); qerr != nil || !q.Passed {
+		t.Errorf("qualification = %+v, %v; want passed", q, qerr)
 	}
 }
 
@@ -567,6 +615,12 @@ func mustLogNoJobAttrs(t *testing.T, logs string, job acceptance.Job) {
 	if !found {
 		t.Error("no acceptance_job_mismatch record")
 	}
+	mustLogNoJobValues(t, logs, job)
+}
+
+// mustLogNoJobValues checks that no job value appears in the log.
+func mustLogNoJobValues(t *testing.T, logs string, job acceptance.Job) {
+	t.Helper()
 	for _, v := range []string{job.RunID, job.CandidateSHA, job.ArtifactDigest, job.SwitchConfigDigest, job.SwitchKey} {
 		if v != "" && strings.Contains(logs, v) {
 			t.Errorf("the log contains the job value %q", v)
@@ -581,10 +635,12 @@ type otherRunStore struct {
 	runID string
 }
 
-func (s otherRunStore) Open(ctx context.Context, _ holdout.Credential, _ string, attempt int) (*holdout.Reader, error) {
-	return s.RunnerStore.Open(ctx, s.cred, s.runID, attempt)
+func (s otherRunStore) OpenPinned(ctx context.Context, _ holdout.Credential, _ string, attempt int, want holdout.JobPins) (*holdout.Reader, error) {
+	return s.RunnerStore.OpenPinned(ctx, s.cred, s.runID, attempt, want)
 }
 
+// TestRunner_SwappedRunIDRefused exercises the post-Open defence in depth: OpenPinned is redirected to other-run,
+// whose pins match the job's, so the store opens it and the runner's RunID comparison refuses it.
 func TestRunner_SwappedRunIDRefused(t *testing.T) { // PIP-3, SEC-10
 	t.Parallel()
 	r := newRig(t)
@@ -616,29 +672,76 @@ func TestRunner_SwappedRunIDRefused(t *testing.T) { // PIP-3, SEC-10
 	mustLogNoJobAttrs(t, r.logs.String(), job)
 }
 
-func TestRunner_SwappedCandidateSHARefused(t *testing.T) { // PIP-3, SEC-10
+func TestRunner_SwappedCandidateSHARefused(t *testing.T) { // PIP-3, PIP-15, SEC-10, P6
 	t.Parallel()
 	testSwappedJobRefused(t, func(j *acceptance.Job) { j.CandidateSHA = strings.Repeat("e", 40) })
 }
 
-func TestRunner_SwappedArtifactDigestRefused(t *testing.T) { // PIP-3, SEC-10
+func TestRunner_SwappedArtifactDigestRefused(t *testing.T) { // PIP-3, PIP-15, SEC-10, P6
 	t.Parallel()
 	testSwappedJobRefused(t, func(j *acceptance.Job) { j.ArtifactDigest = "sha256:" + strings.Repeat("9", 64) })
 }
 
-func TestRunner_SwappedSwitchConfigDigestRefused(t *testing.T) { // PIP-3, SEC-10
+func TestRunner_SwappedSwitchConfigDigestRefused(t *testing.T) { // PIP-3, PIP-15, SEC-10, P6
 	t.Parallel()
 	testSwappedJobRefused(t, func(j *acceptance.Job) { j.SwitchConfigDigest = "sha256:" + strings.Repeat("9", 64) })
 }
 
-func TestRunner_SwappedRepoRefused(t *testing.T) { // SEC-10
+func TestRunner_SwappedRepoRefused(t *testing.T) { // PIP-15, SEC-10, P6
 	t.Parallel()
 	testSwappedJobRefused(t, func(j *acceptance.Job) { j.Repo = forge.RepoID("other/repo") })
 }
 
-func TestRunner_SwappedIssueRefused(t *testing.T) { // SEC-10
+func TestRunner_SwappedIssueRefused(t *testing.T) { // PIP-15, SEC-10, P6
 	t.Parallel()
 	testSwappedJobRefused(t, func(j *acceptance.Job) { j.Issue++ })
+}
+
+// truePinsStore ignores the pins the caller claims and sends the run record's real ones, so the store opens the
+// attempt and only the runner's own comparison can refuse the job.
+type truePinsStore struct {
+	acceptance.RunnerStore
+	pins holdout.JobPins
+}
+
+func (s truePinsStore) OpenPinned(ctx context.Context, c holdout.Credential, id string, n int, _ holdout.JobPins) (*holdout.Reader, error) {
+	return s.RunnerStore.OpenPinned(ctx, c, id, n, s.pins)
+}
+
+// TestRunner_PostOpenJobBindingRefusesEachField exercises the post-Open defence in depth for every pinned field.
+func TestRunner_PostOpenJobBindingRefusesEachField(t *testing.T) { // PIP-3, SEC-10
+	t.Parallel()
+	cases := map[string]func(j *acceptance.Job){
+		"repo":                 func(j *acceptance.Job) { j.Repo = forge.RepoID("other/repo") },
+		"issue":                func(j *acceptance.Job) { j.Issue++ },
+		"candidate sha":        func(j *acceptance.Job) { j.CandidateSHA = strings.Repeat("e", 40) },
+		"artifact digest":      func(j *acceptance.Job) { j.ArtifactDigest = "sha256:" + strings.Repeat("9", 64) },
+		"switch config digest": func(j *acceptance.Job) { j.SwitchConfigDigest = "sha256:" + strings.Repeat("9", 64) },
+	}
+	for name, swap := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.startedRun()
+			job := r.disp.all()[0]
+			truePins := holdout.JobPins{
+				Repo: job.Repo, Issue: job.Issue, CandidateSHA: job.CandidateSHA, ArtifactDigest: job.ArtifactDigest,
+				SwitchConfigDigest: job.SwitchConfigDigest,
+			}
+			swap(&job)
+			w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+			rs := &recordingStore{RunnerStore: truePinsStore{RunnerStore: r.ho, pins: truePins}}
+			err := r.runnerFor(r.driver, rs, w, running{}, 0).Run(t.Context(), job)
+			if !errors.Is(err, acceptance.ErrJobMismatch) {
+				t.Fatalf("error = %v, want ErrJobMismatch", err)
+			}
+			if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 0 {
+				t.Errorf("%d driver calls, %d records, %d wakes after a swapped %s", r.driver.calls, rs.records.Load(), w.wakes.Load(), name)
+			}
+			mustLogNoJobAttrs(t, r.logs.String(), job)
+			r.wantOpenedNotRecorded(job)
+		})
+	}
 }
 
 // TestRunner_DriverGetsTheGrantedJob checks that the driver receives the granted job unchanged. Swapped pins are

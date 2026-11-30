@@ -160,6 +160,22 @@ type RunPins struct {
 	SwitchConfigDigest string
 }
 
+// JobPins are the public pins a runner job claims for its run. [Store.OpenPinned] refuses a job whose pins differ
+// from the run record's. There is no SwitchKey because the store does not pin it.
+type JobPins struct {
+	Repo               forge.RepoID
+	Issue              int
+	CandidateSHA       string
+	ArtifactDigest     string
+	SwitchConfigDigest string
+}
+
+// matches reports whether every pin equals the run record's.
+func (p JobPins) matches(r RunRecord) bool {
+	return p.Repo == r.Suite.Repo && p.Issue == r.Suite.Issue && p.CandidateSHA == r.CandidateSHA &&
+		p.ArtifactDigest == r.ArtifactDigest && p.SwitchConfigDigest == r.SwitchConfigDigest
+}
+
 // Grant is the right to open one suite revision for one attempt of one run.
 type Grant struct {
 	RunID     string

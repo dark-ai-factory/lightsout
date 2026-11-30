@@ -167,6 +167,7 @@ const (
 	reasonOutcome      = "bad-outcome"
 	reasonLate         = "late"
 	reasonFencedPass   = "fenced-pass"
+	reasonPins         = "pins"
 )
 
 // reasonError is a runner refusal: it becomes a denial with this audit reason.
@@ -179,8 +180,21 @@ func (r reasonError) Error() string { return string(r) }
 // an expired, reused or fenced attempt, a revision no longer usable and stale or pending intent. A specific reason
 // code goes to the audit log only. A backend failure is returned as an error, never as a denial. The attempt is
 // bound to the runner's session on first open, and a session that opened an earlier attempt of the run cannot open
-// a later one.
+// a later one. A runner that has its job's pins calls [Store.OpenPinned], which adds the `pins` reason.
 func (s *Store) Open(ctx context.Context, cred Credential, runID string, attempt int) (*Reader, error) { // INT-6
+	return s.open(ctx, cred, runID, attempt, nil)
+}
+
+// OpenPinned is Open for a job that claims the run's public pins. A job whose pins differ is refused in the same
+// transaction, after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and before the
+// intent check, any file read and any state change, as a bare [ErrDenied] with audit reason `pins`. So a
+// mismatched job neither uses up the attempt nor blocks a successor approval (PIP-15, SEC-10, P6). Every other failure
+// is as for Open.
+func (s *Store) OpenPinned(ctx context.Context, cred Credential, runID string, attempt int, want JobPins) (*Reader, error) {
+	return s.open(ctx, cred, runID, attempt, &want)
+}
+
+func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt int, want *JobPins) (*Reader, error) {
 	const op = "open"
 	w, err := s.authorize(ctx, cred, op, nil, RoleAcceptanceRunner)
 	if err != nil {
@@ -201,6 +215,10 @@ func (s *Store) Open(ctx context.Context, cred Credential, runID string, attempt
 			return reasonError(reasonUnusable)
 		case slices.ContainsFunc(run.Attempts, func(a AttemptState) bool { return a.Session == w.Session }):
 			return reasonError(reasonSession)
+		case want != nil && !want.matches(run.Record):
+			// After the checks above so a replay or an expired attempt keeps its own audit reason, but before the
+			// intent check, any file read and any state change, so a mismatched job spends nothing.
+			return reasonError(reasonPins)
 		}
 		if _, ierr := s.intentCheck(ctx, rec); ierr != nil {
 			return reasonError(intentReason(ierr))

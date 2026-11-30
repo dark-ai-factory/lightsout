@@ -248,6 +248,7 @@ func wantDenied(t *testing.T, hs *holdout.Store, st store.Store, cred holdout.Cr
 		{"read", shape.read, func() error { _, err := hs.Read(t.Context(), cred, suite, rev); return err }},
 		{"status", shape.status, func() error { _, err := hs.Status(t.Context(), cred, suite); return err }},
 		{"open", shape.open, func() error { _, err := hs.Open(t.Context(), cred, "run-1", 1); return err }},
+		{"open-pinned", shape.open, func() error { _, err := hs.OpenPinned(t.Context(), cred, "run-1", 1, holdout.JobPins{}); return err }},
 	}
 	for _, c := range calls {
 		before := denialCount(t, st)
@@ -256,7 +257,7 @@ func wantDenied(t *testing.T, hs *holdout.Store, st store.Store, cred holdout.Cr
 			t.Errorf("%s by %s: err = %v, want ErrDenied", c.name, cred, err)
 			continue
 		}
-		wantDenialEntry(t, st, before, c.name, shape.role, shape.principal, c.reason)
+		wantDenialEntry(t, st, before, strings.TrimSuffix(c.name, "-pinned"), shape.role, shape.principal, c.reason)
 		for _, secret := range privateStrings {
 			if strings.Contains(err.Error(), secret) {
 				t.Errorf("%s by %s: the error contains %q: %v", c.name, cred, secret, err)

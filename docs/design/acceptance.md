@@ -132,11 +132,16 @@ See step 3: the intent revision is the unit a budget belongs to. A new approved 
 ## The runner
 
 `Runner.Run(job)`: (1) halted: `ErrHalted`, nothing opened; (2) the runner credential for the job's assignment and
-`Open` (a `holdout.ErrDenied` is returned as it is); (3) **job binding**: the job is compared with `Reader.Pins()` and
-`Reader.Suite()` (run ID, repo, issue, candidate SHA, artifact digest, switch config digest). Any difference is
-`ErrJobMismatch`, with the static log message `acceptance_job_mismatch` and no attribute taken from the job; the driver
-is not called and nothing is recorded or woken (SEC-10). The `DriverInput.Job` is built from the pins, plus the attempt
-and assignment of the job (which `Open` authenticated) and its switch key; (4) **the deadline**: the driver's context ends
+`OpenPinned`. The job's repo, issue, candidate SHA, artifact digest and switch config digest are compared with the run
+record inside the Open transaction, after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and
+before the intent check, any file read and any state change. A difference is a bare `holdout.ErrDenied` (audit reason `pins`), returned as it is:
+nothing is opened, no private file is read and nothing is recorded or woken (PIP-15, SEC-10, P6). The dispatch pool classes it
+`denied` (like an expired or reused attempt) and no `acceptance_job_mismatch` line is logged; operators tell it apart by the
+holdout denial audit reason `pins`; (3) **job binding, as
+defence in depth**: the job is compared again with `Reader.Pins()` and `Reader.Suite()` (run ID included, because the
+reader was selected by it). Any difference is `ErrJobMismatch`, with the static log message `acceptance_job_mismatch` and
+no attribute taken from the job; the driver is not called and nothing is recorded or woken. The `DriverInput.Job` is built
+from the pins, plus the attempt and assignment of the job (which `OpenPinned` authenticated) and its switch key; (4) **the deadline**: the driver's context ends
 at `Reader.ReportBy()` minus `RecordMargin` (default 30 seconds) on the runner's clock. With no time left the driver is not
 called (`ErrDriverUnavailable`); (5) the `Driver`, called through a function that recovers a panic and discards its value
 (it may hold private text): a panic is `ErrDriverUnavailable`; (6) **the halt or cancel check after the driver**: if the
@@ -148,12 +153,16 @@ with the static log message `acceptance_driver_failed` (that path is for drivers
 production driver always classifies); (9) otherwise the report is checked against the bindings (an unknown or duplicate
 ID, a pass with a symptom, a failure without a defined symptom: `ErrBadReport`, nothing recorded; a bound scenario the
 driver left out failed with `not-run`); (10) `RecordOutcome` (retried in process up to three times on errors other than
-denied, invalid and conflict, because `Open` is one-shot, with no sleep); (11) `Waker.Wake`, **after every record attempt,
+denied, invalid and conflict, because `OpenPinned` is one-shot, with no sleep); (11) `Waker.Wake`, **after every record attempt,
 even a failed one**: the scheduler reads the outcome from the holdout store (P6). A retry that is refused (denied or
 conflict) after a transient failure is `ErrOutcomeUncertain`, not a denial: the earlier attempt may have committed. A
 refusal on the first attempt is returned as it is. A failed record and a failed wake are joined.
 
-**The record-nothing contract.** An unavailable driver, a job mismatch, a bad report, a panic, a deadline overrun, and a halt, fence
+**The record-nothing contract.** A pre-Open refusal (a job whose pins differ from the grant) leaves the attempt unopened.
+It does not block a successor approval, and it lapses at `ExpiresAt` (`GrantTTL` after the grant), not `ReportBy`. With
+`GrantTTL` longer than `MaxRunDuration`, time to page for this class is up to `MaxAttempts` x `GrantTTL`. Production does
+not re-send a correct job for that attempt, and the attempt still counts toward `MaxAttempts` (WI-24ca). A post-Open
+mismatch, or the driver's switch-key mismatch, still expires at `ReportBy`. An unavailable driver, a job mismatch, a bad report, a panic, a deadline overrun, and a halt, fence
 or cancellation observed by the post-driver check (6) record nothing and wake nothing: the opened attempt expires at its report deadline and the scheduler counts
 it toward `MaxAttempts`, charging no repair (PIP-15). Only a report and `ErrCandidateDown` (a report of
 `candidate-unavailable`, from the production driver) record. `Halt` and `Clock` are required in `RunnerDeps`. A halt, fence or cancel that lands after check (6) does not stop
@@ -384,7 +393,7 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
 - **WI-24ca:** halt- or shutdown-fenced attempts and infrastructure failures still count toward `MaxAttempts`. They hold
   the attempt, and the INT-9 approval of a successor suite revision, until `ReportBy`, because holdout has no early
   release. Time to page is up to `MaxAttempts` x `MaxRunDuration` (`TestScheduler_DriverUnavailablePagesWithoutCharging`
-  pins this).
+  pins this). A pre-Open `pins` refusal also holds the attempt until `ExpiresAt`.
 - **WI-24cb:** the `Environments`, `Executors`, `Artifacts` and `Verifier` adapters do not exist yet; they need WI-28a,
   WI-30 and WI-25b. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
   candidate at `Endpoint()`, so an adapter must keep these invariants (acceptance criteria): the environment has no
@@ -393,13 +402,15 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   declares. The negative test WI-24cb must add: a candidate echoes the request bodies it receives to stdout and attempts
   egress, and no leak surface (`internal/secregress`) contains them.
 - **WI-24cc:** the `candidate-unavailable` wait has no escalation, and ancestry answers are not cached.
-- **WI-24cd:** a mismatched job still uses up the attempt, because the check runs after `Open`.
 - **WI-24ce:** `admission-wedge-no-page`: a pool that never admits holds a feature without paging the owner.
 - **WI-24cf:** `teardown-voids-report`: a failing `Teardown` can void an otherwise good report.
 - **WI-24cg:** `picker-scheduler-integration`: the Picker is not tested through the scheduler.
 - **WI-24ch:** `driver-error-logged-thrice`: a driver error is logged at three layers.
 - **WI-24ci:** `recordmargin-vs-maxrunduration`: `RecordMargin` is not checked against `MaxRunDuration`.
-- **WI-24cj:** `switchconfig-no-prereq-closure`: `SwitchConfig` carries no prerequisite closure.
+- **WI-24cj:** `switchconfig-no-prereq-closure`: `SwitchConfig` carries no prerequisite closure. Also, the holdout store
+  does not pin `SwitchKey`, which the scheduler reads live from the plan view, so a job with a changed key is refused only
+  after Open, by the driver's digest check. It burns the attempt until `ReportBy` and can reach a `MaxAttempts` page; it
+  never records a pass. Pinning the key belongs with persisting the canonical SwitchConfig.
 - **WI-24ck:** store-side halt fencing, so a halt that lands after the runner's check stops `RecordOutcome`.
 - **The flag dependency closure is not served.** `SwitchConfig` overrides only the feature switch.
 - **The scheduler does not re-prove containment.** It validates the candidate's shape and trusts the `Candidates`

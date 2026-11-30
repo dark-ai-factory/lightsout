@@ -50,7 +50,11 @@ Bounds: ≤ 1024 files, ≤ 4 MiB per file, ≤ 64 MiB per bundle, ≤ 256 scena
 3. **Run access** (Acceptance runner only): `Open(ctx, caller, RunGrant) (Reader, error)`. A `RunGrant` names one run
    ID, one suite and one active revision, and expires. The orchestrator (WI-24) issues it; the store records it, and
    `Open` succeeds only for the runner identity bound to that run, before expiry, at most once per grant. The `Reader` is
-   read-only and scoped to that revision's files.
+   read-only and scoped to that revision's files. `OpenPinned` is `Open` with the job's claimed public pins (repo, issue,
+   candidate SHA, artifact digest, switch config digest), compared in the Open transaction after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and
+   before the intent check, any file read and any state change. A
+   mismatch is a bare `ErrDenied` with audit reason `pins`; nothing is opened or read. A job that is not the grant must
+   not spend the one-shot attempt or block a successor. Open's other rules apply unchanged.
 4. **Intent changes.** When the approved intent revision changes, every active revision bound to the old one becomes
    `stale` and can't be opened for a run until QE proposes and the reviewer approves a revision for the new intent.
 
@@ -59,7 +63,7 @@ Bounds: ≤ 1024 files, ≤ 4 MiB per file, ≤ 64 MiB per bundle, ≤ 256 scena
 | --- | --- | --- | --- | --- |
 | `qe` (for this repo) | yes | yes | no | no |
 | `scenario-reviewer` (for this repo) | yes | no | yes | no |
-| `acceptance-runner` | no | no | no | only with a matching, unexpired, unused grant |
+| `acceptance-runner` | no | no | no | only with a matching, unexpired, unused grant (`OpenPinned` also needs the job's pins to equal the run's) |
 | `coder`, `pr-reviewer`, `spec-writer`, customer CI, humans, anything else | **no** | no | no | no |
 
 Every call names a caller; the store asks the `Verifier` (WI-30) to confirm it, then checks role and repo scope.
@@ -358,7 +362,8 @@ WI-24 adds what Acceptance needs of the store (PIP-3, PIP-15, SEC-11). They add 
    report against the bound scenarios. The result is private (entry and case IDs) and must never be logged.
    **`Reader.Pins()` and `Reader.ReportBy()`** return the run's public pins (run, suite revision, intent revision, candidate
    SHA, artifact digest, switch config digest; deliberately no assignment) and the attempt's report deadline, so the runner can
-   check its job against the grant and bound the driver by the deadline.
+   check its job against the grant and bound the driver by the deadline. The store already refused a job with other pins
+   in `OpenPinned` (reason `pins`); the runner's comparison is defence in depth.
 5. **`RunResult` and `SettleRun`** (scheduler only, uniform `ErrDenied` for every other role before any backend read; an
    unknown run or another repo's run is `ErrNotFound`, audited as a denial with the install-level subject).
    `RunResult` is the public view of a run: the pins `IssueGrant` stored, the bound scenario IDs, each attempt's timing and

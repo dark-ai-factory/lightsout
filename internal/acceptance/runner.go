@@ -77,8 +77,10 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 	return &Runner{d: d}, nil
 }
 
-// Run runs one job. A [holdout.ErrDenied] from Open (an expired, fenced or reused attempt, a foreign credential) is
-// returned as it is. A job that does not match the run's pins is [ErrJobMismatch]. A malformed report, from the driver or found by the runner, is [ErrBadReport].
+// Run runs one job. A [holdout.ErrDenied] from the store (an expired, fenced or reused attempt, a foreign credential)
+// is returned as it is. So is a job whose pinned fields differ from the grant: the holdout store refuses it before the
+// attempt is opened. [ErrJobMismatch] now comes from the post-Open defence-in-depth check or from the driver's
+// switch-key binding. A malformed report, from the driver or found by the runner, is [ErrBadReport].
 // An attempt the driver could not run (infrastructure, a panic, the deadline) is [ErrDriverUnavailable], and one cut
 // short by a halt, a fence or a shutdown is [ErrHalted]. All of these record nothing and wake nothing: the attempt
 // expires and the scheduler decides (PIP-15, SEC-6, P6). A driver error of any other kind is [ErrDriver], with no
@@ -95,13 +97,17 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	if err != nil {
 		return fmt.Errorf("runner credential: %w", err)
 	}
-	rd, err := r.d.Store.Open(ctx, cred, job.RunID, job.Attempt)
+	rd, err := r.d.Store.OpenPinned(ctx, cred, job.RunID, job.Attempt, holdout.JobPins{
+		Repo: job.Repo, Issue: job.Issue, CandidateSHA: job.CandidateSHA, ArtifactDigest: job.ArtifactDigest,
+		SwitchConfigDigest: job.SwitchConfigDigest,
+	})
 	if err != nil {
 		return err
 	}
 	// The job is untrusted until it matches what the holdout store granted (SEC-10).
 	pins, suite := rd.Pins(), rd.Suite()
-	// The RunID check is defence in depth: Open already selected the reader by job.RunID.
+	// Defence in depth: the store already compared these fields in the Open transaction. RunID is checked because
+	// the reader was selected by job.RunID.
 	if job.RunID != pins.RunID || job.Repo != suite.Repo || job.Issue != suite.Issue || job.CandidateSHA != pins.CandidateSHA ||
 		job.ArtifactDigest != pins.ArtifactDigest || job.SwitchConfigDigest != pins.SwitchConfigDigest {
 		r.d.Logger.ErrorContext(ctx, "acceptance_job_mismatch")

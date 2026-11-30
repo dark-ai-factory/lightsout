@@ -52,11 +52,13 @@ func (f fakeVerifier) Verify(_ context.Context, c holdout.Credential) (holdout.W
 }
 
 type fakeIntents struct {
-	mu sync.Mutex
-	st holdout.IntentState
+	mu    sync.Mutex
+	st    holdout.IntentState
+	calls atomic.Int64 // Current calls
 }
 
 func (f *fakeIntents) Current(context.Context, holdout.SuiteID) (holdout.IntentState, error) {
+	f.calls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.st, nil
@@ -73,6 +75,18 @@ type countingBackend struct {
 	holdout.Backend
 	calls  atomic.Int64
 	suites atomic.Int64 // View and Update calls: reads or writes of suite state
+	files  atomic.Int64 // WriteTx.Files calls made inside Update: reads of private file blobs
+}
+
+// countingTx counts Files calls on the transaction an Update hands to its callback.
+type countingTx struct {
+	holdout.WriteTx
+	n *atomic.Int64
+}
+
+func (t countingTx) Files(rev holdout.Revision) ([]holdout.File, bool) {
+	t.n.Add(1)
+	return t.WriteTx.Files(rev)
 }
 
 func (c *countingBackend) View(ctx context.Context, s holdout.SuiteID, fn func(*holdout.State, holdout.ReadTx) error) error {
@@ -84,7 +98,9 @@ func (c *countingBackend) View(ctx context.Context, s holdout.SuiteID, fn func(*
 func (c *countingBackend) Update(ctx context.Context, s holdout.SuiteID, fn func(*holdout.State, holdout.WriteTx) error) error {
 	c.calls.Add(1)
 	c.suites.Add(1)
-	return c.Backend.Update(ctx, s, fn)
+	return c.Backend.Update(ctx, s, func(st *holdout.State, tx holdout.WriteTx) error {
+		return fn(st, countingTx{WriteTx: tx, n: &c.files})
+	})
 }
 
 func (c *countingBackend) SuiteOfRun(ctx context.Context, id string) (holdout.SuiteID, bool, error) {

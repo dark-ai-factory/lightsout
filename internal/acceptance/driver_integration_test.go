@@ -186,6 +186,7 @@ func TestRunner_SwappedSwitchKeyRefusedByProductionDriver(t *testing.T) { // PIP
 			jobs := r.disp.all()
 			job := jobs[len(jobs)-1]
 			job.SwitchKey = key
+			// The store does not pin the switch key, so the attempt is opened and burned until ReportBy (WI-24cj).
 			if err := rn.Run(t.Context(), job); !errors.Is(err, acceptance.ErrJobMismatch) {
 				t.Fatalf("error = %v, want ErrJobMismatch", err)
 			}

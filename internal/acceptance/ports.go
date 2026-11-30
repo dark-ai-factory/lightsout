@@ -142,9 +142,10 @@ type RepoSource interface {
 	Repositories() []string
 }
 
-// RunnerStore is the part of the holdout store the runner calls. *holdout.Store is one.
+// RunnerStore is the part of the holdout store the runner calls. *holdout.Store is one. The runner opens through
+// OpenPinned so the store refuses a job that is not the grant before the attempt is opened.
 type RunnerStore interface {
-	Open(ctx context.Context, cred holdout.Credential, runID string, attempt int) (*holdout.Reader, error)
+	OpenPinned(ctx context.Context, cred holdout.Credential, runID string, attempt int, want holdout.JobPins) (*holdout.Reader, error)
 	RecordOutcome(ctx context.Context, cred holdout.Credential, runID string, attempt int, out holdout.Outcome) error
 }
 
