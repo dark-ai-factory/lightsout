@@ -556,7 +556,7 @@ any whose dependencies aren't done.
 | WI-24dg | Acceptance test and binding gaps: late-observation deferral, run-ID head, MergeObserved place ([#268](https://github.com/dark-ai-factory/lightsout/issues/268)) | SEC-10, PIP-3, PIP-11, NFR-4 | WI-24d | todo |
 | WI-24e | Acceptance leak-test coverage, receipt denial tests and receipt size cap ([#161](https://github.com/elliott-davis/lightsout/issues/161)) | SEC-11, SEC-1, PIP-15, INT-9 | WI-24 | done (d3fa38a) |
 | WI-24ea | Postgres leak coverage for the other acceptance leak paths and the repair prompt ([#269](https://github.com/dark-ai-factory/lightsout/issues/269)) | SEC-11 | WI-24e | todo |
-| WI-24eb | Whether renewed intent approval may reset the repair budget and lift a runner-unavailable block (owner decision) ([#270](https://github.com/dark-ai-factory/lightsout/issues/270)) | PIP-15, INT-9, P6 | WI-24e | todo |
+| WI-24eb | Renewed intent approval resets the repair budget and lifts a cap block but not a runner-unavailable block; pin both with tests (owner decided 2026-11-30) ([#270](https://github.com/dark-ai-factory/lightsout/issues/270)) | PIP-15, INT-9, P6 | WI-24e | todo |
 | WI-24ec | Held-pass fixes left at the round cap: blocks leave the open set, and the wrong wait reason ([#271](https://github.com/dark-ai-factory/lightsout/issues/271)) | PIP-3, INT-9, SEC-10, NFR-5 | WI-24e | todo |
 | WI-24ed | A repair sent on a held failure carries no expected outcomes ([#272](https://github.com/dark-ai-factory/lightsout/issues/272)) | PIP-15, INT-9 | WI-24e | todo |
 | WI-24ee | Leak scan gaps: ledger-full receipt unasserted, suite rejection branch untested ([#273](https://github.com/dark-ai-factory/lightsout/issues/273)) | SEC-11, SEC-1 | WI-24e | todo |
