@@ -36,6 +36,7 @@ func TestIDs_FitLimitsForLongRepo(t *testing.T) {
 			scheduleRowID(repo), trainRowID(repo, 1), trainRowID(repo, 2_000_000_000),
 			manifestRowID(repo, "sha256:"+strings.Repeat("a", 64)), qualRowID(repo, "sha256:"+strings.Repeat("a", 64)),
 			featureRowID(repo, strings.Repeat("n", maxID)), recoveryRowID(repo, 2_000_000_000), recoveryID(repo, 2_000_000_000),
+			expandRowID(repo, strings.Repeat("a", 64)), assignRowID(repo, strings.Repeat("c", maxID)),
 		}
 		for _, id := range ids {
 			if len(id) > store.MaxKeyBytes || !printable(id) {

@@ -167,15 +167,28 @@ type fakeAncestry struct {
 	mu   sync.Mutex
 	deny map[[2]string]bool
 	err  error
+	// onContains, when set, runs after each answer, outside the lock, so it may touch the store.
+	onContains func(ancestor, descendant string)
 }
 
 func (f *fakeAncestry) Contains(_ context.Context, _ forge.RepoID, ancestor, descendant string) (bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.err != nil {
-		return false, f.err
+	err, ok, hook := f.err, !f.deny[[2]string{ancestor, descendant}], f.onContains
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ancestor, descendant)
 	}
-	return !f.deny[[2]string{ancestor, descendant}], nil
+	if err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
+// hookContains makes fn run on every Contains call.
+func (f *fakeAncestry) hookContains(fn func(ancestor, descendant string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onContains = fn
 }
 
 func (f *fakeAncestry) denyPair(ancestor, descendant string) {

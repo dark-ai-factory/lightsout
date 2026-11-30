@@ -222,6 +222,25 @@ type qualRow struct {
 	Seq      int    `json:"seq"`
 }
 
+// expandRow is the durable row of an expand merge: the first qualified train bound to it, written once and never
+// moved (PIP-9). The train and manifest are read again, and the ancestry proven again, on every use.
+type expandRow struct {
+	V        int    `json:"v"`
+	Merge    string `json:"merge"`
+	Seq      int    `json:"seq"`
+	Train    string `json:"train"`
+	Manifest string `json:"manifest"`
+}
+
+// assignRow is the durable row of a change's contract train (PIP-9). The schedule's list of assignments is a cache.
+type assignRow struct {
+	V           int    `json:"v"`
+	Change      string `json:"change"`
+	ExpandMerge string `json:"expand_merge"`
+	ExpandTrain string `json:"expand_train"`
+	Train       string `json:"train"`
+}
+
 // featureRow is the durable row of a feature node: the latest finished train that carried it, its verdict, and
 // whether the feature itself was qualified by it.
 type featureRow struct {
@@ -657,6 +676,14 @@ func (s *Service) loadTrain(ctx context.Context, tx store.Txn, repo forge.RepoID
 	}
 	if lt.matrix, err = candidate.MatrixOf(legs, unsat); err != nil {
 		return loadedTrain{}, fmt.Errorf("%w: the matrix does not rebuild: %w", ErrCorrupt, err)
+	}
+	// Every manifest must pin what the train row pinned, so a row's candidate and policy are the ones that were run.
+	for _, tm := range row.Manifests {
+		m := lt.manifests[tm.ID]
+		if m.Forge() != s.cfg.Forge || m.Repo() != repo || m.Source() != row.Candidate.SHA || m.ArtifactDigest() != row.Candidate.Artifact ||
+			m.Policy().Revision != row.Policy.Revision || m.Policy().InstallRevision != row.Policy.InstallRevision {
+			return loadedTrain{}, fmt.Errorf("%w: train %d does not pin the candidate and policy of its manifests", ErrCorrupt, seq)
+		}
 	}
 	lt.hasMatrix = true
 	return lt, nil

@@ -502,20 +502,8 @@ func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qu
 				r.carried[e.Node] = true
 			}
 		}
-		for i := range r.sched.ExpandPending {
-			e := &r.sched.ExpandPending[i]
-			if e.Train != "" || t.Kind != "" {
-				// A replacement is no evidence of an expand (see [Service.ExpandEvidence]): the merge stays queued for
-				// the next train of the queue's own work.
-				continue
-			}
-			ok, err := r.s.d.Ancestry.Contains(ctx, r.repo, e.ExpandMerge, t.Candidate.SHA)
-			if err != nil {
-				return fmt.Errorf("check the ancestry of an expand merge: %w", err)
-			}
-			if ok {
-				e.Train, e.Manifest = t.ID, exact
-			}
+		if err := r.resolveExpand(ctx, t, exact); err != nil {
+			return err
 		}
 		r.sched.capResolved()
 		r.qualWrites = append(r.qualWrites, qualWrite{manifest: exact, seq: t.Seq})
@@ -538,6 +526,30 @@ func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qu
 	return nil
 }
 
+// resolveExpand resolves the queued expand merges that the qualified train contains: the entry names the train and its
+// exact manifest, and the merge's durable expand row is put with the re-read's other finish rows (PIP-9).
+func (r *reread) resolveExpand(ctx context.Context, t *trainRow, exact string) error {
+	for i := range r.sched.ExpandPending {
+		e := &r.sched.ExpandPending[i]
+		if e.Train != "" || t.Kind != "" {
+			// A replacement is no evidence of an expand (see [Service.ExpandEvidence]): the merge stays queued for
+			// the next train of the queue's own work.
+			continue
+		}
+		ok, err := r.s.d.Ancestry.Contains(ctx, r.repo, e.ExpandMerge, t.Candidate.SHA)
+		if err != nil {
+			return fmt.Errorf("check the ancestry of an expand merge: %w", err)
+		}
+		if ok {
+			e.Train, e.Manifest = t.ID, exact
+			if !slices.ContainsFunc(r.expandWrites, func(w expandRow) bool { return w.Merge == e.ExpandMerge }) {
+				r.expandWrites = append(r.expandWrites, expandRow{V: payloadVersion, Merge: e.ExpandMerge, Seq: t.Seq, Train: t.ID, Manifest: exact})
+			}
+		}
+	}
+	return nil
+}
+
 // maxCarried is the most finished trains one feature is carried through, under one run, without qualifying (P6).
 const maxCarried = 2
 
@@ -555,7 +567,7 @@ func (r *reread) parkCarried(ctx context.Context, trainID string) error {
 	}))
 	for _, e := range parked {
 		r.audits = append(r.audits, r.featureRecord("feature-parked", trainID, map[string]string{
-			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), attrRun: e.RunID, "train": trainID,
+			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), attrRun: e.RunID, attrTrain: trainID,
 		}))
 		sum := sha256.Sum256([]byte(e.Node))
 		key := "union-page:feature-parked:" + repoHex(r.repo) + ":" + hex.EncodeToString(sum[:]) + ":" + e.RunID

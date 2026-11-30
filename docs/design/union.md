@@ -138,14 +138,17 @@ most 256 bytes whatever the repository is called (`TestIDs_FitLimitsForLongRepo`
 | Manifest row | `manifest:<repohex>:<64 hex digits of the manifest ID>` |
 | Qualified-manifest row | `qual:<repohex>:<64 hex digits of the manifest ID>`: the exact manifest of a qualified train, written once, by the earliest |
 | Feature row | `feat:<repohex>:<hex SHA-256 of the node>`: the latest finished train that carried the feature, its verdict, run and whether it qualified it; `ejected` when a recovery left it out |
+| Expand row | `expand:<repohex>:<expand merge commit>`: the first qualified train bound to the merge, `{v, merge, seq, train, manifest}`. Written once, by the re-read that resolved the merge's queue entry (`putFinishRows`, put only if absent), or by `ExpandEvidence`, or by an assignment, in the same transaction as the assign row. Every read decodes it strictly and is `ErrCorrupt` unless the version, merge, `seq >= 1`, the train name for `seq` and the manifest ID agree |
+| Assign row | `assign:<repohex>:<hex SHA-256 of the change ID>`: the contract train of a change, `{v, change, expand_merge, expand_train, train}`, put with the schedule's cache and the `contract-train-assigned` audit record in one transaction. Every read is `ErrCorrupt` unless the version and change agree, both train IDs parse, the expand train is strictly before the contract train, the contract train is at most the schedule's next train (`Seq+1`), and the expand row of `expand_merge` exists and names the same expand train |
 | Recovery row | `rec:<repohex>:<seq>`, the recovery of the failed train with that sequence number (recovery ID `r:<repohex>:<seq>`): recovery.md |
 
 Every row is strictly decoded (unknown fields and trailing data are errors). The **schedule row** holds `Seq` (every row written, skipped
 and aborted ones included), `Current`, `LastSlot`, `LastRun`, `LastAbort`, `After`, the pending features, the queued proposals, the
 expand merges (at most 256 unresolved, and the 128 newest resolved), the index of the last 64 finished trains and the contract
-assignments (the last 256). The index and the resolved merges are **caches**: `Qualified`, `SwitchQualification`, `ExpandEvidence` and
-`AssignContractTrain` read the durable `qual` and `feat` rows and the train row by sequence number when the index no longer holds a
-train, so a train 65 trains ago is still answered (`TestQuery_QualificationSurvives64Trains`). Its worst case with every list at its
+assignments (the last 256). The index, the assignment list and the resolved merges are **caches**: `Qualified` and `SwitchQualification`
+read the durable `qual` and `feat` rows and the train by sequence number, so a train 65 trains ago is still answered
+(`TestQuery_QualificationSurvives64Trains`), and `ExpandEvidence` and `AssignContractTrain` read the durable `expand` and `assign` rows
+(`TestExpandEvidence_StableAcrossEviction`). Only `phasesHold` reads the assignment list. Its worst case with every list at its
 limit and every string at its longest is 954,531 bytes of the 1 MiB `store.MaxPayloadBytes` (`TestScheduleRow_FullRowFitsAPayload`, and
 the same with the admissible character that encodes longest), which is why the limits are what they are: 512 pending, 16 proposals of at
 most 16 members, 48 values, 16 dependencies and 96 bytes a string, 256 + 128 expand merges, 256 assignments and 64 features a train (the
@@ -162,8 +165,10 @@ digests, the rejections, the proposal, every job attempt and the failing configu
 start (`too-many-jobs`: manifests times mandatory gates times attempts is at most 1024, and its worst case, with the failing list, leaves 64
 KiB free). The **manifest row** is the `candidate.Envelope`, immutable and put only if absent.
 
-**Every load of a train** reads its manifest rows, decodes them, checks each envelope digest against the train's, and rebuilds the matrix
-with `MatrixOf`. Any damage is `ErrCorrupt`, and the train is never judged on it (`TestTrain_EnvelopeTamperIsError`). A running, qualified
+**Every load of a train** reads its manifest rows, decodes them, checks each envelope digest against the train's, checks that every manifest
+pins the configured forge, this repository, the train row's candidate (source and artifact) and the train row's policy (revision and install
+revision), and rebuilds the matrix with `MatrixOf`. `Qualified` and `SwitchQualification` use the same load, so a manifest row is read only
+through its train row. Any damage is `ErrCorrupt`, and the train is never judged on it (`TestTrain_EnvelopeTamperIsError`, `TestTrain_RowCandidateMustMatchManifests`, `TestQuery_DamagedManifestIsCorrupt`). A running, qualified
 or blocked row with no manifests, or without a release-defaults or an exact leg, is `ErrCorrupt` too, and `QualifyMatrix` of a matrix
 with no such manifest is an error, never qualified (`TestTrain_ZeroMatrixRowIsNeverQualified`).
 
@@ -246,10 +251,19 @@ refuses a nil required dependency.
     configuration no train ran as its exact one, one feature alone, say, is never qualified (PIP-5).
 14. **Expand before contract (PIP-9).** `AssignContractTrain` assigns the next sequence after every finished or running train, only when
     the expand merge is contained in a qualified train; otherwise the merge is queued, the next train carries it, and the error is
-    `ErrExpandNotQualified` (also while the merge is in a running train). The assignment is idempotent by change, and is made again if its
-    train turned out to be skipped, aborted, **or a probe or a replacement** (a train of a recovery holds no change, and is no evidence of
-    an expand: a replacement does not resolve a queued merge, and `ExpandEvidence` and `qualifiedTrainRow` refuse it). A train that starts checks that an assignment for it names a strictly earlier, qualified
-    expand train, or aborts (`both-phases`). `ExpandEvidence` is the earliest **qualified** train that contains the merge.
+    `ErrExpandNotQualified` (also while the merge is in a running train). A probe or a replacement is no evidence of an expand (a train of a
+    recovery holds no change, and a replacement does not resolve a queued merge). A train that starts checks that an assignment for it names a
+    strictly earlier, qualified expand train, or aborts (`both-phases`). `ExpandEvidence` is the train in the merge's durable expand row (a resolved queue entry with no row is `ErrCorrupt` there too);
+    failing that, the oldest qualified index train that contains the merge, which is then bound for good (the first hit is the answer from
+    then on, however many trains qualify after it). Every path loads the train through `loadTrain` and proves ancestry against the exact
+    manifest's source, outside any transaction. A false ancestry answer for the train in the row is `ErrExpandUnproven`, which is retryable and
+    leaves the row as it is; a row that disagrees with its train is `ErrCorrupt`. The schedule's assignment list and resolved merges are never
+    evidence: a resolved queue entry with no expand row is `ErrCorrupt`. Assignments are durable per change (the assign row) and audited
+    (`contract-train-assigned`, with the manifest, and `replaced_train` for a reassignment). A standing assignment never moves to another
+    expand merge; one that no longer stands (its train was skipped or aborted, or is a probe or a replacement) is assigned again, to a train
+    of its own, with `replaced_train` in the record. An assignment is refused (`ErrCorrupt`) when the schedule is
+    behind its trains (the row after its `Seq` exists), or when the expand train is above it, so a restored older schedule never assigns the
+    expand train itself or a train that already ran.
 15. **Labels are per feature (FLG-3).** Each member issue carries exactly one of `lightsout:union-running`, `-qualified` or `-blocked`. A
     blocked train labels every feature blocked; a qualified train labels `-qualified` only the features it qualified and clears the label
     of the others, so the label always agrees with `SwitchQualification`. A skipped or newly aborted train sets no label. An aborted
@@ -298,6 +312,18 @@ subject of each repository whose `After` has passed or that has no schedule row 
 
 ## Residuals and owners
 
+- **PIP-9 bindings.** "Earliest" means first durably bound: the expand row keeps the train that first resolved or answered for the merge.
+  `phasesHold` reads only the assignment list cache, so evictions past 256 and a REC-4 rebuild (`freshSchedule`) skip its recheck at train
+  start (follow-up WI-26ha). Recovery's `readTrainRow` paths and the index copies of `row.Candidate` are still unbound to their manifests (WI-27c, #191). Renaming
+  `cfg.Forge` while train rows are stored stops the line (`train-row-damaged`), which is intended. There is no repair API: an operator
+  deletes a corrupt `expand` or `assign` row with store tooling. Deleting an expand row also requires deleting every assign row whose `expand_merge` is that merge: `existing` refuses an assign row whose
+  expand row is missing or names another train, so a rebind would otherwise leave those changes permanently `ErrCorrupt`. Those changes are then
+  assigned again from scratch, with a new `contract-train-assigned` record and no `replaced_train`. The operator must first check that the deleted
+  assignments' contract trains have not already run with the change. Expand rows grow one per merge and assign rows one per change, like `qual` rows.
+  Assignments and resolved queue entries written before WI-26h have no assign or expand row and are not migrated: a list-only assignment is
+  assigned again, and a resolved entry whose train left the index is `ErrCorrupt`. That is acceptable because no production code wired
+  `internal/union` before WI-26h, so no such state exists. Binding an expand row is not audited (WI-26hb), and `ExpandEvidence` does not tie
+  `mergeSHA` to the expand record (WI-26hc, required before it is wired to untrusted input).
 - **The envelope digest is unkeyed.** It detects damage and a partial edit of a manifest row, not an attacker who can rewrite the manifest
   row, the train row and the digest together. Closing that needs a key the store does not hold (a signature by the factory) and is not in v1.
 - **The calendar reading.** "Working days" is Monday to Friday in UTC for an interval of a day or more. WI-26c: the user confirms it (time

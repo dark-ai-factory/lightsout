@@ -27,6 +27,8 @@ import (
 //	manifest row    manifest:<repohex>:<64 hex digits of the manifest ID>
 //	qualified row   qual:<repohex>:<64 hex digits of the manifest ID>   (written once, with the train that qualified it)
 //	feature row     feat:<repohex>:<hex SHA-256 of the feature node>   (the latest finished train that carried it)
+//	expand row      expand:<repohex>:<expand merge commit>   (the train that first qualified the merge, written once)
+//	assign row      assign:<repohex>:<hex SHA-256 of the change ID>   (the contract train of a change)
 func repoHex(repo forge.RepoID) string {
 	sum := sha256.Sum256([]byte(repo))
 	return hex.EncodeToString(sum[:])
@@ -57,6 +59,17 @@ func qualRowID(repo forge.RepoID, id string) string {
 func featureRowID(repo forge.RepoID, node string) string {
 	sum := sha256.Sum256([]byte(node))
 	return "feat:" + repoHex(repo) + ":" + hex.EncodeToString(sum[:])
+}
+
+// expandRowID is the row of the train bound to an expand merge commit (40 or 64 hex digits).
+func expandRowID(repo forge.RepoID, merge string) string {
+	return "expand:" + repoHex(repo) + ":" + merge
+}
+
+// assignRowID is the row of the contract train assigned to a change.
+func assignRowID(repo forge.RepoID, change string) string {
+	sum := sha256.Sum256([]byte(change))
+	return "assign:" + repoHex(repo) + ":" + hex.EncodeToString(sum[:])
 }
 
 // ErrUnknownTrain means a train ID is not one of this repository's.

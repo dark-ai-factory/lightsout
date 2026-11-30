@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/nonswitch"
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/pgstore"
 )
@@ -262,5 +264,81 @@ func TestPG_JSONBRoundTripDecodesByteExact(t *testing.T) { // FLG-3
 	}
 	if feats, err := r.svc.TrainFeatures(t.Context(), r.repo, v.ID); err != nil || len(feats) != 2 {
 		t.Errorf("TrainFeatures = %v, %v", feats, err)
+	}
+}
+
+// TestPG_ConcurrentAssignmentsAgree races four assignments of one change: the schedule, the assign row and the expand
+// row are compared and put in one transaction, so they all get the same train and the change is recorded once (PIP-9).
+func TestPG_ConcurrentAssignmentsAgree(t *testing.T) { // PIP-9
+	r := pgRig(t)
+	r.pass(r.newFeature("a", "featA"), "run-a")
+	r.startTrain()
+	r.ci(allSuccess)
+	if v := r.finishTrain(); v.State != "qualified" {
+		t.Fatalf("state = %s", v.State)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var g errgroup.Group
+	trains := make([]string, 4)
+	for i := range trains {
+		g.Go(func() error {
+			return retried(t, func() error {
+				var err error
+				trains[i], err = r.svc.AssignContractTrain(ctx, r.repo, "contract-change", expandMerge)
+				return err
+			})
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	for _, train := range trains {
+		if train != trains[0] || train != trainID(r, 2) {
+			t.Fatalf("trains = %v, want one train for all", trains)
+		}
+	}
+	for _, id := range []string{assignRowOf(r, "contract-change"), expandRowOf(r, expandMerge)} {
+		if row, ok := r.rowRaw(id); !ok || row.Version != 1 {
+			t.Errorf("row %s = version %d, exists %v, want one write", id, row.Version, ok)
+		}
+	}
+	if n := len(r.audits("contract-train-assigned")); n != 1 {
+		t.Errorf("audit records = %d, want 1", n)
+	}
+}
+
+// TestPG_ConcurrentExpandEvidenceAgree races eight first hits of one unbound merge: the expand row is created once,
+// the others read it, and every caller gets the same train (PIP-9).
+func TestPG_ConcurrentExpandEvidenceAgree(t *testing.T) { // PIP-9
+	r := pgRig(t)
+	r.pass(r.newFeature("a", "featA"), "run-a")
+	r.startTrain()
+	r.ci(allSuccess)
+	v1 := r.finishTrain()
+	if v1.State != "qualified" {
+		t.Fatalf("state = %s", v1.State)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var g errgroup.Group
+	trains := make([]string, 8)
+	for i := range trains {
+		g.Go(func() error {
+			ev, err := r.svc.ExpandEvidence(ctx, r.repo, nonswitch.Record{Change: "e", PR: 1}, expandMerge)
+			trains[i] = ev.Train
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	for _, train := range trains {
+		if train != v1.ID {
+			t.Fatalf("trains = %v, want all %s", trains, v1.ID)
+		}
+	}
+	if row, ok := r.rowRaw(expandRowOf(r, expandMerge)); !ok || row.Version != 1 {
+		t.Errorf("expand row = version %d, exists %v, want one write", row.Version, ok)
 	}
 }

@@ -118,7 +118,7 @@ func TestUpgrade_PreWI27QualifiedThenFailure(t *testing.T) { // REC-2, REC-4
 		writeUpgradeFixture(t)
 	}
 	r := newRig(t)
-	r.newFeature("a", "featA") // the feature the fixture's train carried: the same node and number
+	fa := r.newFeature("a", "featA") // the feature the fixture's train carried: the same node and number
 	loadUpgradeFixture(t, r)
 	if s := r.sched(); s.Epoch != "" || s.LastEligible != nil || len(s.Finished) != 1 || s.Finished[0].Verdict != "qualified" {
 		t.Fatalf("the fixture's schedule = %+v", s)
@@ -126,6 +126,9 @@ func TestUpgrade_PreWI27QualifiedThenFailure(t *testing.T) { // REC-2, REC-4
 	base := r.train(1)
 	if q, qerr := r.svc.Qualified(t.Context(), r.repo, base.Legs["exact"]); qerr != nil || !q {
 		t.Fatalf("the old qualified train reads as %v, %v", q, qerr)
+	}
+	if sq, serr := r.svc.SwitchQualification(t.Context(), r.repo, fa.issue.NodeID); serr != nil || sq.Status != "union-qualified" || sq.ManifestID != base.Legs["exact"] {
+		t.Fatalf("the old feature reads as %+v, %v", sq, serr)
 	}
 	// A new feature, a failing train: release defaults fail definitely.
 	b := r.newFeature("b", "featB")

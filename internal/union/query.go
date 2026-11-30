@@ -15,26 +15,12 @@ import (
 	"github.com/elliott-davis/lightsout/internal/switches"
 )
 
-// exactOf reads and decodes the exact manifest row of a finished train, and returns its ID. It is read again from
-// the row, never taken from the schedule's index alone: a damaged row is an error (FLG-3).
-func (s *Service) exactOf(ctx context.Context, repo forge.RepoID, fin finishedEntry) (string, error) {
-	var id string
-	err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
-		m, merr := readManifest(ctx, tx, repo, fin.Exact)
-		if merr != nil {
-			return merr
-		}
-		id = m.ID()
-		return nil
-	})
-	return id, err
-}
-
 // Qualified reports whether the manifest was the exact configuration of a qualified train (PIP-5). Only an exact
 // manifest counts: a configuration that no train tested, such as one feature alone when only the mix was run, is
 // not qualified. It is read from the durable row of the manifest, written by the train that qualified it, and
-// checked against that train's row and the manifest row, which are read and decoded again: the answer does not
-// depend on the schedule's index of finished trains (FLG-3). It is a historical fact about a finished train: it does
+// checked against that train's row, loaded again through [Service.loadTrain]: the manifest is checked against the
+// train's envelope digest, candidate and policy, and the answer does not depend on the schedule's index of finished
+// trains (FLG-3). It is a historical fact about a finished train: it does
 // not recheck the active policy revision or the current Acceptance run, so any activation path (PIP-6) must recheck the
 // pinned inputs at execution time (PIP-14, SEC-10).
 func (s *Service) Qualified(ctx context.Context, repo forge.RepoID, manifestID string) (bool, error) {
@@ -51,18 +37,14 @@ func (s *Service) Qualified(ctx context.Context, repo forge.RepoID, manifestID s
 		if derr := decodeStrict(held.row.Payload, &q); derr != nil || q.V != payloadVersion || q.Manifest != manifestID || q.Seq < 1 {
 			return fmt.Errorf("%w: row %s is damaged", ErrCorrupt, held.row.ID)
 		}
-		row, err := s.loadTrainRow(ctx, tx, repo, q.Seq)
+		lt, err := s.loadTrain(ctx, tx, repo, q.Seq)
 		if err != nil {
 			return err
 		}
-		if row.State != stateQualified || row.Legs["exact"] != manifestID {
+		if lt.row.State != stateQualified || !lt.hasMatrix || lt.row.Legs["exact"] != manifestID || lt.matrix.Exact().ID() != manifestID {
 			return fmt.Errorf("%w: train %d is not the qualified train of manifest %s", ErrCorrupt, q.Seq, manifestID)
 		}
-		m, err := readManifest(ctx, tx, repo, manifestID)
-		if err != nil {
-			return err
-		}
-		ok = m.ID() == manifestID
+		ok = true
 		return nil
 	})
 	return ok, err
@@ -72,7 +54,8 @@ func (s *Service) Qualified(ctx context.Context, repo forge.RepoID, manifestID s
 // feature (FLG-3, PIP-5): union-qualified with the exact manifest when that train qualified the feature, or
 // union-blocked when it was blocked. A feature no train carried, or one a qualified train carried but did not qualify
 // (no qualified leg set its switch on, or its Acceptance no longer stood), has no Union qualification: the zero value,
-// which is "none". It is read from the feature's durable row and the train row, not from the schedule's index. Like
+// which is "none". It is read from the feature's durable row and the train, loaded through [Service.loadTrain] (the
+// manifests are checked against the train's envelope digest, candidate and policy), not from the schedule's index. Like
 // [Service.Qualified] it is a historical fact about a finished train and does not recheck the active policy revision or
 // the current Acceptance run: any activation path (PIP-6) must recheck the pinned inputs at execution time (PIP-14,
 // SEC-10).
@@ -90,10 +73,11 @@ func (s *Service) SwitchQualification(ctx context.Context, repo forge.RepoID, no
 		if derr := decodeStrict(held.row.Payload, &fr); derr != nil || fr.V != payloadVersion || fr.Node != node || fr.Seq < 1 {
 			return fmt.Errorf("%w: row %s is damaged", ErrCorrupt, held.row.ID)
 		}
-		row, err := s.loadTrainRow(ctx, tx, repo, fr.Seq)
+		lt, err := s.loadTrain(ctx, tx, repo, fr.Seq)
 		if err != nil {
 			return err
 		}
+		row := lt.row
 		i := slices.IndexFunc(row.Features, func(f trainFeature) bool { return f.Node == node })
 		if i < 0 || row.State != fr.Verdict || row.Features[i].RunID != fr.RunID || fr.Qualified != slices.Contains(row.QualifiedFeatures, node) {
 			return fmt.Errorf("%w: train %d does not agree with the row of the feature it carried", ErrCorrupt, fr.Seq)
@@ -107,11 +91,10 @@ func (s *Service) SwitchQualification(ctx context.Context, repo forge.RepoID, no
 		case row.State != stateBlocked:
 			return fmt.Errorf("%w: train %d has unexpected verdict %q", ErrCorrupt, fr.Seq, row.State)
 		}
-		m, err := readManifest(ctx, tx, repo, row.Legs["exact"])
-		if err != nil {
-			return err
+		if !lt.hasMatrix {
+			return fmt.Errorf("%w: train %d has no matrix", ErrCorrupt, fr.Seq)
 		}
-		out = switches.Qualification{Status: status, AcceptanceRun: fr.RunID, ManifestID: m.ID()}
+		out = switches.Qualification{Status: status, AcceptanceRun: fr.RunID, ManifestID: lt.matrix.Exact().ID()}
 		return nil
 	})
 	return out, err

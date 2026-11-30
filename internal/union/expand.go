@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/nonswitch"
 	"github.com/elliott-davis/lightsout/internal/store"
@@ -21,35 +22,140 @@ var (
 	ErrExpandNotQualified = errors.New("union: the expand merge is not in a qualified train")
 	// ErrExpandFull means [Config.MaxExpand] expand merges are already waiting.
 	ErrExpandFull = errors.New("union: the expand queue is full")
+	// ErrExpandUnproven means the forge does not confirm that the train bound to the expand merge contains it. It is
+	// retryable and is not [ErrCorrupt]: the answer may be a lagging forge, so the bound row is kept as it is.
+	ErrExpandUnproven = errors.New("union: the forge does not confirm that the expand train contains the merge")
 )
+
+// errExpandBound is the internal signal that an expand row appeared since it was read: the lookup runs again, and the
+// stored row wins.
+var errExpandBound = errors.New("union: the expand merge was bound meanwhile")
 
 // maxAssignTries is how often an assignment is tried again when the schedule moved under it.
 const maxAssignTries = 3
 
-// qualifiedTrainOf finds the earliest finished qualified train, oldest first, whose candidate contains the commit.
-// It asks the ancestry port, so it must run outside a transaction.
-func (s *Service) qualifiedTrainOf(ctx context.Context, repo forge.RepoID, sched scheduleRow, merge string) (finishedEntry, bool, error) {
+// expandHit is a qualified train that contains an expand merge, as loaded from its train row.
+type expandHit struct {
+	train  string
+	seq    int
+	exact  string
+	source string
+}
+
+// qualifiedExpandAt loads the train of the sequence number in its own transaction. A train that did not qualify, or a
+// probe or a replacement, is no evidence of an expand: only a train of the queue's own work is. Damage is an error.
+func (s *Service) qualifiedExpandAt(ctx context.Context, repo forge.RepoID, seq int) (expandHit, bool, error) {
+	var lt loadedTrain
+	if err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		var gerr error
+		lt, gerr = s.loadTrain(ctx, tx, repo, seq)
+		return gerr
+	}); err != nil {
+		return expandHit{}, false, err
+	}
+	if lt.row.State != stateQualified || lt.row.Kind != "" {
+		return expandHit{}, false, nil
+	}
+	if !lt.hasMatrix {
+		return expandHit{}, false, fmt.Errorf("%w: train %d has no matrix", ErrCorrupt, seq)
+	}
+	exact := lt.matrix.Exact()
+	return expandHit{train: lt.row.ID, seq: seq, exact: exact.ID(), source: exact.Source()}, true, nil
+}
+
+// readExpandRow reads and validates the expand row of a merge. A row that does not decode strictly, or does not name
+// the merge, a train of this repository and a manifest ID, is [ErrCorrupt].
+func (s *Service) readExpandRow(ctx context.Context, tx store.Txn, repo forge.RepoID, merge string) (expandRow, heldRow, bool, error) {
+	h, err := getRow(ctx, tx, expandRowID(repo, merge))
+	if err != nil || !h.exists {
+		return expandRow{}, h, false, err
+	}
+	var row expandRow
+	if derr := decodeStrict(h.row.Payload, &row); derr != nil || row.V != payloadVersion || row.Merge != merge || row.Seq < 1 ||
+		row.Train != trainName(repo, row.Seq) || !sha256Ref.MatchString(row.Manifest) {
+		return expandRow{}, h, false, fmt.Errorf("%w: row %s is damaged", ErrCorrupt, h.row.ID)
+	}
+	return row, h, true, nil
+}
+
+// expandOf finds the qualified train that contains the expand merge. The merge's durable row comes first: its train is
+// loaded, and the forge must confirm that it contains the merge, or the answer is [ErrExpandUnproven]. With no row, the
+// index is asked, oldest first, and the train it names is loaded again by sequence number. fromRow says the hit is the
+// stored row's. The ancestry port is never called inside a transaction.
+func (s *Service) expandOf(ctx context.Context, repo forge.RepoID, sched scheduleRow, merge string) (hit expandHit, found, fromRow bool, err error) {
+	var row expandRow
+	var bound bool
+	if terr := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		var gerr error
+		row, _, bound, gerr = s.readExpandRow(ctx, tx, repo, merge)
+		return gerr
+	}); terr != nil {
+		return expandHit{}, false, false, terr
+	}
+	if bound {
+		hit, found, err = s.qualifiedExpandAt(ctx, repo, row.Seq)
+		if err != nil {
+			return expandHit{}, false, false, err
+		}
+		if !found || hit.exact != row.Manifest {
+			return expandHit{}, false, false, fmt.Errorf("%w: the expand row of %s does not agree with train %d", ErrCorrupt, merge, row.Seq)
+		}
+		ok, aerr := s.d.Ancestry.Contains(ctx, repo, merge, hit.source)
+		if aerr != nil {
+			return expandHit{}, false, false, fmt.Errorf("check the ancestry of an expand merge: %w", aerr)
+		}
+		if !ok {
+			return expandHit{}, false, false, ErrExpandUnproven
+		}
+		return hit, true, true, nil
+	}
 	for i := range sched.Finished {
 		f := &sched.Finished[i]
 		if f.Verdict != stateQualified || f.Kind != "" {
 			continue
 		}
-		ok, err := s.d.Ancestry.Contains(ctx, repo, merge, f.Candidate)
+		ok, aerr := s.d.Ancestry.Contains(ctx, repo, merge, f.Candidate)
+		if aerr != nil {
+			return expandHit{}, false, false, fmt.Errorf("check the ancestry of an expand merge: %w", aerr)
+		}
+		if !ok {
+			continue
+		}
+		hit, found, err = s.qualifiedExpandAt(ctx, repo, f.Seq)
 		if err != nil {
-			return finishedEntry{}, false, fmt.Errorf("check the ancestry of an expand merge: %w", err)
+			return expandHit{}, false, false, err
+		}
+		if !found || hit.source != f.Candidate {
+			return expandHit{}, false, false, fmt.Errorf("%w: the index entry of train %d does not agree with its row", ErrCorrupt, f.Seq)
+		}
+		return hit, true, false, nil
+	}
+	return expandHit{}, false, false, nil
+}
+
+// persistExpand binds the merge to the train of the hit, once. A row that is already there wins: the caller runs the
+// lookup again.
+func (s *Service) persistExpand(ctx context.Context, repo forge.RepoID, merge string, hit expandHit) (expandHit, error) {
+	err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		_, held, ok, gerr := s.readExpandRow(ctx, tx, repo, merge)
+		if gerr != nil {
+			return gerr
 		}
 		if ok {
-			return *f, true, nil
+			return errExpandBound
 		}
-	}
-	return finishedEntry{}, false, nil
+		return putRow(ctx, tx, expandRowID(repo, merge), repo, expandRow{V: payloadVersion, Merge: merge, Seq: hit.seq, Train: hit.train, Manifest: hit.exact}, held)
+	})
+	return hit, err
 }
 
 // AssignContractTrain assigns the contract-phase change to a train strictly later than the qualified train that
 // contains its expand merge (PIP-9). It returns the train's ID. The assignment is the next sequence number after every
-// train, finished or running, so no train holds both phases; it is recorded and idempotent by change. When the expand
-// merge is not in a qualified train yet, including while it is in a running one, the merge is queued for the next
-// train and the error is [ErrExpandNotQualified].
+// train, finished or running, so no train holds both phases. It is durable and idempotent by change: the assign row
+// is authoritative, and the schedule's list is a cache. A standing assignment never moves to another expand merge; one
+// that no longer stands (its train was skipped or aborted, or is a probe or a replacement) is assigned again. Each
+// assignment is audited. When the expand merge is not in a qualified train yet, including while it is in a running
+// one, the merge is queued for the next train and the error is [ErrExpandNotQualified].
 func (s *Service) AssignContractTrain(ctx context.Context, repo forge.RepoID, change, expandMergeSHA string) (string, error) {
 	if !validID(change) || !commitSHA.MatchString(expandMergeSHA) {
 		return "", errors.New("union: a change ID and a full expand merge commit are required")
@@ -64,106 +170,230 @@ func (s *Service) AssignContractTrain(ctx context.Context, repo forge.RepoID, ch
 }
 
 func (s *Service) assignOnce(ctx context.Context, repo forge.RepoID, change, merge string) (string, error) {
-	var held heldRow
+	var held, assignHeld heldRow
 	var sched scheduleRow
+	var a assignRow
+	var haveAssign bool
 	err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
 		var gerr error
 		if held, gerr = getRow(ctx, tx, scheduleRowID(repo)); gerr != nil {
 			return gerr
 		}
-		sched, gerr = s.decodeSchedule(held, repo)
-		return gerr
+		if sched, gerr = s.decodeSchedule(held, repo); gerr != nil {
+			return gerr
+		}
+		if rerr := s.refuseRewound(ctx, tx, repo, sched); rerr != nil {
+			return rerr
+		}
+		if assignHeld, gerr = getRow(ctx, tx, assignRowID(repo, change)); gerr != nil {
+			return gerr
+		}
+		if assignHeld.exists {
+			if derr := decodeStrict(assignHeld.row.Payload, &a); derr != nil {
+				return fmt.Errorf("%w: row %s: %w", ErrCorrupt, assignHeld.row.ID, derr)
+			}
+			haveAssign = true
+		}
+		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	if train, ok, aerr := s.existing(ctx, repo, sched, change, merge); aerr != nil || ok {
-		return train, aerr
+	train, stands, old, err := s.existing(ctx, repo, sched, change, merge, a, haveAssign)
+	if err != nil || stands {
+		return train, err
 	}
-	expand, found, err := s.expandTrain(ctx, repo, sched, change, merge)
+	hit, found, _, err := s.expandOf(ctx, repo, sched, merge)
 	if err != nil {
 		return "", err
 	}
 	if !found {
+		// The re-read that resolved the entry wrote the expand row in the same transaction: a resolved entry with no
+		// row is damage, not a merge still waiting.
+		if sched.resolvedExpand(merge) {
+			return "", fmt.Errorf("%w: the expand queue resolved %s but its expand row is missing", ErrCorrupt, merge)
+		}
 		return "", s.queueExpand(ctx, repo, sched, held, change, merge)
 	}
-	train := trainName(repo, sched.Seq+1)
-	rec := assignment{Change: change, ExpandMerge: merge, ExpandTrain: expand.ID, Train: train}
-	sched.ContractAssignments = slices.DeleteFunc(sched.ContractAssignments, func(a assignment) bool { return a.Change == change })
-	sched.ContractAssignments = append(sched.ContractAssignments, rec)
-	if n := len(sched.ContractAssignments) - MaxAssignments; n > 0 {
-		sched.ContractAssignments = slices.Clone(sched.ContractAssignments[n:])
+	rec := assignRow{V: payloadVersion, Change: change, ExpandMerge: merge, ExpandTrain: hit.train, Train: trainName(repo, sched.Seq+1)}
+	replaced := ""
+	if old != nil {
+		replaced = old.Train
 	}
-	sched.ExpandPending = slices.DeleteFunc(sched.ExpandPending, func(e expandEntry) bool { return e.Change == change && e.ExpandMerge == merge })
-	if werr := s.writeSchedule(ctx, repo, sched, held); werr != nil {
+	if werr := s.writeAssignment(ctx, repo, sched, held, assignHeld, rec, hit, replaced); werr != nil {
 		return "", werr
 	}
-	return train, nil
+	return rec.Train, nil
 }
 
-// existing returns the change's recorded assignment when it still stands: its train is still to come, or ran. One that
-// was skipped or aborted can never hold the change, so the change is assigned again.
-func (s *Service) existing(ctx context.Context, repo forge.RepoID, sched scheduleRow, change, merge string) (string, bool, error) {
-	i := slices.IndexFunc(sched.ContractAssignments, func(a assignment) bool { return a.Change == change })
-	if i < 0 {
-		return "", false, nil
-	}
-	a := sched.ContractAssignments[i]
-	if a.ExpandMerge != merge {
-		return "", false, errors.New("union: the change is assigned for another expand merge")
-	}
-	seq, ok := seqOf(repo, a.Train)
-	if !ok {
-		return "", false, nil
-	}
-	if seq > sched.Seq {
-		return a.Train, true, nil
-	}
-	row, err := s.readTrainRow(ctx, repo, seq)
+// refuseRewound is [ErrCorrupt] when the schedule is behind its trains: the train after its Seq has a row, which is the
+// condition the re-read detects as a rewind. An assignment made from such a schedule could name a train that already
+// ran, or the expand train itself (PIP-9, SEC-11).
+func (s *Service) refuseRewound(ctx context.Context, tx store.Txn, repo forge.RepoID, sched scheduleRow) error {
+	next, err := getRow(ctx, tx, trainRowID(repo, sched.Seq+1))
 	if err != nil {
-		return "", false, err
+		return err
 	}
-	// A probe or a replacement does not hold the change either: it is assigned again, to a train of its own.
-	return a.Train, row.State != stateSkipped && row.State != stateAborted && row.Kind == "", nil
+	if next.exists {
+		return fmt.Errorf("%w: the schedule is at train %d, but train %d exists", ErrCorrupt, sched.Seq, sched.Seq+1)
+	}
+	return nil
 }
 
-// expandTrain finds the qualified train that contains the expand merge: the index, oldest first, then the queue entry
-// a train resolved when the index no longer reaches it. A resolved entry is checked against its train row, read by
-// sequence number: the index is a cache and the train may be gone from it.
-func (s *Service) expandTrain(ctx context.Context, repo forge.RepoID, sched scheduleRow, change, merge string) (finishedEntry, bool, error) {
-	fin, found, err := s.qualifiedTrainOf(ctx, repo, sched, merge)
-	if err != nil || found {
-		return fin, found, err
-	}
-	for i := range sched.ExpandPending {
-		e := &sched.ExpandPending[i]
-		if e.Change != change || e.ExpandMerge != merge || e.Train == "" {
-			continue
-		}
-		if fin, found, err = s.qualifiedTrainRow(ctx, repo, e.Train); err != nil || found {
-			return fin, found, err
-		}
-	}
-	return finishedEntry{}, false, nil
-}
-
-// qualifiedTrainRow reads the train row of a train ID and returns it as a finished entry when the train qualified.
-func (s *Service) qualifiedTrainRow(ctx context.Context, repo forge.RepoID, train string) (finishedEntry, bool, error) {
-	seq, ok := seqOf(repo, train)
+// existing validates the change's assign row and says whether it still stands: its train is still to come, or ran as
+// a train of the queue's own work. One that was skipped or aborted can never hold the change, nor can a probe or a
+// replacement: the change is assigned again, and old is the assignment it replaces. Without a row the change has no
+// assignment: the schedule's list is a cache and is not asked. The expand train is loaded and must still agree with the
+// expand row (qualified, of the queue's own work, same manifest). Ancestry is not asked here: it was proven when the
+// assignment was written.
+func (s *Service) existing(ctx context.Context, repo forge.RepoID, sched scheduleRow, change, merge string, a assignRow, ok bool) (train string, stands bool, old *assignRow, err error) {
 	if !ok {
-		return finishedEntry{}, false, fmt.Errorf("%w: %q", ErrUnknownTrain, train)
+		return "", false, nil, nil
 	}
-	var row trainRow
-	err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+	bad := func(what string) error {
+		return fmt.Errorf("%w: the assign row of %s has %s", ErrCorrupt, change, what)
+	}
+	seq, tok := seqOf(repo, a.Train)
+	eseq, eok := seqOf(repo, a.ExpandTrain)
+	switch {
+	case a.V != payloadVersion || a.Change != change:
+		return "", false, nil, bad("the wrong version or change")
+	case !commitSHA.MatchString(a.ExpandMerge):
+		return "", false, nil, bad("a bad expand merge")
+	case !tok || !eok:
+		return "", false, nil, bad("a bad train ID")
+	case eseq >= seq:
+		return "", false, nil, bad("an expand train that is not before the contract train")
+	}
+	var er expandRow
+	var found bool
+	if terr := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
 		var gerr error
-		row, gerr = s.loadTrainRow(ctx, tx, repo, seq)
+		er, _, found, gerr = s.readExpandRow(ctx, tx, repo, a.ExpandMerge)
 		return gerr
-	})
-	if err != nil || row.State != stateQualified || row.Kind != "" {
-		// A probe or a replacement is no evidence of an expand: only a train of the queue's own work is.
-		return finishedEntry{}, false, err
+	}); terr != nil {
+		return "", false, nil, terr
 	}
-	return finishedEntry{ID: row.ID, Seq: row.Seq, Candidate: row.Candidate.SHA, Verdict: row.State, Exact: row.Legs["exact"]}, true, nil
+	if !found || er.Train != a.ExpandTrain {
+		return "", false, nil, bad("an expand train that its expand row does not confirm")
+	}
+	// The expand train is loaded and checked against the row, so a damaged, blocked, probe or replacement train is
+	// refused here too (SEC-11). Ancestry is not asked: it was proven when the assignment was written.
+	hit, hfound, herr := s.qualifiedExpandAt(ctx, repo, er.Seq)
+	if herr != nil {
+		return "", false, nil, herr
+	}
+	if !hfound || hit.train != er.Train || hit.exact != er.Manifest {
+		return "", false, nil, bad("an expand train that does not agree with its expand row")
+	}
+	if seq > sched.Seq+1 {
+		return "", false, nil, bad("a contract train beyond the next train")
+	}
+	stands = seq > sched.Seq
+	if !stands {
+		var lt loadedTrain
+		if terr := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+			var gerr error
+			lt, gerr = s.loadTrain(ctx, tx, repo, seq)
+			return gerr
+		}); terr != nil {
+			return "", false, nil, terr
+		}
+		stands = lt.row.State != stateSkipped && lt.row.State != stateAborted && lt.row.Kind == ""
+	}
+	if !stands {
+		return "", false, &a, nil
+	}
+	if a.ExpandMerge != merge {
+		return "", false, nil, errors.New("union: the change is assigned for another expand merge")
+	}
+	return a.Train, true, nil, nil
+}
+
+// writeAssignment writes the assignment in one transaction, if the schedule and the assign row are still as read: the
+// expand row if it is absent, the schedule's caches, the assign row and the audit record, last.
+func (s *Service) writeAssignment(ctx context.Context, repo forge.RepoID, sched scheduleRow, schedHeld, assignHeld heldRow, rec assignRow, hit expandHit, replaced string) error {
+	seq, tok := seqOf(repo, rec.Train)
+	eseq, eok := seqOf(repo, rec.ExpandTrain)
+	if !tok || !eok || eseq >= seq {
+		return fmt.Errorf("%w: the assignment of %s names bad trains", ErrCorrupt, rec.Change)
+	}
+	return s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		cur, err := getRow(ctx, tx, scheduleRowID(repo))
+		if err != nil {
+			return err
+		}
+		curAssign, err := getRow(ctx, tx, assignRowID(repo, rec.Change))
+		if err != nil {
+			return err
+		}
+		if cur.version() != schedHeld.version() || curAssign.version() != assignHeld.version() {
+			return fmt.Errorf("%w: the union schedule or the assignment moved since it was read", store.ErrConflict)
+		}
+		if rerr := s.refuseRewound(ctx, tx, repo, sched); rerr != nil {
+			return rerr
+		}
+		if hit.seq > sched.Seq {
+			return fmt.Errorf("%w: the expand train %d is beyond the schedule at %d", ErrCorrupt, hit.seq, sched.Seq)
+		}
+		er, eheld, ok, err := s.readExpandRow(ctx, tx, repo, rec.ExpandMerge)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !ok:
+			row := expandRow{V: payloadVersion, Merge: rec.ExpandMerge, Seq: hit.seq, Train: hit.train, Manifest: hit.exact}
+			if perr := putRow(ctx, tx, expandRowID(repo, rec.ExpandMerge), repo, row, eheld); perr != nil {
+				return perr
+			}
+		case er.Seq != hit.seq:
+			return fmt.Errorf("%w: the expand merge was bound to another train meanwhile", store.ErrConflict)
+		case er.Manifest != hit.exact:
+			return fmt.Errorf("%w: the expand row of %s does not agree with train %d", ErrCorrupt, rec.ExpandMerge, hit.seq)
+		}
+		sched.ContractAssignments = slices.DeleteFunc(sched.ContractAssignments, func(a assignment) bool { return a.Change == rec.Change })
+		sched.ContractAssignments = append(sched.ContractAssignments, assignment{
+			Change: rec.Change, ExpandMerge: rec.ExpandMerge, ExpandTrain: rec.ExpandTrain, Train: rec.Train,
+		})
+		if n := len(sched.ContractAssignments) - MaxAssignments; n > 0 {
+			sched.ContractAssignments = slices.Clone(sched.ContractAssignments[n:])
+		}
+		sched.ExpandPending = slices.DeleteFunc(sched.ExpandPending, func(e expandEntry) bool {
+			return e.Change == rec.Change && e.ExpandMerge == rec.ExpandMerge
+		})
+		sched.normalize()
+		sched.V = payloadVersion
+		if perr := putRow(ctx, tx, scheduleRowID(repo), repo, sched, cur); perr != nil {
+			return perr
+		}
+		if perr := putRow(ctx, tx, assignRowID(repo, rec.Change), repo, rec, curAssign); perr != nil {
+			return perr
+		}
+		return s.appendAssigned(ctx, tx, repo, rec, hit.exact, replaced)
+	})
+}
+
+// appendAssigned appends the audit record of an assignment.
+func (s *Service) appendAssigned(ctx context.Context, tx store.Txn, repo forge.RepoID, rec assignRow, manifest, replaced string) error {
+	attrs := map[string]string{
+		"change": rec.Change, "expand_merge": rec.ExpandMerge, "expand_train": rec.ExpandTrain, attrTrain: rec.Train, "manifest": manifest,
+	}
+	if replaced != "" {
+		attrs["replaced_train"] = replaced
+	}
+	record := audit.Record{
+		Actor:           s.actor(),
+		TemplateVersion: s.cfg.BuildVersion,
+		Subject:         audit.Subject{Kind: audit.SubjectTrain, Repo: string(repo), ID: "contract:" + rec.Change},
+		Action:          audit.ActionStateTransition,
+		Target:          "contract-train-assigned",
+		Outcome:         "ok",
+		Attrs:           attrs,
+	}
+	if _, err := tx.Append(ctx, record); err != nil {
+		return fmt.Errorf("append union record: %w", err)
+	}
+	return nil
 }
 
 // queueExpand queues the expand merge for the next train, once, and says it is not qualified yet.
@@ -209,48 +439,55 @@ func (s *Service) writeSchedule(ctx context.Context, repo forge.RepoID, sched sc
 	})
 }
 
-// ExpandEvidence is the lookup nonswitch needs for a contract-phase change (PIP-9): the earliest qualified train
-// that contains the expand change's merge, and the manifest that train qualified. A blocked train that contains the
-// merge is not evidence. With none, Train is empty, and nonswitch stays pending.
+// ExpandEvidence is the lookup nonswitch needs for a contract-phase change (PIP-9): the qualified train that contains
+// the expand change's merge, and the manifest that train qualified. The train is the one in the merge's durable expand
+// row; failing that, the oldest qualified train of the index that contains it, which is then bound for good: the first
+// hit is the answer from then on, however many trains qualify after it and whatever the index still holds. Every path
+// loads the train through [Service.loadTrain] and asks the forge whether it contains the merge, at the manifest's
+// exact source. A bound train the forge does not confirm is [ErrExpandUnproven], which is retryable. A blocked train,
+// a probe or a replacement that contains the merge is not evidence. With none, Train is empty, and nonswitch stays pending.
 func (s *Service) ExpandEvidence(ctx context.Context, repo forge.RepoID, rec nonswitch.Record, mergeSHA string) (nonswitch.ExpandEvidence, error) {
 	ev := nonswitch.ExpandEvidence{Record: rec, MergeSHA: mergeSHA}
 	if !commitSHA.MatchString(mergeSHA) {
 		return ev, errors.New("union: a full expand merge commit is required")
 	}
-	var sched scheduleRow
-	if err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
-		held, gerr := getRow(ctx, tx, scheduleRowID(repo))
-		if gerr != nil {
+	for range maxAssignTries {
+		var sched scheduleRow
+		if err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+			held, gerr := getRow(ctx, tx, scheduleRowID(repo))
+			if gerr != nil {
+				return gerr
+			}
+			sched, gerr = s.decodeSchedule(held, repo)
 			return gerr
+		}); err != nil {
+			return ev, err
 		}
-		sched, gerr = s.decodeSchedule(held, repo)
-		return gerr
-	}); err != nil {
-		return ev, err
-	}
-	fin, found, err := s.qualifiedTrainOf(ctx, repo, sched, mergeSHA)
-	if err != nil {
-		return ev, err
-	}
-	// The index reaches the last [MaxFinished] trains. A merge a train resolved is found by its train row: through the
-	// queue while it waits, and through the contract assignment after.
-	for i := 0; err == nil && !found && i < len(sched.ExpandPending); i++ {
-		if e := &sched.ExpandPending[i]; e.ExpandMerge == mergeSHA && e.Train != "" {
-			fin, found, err = s.qualifiedTrainRow(ctx, repo, e.Train)
+		hit, found, fromRow, err := s.expandOf(ctx, repo, sched, mergeSHA)
+		if err != nil {
+			return ev, err
 		}
-	}
-	for i := 0; err == nil && !found && i < len(sched.ContractAssignments); i++ {
-		if a := &sched.ContractAssignments[i]; a.ExpandMerge == mergeSHA {
-			fin, found, err = s.qualifiedTrainRow(ctx, repo, a.ExpandTrain)
+		if !found {
+			if sched.resolvedExpand(mergeSHA) {
+				return ev, fmt.Errorf("%w: the expand queue resolved %s but its expand row is missing", ErrCorrupt, mergeSHA)
+			}
+			return ev, nil
 		}
+		if !fromRow {
+			if _, err = s.persistExpand(ctx, repo, mergeSHA, hit); errors.Is(err, errExpandBound) || errors.Is(err, store.ErrConflict) {
+				continue
+			} else if err != nil {
+				return ev, err
+			}
+		}
+		ev.Train, ev.Qualification, ev.Qualified = hit.train, hit.exact, true
+		return ev, nil
 	}
-	if err != nil || !found {
-		return ev, err
-	}
-	exact, err := s.exactOf(ctx, repo, fin)
-	if err != nil {
-		return ev, err
-	}
-	ev.Train, ev.Qualification, ev.Qualified = fin.ID, exact, true
-	return ev, nil
+	return ev, fmt.Errorf("bind an expand merge: %w", store.ErrConflict)
+}
+
+// resolvedExpand says whether the expand queue holds a resolved entry for the merge. The re-read that resolves an entry
+// writes the expand row in the same transaction, so a resolved entry with no row is damage (PIP-9).
+func (r *scheduleRow) resolvedExpand(merge string) bool {
+	return slices.ContainsFunc(r.ExpandPending, func(e expandEntry) bool { return e.ExpandMerge == merge && e.Train != "" })
 }

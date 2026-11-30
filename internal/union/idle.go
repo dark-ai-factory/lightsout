@@ -36,6 +36,7 @@ var (
 const (
 	attrReason   = "reason"
 	attrNode     = "node"
+	attrTrain    = "train"
 	attrNumber   = "number"
 	attrRecovery = "recovery"
 	attrRun      = "run"
@@ -689,7 +690,7 @@ func (r *reread) consumeRejected(ctx context.Context, t *trainRow, p *proposalEn
 	r.sched.Proposals = nonNilOf(slices.DeleteFunc(r.sched.Proposals, func(e proposalEntry) bool { return e.Ref == p.Ref }))
 	t.Rejections = rejectionsOf(mre)
 	t.Reasons = []string{reasonProposalRejected}
-	r.auditProposal("proposal-rejected", p.Ref, map[string]string{"train": t.ID, "rejections": strconv.Itoa(len(t.Rejections))})
+	r.auditProposal("proposal-rejected", p.Ref, map[string]string{attrTrain: t.ID, "rejections": strconv.Itoa(len(t.Rejections))})
 	return r.s.page(ctx, Page{Key: "union-page:proposal-rejected:" + repoHex(r.repo) + ":" + p.Ref, Repo: r.repo, Reason: ReasonProposalRejected})
 }
 

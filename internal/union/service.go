@@ -78,6 +78,8 @@ type reread struct {
 	// each of its features.
 	qualWrites []qualWrite
 	featWrites []featureRow
+	// expandWrites are the expand rows of the merges this re-read's qualified train resolved (PIP-9): put only if absent.
+	expandWrites []expandRow
 	// wake asks for another re-read of the train subject when the transaction commits: a train that just began has
 	// jobs to send.
 	wake   bool
@@ -499,7 +501,7 @@ func (r *reread) putRecovery(ctx context.Context, tx store.Txn) error {
 }
 
 // putFinishRows puts the durable rows of the train the re-read finished: the exact manifest of a qualified train, once,
-// and each feature's latest train.
+// the expand merges it resolved, once each, and each feature's latest train.
 func (r *reread) putFinishRows(ctx context.Context, tx store.Txn) error {
 	for _, w := range r.qualWrites {
 		held, err := getRow(ctx, tx, qualRowID(r.repo, w.manifest))
@@ -511,6 +513,18 @@ func (r *reread) putFinishRows(ctx context.Context, tx store.Txn) error {
 		}
 		q := qualRow{V: payloadVersion, Manifest: w.manifest, Seq: w.seq}
 		if perr := putRow(ctx, tx, qualRowID(r.repo, w.manifest), r.repo, q, held); perr != nil {
+			return perr
+		}
+	}
+	for _, w := range r.expandWrites {
+		held, err := getRow(ctx, tx, expandRowID(r.repo, w.Merge))
+		if err != nil {
+			return err
+		}
+		if held.exists {
+			continue // the first train bound to the merge keeps it
+		}
+		if perr := putRow(ctx, tx, expandRowID(r.repo, w.Merge), r.repo, w, held); perr != nil {
 			return perr
 		}
 	}

@@ -332,6 +332,29 @@ func (r *rig) tamper(id string, fn func(m jsonObject)) {
 	}
 }
 
+// plant stores a row with the payload, replacing the row of the ID if there is one.
+func (r *rig) plant(id string, payload any) {
+	r.t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	err = r.st.Tx(r.t.Context(), func(ctx context.Context, tx store.Txn) error {
+		row := store.Row{Kind: store.KindTrain, ID: id, Repo: string(r.repo), SchemaVersion: 1, Payload: raw}
+		var expect store.Version
+		if old, gerr := tx.Get(ctx, store.KindTrain, id); gerr == nil {
+			expect, row.CurrentRevision = old.Version, old.CurrentRevision
+		} else if !errors.Is(gerr, store.ErrNotFound) {
+			return gerr
+		}
+		_, perr := tx.Put(ctx, row, expect, row.CurrentRevision)
+		return perr
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 // jsonObject is a decoded JSON object the tamper functions edit; a wrong shape fails the test.
 type jsonObject struct {
 	t *testing.T
@@ -691,4 +714,197 @@ func TestTrain_PlanOfAnotherIssueLeavesFeatureOut(t *testing.T) { // SEC-10
 	if len(v.LeftOut) != 1 || v.LeftOut[0].Number != a.issue.Number || v.LeftOut[0].Reason != "plan-mismatch" {
 		t.Errorf("left out = %+v", v.LeftOut)
 	}
+}
+
+// manifestRowOf is the row of a manifest of the train.
+func manifestRowOf(r *rig, id string) string {
+	return "manifest:" + repoHex(r.repo) + ":" + strings.TrimPrefix(id, "sha256:")
+}
+
+func TestQuery_DamagedManifestIsCorrupt(t *testing.T) { // PIP-5, FLG-3
+	t.Parallel()
+	// otherLeg is a manifest of the train that is not the exact one: the old reads never looked at it.
+	otherLeg := func(v trainView) string {
+		for _, id := range v.Legs {
+			if id != v.Legs["exact"] {
+				return id
+			}
+		}
+		return ""
+	}
+	tests := map[string]func(r *rig, v trainView){
+		"exact manifest digest": func(r *rig, v trainView) {
+			r.tamper(manifestRowOf(r, v.Legs["exact"]), func(m jsonObject) { m.set("digest", "sha256:"+strings.Repeat("1", 64)) })
+		},
+		"exact envelope digest on the train": func(r *rig, _ trainView) {
+			r.tamper("train:"+repoHex(r.repo)+":1", func(m jsonObject) { m.first("manifests").set("envelope_digest", "sha256:"+strings.Repeat("2", 64)) })
+		},
+		"another leg's manifest": func(r *rig, v trainView) {
+			id := otherLeg(v)
+			if id == "" {
+				r.t.Fatal("the train has a single manifest")
+			}
+			r.tamper(manifestRowOf(r, id), func(m jsonObject) { m.set("digest", "sha256:"+strings.Repeat("1", 64)) })
+		},
+		"candidate of the train row": func(r *rig, _ trainView) {
+			r.tamper("train:"+repoHex(r.repo)+":1", func(m jsonObject) { m.object("candidate").set("sha", sha(9)) })
+		},
+		"policy revision of the train row": func(r *rig, _ trainView) {
+			r.tamper("train:"+repoHex(r.repo)+":1", func(m jsonObject) { m.object("policy").set("revision", sha(9)) })
+		},
+	}
+	for name, mut := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, a := oneFeatureTrain(t)
+			r.startTrain()
+			r.ci(allSuccess)
+			v := r.finishTrain()
+			if v.State != "qualified" {
+				t.Fatalf("state = %s", v.State)
+			}
+			exact := v.Legs["exact"]
+			if q, err := r.svc.Qualified(t.Context(), r.repo, exact); err != nil || !q {
+				t.Fatalf("before the damage: %v, %v", q, err)
+			}
+			mut(r, v)
+			if q, err := r.svc.Qualified(t.Context(), r.repo, exact); !errors.Is(err, union.ErrCorrupt) || q {
+				t.Errorf("Qualified = %v, %v, want ErrCorrupt", q, err)
+			}
+			if q, err := r.svc.SwitchQualification(t.Context(), r.repo, a.issue.NodeID); !errors.Is(err, union.ErrCorrupt) || q.Status != "" {
+				t.Errorf("SwitchQualification = %+v, %v, want ErrCorrupt", q, err)
+			}
+		})
+	}
+}
+
+// TestTrain_RowCandidateMustMatchManifests: a train row whose candidate or policy is not the one its manifests pin is
+// damaged, and the train is never judged on it: no expand merge is bound to it either.
+func TestTrain_RowCandidateMustMatchManifests(t *testing.T) { // PIP-5, PIP-9
+	t.Parallel()
+	tests := map[string]func(m jsonObject){
+		"candidate sha":           func(m jsonObject) { m.object("candidate").set("sha", sha(9)) },
+		"candidate artifact":      func(m jsonObject) { m.object("candidate").set("artifact", digest(9)) },
+		"policy revision":         func(m jsonObject) { m.object("policy").set("revision", sha(9)) },
+		"policy install revision": func(m jsonObject) { m.object("policy").set("install_revision", sha(9)) },
+	}
+	for name, mut := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, _ := oneFeatureTrain(t)
+			if _, err := r.svc.AssignContractTrain(t.Context(), r.repo, "c", expandMerge); !errors.Is(err, union.ErrExpandNotQualified) {
+				t.Fatal(err)
+			}
+			r.startTrain()
+			r.ci(allSuccess)
+			jobs, reads := len(r.disp.all()), r.results.readCount()
+			r.tamper("train:"+repoHex(r.repo)+":1", mut)
+			r.mustReread()
+			if s := r.sched(); s.Stop == nil || s.Stop.Reason != "train-row-damaged" || s.Current != "" {
+				t.Fatalf("schedule = %+v, want the line stopped on a damaged train row", s)
+			}
+			if len(r.disp.all()) != jobs || r.results.readCount() != reads {
+				t.Error("a train was judged on corrupted data")
+			}
+			if _, ok := r.rowRaw(expandRowOf(r, expandMerge)); ok {
+				t.Error("an expand merge was bound to a train that does not pin what it ran")
+			}
+		})
+	}
+}
+
+// TestTrain_ManifestForgeAndRepoMustMatch: a manifest of another forge or repository than the service's and the
+// train's is damage, even when the train row and the stored envelope agree on its digest: nothing is qualified on it,
+// and the line stops on re-read (the train is never judged on it).
+func TestTrain_ManifestForgeAndRepoMustMatch(t *testing.T) { // PIP-5, PIP-14, SEC-11
+	t.Parallel()
+	// otherRepo rebuilds every manifest of the train for another repository, so the matrix stays consistent, and puts
+	// them in the train's place: their rows, the train row's envelope digests and legs, and the qual row. Only the pin
+	// of the manifests to the train's repository is left to catch it. It returns the new exact manifest's ID.
+	otherRepo := func(t *testing.T, r *rig, v trainView, qualified bool) string {
+		t.Helper()
+		ids := map[string]string{}
+		digests := map[string]string{}
+		for _, tm := range v.Manifests {
+			orig := r.manifest(tm.ID)
+			proposal := map[string]string{}
+			for _, f := range orig.Flags() {
+				proposal[f.Key] = f.Variant
+			}
+			other, err := candidate.Build(t.Context(), r.trees, r.ver, candidate.Input{
+				Forge: forgeName, Repo: "other-repo", Source: orig.Source(), ArtifactDigest: orig.ArtifactDigest(),
+				Policy: r.pol.view.Effective, Proposal: proposal, Dependencies: orig.Dependencies(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := other.Envelope()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.plant(manifestRowOf(r, other.ID()), env)
+			ids[tm.ID], digests[tm.ID] = other.ID(), env.Digest
+		}
+		r.tamper("train:"+repoHex(r.repo)+":1", func(m jsonObject) {
+			list, _ := m.m["manifests"].([]any)
+			for _, item := range list {
+				e, _ := item.(map[string]any)
+				old, _ := e["id"].(string)
+				e["id"], e["envelope_digest"] = ids[old], digests[old]
+			}
+			legs := m.object("legs")
+			for name, id := range legs.m {
+				old, _ := id.(string)
+				legs.set(name, ids[old])
+			}
+		})
+		exact := ids[v.Legs["exact"]]
+		if qualified {
+			r.plant("qual:"+repoHex(r.repo)+":"+strings.TrimPrefix(exact, "sha256:"), map[string]any{"v": 1, "manifest": exact, "seq": 1})
+		}
+		return exact
+	}
+	denied := func(t *testing.T, r *rig, exact string) {
+		t.Helper()
+		if ok, err := r.svc.Qualified(t.Context(), r.repo, exact); !errors.Is(err, union.ErrCorrupt) || ok {
+			t.Errorf("Qualified = %v, %v, want ErrCorrupt", ok, err)
+		}
+		if q, err := r.svc.SwitchQualification(t.Context(), r.repo, r.feats["a"].issue.NodeID); !errors.Is(err, union.ErrCorrupt) || q.Status != "" {
+			t.Errorf("SwitchQualification = %+v, %v, want ErrCorrupt", q, err)
+		}
+	}
+	stopped := func(t *testing.T, r *rig) {
+		t.Helper()
+		r.mustReread()
+		if s := r.sched(); s.Stop == nil || s.Stop.Reason != "train-row-damaged" || s.Current != "" {
+			t.Errorf("schedule = %+v, want the line stopped on a damaged train row", s)
+		}
+	}
+	t.Run("forge, finished train", func(t *testing.T) {
+		t.Parallel()
+		r, v1 := qualifyTrain1(t)
+		r.svc = r.serviceWith(func(c *union.Config) { c.Forge = "gitlab" })
+		denied(t, r, v1.Legs["exact"])
+	})
+	t.Run("forge, running train", func(t *testing.T) {
+		t.Parallel()
+		r, _ := oneFeatureTrain(t)
+		r.startTrain()
+		r.ci(allSuccess)
+		r.svc = r.serviceWith(func(c *union.Config) { c.Forge = "gitlab" })
+		stopped(t, r)
+	})
+	t.Run("repo, finished train", func(t *testing.T) {
+		t.Parallel()
+		r, v1 := qualifyTrain1(t)
+		denied(t, r, otherRepo(t, r, v1, true))
+	})
+	t.Run("repo, running train", func(t *testing.T) {
+		t.Parallel()
+		r, _ := oneFeatureTrain(t)
+		r.startTrain()
+		r.ci(allSuccess)
+		otherRepo(t, r, r.train(1), false)
+		stopped(t, r)
+	})
 }
