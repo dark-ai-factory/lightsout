@@ -95,6 +95,8 @@ const RECONCILE = {
   },
   required: ['plan', 'codex_points'],
 }
+// Filled in once FINDING is defined: second-opinion points the revised plan leaves out of scope, so they reach the
+// record step under the same filing floor as review leftovers (WI-24cd's design-check deferral was otherwise lost).
 
 const IMPL = {
   type: 'object',
@@ -137,6 +139,8 @@ const FINDING = {
   },
   required: ['key', 'title', 'severity', 'critical', 'action', 'detail'],
 }
+
+RECONCILE.properties.deferred = { type: 'array', items: FINDING, description: 'points you agree are real but leave out of this item: each with severity, an action (followup/nit/wiring) and, for a followup, existing_issue if an open issue already covers it' }
 
 const TRIAGE = {
   type: 'object',
@@ -317,6 +321,7 @@ if (plan.status !== 'ready') return { wi: WI, status: plan.status, question: pla
 
 // ---------- Design check ----------
 let codexPoints = []
+let designDeferred = []
 if (plan.hard_to_reverse) {
   phase('Design check')
   const designBrief = `Item: ${WI}, PRD ${plan.prd_ids.join(', ')}. Why it's hard to reverse: ${plan.hard_to_reverse_reason || ''}
@@ -352,11 +357,12 @@ Your plan (JSON): ${JSON.stringify(plan)}
 ${by} said:
 ${opinion}
 Keep implementor_brief for one implementor who builds everything in one worktree: order the steps, and don't split it into parallel parts (the workflow runs a single implementor).
-Return the revised plan (keep status=ready, or set status=blocked with a question if it raised something only the user can decide) and your verdict on each of its points (in codex_points).`,
+Return the revised plan (keep status=ready, or set status=blocked with a question if it raised something only the user can decide) and your verdict on each of its points (in codex_points). For every point you agree is real but leave out of this item, also add an entry to deferred (severity, action followup/nit/wiring, file:line, fix), so it is recorded instead of lost.`,
     { label: 'reconcile', phase: 'Design check', schema: RECONCILE })
   if (!rec) return fail('design-check', 'reconcile agent died', { plan })
   plan = rec.plan
   codexPoints = rec.codex_points
+  designDeferred = rec.deferred || []
   if (plan.status !== 'ready') return { wi: WI, status: plan.status, question: plan.question, codex_points: codexPoints }
 }
 
@@ -389,6 +395,7 @@ function park(f, suffix) {
   else if (g.severity === 'low' || g.action === 'nit') nits.set(g.key, { ...g, action: 'nit' })
   else followups.set(g.key, { ...g, action: 'followup' })
 }
+for (const f of designDeferred) park({ ...f, action: f.action === 'fix' ? 'followup' : f.action }, '(deferred at the design check)')
 let sinceTree = null
 let securityRelevant = true // the first round always gets the security reviewer; later rounds follow the actual diff
 let clean = false
