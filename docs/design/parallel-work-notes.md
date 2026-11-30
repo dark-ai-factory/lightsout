@@ -838,3 +838,15 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **Give each review round the ledger of open follow-ups and rulings (AGT-5).** The factory passes reviewers the keys, one-line summaries and dispositions of every finding already queued or rejected for the item, and asks them to report only new evidence against those. A repeat with no new evidence is folded automatically instead of being re-triaged.
 - **A severity split needs a recorded basis.** When reviewers differ by two or more levels, the factory records the evidence that settled it (here, behaviour already reachable on main) next to the finding, so the owner can audit a downgrade without rereading the round.
+
+## 64. A follow-up queued mid-run never reached the record step, and suggested IDs collided
+
+**What happened.** WI-26h (a871689) made the PIP-9 lookups in `internal/union` durable. It closed at the 3-round cap with five follow-up issues (WI-26ha–he, #247–#251), one of them a low fix-scope finding still open at the cap.
+- **A queued follow-up got lost.** In round 2 the orchestrator queued `expand-first-bound-not-earliest` (the expand row binds the first train that answered, not the earliest ever qualified; it needs an owner sign-off on "first durably bound") and suggested the name WI-26hd. The final follow-up list handed to the record step didn't include it, so it was not filed. The only trace is the round-2 summary.
+- **Suggested IDs collided.** Round 3 suggested "WI-26hd/he, or whatever letters come after the existing WI-26hd" for two other findings. The names were prose in round summaries, not reserved anywhere, and WI-26ha–hc were already cited in `docs/design/union.md` before any issue existed (note 57). The record step assigned the letters again from scratch.
+- **A closed finding came back.** Round 2 closed `resolved-entry-doc-vs-expandevidence`; round 4 found a narrower form of it (`resolved-entry-index-rebind`) with a probe, and it was still open at the cap. Two reviewers found it independently, so the evidence was new, not a repeat.
+- **No outside opinion:** Codex and Gemini were out for every round (notes 45–63).
+
+**Product implication.**
+- **Follow-ups go into a ledger when they are queued, not when the item is recorded (AGT-5).** The factory keeps one structured follow-up ledger per item that each round appends to, and the record step files from that ledger. A follow-up dropped between rounds then shows up as a diff, not as an absence nobody notices.
+- **Reserve follow-up IDs at the moment they are first cited.** When a round names a follow-up ID in code, docs or a summary, the factory reserves it (or files the issue) then, so later rounds and the record step can't reuse or reassign the letter.
