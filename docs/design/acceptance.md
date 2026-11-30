@@ -371,7 +371,7 @@ that opened the suite and died, a merge without a pass, a full ledger and a suit
 asserts that its own surface is populated. The Postgres scan in `internal/secregress`
 (`TestSEC11_FailedAcceptanceLeaksNothing`) covers the main fail, repair and block path and asserts that a run result
 carries symptoms (migration 0012). It runs where `LIGHTSOUT_TEST_POSTGRES_URL` is set, as in CI. The five other paths and
-the repair prompt run on the memory store only (follow-up WI-24ea).
+the repair prompt run on the memory store only (an untracked low finding, #269).
 
 ## Residuals and owners
 
