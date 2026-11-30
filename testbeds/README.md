@@ -316,3 +316,89 @@ on a pull request once it is queued, and a merge from the queue without a publis
 The WI-40 live run stopped at `preflight`: the factory App does not subscribe to `merge_group`, and GitHub offers that event
 to an App only with the Merge queues permission, which the App does not have (see docs/design/github.md, "Confirmed live
 (WI-40, 2026-11-29)"). The owner has to grant the permission and subscribe the event; the tool changed nothing.
+
+## The lightsout contract (WI-40b)
+
+`.factory.yaml` at the repository root is the contract Verify applies to dark-ai-factory/lightsout. Nothing is
+activated yet: activation is an owner action whose code is not wired (follow-up WI-40bb), so until then Verify answers
+no-active-policy.
+
+What it declares, and why:
+
+- Every path is writable (`**`). The contract covers the whole repository (CON-1). The baseline's protected paths
+  (`.github/workflows/**`, `.github/actions/**`, CODEOWNERS files) and the contract file itself are always forbidden to a change that is not
+  a contract proposal (CON-6).
+- These paths are sensitive, so a change there needs the security reviewer's sign-off (SEC-5): `internal/**`,
+  `cmd/**`, `api/**`, `testbeds/dogfood/**`, `testbeds/cmd/**`, `scripts/**`, `tools/**`, `.claude/**`, `Makefile`,
+  `.golangci.yml`, `GNUmakefile`, `vendor/**`, `testbeds/vendor/**`, `go.work`, `go.work.sum`, `AGENTS.md`, `CLAUDE.md`, `go.mod`, `go.sum`, `testbeds/go.mod`, `testbeds/go.sum`, `testbeds/rulesets/**`,
+  `testbeds/switchesk8s/**`, `.github/dependabot.yml`, `.gitattributes` files at any depth and
+  `.pre-commit-config.yaml`. `GNUmakefile`, `vendor/**` and `go.work` are there because they override the build: GNU make
+  prefers `GNUmakefile`, a `vendor/` directory switches Go to `-mod=vendor` without a `go.sum` check, and `go.work`
+  redirects modules. The agent instruction and config files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
+  `AGENTS.override.md`, `GEMINI.md` at any depth, `.mcp.json`, `.codex/**`, `.gemini/**`, `PRD.md` and
+  `docs/backlog.md`) are there because they steer the contributor agents and the work-item driver (SEC-1, SEC-9). This is an interim control: WI-40c makes the guardrail paths protected. Only the
+  generated Go file `internal/api/gen/api.gen.go` counts as generated code.
+- The mandatory verify gates are the `lint`, `test`, `postgres`, `actionlint` and `dco` jobs of
+  `.github/workflows/ci.yml`. The install baseline adds `secret-scan` and `vuln`. The pins in the contract must agree
+  with the `gateRegistry` of `testbeds/dogfood/install.yaml`, or the gate is not registered (CON-4).
+- Commits must carry a `Signed-off-by` trailer, as the DCO job requires.
+
+`.github/CODEOWNERS` gives every path to `@elliott-davis`. The factory reads it only at the trusted revision (CON-2),
+and the install baseline protects it (CON-6).
+
+Why every in-repo gate is blocked `missing`, with `unpinned` in its evidence: the gates name jobs of a workflow that
+lives in this repository and runs at the candidate commit, so a change can edit the job that judges it. The run never
+matches the pinned workflow revision, so each obligation is blocked with reason `missing` and its evidence contains
+`unpinned`. Until the gates move to a pinned reusable workflow (docs/design/gates.md "Pinning"; WI-13a), no
+obligation can do better.
+
+`secret-scan` stays missing, and so blocks every verdict, until follow-up WI-40ba adds the CI job. The test
+`TestRepoContract_MandatoryGatesNameRealCIJobs` asserts that the job is absent and fails when it appears, so that
+change must update the test too.
+
+`cmd/factory/repo_contract_test.go` checks the real files: the contract validates under the dogfood install, covers
+every file, names real CI jobs, and the bootstrap proposal plans as expected against a fake forge.
+
+Validate and explain locally:
+
+```sh
+go run ./cmd/factory contract validate --install testbeds/dogfood/install.yaml \
+  --install-revision $(git rev-parse HEAD) --revision $(git rev-parse HEAD)
+go run ./cmd/factory contract explain --install testbeds/dogfood/install.yaml \
+  --install-revision $(git rev-parse HEAD) --revision $(git rev-parse HEAD) internal/verify/verify.go
+```
+
+### Activating it (owner steps)
+
+Activation is blocked until all of these land:
+
+- WI-11b (merge wiring and production proposal gate evidence) and the call site for Prepare and PublishPlan.
+- WI-36c.
+- WI-13a: the gates, including the baseline's `secret-scan` and `vuln`, must run from a pinned reusable workflow. At
+  generation 0 the trusted policy is the install baseline alone (`trustedPolicy` in `internal/activation/plan.go`),
+  so approval requires `secret-scan` and `vuln` to pass, and an in-repo `ci.yml` job is always unpinned, which blocks
+  it.
+- WI-40ba: a `secret-scan` job exists in that pinned workflow.
+- WI-40c: make every path on the sensitive list above protected, or record in WI-40c, path by path, why one may stay
+  sensitive-only. These must not be left sensitive-only: `cmd/**` (it wires the authorizer, gates and activator),
+  `.claude/**` and `.pre-commit-config.yaml` (they run on contributor hosts), the agent instruction files, `go.mod`,
+  `go.sum`, `go.work`, `vendor/**` and `GNUmakefile`. Until then a product change could weaken them after
+  activation, with only the SEC-5 reviewer in the way.
+
+The steps:
+
+1. Open a PR that touches only protected paths, for example a one-line edit to `.factory.yaml`. An empty change or a
+   product change is not a proposal.
+2. Read the neutral `lightsout/contract-activation` check. It must never be made a required check. Compare its CI
+   mappings with `ci.yml` and the install `gateRegistry`.
+3. Post `/lightsout activate-contract <area revision>`.
+4. Enqueue the PR. The observed merge activates generation 1.
+5. `lightsout/verify` stays advisory (`verify.advisoryRepos`) until the owner decides otherwise.
+
+Warnings:
+
+- After activation, any protected-path change that lands on main outside a proposal (an admin bypass, or the
+  dispatcher fast-forwarding main) is drift and blocks further activations.
+- To change a gate pin, repin the install config first, then propose the contract change. A contract that names a
+  pin the registry lacks does not validate.
+- The default review budget is 300 lines, so large hand-written PRs will be marked over budget.

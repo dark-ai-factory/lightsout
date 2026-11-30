@@ -1,0 +1,59 @@
+# The policy Verify applies to dark-ai-factory/lightsout.
+#
+# It takes effect only after an owner activates it through the protected proposal path (CON-2, CON-6). Until then
+# Verify answers no-active-policy. The gates name the jobs of .github/workflows/ci.yml. That workflow runs in the
+# repository at the candidate commit, so each in-repo gate obligation is blocked with reason `missing` and its
+# evidence contains `unpinned`, until the gates move to a pinned reusable workflow (docs/design/gates.md "Pinning";
+# WI-13a). The sensitive list is the interim guardrail set until WI-40c protects those paths (SEC-5). The pins below must agree with the gateRegistry of
+# testbeds/dogfood/install.yaml. See the "The lightsout contract (WI-40b)" section of testbeds/README.md.
+apiVersion: factory/v1alpha1
+kind: Contract
+paths:
+  writable: ["**"]
+  sensitive:
+    - "internal/**"
+    - "cmd/**"
+    - "api/**"
+    - "testbeds/dogfood/**"
+    - "testbeds/cmd/**"
+    - "scripts/**"
+    - "tools/**"
+    - ".claude/**"
+    - "Makefile"
+    - ".golangci.yml"
+    - "AGENTS.md"
+    - "CLAUDE.md"
+    - "**/CLAUDE.md"
+    - "**/CLAUDE.local.md"
+    - "**/AGENTS.md"
+    - "**/AGENTS.override.md"
+    - "**/GEMINI.md"
+    - ".mcp.json"
+    - ".codex/**"
+    - ".gemini/**"
+    - "PRD.md"
+    - "docs/backlog.md"
+    - "GNUmakefile"
+    - "vendor/**"
+    - "testbeds/vendor/**"
+    - "go.work"
+    - "go.work.sum"
+    - "go.mod"
+    - "go.sum"
+    - "**/.gitattributes"
+    - ".github/dependabot.yml"
+    - "testbeds/go.mod"
+    - "testbeds/go.sum"
+    - "testbeds/rulesets/**"
+    - "testbeds/switchesk8s/**"
+    - ".pre-commit-config.yaml"
+  generated: ["internal/api/gen/api.gen.go"]
+gates:
+  verify:
+    - { name: lint, producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: lint, mandatory: true }
+    - { name: test, producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: test, mandatory: true }
+    - { name: postgres, producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: postgres, mandatory: true }
+    - { name: actionlint, producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: actionlint, mandatory: true }
+    - { name: dco, producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: dco, mandatory: true }
+provenance:
+  trailers: [Signed-off-by]

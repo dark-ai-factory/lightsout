@@ -25,20 +25,20 @@ verify:
 contractDefaults: { switchStaleDays: 30, switchAbandonedDays: 30, reviewBudgetLines: 300 }
 baseline:
   verify:
-    # secret-scan names a CI job that does not exist yet: the gate fails closed until WI-40b adds it, so a verdict
-    # for a real candidate is blocked here and says so.
+    # secret-scan names a CI job that does not exist yet: the gate stays missing (blocked) until follow-up WI-40ba
+    # adds the job, so a verdict for a real candidate is blocked here and says so.
     - purpose: secret-scan
       name: secret-scan
       producerId: "github-app:15368"
-      workflowId: "ci.yml"
-      workflowRevision: "341124186c2e2001710a92034133eb899a838464"
+      workflowId: "1467020095/.github/workflows/ci.yml"
+      workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890"
       checkId: "secret-scan"
       mandatory: true
     - purpose: dependency-scan
       name: vuln
       producerId: "github-app:15368"
-      workflowId: "ci.yml"
-      workflowRevision: "341124186c2e2001710a92034133eb899a838464"
+      workflowId: "1467020095/.github/workflows/ci.yml"
+      workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890"
       checkId: "vuln"
       mandatory: true
   union: []
@@ -51,8 +51,13 @@ baseline:
     - "CODEOWNERS"
     - "docs/CODEOWNERS"
 gateRegistry:
-  - { producerId: "github-app:15368", workflowId: "ci.yml", workflowRevision: "341124186c2e2001710a92034133eb899a838464", checkId: "secret-scan" }
-  - { producerId: "github-app:15368", workflowId: "ci.yml", workflowRevision: "341124186c2e2001710a92034133eb899a838464", checkId: "vuln" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "secret-scan" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "vuln" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "lint" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "test" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "postgres" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "actionlint" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "dco" }
 # Role profiles, qualifier keys and digests are placeholders: no agent runs in a dogfood run (WI-40b and later wire the
 # real ones). They parse, they pin nothing real.
 qualifierKeys:

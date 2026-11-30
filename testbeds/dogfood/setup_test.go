@@ -67,7 +67,7 @@ func newSetupRig(t *testing.T) *setupRig {
 			}
 			return []byte(`[{"name":"bug"}]`), nil
 		case strings.Contains(path, "/git/ref/heads/main"):
-			return []byte(`{"object":{"sha":"341124186c2e2001710a92034133eb899a838464"}}`), nil
+			return []byte(`{"object":{"sha":"6ef275b6b8b8e84330cb56246876dd9ac109d890"}}`), nil
 		case strings.Contains(path, "/contents/.github/workflows/ci.yml"):
 			if r.ci != "" {
 				return contentsAnswer(r.ci), nil
