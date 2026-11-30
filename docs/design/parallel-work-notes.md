@@ -919,3 +919,19 @@ Every reviewer brief had to spell out which layer was theirs: "the `git diff` (w
 **Product implication.**
 - **A test that closes a finding must fail without the fix (AGT-5).** When a round adds a test to close a finding, the factory runs it against the pre-fix tree, or against a mutant that removes the guarded branch, and only marks the finding closed if the test fails there. An assertion that reads a field or attribute no production code writes is flagged at review time.
 - **Reserve follow-up IDs when first cited (note 66).** A follow-up ID that appears in code or a design doc is reserved in the backlog, with the finding key it belongs to, in the same round, so the record step reads the mapping instead of relying on round summaries.
+
+## 63. Follow-ups grew faster than items closed
+
+**What happened.** After WI-32, ten items (WI-32 to WI-24eb) opened 51 follow-up issues, holding 113 findings: 96 low, 17 medium, none high or critical. The backlog reached 253 rows to do and 63 done. Every item ended at the round cap, and the user asked whether the agents were being overly cautious. Each cause was reasonable on its own:
+- **No filing floor.** Triage could fix a finding, reject it or defer it. Anything deferred or still open at the cap became an issue and a backlog row, whatever its severity, so a weak assertion in a test got its own row.
+- **Every round re-reviewed the whole change.** Fresh reviewers found problems in the previous round's fixes (WI-24db closed 7 findings in round 1 and found 4 new ones in round 2), so the rounds rarely reached zero.
+- **Adversarial briefs on every reviewer.** The stand-in assumes the change is wrong; the security reviewer works under "a control without a denial test is not done"; the PRD tracer reports any partial coverage as a gap.
+- **Unwired code.** Most "this trusts its caller" findings could only be fully fixed by the wiring item, so each one became a "blocks WI-26b" or "with WI-24b" row (note 62).
+- **The volume didn't buy the important findings.** The one real outside review in the period, Codex's Phase 5 milestone review, found five P1 issues that several stand-in rounds had missed.
+
+The user approved four workflow changes. A floor: low findings are fixed or listed once as untracked nits on the item's issue, and only medium-or-higher findings are filed. Rounds after the first review only the fix delta, from the tree the previous triage recorded. Trust-boundary findings in unwired code go on the wiring item's checklist. Follow-ups are merged into an existing open issue when one covers the topic.
+
+**Product implication.**
+- **Review output needs a budget and a floor (AGT-5, COST-5).** The factory files tracked work only above a severity floor the owner sets, and keeps lower findings as an attached checklist. A run that produces more tracked follow-ups than it closes is a signal the owner sees, not a silent default.
+- **Converge by reviewing deltas.** Re-review rounds are scoped to the change since the last review, so a fix round can't reopen settled code. A full re-review is reserved for the milestone review and for an independent model.
+- **Independence over volume.** One review by a different model found more of what mattered than many same-family rounds. The factory spends its review budget on independent reviewers at milestones, rather than on more rounds from the same family.

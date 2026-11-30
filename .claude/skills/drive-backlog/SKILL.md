@@ -78,7 +78,10 @@ memory. Write every result there, so nothing depends on this conversation surviv
 - Never push. Never force anything onto main. Workflows fast-forward main only.
 - Only one `work-item` workflow at a time, and none while another session is working on the factory.
 - Stop and ask only for critical issues (an exploitable security bypass that would land in a commit, anything
-  destructive or irreversible) and for decisions that are genuinely the user's. Everything else becomes a
-  follow-up issue and a `WI-NNa` row.
+  destructive or irreversible) and for decisions that are genuinely the user's. Everything else is sorted by
+  the workflow (user decision 2026-11-30). Medium-or-higher findings become follow-up issues and `WI-NNa` rows,
+  merged into an existing open issue when one covers the topic. Low findings are fixed or listed once as untracked
+  nits on the item's issue. Findings that only the wiring item can fix go on that item's checklist. When you file
+  findings yourself (catch-up reviews), apply the same floor.
 - Record agent-coordination problems that have a product implication in `docs/design/parallel-work-notes.md`,
   including ones about this dispatcher itself. It is a prototype of the factory's own control loop.
