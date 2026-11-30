@@ -207,6 +207,7 @@ ${extra || ''}
 Keep logs, probes and scratch files outside the worktree (under $TMPDIR); everything in the worktree gets committed.
 When done, run \`make check\` in the worktree and fix what it reports (never weaken the lint config or add an unexplained //nolint). If the change touches ${STORE_PATHS}, also run \`make test-postgres\`. ${PG}
 Don't commit. Finish with \`git add -A\` in the worktree so the whole change is staged.
+You are the only implementor in this worktree: if the brief describes parts or parallel implementors, build every part yourself, in order.
 If the brief is wrong or under-specified, stop and report status=stuck with what's missing rather than guessing.`
 }
 
@@ -336,6 +337,7 @@ ${DECISIONS}
 Your plan (JSON): ${JSON.stringify(plan)}
 ${by} said:
 ${opinion}
+Keep implementor_brief for one implementor who builds everything in one worktree: order the steps, and don't split it into parallel parts (the workflow runs a single implementor).
 Return the revised plan (keep status=ready, or set status=blocked with a question if it raised something only the user can decide) and your verdict on each of its points (in codex_points).`,
     { label: 'reconcile', phase: 'Design check', schema: RECONCILE })
   if (!rec) return fail('design-check', 'reconcile agent died', { plan })
