@@ -532,3 +532,28 @@ func TestRunes(t *testing.T) { // CON-7
 		t.Error("zero pattern has runes")
 	}
 }
+
+func TestMatchSegment(t *testing.T) { // PIP-10
+	t.Parallel()
+	for _, tc := range []struct {
+		pattern, text string
+		want          bool
+	}{
+		{"abc", "abc", true},
+		{"abc", "abd", false},
+		{"?", "ß", true},
+		{"??", "ß", false},
+		{"a*", "a", true},
+		{"*a", "ba", true},
+		{"*a", "ab", false},
+		{"a?c", "abc", true},
+		{"*", "", true},
+		{"?", "", false},
+		{"**", "xy", true},
+		{"x?*y", "xzzy", true},
+	} {
+		if got := MatchSegment(tc.pattern, tc.text); got != tc.want {
+			t.Errorf("MatchSegment(%q, %q) = %v, want %v", tc.pattern, tc.text, got, tc.want)
+		}
+	}
+}

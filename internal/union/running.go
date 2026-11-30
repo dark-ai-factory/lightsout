@@ -29,6 +29,16 @@ import (
 const (
 	evidenceTimeout  = "factory-timeout"
 	evidenceMismatch = "factory-mismatch"
+	// evidenceRedacted replaces the evidence of a non-success result whose text was not clean.
+	evidenceRedacted = "factory-redacted"
+)
+
+// Notes of a job's recorded result: the field [judge] found wrong, or why it recorded what it did.
+const (
+	// noteSupersession marks a result whose superseded-by does not name a later attempt of the same job. It is final.
+	noteSupersession = "supersession"
+	// noteEvidenceRedacted marks a non-success result whose evidence was replaced by evidenceRedacted.
+	noteEvidenceRedacted = "evidence-redacted"
 )
 
 // validView checks what the scheduler relies on in a policy view.
@@ -156,7 +166,8 @@ func (r *reread) step(ctx context.Context, lt *loadedTrain, m candidate.Manifest
 			return err
 		}
 	}
-	if rec := t.Jobs[last].Recorded; rec != nil && rec.Conclusion.Retryable() && len(idx) < r.s.cfg.MaxAttempts {
+	if rec := t.Jobs[last].Recorded; rec != nil && rec.Conclusion.Retryable() && t.Jobs[last].Note != noteSupersession &&
+		len(idx) < r.s.cfg.MaxAttempts {
 		return r.dispatch(ctx, lt, m, g, len(idx)+1)
 	}
 	return nil
@@ -208,8 +219,13 @@ func (r *reread) collect(ctx context.Context, lt *loadedTrain, m candidate.Manif
 		}
 	}
 	j.Recorded, j.Note = &recordedResult{Conclusion: c, Evidence: evidence}, why
-	if c == candidate.ConclusionMismatch {
+	switch {
+	case c == candidate.ConclusionMismatch:
 		r.audits = append(r.audits, r.mismatchRecord(t, j, why))
+	case why == noteEvidenceRedacted:
+		rec := r.mismatchRecord(t, j, why)
+		rec.Target = "union-result-redacted"
+		r.audits = append(r.audits, rec)
 	}
 	return nil
 }
@@ -219,7 +235,7 @@ func (r *reread) collect(ctx context.Context, lt *loadedTrain, m candidate.Manif
 func ranThisJob(mismatched string) bool {
 	switch mismatched {
 	case "gate", "source", "artifact", "configuration", "job-repo":
-		return false
+		return false // noteSupersession and noteEvidenceRedacted ran this job
 	}
 	return true
 }
@@ -227,8 +243,11 @@ func ranThisJob(mismatched string) bool {
 // judge checks an execution against the job it answers. What CI says is untrusted: an execution of another gate,
 // source, artifact or configuration (a job of the execution that ran on another commit or in another repository
 // included), a conclusion only the factory may record, a success with no live successful job behind it or with a
-// superseded-by that names no job of the execution, a failure with no live failing job behind it, or evidence that is not clean text is a mismatch with the
-// factory's own evidence, and never a pass (PIP-2, CON-4, SEC-11).
+// superseded-by that is not a later attempt of the same job, or a failure with no live failing job behind it is a
+// mismatch with the factory's own evidence, and never a pass (PIP-2, CON-4, SEC-11). A bad supersession is final: the
+// step does not retry it. A job key shared by two jobs of one attempt is no supersession (see [supersederExists]). Evidence that is not clean text is never trusted either: on a success it is a mismatch
+// (retryable, bounded by MaxAttempts); on any other conclusion the conclusion stands, since it only blocks, and the
+// evidence is replaced by the factory's own with the note noteEvidenceRedacted (P6, PIP-2, SEC-11).
 func judge(repo forge.RepoID, m candidate.Manifest, g contract.GateRef, ex Execution) (candidate.Conclusion, string, string) {
 	mismatch := func(why string) (candidate.Conclusion, string, string) {
 		return candidate.ConclusionMismatch, evidenceMismatch, why
@@ -257,6 +276,11 @@ func judge(repo forge.RepoID, m candidate.Manifest, g contract.GateRef, ex Execu
 	default:
 		return mismatch("conclusion")
 	}
+	for i := range ex.Jobs {
+		if sb := ex.Jobs[i].SupersededBy; sb != "" && !supersederExists(ex.Jobs, i, sb) {
+			return mismatch(noteSupersession) // a supersession that is not a later attempt of the job hides a failure
+		}
+	}
 	if ex.Conclusion == candidate.ConclusionSuccess && slices.ContainsFunc(ex.Jobs, func(j forge.JobExecution) bool {
 		return j.SupersededBy == "" && j.Conclusion != forge.ConclusionSuccess
 	}) {
@@ -277,29 +301,81 @@ func judge(repo forge.RepoID, m candidate.Manifest, g contract.GateRef, ex Execu
 		// still blocks, but it is no evidence about the code, and never starts a recovery (SEC-11, REC-1, REC-2).
 		return mismatch("conclusion")
 	}
-	for i := range ex.Jobs {
-		if sb := ex.Jobs[i].SupersededBy; sb != "" && !supersederExists(ex.Jobs, i, sb) {
-			return mismatch("conclusion") // a dangling supersession hides a failure behind a pass
-		}
-	}
 	if !cleanEvidence(ex.Evidence) {
-		return mismatch("evidence")
+		if ex.Conclusion == candidate.ConclusionSuccess {
+			return mismatch("evidence")
+		}
+		return ex.Conclusion, evidenceRedacted, noteEvidenceRedacted
 	}
 	return ex.Conclusion, ex.Evidence, ""
 }
 
-// supersederExists reports whether supersededBy, the SupersededBy of the job at index i, names another job of jobs by
-// its JobID, or is "attempt:<n>" for a RunAttempt n that some job has.
+// supersederExists reports whether supersededBy, the SupersededBy of the job at index i, names a later attempt of the
+// same job: another job of jobs with the same non-empty run and job key, the same non-empty producer, workflow
+// repository, workflow path, workflow commit and event, and a greater attempt. supersededBy is that job's JobID, or
+// "attempt:<n>" for its attempt n. Provenance that is missing on the superseded job (the workflow commit and the event
+// included), or an attempt that is not a plain positive integer, is no supersession (fail closed): a failure is never
+// hidden behind a job of another version of the workflow or of another trigger. A job key shared by two jobs of one
+// attempt (a duplicate name, or a matrix with a static name) is no supersession either: the superseder could be a
+// different job than the one that failed. That holds when another job has the superseded job's attempt, and when more
+// than one job has the superseder's attempt.
 func supersederExists(jobs []forge.JobExecution, i int, supersededBy string) bool {
-	if n, ok := strings.CutPrefix(supersededBy, "attempt:"); ok {
-		return n != "" && slices.ContainsFunc(jobs, func(j forge.JobExecution) bool { return j.RunAttempt == n })
+	me := &jobs[i]
+	if me.RunID == "" || me.JobKey == "" || me.ProducerAppID == "" || me.WorkflowRepo == "" || me.WorkflowPath == "" ||
+		me.WorkflowCommit == "" || me.Event == "" {
+		return false
 	}
-	for k := range jobs {
-		if k != i && jobs[k].JobID == supersededBy {
-			return true
+	mine, ok := attemptOf(me.RunAttempt)
+	if !ok {
+		return false
+	}
+	want, byAttempt := 0, false
+	if n, cut := strings.CutPrefix(supersededBy, "attempt:"); cut {
+		if want, byAttempt = attemptOf(n); !byAttempt {
+			return false
 		}
 	}
-	return false
+	same := func(k int) bool {
+		o := &jobs[k]
+		return k != i && o.RunID == me.RunID && o.JobKey == me.JobKey && o.ProducerAppID == me.ProducerAppID &&
+			o.WorkflowRepo == me.WorkflowRepo && o.WorkflowPath == me.WorkflowPath && o.WorkflowCommit == me.WorkflowCommit && o.Event == me.Event
+	}
+	superseder := 0 // the attempt of the job that supersededBy names, 0 while none is found
+	for k := range jobs {
+		if !same(k) {
+			continue
+		}
+		o := &jobs[k]
+		got, ok := attemptOf(o.RunAttempt)
+		if ok && got == mine {
+			return false // a job key shared by two jobs of one attempt names no one job (fail closed)
+		}
+		if !ok || got <= mine {
+			continue
+		}
+		if byAttempt && got == want || !byAttempt && o.JobID == supersededBy {
+			superseder = got
+		}
+	}
+	if superseder == 0 {
+		return false
+	}
+	n := 0
+	for k := range jobs {
+		if got, ok := attemptOf(jobs[k].RunAttempt); same(k) && ok && got == superseder {
+			n++
+		}
+	}
+	return n == 1
+}
+
+// attemptOf parses a run attempt strictly: a positive integer written without a sign, space or leading zero.
+func attemptOf(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || strconv.Itoa(n) != s {
+		return 0, false
+	}
+	return n, true
 }
 
 // cleanEvidence reports whether s is a non-blank string of at most 256 bytes with no control or format character.
@@ -361,7 +437,7 @@ func (r *reread) complete(ctx context.Context, lt *loadedTrain, mq candidate.Mat
 		p := r.sched.Proposals[i]
 		prop = &p
 	}
-	if err := r.settleQueues(ctx, t, exact, qualified, lost, class == recoverySwitched || class == recoveryUnflagged); err != nil {
+	if err := r.settleQueues(ctx, t, exact, qualified, lost, class == recoverySwitched || class == recoveryUnflagged, r.exemptOf(lt, mq)); err != nil {
 		return err
 	}
 	if proposalRejected {
@@ -408,8 +484,10 @@ func (r *reread) complete(ctx context.Context, lt *loadedTrain, mq candidate.Mat
 // one that lost its Acceptance is read again at the next train, and one the exact manifest did not set on is carried,
 // so it does not start a train of its own for nothing. A blocked train carries its features. Each feature that stays
 // counts the train; at [maxCarried] it is parked, so a feature whose switch breaks a gate cannot block every later
-// train that carries it (P6). The proposal the train used is consumed.
-func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qualified, lost map[string]bool, recovering bool) error {
+// train that carries it (P6). exempt are the nodes the train does not count, the bystanders of a proposal (see
+// [counted]): an entry of the train in it is left exactly as it was, neither carried nor counted. The proposal the
+// train used is consumed.
+func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qualified, lost map[string]bool, recovering bool, exempt map[string]bool) error {
 	// Features of the train that still have their run: the same run that joined it.
 	inTrain := func(e pendingEntry) bool {
 		return slices.ContainsFunc(t.Features, func(f trainFeature) bool { return f.Node == e.Node && f.RunID == e.RunID })
@@ -418,7 +496,7 @@ func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qu
 	case stateQualified:
 		r.sched.Pending = nonNilOf(slices.DeleteFunc(r.sched.Pending, func(e pendingEntry) bool { return inTrain(e) && qualified[e.Node] }))
 		for i := range r.sched.Pending {
-			if e := &r.sched.Pending[i]; inTrain(*e) && !lost[e.Node] {
+			if e := &r.sched.Pending[i]; inTrain(*e) && !lost[e.Node] && !exempt[e.Node] {
 				e.Train = t.ID
 				e.Finished++
 				r.carried[e.Node] = true
@@ -444,7 +522,7 @@ func (r *reread) settleQueues(ctx context.Context, t *trainRow, exact string, qu
 	case stateBlocked:
 		for i := range r.sched.Pending {
 			// A train that began a recovery carries nothing yet: its features count it when the recovery ends in a stop.
-			if e := &r.sched.Pending[i]; inTrain(*e) && !recovering {
+			if e := &r.sched.Pending[i]; inTrain(*e) && !recovering && !exempt[e.Node] {
 				e.Train = t.ID
 				e.Finished++
 				r.carried[e.Node] = true
@@ -477,7 +555,7 @@ func (r *reread) parkCarried(ctx context.Context, trainID string) error {
 	}))
 	for _, e := range parked {
 		r.audits = append(r.audits, r.featureRecord("feature-parked", trainID, map[string]string{
-			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), "run": e.RunID, "train": trainID,
+			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), attrRun: e.RunID, "train": trainID,
 		}))
 		sum := sha256.Sum256([]byte(e.Node))
 		key := "union-page:feature-parked:" + repoHex(r.repo) + ":" + hex.EncodeToString(sum[:]) + ":" + e.RunID
@@ -548,15 +626,73 @@ func (r *reread) qualifiedFeatures(ctx context.Context, lt *loadedTrain) (qualif
 // resolved) is never set on. The exact manifest is the configuration the release will be (PIP-5): a feature qualifies
 // only when that exact mix has its switch on, so SwitchQualification always names a manifest with the switch on.
 func setsOn(lt *loadedTrain, f trainFeature) bool {
+	return setsOnIn(lt.matrix.Exact(), f)
+}
+
+// setsOnIn reports whether the manifest fixes the feature's switch to its on variant.
+func setsOnIn(m candidate.Manifest, f trainFeature) bool {
 	if f.OnVariant == "" {
 		return false
 	}
-	for _, fv := range lt.matrix.Exact().Flags() {
+	for _, fv := range m.Flags() {
 		if fv.Key == f.SwitchKey && fv.Mode == candidate.ModeFixed && fv.Variant == f.OnVariant {
 			return true
 		}
 	}
 	return false
+}
+
+// counted reports whether the finished train counts for the feature, as one more train it waited through (P6). Every
+// feature of a train that is no proposal counts it. On a proposal train a bystander, a feature the proposal does not
+// turn on in the exact manifest, counts only when a leg that did turn its switch on (all-on, say) did not qualify:
+// otherwise the proposal's own failure, or its success, says nothing about it, and it would be parked for trains that
+// never ran it. A leg's verdict is read, not mq.Failing, which lists only definite failures and misses a timeout.
+func counted(lt *loadedTrain, mq candidate.MatrixQualification, f trainFeature) bool {
+	if lt.row.ProposalRef == "" || setsOn(lt, f) {
+		return true
+	}
+	for i := range mq.Legs {
+		l := &mq.Legs[i]
+		if l.Manifest == "" || l.Q.Verdict == candidate.VerdictQualified {
+			continue
+		}
+		if m, ok := lt.matrix.Leg(l.Leg); ok && setsOnIn(m, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// bystandersOf are the nodes of the proposal train's features it does not count for, sorted.
+func bystandersOf(lt *loadedTrain, mq candidate.MatrixQualification) []string {
+	var out []string
+	if lt.row.ProposalRef == "" {
+		return out
+	}
+	for _, f := range lt.row.Features {
+		if !counted(lt, mq, f) {
+			out = append(out, f.Node)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// exemptOf are the nodes a finished train does not count: the bystanders of a proposal train, and, on a replacement,
+// those its recovery recorded for the failed proposal train.
+func (r *reread) exemptOf(lt *loadedTrain, mq candidate.MatrixQualification) map[string]bool {
+	exempt := map[string]bool{}
+	switch {
+	case lt.row.ProposalRef != "":
+		for _, n := range bystandersOf(lt, mq) {
+			exempt[n] = true
+		}
+	case lt.row.Kind == kindReplacement && r.rec != nil:
+		for _, n := range r.rec.Bystanders {
+			exempt[n] = true
+		}
+	}
+	return exempt
 }
 
 // abortRunning ends a running train that cannot be judged: its policy moved, or its results do not qualify at all.

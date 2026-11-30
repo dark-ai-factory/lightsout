@@ -101,16 +101,21 @@ accepted features' switches; `Exact` is the proposed configuration (`*Proposal{V
   `on: false` both work). Any other key is rejected with `not-switchable` (`unknown-flag` for a key the tree does not have), on
   every leg that sets it.
 - **Only accepted switches may be turned on in `Exact`.** Every value of `Exact` for a key that is not in `Accepted` must be that key's
-  release default variant, the off variant of a boolean switch, or the variant a dependency of an accepted switch requires of it (its
-  prerequisite) when that dependency fires in the exact values: its accepted trigger switch has the variant it waits for there. A
-  dormant dependency never exempts a key. Any other value is a `*RejectError` on the exact leg with the code `unaccepted-switch` (PIP-3, PIP-5, SEC-11): a
-  proposal cannot qualify a switch no feature earned. A key or variant the tree lacks keeps its own code.
+  release default variant, **resolved and untargeted** (a flag with targeting, or one whose default is not defined, serves any variant and
+  never exempts), or the off variant of a boolean switch. **A dependency never exempts a key**, firing or dormant: the caller supplies every
+  dependency today, and a dependency that could turn on a switch no feature earned is how a proposal would qualify it (WI-26a re-adds an
+  exemption only for dependencies that come from the plan). Any other value is a `*RejectError` on the exact leg with the code
+  `unaccepted-switch` (PIP-3, PIP-5, SEC-11): a proposal cannot qualify a switch no feature earned. A key or variant the tree lacks keeps
+  its own code.
 - **`Matrix.SwitchVariants()`** returns the resolved on and off variant names of each accepted switch, for a matrix made by `BuildMatrix`;
   a matrix rebuilt by `MatrixOf` has none.
 - **Prerequisite closure.** For the all-on and all-off legs, for each dependency whose trigger has the value it names in the leg
   (the leg's value, else the release default when known), the switch it requires is set, repeatedly, each key at most once. A leg
   that needs an accepted key at its other value, or one key at two values, is **unsatisfiable**: it gets no manifest, the matrix is
-  still built, and the codes `conflicts-with-accepted-switch` or `conflicts-with-prerequisite` say why.
+  still built, and the codes `conflicts-with-accepted-switch` or `conflicts-with-prerequisite` say why. The closure may not turn on a switch
+  no accepted feature owns either: a key it adds that is not in the leg's values, not accepted and not exempt (as above) makes the leg
+  unsatisfiable with `unaccepted-prerequisite`, so the all-on and all-off legs never turn on a switch no feature earned. That is
+  informational, like the other codes: no recovery target can hold such a key.
 - **Rejection.** The legs share the dependencies and `checkDependencies` stays the authority. If release-defaults or exact is
   rejected, or all-on or all-off is rejected for any reason but being unsatisfiable, the result is a `*MatrixRejectError{Legs}`
   (`errors.As`). A default `Exact` whose all-on leg is unsatisfiable is built from the raw all-on values, so the broken dependency

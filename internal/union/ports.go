@@ -136,8 +136,10 @@ type Execution struct {
 // factory dispatched and served, never text from the job's output. The scheduler itself checks the execution's gate,
 // source, artifact and configuration, that every job ran in the job's repository on its source commit, that a success
 // has a live successful job and a failure a live failing job (a failure with none blocks but is no evidence, and starts
-// no recovery), and that every supersession names a job of the execution; it does not map producer or workflow
-// identity.
+// no recovery), and that a supersession counts only when it names a strictly later attempt of the same run, job key,
+// producer, workflow repository, workflow path, workflow commit and event, on a job of the execution; anything else,
+// missing provenance included, is a final mismatch that is not retried. It does not map producer or workflow identity
+// to the gate.
 type Results interface {
 	Result(ctx context.Context, job Job) (Execution, bool, error)
 }
@@ -279,6 +281,13 @@ const (
 	// ReasonFeatureParked pages that a feature was carried through [maxCarried] finished trains without qualifying and
 	// was parked: it leaves the queue until its Acceptance passes under a new run.
 	ReasonFeatureParked = "union-feature-parked"
+	// ReasonFeatureEvicted pages that a feature was dropped from a full queue because its Acceptance no longer held (or
+	// it was not ready) and the queue had no room for a new pass: it joins again under its next Acceptance run.
+	ReasonFeatureEvicted = "union-feature-evicted"
+	// ReasonFeatureEvictedNeedsRun pages that a feature whose Acceptance pass stands (plan-not-ready, run-not-final) was
+	// evicted from a queue that nothing else could drain: Acceptance reports a pass once, so it rejoins only when a new
+	// Acceptance run passes.
+	ReasonFeatureEvictedNeedsRun = "union-feature-evicted-needs-run"
 	// ReasonLineStop pages that the line stopped: no train can qualify until the owner acts (REC-4).
 	ReasonLineStop = "union-line-stop"
 )

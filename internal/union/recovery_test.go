@@ -74,6 +74,7 @@ type recView struct {
 		SHA     string `json:"sha"`
 		Flagged bool   `json:"flagged"`
 	} `json:"changes"`
+	Bystanders []string `json:"bystanders"`
 }
 
 func (r *rig) recovery(seq int) recView {

@@ -409,8 +409,8 @@ func TestTrain_SuccessWithSkippedJobIsNotPass(t *testing.T) { // PIP-2
 		r.startTrain()
 		r.results.set(func(j union.Job) (union.Execution, bool) {
 			return jobsOf(j,
-				forge.JobExecution{Repo: r.repo, CandidateSHA: j.Source, Conclusion: forge.ConclusionFailure, RunID: "r1", JobID: "j1", RunAttempt: "1", SupersededBy: "j2"},
-				forge.JobExecution{Repo: r.repo, CandidateSHA: j.Source, Conclusion: forge.ConclusionSuccess, RunID: "r1", JobID: "j2", RunAttempt: "2"}), true
+				forge.JobExecution{Repo: r.repo, CandidateSHA: j.Source, Conclusion: forge.ConclusionFailure, RunID: "r1", JobID: "j1", RunAttempt: "1", SupersededBy: "j2", JobKey: "unit", ProducerAppID: "app-1", WorkflowRepo: r.repo, WorkflowPath: ".github/workflows/ci.yml", WorkflowCommit: strings.Repeat("a", 40), Event: "merge_group"},
+				forge.JobExecution{Repo: r.repo, CandidateSHA: j.Source, Conclusion: forge.ConclusionSuccess, RunID: "r1", JobID: "j2", RunAttempt: "2", JobKey: "unit", ProducerAppID: "app-1", WorkflowRepo: r.repo, WorkflowPath: ".github/workflows/ci.yml", WorkflowCommit: strings.Repeat("a", 40), Event: "merge_group"}), true
 		})
 		if v := r.finishTrain(); v.State != "qualified" {
 			t.Errorf("state = %s: a retried job that then passed is a pass", v.State)

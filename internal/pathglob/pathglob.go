@@ -283,6 +283,11 @@ func segMatch(s segment, text string) bool {
 	return globMatch(s.text, text)
 }
 
+// MatchSegment reports whether one path segment is matched by one pattern segment, where * and ? are wildcards and
+// every other rune stands for itself. "**" has no special meaning here: it is two stars. It is for consumers that
+// align the segments themselves, and it costs at most (runes of pattern+1) times (runes of text+1) steps.
+func MatchSegment(pattern, text string) bool { return globMatch(pattern, text) }
+
 // globMatch matches a single-segment glob with * and ? against text.
 func globMatch(pat, text string) bool {
 	p, t := []rune(pat), []rune(text)

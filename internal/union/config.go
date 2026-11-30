@@ -18,8 +18,10 @@ import (
 
 // Defaults.
 const (
-	DefaultPollEvery    = time.Minute
-	DefaultJobTimeout   = 6 * time.Hour
+	DefaultPollEvery  = time.Minute
+	DefaultJobTimeout = 6 * time.Hour
+	// DefaultAbortBackoff is the longest a train waits after one that could not start, when its inputs changed (P6, PIP-11).
+	DefaultAbortBackoff = time.Hour
 	DefaultMaxPending   = 512
 	DefaultMaxProposals = 16
 	DefaultMaxExpand    = 256
@@ -77,6 +79,10 @@ type Config struct {
 	PollEvery time.Duration
 	// JobTimeout is how long a dispatched job may take before it is recorded as timed out. Default 6h.
 	JobTimeout time.Duration
+	// AbortBackoff is the longest the repository waits, after a train that could not start was aborted, before it tries a
+	// train again on changed inputs: min(interval, AbortBackoff), so a stream of commits that cannot start one is
+	// not a stream of aborted rows and pages. 0 means [DefaultAbortBackoff]. It may not be negative.
+	AbortBackoff time.Duration
 	// MaxAttempts is how many attempts one gate gets for one manifest when the infrastructure fails (P6): install
 	// timers.sameGateFailures. It must be at least 1.
 	MaxAttempts int
@@ -180,6 +186,8 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("union: max probes is above the budget the recovery row is proven for")
 	case cfg.MaxProbes < 0 || cfg.InverseTimeout < 0 || cfg.ArtifactTimeout < 0:
 		return nil, errors.New("union: negative configuration")
+	case cfg.AbortBackoff < 0:
+		return nil, errors.New("union: negative abort backoff")
 	case cfg.PollEvery < 0 || cfg.JobTimeout < 0 || cfg.MaxPending < 0 || cfg.MaxProposals < 0 || cfg.MaxExpand < 0 || cfg.MaxManifestBytes < 0:
 		return nil, errors.New("union: negative configuration")
 	}
@@ -188,6 +196,9 @@ func New(d Deps, cfg Config) (*Service, error) {
 	}
 	if cfg.JobTimeout == 0 {
 		cfg.JobTimeout = DefaultJobTimeout
+	}
+	if cfg.AbortBackoff == 0 {
+		cfg.AbortBackoff = DefaultAbortBackoff
 	}
 	if cfg.MaxPending == 0 {
 		cfg.MaxPending = DefaultMaxPending

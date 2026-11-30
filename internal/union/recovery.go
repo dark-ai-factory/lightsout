@@ -125,6 +125,7 @@ func (r *reread) beginRecovery(ctx context.Context, lt *loadedTrain, mq candidat
 		Contains: containsOf(t.Features, t.ExpandMerges), ExpandMerges: slices.Clone(t.ExpandMerges),
 		FailingChecks: failingChecks(df), Proposed: t.ProposalRef != "",
 	}
+	rec.Bystanders = bystandersOf(lt, mq)
 	rec.normalize()
 	t.RecoveryStarted, t.Recovery = true, rec.ID
 	r.rec, r.recHeld, r.recBefore = rec, heldRow{}, nil
@@ -171,7 +172,7 @@ func (r *reread) afterComplete(ctx context.Context, lt *loadedTrain, mq candidat
 		if len(checks) == 0 {
 			checks = checksOf(gatesOf(mq.Failing))
 		}
-		return r.stopOnTrain(ctx, t, reasonInconclusiveAllOff, checks)
+		return r.stopOnTrain(ctx, t, reasonInconclusiveAllOff, checks, r.exemptOf(lt, mq))
 	case t.Kind == kindReplacement && r.rec != nil && t.State == stateQualified:
 		return r.finishRecovery(ctx, lt)
 	case t.Kind == kindReplacement && r.rec != nil:

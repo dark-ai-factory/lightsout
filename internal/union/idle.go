@@ -38,6 +38,7 @@ const (
 	attrNode     = "node"
 	attrNumber   = "number"
 	attrRecovery = "recovery"
+	attrRun      = "run"
 )
 
 // rowSlack is the room a train row keeps free below the payload limit.
@@ -56,7 +57,11 @@ func terminal(reason string) bool {
 	return false
 }
 
-// idle runs when no train is running: it decides whether a train is due (PIP-11) and starts, skips or waits.
+// idle runs when no train is running: it decides whether a train is due (PIP-11) and starts, skips or waits. After a
+// train that could not start it waits min(interval, [Config.AbortBackoff]) from the abort, whatever changed, with no
+// roll to a weekday: the abort's inputs are checked again once it has passed. An abort time after the clock (the clock
+// stepped back, or a stored row is bad) is clamped to now and the clamp is saved with the schedule, so the wait is at
+// most min(interval, AbortBackoff) from the moment the skew was seen and never runs to the stored time.
 func (r *reread) idle(ctx context.Context) error {
 	cadence, err := r.s.d.Cadence.TrainCadence(ctx, r.repo)
 	if err != nil {
@@ -71,6 +76,17 @@ func (r *reread) idle(ctx context.Context) error {
 		r.sched.After = due
 		return nil
 	}
+	if a := r.sched.LastAbort; a != nil && !a.At.IsZero() {
+		// A train that could not start is tried again when its inputs change, but no sooner than a backoff after the
+		// abort, so a stream of changes does not become a stream of aborted rows and pages (P6, PIP-11).
+		if a.At.After(r.now) {
+			a.At = r.now
+		}
+		if until := a.At.Add(min(interval, r.s.cfg.AbortBackoff)); r.now.Before(until) {
+			r.sched.After = until
+			return nil
+		}
+	}
 	return r.startTrain(ctx, interval)
 }
 
@@ -79,7 +95,8 @@ func (r *reread) wait() {
 }
 
 // requalify reads each pending entry's qualification fresh (PIP-3): a terminal one is dropped, one that is not
-// passed is left out of this train with its reason, and one that passed under another run is newly accepted again.
+// passed is left out of this train with its reason, and one that passed under another run is newly accepted again. It
+// does not evict: that waits for the unusable drop ([reread.evictFull]).
 func (r *reread) requalify(ctx context.Context) (passed map[string]acceptance.Qualification, left []leftOut, err error) {
 	passed = map[string]acceptance.Qualification{}
 	var keep []pendingEntry
@@ -103,6 +120,98 @@ func (r *reread) requalify(ctx context.Context) (passed map[string]acceptance.Qu
 	}
 	r.sched.Pending = nonNilOf(keep)
 	return passed, left, nil
+}
+
+// reasonQueueFull is the reason of the feature-dropped record of an entry evicted from a full queue.
+const reasonQueueFull = "queue-full"
+
+// acceptanceLost reports whether a not-passed reason says the entry's Acceptance no longer holds ([acceptance.QualNotPassed],
+// plan-changed, intent-changed, stale-candidate): its next pass adds it again through [Service.FeaturePassed], so
+// evicting it loses nothing. Any other reason (plan-not-ready, run-not-final, ...) is an entry whose Acceptance pass
+// stands and is reported once only, so evicting it loses the pass.
+func acceptanceLost(reason string) bool {
+	switch reason {
+	case acceptance.QualNotPassed, acceptance.QualPlanChanged, acceptance.QualIntentChanged, acceptance.QualStaleCandidate:
+		return true
+	}
+	return false
+}
+
+// evictFull frees a full queue of entries that cannot join a train (PIP-11, P6). It runs after the terminal and the
+// unusable (no switch key, plan mismatch) entries are dropped, so one re-read never evicts and pages for an entry the
+// drop would have made room for anyway. left holds the not-passed reasons read by [reread.requalify]; the evicted
+// entries are removed from it, and the rest is returned. It acts only while the queue still fills [Config.MaxPending]:
+//
+//   - every entry whose Acceptance no longer holds ([acceptanceLost]) is evicted, audited as feature-dropped (reason
+//     queue-full, qualification the reason read) and the owner is paged once for all of them, under a key that is
+//     stable for the same set of node and run pairs. Their next pass adds them again, so no pass is lost;
+//   - when none of those exists and no usable passed entry remains (a real wedge: nothing in the queue can ever join a
+//     train), the earliest accepted of the others (plan-not-ready, run-not-final, ...) is evicted, audited the same way
+//     and paged under [ReasonFeatureEvictedNeedsRun]. Its Acceptance pass stands and is reported once only, so it
+//     rejoins only when a new Acceptance run passes: this is the last resort;
+//   - otherwise nothing is evicted: a usable passed entry drains through a train.
+func (r *reread) evictFull(ctx context.Context, passed map[string]acceptance.Qualification, left []leftOut) ([]leftOut, error) {
+	if len(r.sched.Pending) < r.s.cfg.MaxPending {
+		return left, nil
+	}
+	reasonOf := map[string]string{}
+	for _, l := range left {
+		if r.sched.pendingIndex(l.Node) >= 0 {
+			reasonOf[l.Node] = l.Reason
+		}
+	}
+	var lost, other []pendingEntry
+	usablePassed := false
+	for _, e := range r.sched.Pending {
+		why, notPassed := reasonOf[e.Node]
+		switch {
+		case !notPassed:
+			if _, ok := passed[e.Node]; ok {
+				usablePassed = true
+			}
+		case acceptanceLost(why):
+			lost = append(lost, e)
+		default:
+			other = append(other, e)
+		}
+	}
+	var victims []pendingEntry
+	reason := ReasonFeatureEvicted
+	switch {
+	case len(lost) > 0:
+		victims = lost
+	case len(other) > 0 && !usablePassed:
+		first := other[0]
+		for _, e := range other[1:] {
+			if e.AcceptedAt.Before(first.AcceptedAt) {
+				first = e
+			}
+		}
+		victims, reason = []pendingEntry{first}, ReasonFeatureEvictedNeedsRun
+	default:
+		return left, nil
+	}
+	var pairs []string
+	for _, e := range victims {
+		pairs = append(pairs, e.Node+":"+e.RunID)
+		r.audits = append(r.audits, r.featureRecord("feature-dropped", trainName(r.repo, r.sched.Seq+1), map[string]string{
+			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), attrRun: e.RunID, attrReason: reasonQueueFull, "qualification": reasonOf[e.Node],
+		}))
+		r.sched.Pending = nonNilOf(slices.DeleteFunc(r.sched.Pending, func(p pendingEntry) bool { return p.Node == e.Node }))
+		left = slices.DeleteFunc(left, func(l leftOut) bool { return l.Node == e.Node })
+	}
+	slices.Sort(pairs)
+	sum := sha256.Sum256([]byte(strings.Join(pairs, "\n")))
+	key := "union-page:feature-evicted:" + repoHex(r.repo) + ":" + hex.EncodeToString(sum[:])
+	if len(victims) == 1 {
+		// A single victim keeps its own key, the run last.
+		one := sha256.Sum256([]byte(victims[0].Node))
+		key = "union-page:feature-evicted:" + repoHex(r.repo) + ":" + hex.EncodeToString(one[:]) + ":" + victims[0].RunID
+	}
+	if err := r.s.page(ctx, Page{Key: key, Repo: r.repo, Reason: reason}); err != nil {
+		return nil, err
+	}
+	return left, nil
 }
 
 // planOf reads the plan of a feature and returns its switch key, or the reason the feature cannot join a train: it is
@@ -139,10 +248,18 @@ func (r *reread) startTrain(ctx context.Context, interval time.Duration) error {
 	// new work or none (REC-4): the train that qualifies is what ends the stop.
 	stopped := r.sched.Stop != nil
 	if !stopped && !r.hasWork(passed, prop, unresolved) {
+		// No members are picked, so there is no unusable drop to wait for: a full queue with no passed entry to carry
+		// (hasWork would be true) is all entries that cannot join, and is freed before the skip.
+		if _, eerr := r.evictFull(ctx, passed, left); eerr != nil {
+			return eerr
+		}
 		return r.skip(interval)
 	}
 	sp, err := r.members(ctx, passed, propPassed, prop, append(left, propLeft...))
 	if err != nil {
+		return err
+	}
+	if sp.left, err = r.evictFull(ctx, passed, sp.left); err != nil {
 		return err
 	}
 	sp.unresolved = unresolved
@@ -314,7 +431,7 @@ func (r *reread) dropUnusable(left []leftOut) {
 		e := r.sched.Pending[i]
 		r.sched.Pending = nonNilOf(slices.Delete(r.sched.Pending, i, i+1))
 		r.audits = append(r.audits, r.featureRecord("feature-dropped", trainName(r.repo, r.sched.Seq+1), map[string]string{
-			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), "run": e.RunID, attrReason: l.Reason,
+			attrNode: e.Node, attrNumber: strconv.Itoa(e.Number), attrRun: e.RunID, attrReason: l.Reason,
 		}))
 	}
 }
@@ -776,13 +893,14 @@ func (r *reread) skip(interval time.Duration) error {
 	return nil
 }
 
-// abortNew records a train that could not start. The slot is not taken, the inputs are remembered so the same ones
-// are not tried again, and the owner is paged once for them.
+// abortNew records a train that could not start. The slot is not taken, the inputs are remembered, with when, so the
+// same ones are not tried again and others not before the abort backoff has passed, and the owner is paged once for
+// them.
 func (r *reread) abortNew(ctx context.Context, t *trainRow, reason string) error {
 	t.State, t.Reason, t.Finished = stateAborted, reason, r.now
 	r.newTrain = t
 	r.sched.Seq = t.Seq
-	r.sched.LastAbort = &lastAbort{Fingerprint: t.Fingerprint, Train: t.ID}
+	r.sched.LastAbort = &lastAbort{Fingerprint: t.Fingerprint, Train: t.ID, At: r.now}
 	r.wait()
 	r.record(t, "idle")
 	if err := r.s.page(ctx, Page{Key: "union-page:aborted:" + t.Fingerprint, Repo: r.repo, Reason: ReasonAborted}); err != nil {
@@ -835,7 +953,7 @@ func (r *reread) begin(ctx context.Context, t *trainRow, mx candidate.Matrix) er
 			if o.Mandatory {
 				mandatory++
 				raw, merr := json.Marshal(trainJob{
-					Manifest: m.ID(), Gate: o.Gate, Attempt: 99, DispatchedAt: r.now, Note: "configuration",
+					Manifest: m.ID(), Gate: o.Gate, Attempt: 99, DispatchedAt: r.now, Note: noteEvidenceRedacted,
 					Recorded: &recordedResult{Conclusion: candidate.ConclusionMismatch, Evidence: strings.Repeat("<", 256)},
 				})
 				if merr != nil {

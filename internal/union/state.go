@@ -151,9 +151,13 @@ type lastRun struct {
 	Finished time.Time `json:"finished"`
 }
 
+// lastAbort is the train that could not start and the inputs it had. At is when a new train was aborted: the next
+// is not tried sooner than min(interval, [Config.AbortBackoff]) after it. A row from before it was recorded, and one
+// of an aborted running train, has none and no backoff applies.
 type lastAbort struct {
-	Fingerprint string `json:"fingerprint"`
-	Train       string `json:"train"`
+	Fingerprint string    `json:"fingerprint"`
+	Train       string    `json:"train"`
+	At          time.Time `json:"at,omitzero"`
 }
 
 // pendingEntry is an accepted feature that has not qualified in a train. Train is "" while the feature is newly

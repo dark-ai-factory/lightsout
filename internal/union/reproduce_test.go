@@ -567,16 +567,16 @@ func (r *rig) proposeWith(ref string, feats []*feature, extra map[string]string,
 func TestRecovery_RefusedSoloDoesNotStop(t *testing.T) { // REC-1, REC-4
 	t.Parallel()
 	r := newRig(t)
-	r.flags["other"] = offBool
+	r.flags["other"] = onBool // no feature owns it: it may only be set off, or stay at its untargeted default (PIP-5, SEC-11)
 	r.trees.set(sha(3), mkTree(t, r.flags))
 	a, b := r.newFeature("a", "featA"), r.newFeature("b", "featB")
 	r.pass(a, "run-a")
 	r.pass(b, "run-b")
-	// B needs the plain switch "other", and "other" needs A: a chain through a switch no feature owns, which the order
-	// cannot see. A solo probe of B keeps "other" on and A off, and the candidate refuses that.
-	r.proposeWith("pilot", []*feature{a, b}, map[string]string{"other": "on"},
-		candidate.Dependency{Switch: "featB", When: "on", Requires: "other", Is: "on"},
-		candidate.Dependency{Switch: "other", When: "on", Requires: "featA", Is: "on"})
+	// B needs the plain switch "other" off, and "other" off needs A: a chain through a switch no feature owns, which the
+	// order cannot see. A solo probe of B keeps "other" off and A off, and the candidate refuses that.
+	r.proposeWith("pilot", []*feature{a, b}, map[string]string{"other": "off"},
+		candidate.Dependency{Switch: "featB", When: "on", Requires: "other", Is: "off"},
+		candidate.Dependency{Switch: "other", When: "off", Requires: "featA", Is: "on"})
 	r.ci(func(j union.Job) candidate.Conclusion {
 		if j.Gate.CheckID == "unit" && flagVariant(j, "featA") == "on" && flagVariant(j, "featB") == "on" {
 			return candidate.ConclusionFailure

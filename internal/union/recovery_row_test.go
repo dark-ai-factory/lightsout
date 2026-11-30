@@ -37,7 +37,9 @@ func fullRecoveryRow(idChar, textChar string) recoveryRow {
 	for i := range MaxInverseAttempts {
 		rec.InverseHistory = append(rec.InverseHistory, inverseAttempt{Attempt: i + 1, PR: 2_000_000_000, State: string(InverseConflict)})
 	}
-	for range MaxTrainFeatures {
+	for i := range MaxTrainFeatures {
+		// Bystanders are distinct and sorted, at the longest the ID admits.
+		rec.Bystanders = append(rec.Bystanders, fmt.Sprintf("%s%04d", id[:maxID-4], i))
 		rec.Features = append(rec.Features, trainFeature{
 			Node: id, Number: 2_000_000_000, RunID: id, SwitchKey: text, AcceptanceCandidate: hash, OnVariant: text, OffVariant: text,
 		})
@@ -462,5 +464,27 @@ func TestStopReasons_EveryReasonIsListed(t *testing.T) { // REC-4
 		if !stopReasonOK(reason) {
 			t.Errorf("the stop reason %q is not in stopReasons", reason)
 		}
+	}
+}
+
+// A recovery row whose bystanders are not sorted distinct nodes is corrupt (REC-4).
+func TestRecoveryRow_BystandersAreChecked(t *testing.T) { // REC-4
+	t.Parallel()
+	for name, by := range map[string][]string{
+		"unsorted":  {"n2", "n1"},
+		"duplicate": {"n1", "n1"},
+		"blank":     {""},
+		"space":     {"a b"},
+	} {
+		rec := smallRow(recSwitched)
+		rec.Bystanders = by
+		if err := decodeRow(t, rec); err == nil {
+			t.Errorf("%s: a row with bystanders %q decoded", name, by)
+		}
+	}
+	rec := smallRow(recSwitched)
+	rec.Bystanders = []string{"n1", "n2"}
+	if err := decodeRow(t, rec); err != nil {
+		t.Errorf("sorted distinct bystanders: %v", err)
 	}
 }

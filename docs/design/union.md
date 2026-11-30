@@ -38,7 +38,8 @@ only timeouts, cancellations or mismatches is carried exactly as before.
 A repository is **due** at `NextDue(LastSlot, Interval(cadence, lastRun), now)`. `Interval` is the cadence, or twice the last
 finished train's running time when that is longer (PIP-11). For an interval of a day or more, a due time on a weekend (UTC) rolls
 forward to the next Monday 00:00 UTC; below a day every day counts. A zero `LastSlot` is due now under the same calendar. A train that
-starts, or is skipped, takes the slot (`LastSlot = now`). An abort does not: a new train is tried again as soon as its inputs change.
+starts, or is skipped, takes the slot (`LastSlot = now`). An abort does not: a new train is tried again when its inputs change, no sooner than
+`min(interval, AbortBackoff)` after an abort of a new train (`AbortBackoff` defaults to 1h; no weekend roll applies to it).
 `LastRun` is set only when a train finishes **qualified or blocked**.
 
 When due, `RereadTrain`:
@@ -59,7 +60,7 @@ When due, `RereadTrain`:
    not the feature's own (its number or node differs) leaves the feature out (`plan-mismatch`). When no newly accepted feature, proposal
    or merge is left, the train is skipped, not built empty. A feature left out as `no-switch-key` or `plan-mismatch` never becomes usable
    by waiting: it is dropped from the queue, audited (`feature-dropped`, with the reason) and not paged, and a replan or a new Acceptance
-   run adds it again;
+   run adds it again. A queue that is still full after the terminal and these unusable entries are dropped is freed by the eviction step (below), which runs after that drop;
 4. asks `Candidates.TrainCandidate` for a commit that contains every acceptance candidate and every unresolved expand merge. None: wait,
    with no row;
 5. reads the Union policy, computes the fingerprint of the inputs, and waits if it is the last aborted train's. The fingerprint is the
@@ -94,6 +95,36 @@ verdict, so its `SwitchQualification` and label stay blocked (or none). A new Ac
 feature whose switch breaks a gate when on blocks at most two trains, and does not block every train that would carry it
 (`TestTrain_CarriedCulpritParkedAfterTwoTrains`).
 
+**A bystander of a proposal is not counted.** A train that ran a proposal carries every pending feature, not only the proposal's members, and
+the proposal's exact configuration turns on only what it names. Such a train counts a feature (`counted`) only when it is a proposal's own
+configuration that turned the feature's switch on (the exact manifest fixes it on), or a leg that did turn it on (all-on, say) did not
+qualify, read from the leg's verdict, not from the failing list, which has definite failures only and misses a timeout. Any other feature
+of the train is a **bystander**: it is left exactly as it was, with no count, no carried train and no park, so two green or failing proposals
+for one feature do not park the features beside it (`TestSettle_GreenBystanderOfProposalsNotParked`,
+`TestSettle_BystanderCountedWhenItsLegFails`, `TestSettle_BystanderNotCountedOnExactOnlyFailure`). A proposal train that begins a recovery
+records its bystanders in the recovery row (`bystanders`, sorted nodes, at most 64): the stop and the replacement that follow skip them too
+(`TestStop_RecoveryStopSkipsProposalBystanders`). A recovery row from before has none and counts every feature. A train that runs no
+proposal counts every feature, as before. A probe never settles the queues.
+
+**A full queue evicts entries that cannot join a train (PIP-11, P6).** The step runs after the terminal and unusable drops (after `members` on
+the train path, and before the skip on the paths that return before it), so one re-read never evicts and pages for an entry that the drop of
+a `no-switch-key` or `plan-mismatch` entry would have made room for anyway. It acts only while the queue still fills `MaxPending`:
+
+- **Every entry whose Acceptance no longer holds** (`not-passed`, `plan-changed`, `intent-changed`, `stale-candidate`) is evicted. Its next pass
+  adds it again through `FeaturePassed`, so no pass is lost. Each gets a `feature-dropped` audit record (node, number, run, reason `queue-full`,
+  `qualification` the reason it read), and the owner is paged once for all of them
+  (`union-page:feature-evicted:<repohex>:<sha256 of the sorted node:run pairs>`, reason `union-feature-evicted`; one victim keeps the key
+  `...:<sha256 of the node>:<run>`). A queue of dead entries therefore frees all its room in one re-read, not one place a cadence slot.
+- **An entry whose pass stands** (`plan-not-ready`, `run-not-final`, anything else not terminal) is evicted only when no entry of the first kind
+  exists and no usable passed entry remains: a real wedge, nothing in the queue can join a train. The earliest `AcceptedAt` goes (then queue
+  order), one entry, audited the same way and paged with reason `union-feature-evicted-needs-run`. Acceptance reports a pass once, so this
+  entry rejoins only when a new Acceptance run passes: eviction loses its pass, which is why it is the last resort.
+- **Otherwise nothing is evicted**: a usable passed entry drains through a train.
+
+A second re-read of a queue that now has room evicts nothing more (`TestSettle_FullQueueOfNotPassedYieldsOne`,
+`TestSettle_EvictionPagesAtMostOncePerReread`, `TestSettle_UnusableDropMakesRoomBeforeEviction`, `TestSettle_UsablePassedEntriesKeepRunNotFinal`,
+`TestSettle_DeadEntriesAreAllEvictedAndNewPassesAdmitted`, `TestSettle_WedgedQueueOfStandingPassesEvictsOneEarliest`).
+
 ## Rows, IDs and the byte budget
 
 All rows are `store.KindTrain` rows with `Row.Repo` the repository. With `repohex` the hex SHA-256 of the repository ID, every ID is at
@@ -115,11 +146,14 @@ expand merges (at most 256 unresolved, and the 128 newest resolved), the index o
 assignments (the last 256). The index and the resolved merges are **caches**: `Qualified`, `SwitchQualification`, `ExpandEvidence` and
 `AssignContractTrain` read the durable `qual` and `feat` rows and the train row by sequence number when the index no longer holds a
 train, so a train 65 trains ago is still answered (`TestQuery_QualificationSurvives64Trains`). Its worst case with every list at its
-limit and every string at its longest is 954,493 bytes of the 1 MiB `store.MaxPayloadBytes` (`TestScheduleRow_FullRowFitsAPayload`, and
+limit and every string at its longest is 954,531 bytes of the 1 MiB `store.MaxPayloadBytes` (`TestScheduleRow_FullRowFitsAPayload`, and
 the same with the admissible character that encodes longest), which is why the limits are what they are: 512 pending, 16 proposals of at
 most 16 members, 48 values, 16 dependencies and 96 bytes a string, 256 + 128 expand merges, 256 assignments and 64 features a train (the
 rest wait for the next train). Ids, switch keys, variants and dependency fields are printable ASCII without `<`, `>`, `&`, `"`, `\` and
 control characters, so JSON never escapes them and the budget counts one byte a character.
+The `LastAbort` of the schedule holds the fingerprint, the train and `at`, when a new train was aborted (omitted when zero). The **recovery row**'s
+worst case, with every list at its limit including its 64 `bystanders`, is 541,464 bytes (`TestRecoveryRow_FullRowFitsAPayload`). The **train
+row** is sized at start with its longest job note (`evidence-redacted`) for every attempt.
 The schedule row also holds `Recovery` (the recovery in progress), `Stop` (the line stop), `LastEligible` (the newest train that
 qualified, never a probe) and `Epoch` (32 lowercase hex digits drawn when the schedule was created); the train row holds `Kind` (`""`,
 `probe` or `replacement`), `Recovery`, `Ejects`, `RecoveryStarted` and `Epoch`. All are omitted when empty, so a row written before WI-27
@@ -177,21 +211,31 @@ refuses a nil required dependency.
    `acceptance.ErrObserverDeferred`: the pass is deferred, nothing is written and nothing external is called. The page
    (`union-page:pending-full:<repohex>:<epoch>`) is sent from `RereadTrain`, never from the observer.
 7. **A train is never judged on data it cannot verify.** See the load rule above.
-8. **Results are untrusted.** An execution whose gate, source, artifact or configuration differs from its job, whose conclusion is one
-   only the factory may record or is unknown, or whose evidence is not clean text, is recorded as `mismatch` with the factory's own
-   evidence and audited. So is an execution with a job of another repository (`job-repo`, never charged, COST-5), a success with no job
-   that is both live (not superseded) and successful, and one with a job whose `SupersededBy` names no other job of the execution (by
-   `JobID`, or `attempt:<n>` for a `RunAttempt` some job has) (`TestTrain_SuccessWithoutLiveJobIsNotPass`). `Qualify` also ignores a result for another source, artifact or configuration, so there are two walls (PIP-2,
-   PIP-5, CON-4). Only `success` passes: `neutral`, `skipped` and `cancelled` are no evidence.
+8. **Results are untrusted.** An execution whose gate, source, artifact or configuration differs from its job, or whose conclusion is one
+   only the factory may record or is unknown, is recorded as `mismatch` with the factory's own evidence and audited. So is an execution
+   with a job of another repository (`job-repo`, never charged, COST-5), a success with no job that is both live (not superseded) and
+   successful, and one with a **superseded job whose supersession is not real**. A supersession is real only when another job of the
+   execution has the same non-empty run ID and job key, the same producer app, workflow repository, workflow path, workflow commit and event (each non-empty),
+   and a strictly later attempt, `RunAttempt` parsed strictly as a positive integer with no sign, space or leading zero; and the
+   `SupersededBy` names that job by `JobID`, or is `attempt:<n>` for its attempt `n`. Anything else, a job that supersedes itself, one of
+   another job, run, producer, workflow, workflow commit or event, an equal or earlier attempt, missing provenance, is the mismatch `supersession`, as is a job key shared by two jobs of one attempt: a static-named matrix or a duplicate job name that is
+   re-run becomes a final mismatch, since the re-run cannot be tied to the job that failed. It is judged before
+   any success or failure is, so a failing job cannot be hidden behind an unrelated success (`TestJudge_SupersessionMustBeLaterAttemptOfSameJob`,
+   `TestTrain_SuccessWithoutLiveJobIsNotPass`). `Qualify` also ignores a result for another source, artifact or configuration, so there are
+   two walls (PIP-2, PIP-5, CON-4). Only `success` passes: `neutral`, `skipped` and `cancelled` are no evidence.
 9. **Retries are infrastructure only, and capped (P6).** A `cancelled`, `timed-out`, `stale` or `mismatch` newest attempt is followed by the next
-   attempt while fewer than `MaxAttempts` (install `timers.sameGateFailures`) were made. A failure, neutral or skipped result is final. Every
+   attempt while fewer than `MaxAttempts` (install `timers.sameGateFailures`) were made, except a `supersession` mismatch, which is final. A failure, neutral or skipped result is final. Every
    attempt stays in the row and the receipt, and a recorded job is never read again. A job with no result past `JobTimeout` is recorded
-   `timed-out` (`factory-timeout`) and is an attempt like any other.
+   `timed-out` (`factory-timeout`) and is an attempt like any other. **Evidence that is not clean text** (more than 256 bytes, a control
+   or format character, blank, invalid UTF-8) is never trusted and never changes what the conclusion says: on a `success` it is the
+   mismatch `evidence`, retried like any, bounded and never a pass; on any other conclusion the conclusion stands, the evidence is
+   recorded as `factory-redacted` with the note `evidence-redacted`, and an audit record `union-result-redacted` is appended. So a failure
+   with hostile evidence still blocks, still starts a recovery, and the receipt never carries the text (`TestJudge_DirtyEvidence`).
 10. **A train waits for its jobs.** It is judged only when no attempt is in flight, so the failing configurations and the attempts in the
     receipt are complete.
 11. **An abort does not livelock (P6), and the abort of a recovery's train stops the line.** Every abort stores the fingerprint of the original draft's inputs (repository, candidate, artifact, policy revisions, the
     members and their runs and keys, the expand merges and the proposal's content). The same fingerprint is not tried again: the train waits
-    and writes no row. Changed inputs are a new attempt, and every abort pages once (`union-page:aborted:<fingerprint>`). A probe or a replacement that aborts
+    and writes no row. Changed inputs are a new attempt, but not sooner than `min(interval, AbortBackoff)` after the abort (`LastAbort.At`; a row without it has no backoff), so a stream of commits that cannot start a train is one aborted row, one page and one receipt set an hour, not one each (`TestTrain_AbortBacksOff`). Every abort pages once (`union-page:aborted:<fingerprint>`). A probe or a replacement that aborts
     never sets `LastAbort` or gives a slot back: it stops the line (`recovery-train-aborted`), which pages the owner (recovery.md).
 12. **A running train's abort gives the slot back and clears the running label.** The schedule's `LastSlot` returns to what it was before
     the train; an abort never sets `LastRun`.
@@ -259,7 +303,16 @@ subject of each repository whose `After` has passed or that has no schedule row 
 - **The calendar reading.** "Working days" is Monday to Friday in UTC for an interval of a day or more. WI-26c: the user confirms it (time
   zone, holidays, a weekly interval's weekday).
 - **WI-26a**: PIP-10 plan-time and per-diff wiring of `internal/overlap`, and plan dependencies (the dependencies a proposal carries are
-  supplied by the caller today).
+  supplied by the caller today). **The dependency exemption is gone until then** (WI-26d): a dependency, which the caller supplies, never
+  lets an unaccepted switch be turned on (candidate.md), so a proposal whose dependencies need such a switch is rejected
+  (`unaccepted-switch`) and its all-on and all-off extremes are unsatisfiable (`unaccepted-prerequisite`). WI-26a re-adds an exemption only for
+  dependencies that come from the plan.
+- **A `plan-not-ready` or `run-not-final` entry has a standing pass, and eviction loses it.** Acceptance reports the pass once, so the
+  evicted feature rejoins only when a new Acceptance run passes (the page, reason `union-feature-evicted-needs-run`, says so). That is why
+  such an entry is evicted only as a last resort: when nothing else in a full queue can join a train.
+- **Rollback to a build from before WI-26d.** Its strict decoders reject `last_abort.at` and the recovery row's `bystanders`; it would retry a
+  job noted `supersession`, which this build treats as final, and it treats a result noted `evidence-redacted` as an ordinary result. Roll
+  back only with no running train and no recovery, or expect the schedule to read as damaged.
 - **WI-26b**: the production adapters (`Candidates`, `Results`, `Dispatcher`, `Policies` through activation plus `UnionEffective`, `Cadence`
   through `Policy.TrainCadence`) and the serve wiring (the loop's `Union` and `Task`, `PassObservers`, `RequireDurable`). Two port
   contracts bind the adapters: the cadence comes from the active trusted revision's policy, the same revision as `Policies`, never from the

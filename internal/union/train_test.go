@@ -214,6 +214,8 @@ func sortedNodes(fs ...*feature) []string {
 func TestTrain_PrerequisiteClosureAndUnsatisfiableExtreme(t *testing.T) { // PIP-5
 	t.Parallel()
 	r := newRig(t)
+	r.flags["prereq"] = onBool // no feature owns it: only its untargeted release default may be on (PIP-5, SEC-11)
+	r.trees.set(sha(3), mkTree(t, r.flags))
 	a := r.newFeature("a", "featA")
 	b := r.newFeature("b", "featB")
 	r.pass(a, "run-a")
@@ -440,6 +442,7 @@ func TestTrain_UnknownKeyFeatureLeftOutOthersRun(t *testing.T) { // PIP-3, PIP-5
 	}
 	b := r.newFeature("b", "featB")
 	r.pass(b, "run-b")
+	r.clock.Advance(2 * time.Hour) // past the backoff that follows an abort
 	v := r.startTrain()
 	if len(v.Features) != 1 || v.Features[0].SwitchKey != "featB" {
 		t.Fatalf("features = %+v, want only B", v.Features)
@@ -582,10 +585,11 @@ func TestTrain_UnsatisfiableExtremesDoNotQualifyFeature(t *testing.T) { // PIP-5
 	if !strings.Contains(body, "not qualified by this train") {
 		t.Errorf("the receipt does not say A was not qualified:\n%s", body)
 	}
-	// The unqualified features are carried, so they do not start a train of their own for nothing.
+	// A proposal train counts no feature it did not turn on in a leg that failed: both stay newly accepted, so a default
+	// train of their own still qualifies them (P6, PIP-5).
 	for _, p := range r.sched().Pending {
-		if p.Train == "" {
-			t.Errorf("pending %+v is still newly accepted", p)
+		if p.Train != "" || p.Finished != 0 {
+			t.Errorf("pending %+v was carried by a proposal that did not turn it on", p)
 		}
 	}
 }
@@ -738,5 +742,120 @@ func TestQuery_QualificationSurvives64Trains(t *testing.T) { // FLG-3, PIP-5
 	q, err := r.svc.SwitchQualification(ctx, r.repo, a.issue.NodeID)
 	if err != nil || q.Status != "union-qualified" || q.ManifestID != exact1 || q.AcceptanceRun != "run-a" {
 		t.Errorf("SwitchQualification(A) = %+v, %v; want train 1's qualification", q, err)
+	}
+}
+
+func TestTrain_AbortBacksOff(t *testing.T) { // P6, PIP-11
+	t.Parallel()
+	t.Run("a stream of commits", func(t *testing.T) {
+		t.Parallel()
+		r, a := oneFeatureTrain(t)
+		r.cad.d = 24 * time.Hour
+		r.clock.Advance(48 * time.Hour) // the clock starts on a Saturday: a daily train is due on the Monday
+		r.anc.denyPair(a.sha, sha(3))
+		r.mustReread()
+		r.wantState(1, "aborted")
+		// Three new default-branch commits within the hour, none of which the feature is in: one aborted row, one page,
+		// one receipt set, not one each.
+		for i := 4; i <= 6; i++ {
+			r.cands.set(union.Candidate{SHA: sha(i), ArtifactDigest: digest(i)}, nil)
+			r.trees.set(sha(i), mkTree(t, r.flags))
+			r.anc.denyPair(a.sha, sha(i))
+			r.clock.Advance(10 * time.Minute)
+			r.mustReread()
+		}
+		if n := r.trainRows(); n != 1 {
+			t.Fatalf("%d train rows within the backoff, want the one aborted row", n)
+		}
+		if got := r.pager.keys(); len(got) != 1 {
+			t.Errorf("pages = %v, want one", got)
+		}
+		if n := r.fg.comments.Load(); n != 1 {
+			t.Errorf("%d receipts, want one", n)
+		}
+		// Past the backoff a changed commit is tried, once.
+		r.clock.Advance(time.Hour)
+		r.cands.set(union.Candidate{SHA: sha(7), ArtifactDigest: digest(7)}, nil)
+		r.trees.set(sha(7), mkTree(t, r.flags))
+		r.anc.denyPair(a.sha, sha(7))
+		r.mustReread()
+		if n := r.trainRows(); n != 2 {
+			t.Fatalf("%d train rows after the backoff, want a second aborted row", n)
+		}
+		r.wantState(2, "aborted")
+	})
+	t.Run("a fix on a Friday evening", func(t *testing.T) {
+		t.Parallel()
+		r, a := oneFeatureTrain(t)
+		r.cad.d = 24 * time.Hour
+		r.clock.Advance(149 * time.Hour) // the clock starts on a Saturday at 12:00 UTC: this is Friday at 17:00
+		if now := r.now(); now.Weekday() != time.Friday || now.Hour() != 17 {
+			t.Fatalf("now = %s", now)
+		}
+		r.anc.denyPair(a.sha, sha(3))
+		r.mustReread()
+		r.wantState(1, "aborted")
+		// The fix at 17:05 waits for 18:00 on the same day: no roll to Monday.
+		r.cands.set(union.Candidate{SHA: sha(4), ArtifactDigest: digest(2)}, nil)
+		r.trees.set(sha(4), mkTree(t, r.flags))
+		r.clock.Advance(5 * time.Minute)
+		r.mustReread()
+		if r.sched().Current != "" || r.trainRows() != 1 {
+			t.Fatalf("a train started inside the backoff: %+v", r.sched())
+		}
+		r.clock.Advance(55 * time.Minute)
+		r.mustReread()
+		if now := r.now(); now.Weekday() != time.Friday || now.Hour() != 18 {
+			t.Fatalf("now = %s", now)
+		}
+		if v := r.train(r.sched().Seq); v.Seq != 2 || v.State != "running" {
+			t.Fatalf("train = %+v, want train 2 running at 18:00 on the Friday", v)
+		}
+	})
+}
+
+func TestTrain_AbortBackoffClampsFutureAt(t *testing.T) { // P6, PIP-11
+	t.Parallel()
+	r, a := oneFeatureTrain(t)
+	r.cad.d = 24 * time.Hour
+	r.clock.Advance(48 * time.Hour)
+	r.anc.denyPair(a.sha, sha(3))
+	r.mustReread()
+	r.wantState(1, "aborted")
+	// A stored abort time 30 days ahead (a clock that stepped back, or a bad row) must not hold the line for 30 days.
+	future := r.now().Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
+		la, ok := m.m["last_abort"].(map[string]any)
+		if !ok {
+			t.Fatal("no last_abort in the schedule")
+		}
+		la["at"] = future
+	})
+	r.clock.Advance(2 * time.Hour)
+	r.cands.set(union.Candidate{SHA: sha(4), ArtifactDigest: digest(4)}, nil)
+	r.trees.set(sha(4), mkTree(t, r.flags))
+	r.anc.denyPair(a.sha, sha(4))
+	r.mustReread() // sees the skew, clamps it, and waits one backoff from now
+	if n := r.trainRows(); n != 1 {
+		t.Fatalf("%d train rows right after the skew, want the clamp to wait one backoff", n)
+	}
+	r.clock.Advance(time.Hour + time.Minute)
+	r.mustReread()
+	if n := r.trainRows(); n != 2 {
+		t.Fatalf("%d train rows one backoff after the clamp, want a second attempt: not held until the stored time", n)
+	}
+}
+
+func TestNew_RejectsNegativeAbortBackoff(t *testing.T) { // P6
+	t.Parallel()
+	r := newRig(t)
+	cfg := r.cfg
+	cfg.AbortBackoff = -time.Second
+	if _, err := union.New(r.deps(), cfg); err == nil {
+		t.Error("a negative abort backoff was accepted")
+	}
+	cfg.AbortBackoff = 0
+	if _, err := union.New(r.deps(), cfg); err != nil {
+		t.Errorf("the default abort backoff was refused: %v", err)
 	}
 }

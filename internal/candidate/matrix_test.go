@@ -178,10 +178,12 @@ func TestBuildMatrix_NotSwitchable(t *testing.T) {
 	}
 }
 
+// prereqFlags has prerequisites whose untargeted release default is on, so the closure may set them on without any
+// feature owning them (a dependency never exempts an unaccepted switch).
 func prereqFlags() map[string]string {
 	flags := baseFlags()
-	flags["prereq"] = offBool
-	flags["other"] = offBool
+	flags["prereq"] = onDefaultBool
+	flags["other"] = onDefaultBool
 	return flags
 }
 
@@ -194,11 +196,11 @@ func TestBuildMatrix_PrerequisiteClosure(t *testing.T) { // PIP-5
 	if !ok {
 		t.Fatalf("all-on unsatisfiable: %v", mx.Unsatisfiable(LegAllOn))
 	}
-	if v := flagByKey(on.Flags(), "prereq"); v.Mode != ModeFixed || v.Variant != "on" {
-		t.Errorf("prereq in all-on = %+v, want fixed on", v)
+	if v := flagByKey(on.Flags(), "prereq"); v.Variant != "on" {
+		t.Errorf("prereq in all-on = %+v, want on", v)
 	}
 	off, _ := mx.Leg(LegAllOff)
-	if v := flagByKey(off.Flags(), "prereq"); v.Mode != ModeDefined || v.Variant != "off" {
+	if v := flagByKey(off.Flags(), "prereq"); v.Mode != ModeDefined || v.Variant != "on" {
 		t.Errorf("prereq in all-off = %+v, want its release default", v)
 	}
 	if diff := cmp.Diff(on.Dependencies(), off.Dependencies()); diff != "" {
@@ -213,7 +215,7 @@ func TestBuildMatrix_PrerequisiteClosure(t *testing.T) { // PIP-5
 	}
 	// The release defaults leg is not closed: a trigger that is off needs nothing.
 	rd, _ := chain.Leg(LegReleaseDefaults)
-	if v := flagByKey(rd.Flags(), "prereq"); v.Variant != "off" {
+	if v := flagByKey(rd.Flags(), "prereq"); v.Mode != ModeDefined {
 		t.Errorf("prereq at release defaults = %+v", v)
 	}
 }
@@ -227,13 +229,13 @@ func TestBuildMatrix_ClosureIndependentOfOrder(t *testing.T) { // PIP-5
 		{Switch: "zzz", When: "on", Requires: "bbb", Is: "off"},
 	}
 	// Every order of the dependencies closes the same way: zzz on sets aaa on, so the release default of aaa never
-	// triggers its requirement, and bbb is off.
+	// triggers its requirement, and bbb is off. aaa is accepted: a dependency never turns on an unaccepted switch.
 	for i, order := range [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
 		f := matrixFixture(t, map[string]string{"aaa": offBool, "bbb": onDefault, "zzz": offBool})
 		for _, k := range order {
 			f.in.Dependencies = append(f.in.Dependencies, deps[k])
 		}
-		mx, err := f.matrix(t, []string{"zzz"}, nil)
+		mx, err := f.matrix(t, []string{"zzz", "aaa"}, nil)
 		if err != nil {
 			t.Fatalf("order %d: BuildMatrix: %v", i, err)
 		}
@@ -315,7 +317,9 @@ func TestBuildMatrix_EmptyProposalIsReleaseDefaults(t *testing.T) {
 
 func TestBuildMatrix_DependencyRejectsExactLeg(t *testing.T) { // PIP-5
 	t.Parallel()
-	f := matrixFixture(t, prereqFlags())
+	flags := baseFlags()
+	flags["prereq"] = offBool
+	f := matrixFixture(t, flags)
 	f.in.Dependencies = []Dependency{{Switch: "featA", When: "on", Requires: "prereq", Is: "on"}}
 	// The exact proposal sets A on without its prerequisite: it is rejected, and no closure rescues it.
 	_, err := f.matrix(t, []string{"featA"}, &Proposal{Values: map[string]string{"featA": "on"}})
@@ -602,22 +606,131 @@ func TestBuildMatrix_ExactRejectsUnacceptedSwitchOn(t *testing.T) { // PIP-3, PI
 	}
 }
 
-func TestBuildMatrix_ExactRejectsUnacceptedSwitchViaDormantDependency(t *testing.T) { // PIP-3, PIP-5, SEC-11
+func TestBuildMatrix_DependencyNeverExemptsUnacceptedSwitch(t *testing.T) { // PIP-5, SEC-11
 	t.Parallel()
 	f := matrixFixture(t, baseFlags())
 	f.in.Dependencies = []Dependency{{Switch: "featA", When: "on", Requires: "featB", Is: "on"}}
-	// featA is accepted but off in the exact values, so the dependency does not fire: featB on is not a prerequisite.
-	_, err := f.matrix(t, []string{"featA"}, &Proposal{Values: map[string]string{"featB": "on"}})
+	reject := func(values map[string]string) {
+		t.Helper()
+		_, err := f.matrix(t, []string{"featA"}, &Proposal{Values: values})
+		var me *MatrixRejectError
+		if !errors.As(err, &me) || me.Legs[LegExact] == nil || !me.Legs[LegExact].Has(CodeUnacceptedSwitch) {
+			t.Fatalf("values %v: err = %v, want the exact leg rejected as unaccepted-switch", values, err)
+		}
+		if got := me.Legs[LegExact].Reasons[0].Key; got != "featB" {
+			t.Errorf("reason key = %q", got)
+		}
+	}
+	// A dormant dependency (featA is off in the exact values) and a firing one both leave featB on unaccepted.
+	reject(map[string]string{"featB": "on"})
+	reject(map[string]string{"featA": "on", "featB": "on"})
+}
+
+func TestBuildMatrix_TargetedDefaultDoesNotExemptUnacceptedSwitch(t *testing.T) { // PIP-5, SEC-11
+	t.Parallel()
+	targeted := `{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on",` +
+		`"targeting":{"if":[{"==":[{"var":"user"},"x"]},"off","off"]}}`
+	flags := baseFlags()
+	flags["tgt2"] = targeted
+	flags["plain"] = onDefaultBool
+	f := matrixFixture(t, flags)
+	_, err := f.matrix(t, []string{"featA"}, &Proposal{Values: map[string]string{"featA": "on", "tgt2": "on"}})
 	var me *MatrixRejectError
 	if !errors.As(err, &me) || me.Legs[LegExact] == nil || !me.Legs[LegExact].Has(CodeUnacceptedSwitch) {
-		t.Fatalf("err = %v, want the exact leg rejected as unaccepted-switch", err)
+		t.Fatalf("targeted default: err = %v, want unaccepted-switch", err)
 	}
-	if got := me.Legs[LegExact].Reasons[0].Key; got != "featB" {
-		t.Errorf("reason key = %q", got)
+	// Positive control: an untargeted default equal to the value builds.
+	if _, err := f.matrix(t, []string{"featA"}, &Proposal{Values: map[string]string{"featA": "on", "plain": "on"}}); err != nil {
+		t.Errorf("untargeted default: %v", err)
 	}
-	// Positive control: with the trigger on, the dependency fires and featB on is its prerequisite.
-	if _, err := f.matrix(t, []string{"featA"}, &Proposal{Values: map[string]string{"featA": "on", "featB": "on"}}); err != nil {
-		t.Errorf("firing dependency: %v", err)
+}
+
+func TestBuildMatrix_ClosureNeverTurnsOnUnacceptedSwitch(t *testing.T) { // PIP-5, SEC-11
+	t.Parallel()
+	flags := baseFlags()
+	flags["featC"] = offBool
+	flags["bee"] = offBool
+	f := matrixFixture(t, flags)
+	f.in.Dependencies = []Dependency{{Switch: "featC", When: "on", Requires: "bee", Is: "on"}}
+	mx := f.mustMatrix(t, []string{"featC"}, &Proposal{Values: map[string]string{}})
+	if _, ok := mx.Leg(LegAllOn); ok {
+		t.Fatal("all-on was built, turning on a switch no feature owns")
+	}
+	if diff := cmp.Diff([]string{UnsatUnacceptedPrerequisite}, mx.Unsatisfiable(LegAllOn)); diff != "" {
+		t.Errorf("Unsatisfiable (-want +got):\n%s", diff)
+	}
+	if _, ok := mx.Leg(LegAllOff); !ok {
+		t.Error("all-off should be built")
+	}
+	// Positive control: with an untargeted default of on, the closure leaves it as it is and all-on closes.
+	flags["bee"] = onDefaultBool
+	g := matrixFixture(t, flags)
+	g.in.Dependencies = f.in.Dependencies
+	m2 := g.mustMatrix(t, []string{"featC"}, &Proposal{Values: map[string]string{}})
+	if _, ok := m2.Leg(LegAllOn); !ok {
+		t.Errorf("all-on unsatisfiable: %v", m2.Unsatisfiable(LegAllOn))
+	}
+}
+
+// anyManifestSetsOn reports whether some manifest of the matrix sets the switch to its on variant.
+func anyManifestSetsOn(mx Matrix, key string) bool {
+	ms := mx.Manifests()
+	for i := range ms {
+		for _, fv := range ms[i].Flags() {
+			if fv.Key == key && fv.Variant == "on" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestBuildMatrix_ClosureGuardDenials(t *testing.T) { // PIP-5, SEC-11
+	t.Parallel()
+	targeted := `{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on",` +
+		`"targeting":{"if":[{"==":[{"var":"user"},"x"]},"off","off"]}}`
+	for _, tc := range []struct {
+		name     string
+		dep      Dependency
+		bee      string
+		leg      Leg
+		wantLeg  bool // the leg builds
+		trigger  string
+		otherLeg Leg
+	}{
+		// The dependency fires when featC is off, so the all-off leg needs bee on: it is unaccepted and not exempt.
+		// featC defaults on, so the release defaults and the exact leg are fine and only all-off fires the dependency.
+		{"all-off needs an unaccepted switch on", Dependency{Switch: "featC", When: "off", Requires: "bee", Is: "on"}, offBool, LegAllOff, false, onDefaultBool, LegAllOn},
+		// A targeted flag whose default equals the required variant is not an exemption either.
+		{"targeted prerequisite", Dependency{Switch: "featC", When: "on", Requires: "bee", Is: "on"}, targeted, LegAllOn, false, offBool, LegAllOff},
+		// Positive control: an untargeted release default equal to the required variant is exempt.
+		{"untargeted default is exempt", Dependency{Switch: "featC", When: "on", Requires: "bee", Is: "on"}, onDefaultBool, LegAllOn, true, offBool, LegAllOff},
+		{"untargeted default is exempt, all-off", Dependency{Switch: "featC", When: "off", Requires: "bee", Is: "on"}, onDefaultBool, LegAllOff, true, onDefaultBool, LegAllOn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			flags := baseFlags()
+			flags["featC"] = tc.trigger
+			flags["bee"] = tc.bee
+			f := matrixFixture(t, flags)
+			f.in.Dependencies = []Dependency{tc.dep}
+			mx := f.mustMatrix(t, []string{"featC"}, &Proposal{Values: map[string]string{}})
+			_, built := mx.Leg(tc.leg)
+			if built != tc.wantLeg {
+				t.Fatalf("leg %v built = %v (unsatisfiable %v), want %v", tc.leg, built, mx.Unsatisfiable(tc.leg), tc.wantLeg)
+			}
+			if _, ok := mx.Leg(tc.otherLeg); !ok {
+				t.Errorf("the other leg %v is unsatisfiable: %v", tc.otherLeg, mx.Unsatisfiable(tc.otherLeg))
+			}
+			if !tc.wantLeg {
+				if diff := cmp.Diff([]string{UnsatUnacceptedPrerequisite}, mx.Unsatisfiable(tc.leg)); diff != "" {
+					t.Errorf("Unsatisfiable (-want +got):\n%s", diff)
+				}
+				if tc.bee == offBool && anyManifestSetsOn(mx, "bee") {
+					t.Error("a manifest turns the unaccepted switch on")
+				}
+			}
+		})
 	}
 }
 
@@ -640,3 +753,6 @@ func TestBuildMatrix_SwitchVariants(t *testing.T) { // FLG-3
 		t.Errorf("SwitchVariants (-want +got):\n%s", diff)
 	}
 }
+
+// onDefaultBool is a boolean switch whose untargeted release default is on.
+const onDefaultBool = `{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on"}`

@@ -42,7 +42,8 @@ func (l Leg) rank() int { return slices.Index(Legs(), l) }
 const CodeNotSwitchable Code = "not-switchable"
 
 // CodeUnacceptedSwitch marks an exact proposal that sets a switch no accepted feature owns to anything but its
-// release default or, for a boolean switch, off: only an accepted switch may be turned on (PIP-5, SEC-11).
+// release default (resolved and untargeted) or, for a boolean switch, off: only an accepted switch may be turned on,
+// and no dependency exempts one (PIP-5, SEC-11).
 const CodeUnacceptedSwitch Code = "unaccepted-switch"
 
 // Unsatisfiable codes, which are static: the repository's switch names are never in them.
@@ -51,6 +52,8 @@ const (
 	UnsatConflictsAccepted = "conflicts-with-accepted-switch"
 	// UnsatConflictsPrerequisite says two dependencies require different values of one switch.
 	UnsatConflictsPrerequisite = "conflicts-with-prerequisite"
+	// UnsatUnacceptedPrerequisite says the closure would turn on a switch no accepted feature owns, which no leg may do.
+	UnsatUnacceptedPrerequisite = "unaccepted-prerequisite"
 )
 
 // Proposal is an explicit configuration: the variant of each switch it sets. A switch not in it keeps its release
@@ -425,11 +428,10 @@ func (lb *legBuilder) setAcceptedLegs(in MatrixInput) error {
 }
 
 // unacceptedSwitches are the proposed values of switches no accepted feature owns that are not what the switch
-// already has or an explicit off: the release default variant, the off variant of a boolean switch, or the variant
-// a dependency of an accepted switch requires of it (its prerequisite). Only a dependency that fires in the exact
-// values exempts a key: its accepted trigger switch has the variant it waits for there, so the closure itself would
-// set the key. A dormant dependency never does. A key or variant the tree lacks is left to the build, which rejects
-// it with its own code.
+// already has or an explicit off: the release default variant when it is resolved and untargeted, or the off variant
+// of a boolean switch (exemptUnaccepted). A dependency never exempts a key: the caller supplies every dependency
+// today, so a dormant or firing one cannot turn an unaccepted switch on (PIP-5, SEC-11). A key or variant the tree
+// lacks is left to the build, which rejects it with its own code.
 func (b *builder) unacceptedSwitches(accepted []string, values map[string]string) reasons {
 	var out reasons
 	if !b.flagsOK {
@@ -445,25 +447,28 @@ func (b *builder) unacceptedSwitches(accepted []string, values map[string]string
 		if slices.Contains(accepted, key) || !known || !hasVariant(sw, values[key]) {
 			continue
 		}
-		if rd := defaults.byKey[key]; rd.Variant != "" && rd.Variant == values[key] {
+		if b.exemptUnaccepted(sw, defaults, key, values[key]) {
 			continue
-		}
-		if _, off, ok := onOff(sw); ok && off == values[key] {
-			continue
-		}
-		if slices.ContainsFunc(b.in.Dependencies, func(d Dependency) bool {
-			return d.Requires == key && d.Is == values[key] && slices.Contains(accepted, d.Switch) &&
-				valueIn(b.set, defaults, values, d.Switch) == d.When
-		}) {
-			continue // a prerequisite an accepted switch needs, the same setting the all-on leg applies (PIP-5)
 		}
 		out.add(CodeUnacceptedSwitch, key, "")
 	}
 	return out
 }
 
+// exemptUnaccepted reports whether an unaccepted switch may have the variant v: it is the release default when that
+// is resolved and untargeted (valueIn), or the off variant of a boolean switch.
+func (b *builder) exemptUnaccepted(sw switches.Switch, defaults resolved, key, v string) bool {
+	if d := valueIn(b.set, defaults, nil, key); d != "" && d == v {
+		return true
+	}
+	_, off, ok := onOff(sw)
+	return ok && off == v
+}
+
 // closure applies the prerequisite closure to the leg's values. It returns the closed values, or the codes why the
-// leg is unsatisfiable. The leg's values are not changed.
+// leg is unsatisfiable. The leg's values are not changed. A key the closure adds that no accepted feature owns and
+// that is not exempt (exemptUnaccepted) makes the leg unsatisfiable with UnsatUnacceptedPrerequisite, so no leg turns
+// on a switch no feature earned.
 func (b *builder) closure(accepted []string, values map[string]string) (map[string]string, []string) {
 	out := maps.Clone(values)
 	if out == nil {
@@ -493,6 +498,14 @@ func (b *builder) closure(accepted []string, values map[string]string) (map[stri
 		}
 	}
 	var codes []string
+	for _, key := range slices.Sorted(maps.Keys(out)) {
+		if _, in := values[key]; in || slices.Contains(accepted, key) {
+			continue
+		}
+		if !b.exemptUnaccepted(b.set.Switches[key], defaults, key, out[key]) {
+			codes = appendCode(codes, UnsatUnacceptedPrerequisite)
+		}
+	}
 	for _, d := range sorted {
 		if valueIn(b.set, defaults, out, d.Switch) != d.When {
 			continue

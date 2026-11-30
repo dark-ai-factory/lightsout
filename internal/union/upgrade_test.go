@@ -168,3 +168,119 @@ func TestUpgrade_PreWI27QualifiedThenFailure(t *testing.T) { // REC-2, REC-4
 		t.Errorf("stop = %+v, pages = %+v, want the base's exact manifest %s", s.Stop, pages, base.Legs["exact"])
 	}
 }
+
+// TestUpgrade_JobNoteConclusionStillRetries: a train row a scheduler from before WI-26d wrote, whose first attempts
+// were recorded as a mismatch with the note "conclusion", decodes, and the retry rule still sends the next attempt.
+func TestUpgrade_JobNoteConclusionStillRetries(t *testing.T) { // P6, PIP-2
+	t.Parallel()
+	r, _ := oneFeatureTrain(t)
+	v := r.startTrain()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(r.rowBytes("train:"+repoHex(r.repo)+":1"), &m); err != nil {
+		t.Fatal(err)
+	}
+	var jobs []map[string]any
+	if err := json.Unmarshal(m["jobs"], &jobs); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range jobs {
+		j["note"] = "conclusion"
+		j["recorded"] = map[string]any{"conclusion": "mismatch", "evidence": "factory-mismatch"}
+	}
+	var err error
+	if m["jobs"], err = json.Marshal(jobs); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.rawPut("train:"+repoHex(r.repo)+":1", raw)
+	r.clock.Advance(time.Minute)
+	r.mustReread()
+	retried := 0
+	for _, j := range r.disp.all() {
+		if j.Train == v.ID && j.Attempt == 2 {
+			retried++
+		}
+	}
+	if retried == 0 {
+		t.Errorf("no second attempt was sent for a job noted %q", "conclusion")
+	}
+}
+
+// TestUpgrade_RecoveryRowWithoutBystandersCountsAll: a recovery row written before bystanders were recorded decodes, and
+// its stop counts every feature of the failed train, as before (P6).
+func TestUpgrade_RecoveryRowWithoutBystandersCountsAll(t *testing.T) { // P6
+	t.Parallel()
+	r, _, b := twoProposalsForA(t)
+	r.ci(exactOnlyFails)
+	r.startTrain()
+	r.until(60, "the replacement runs", func() bool {
+		s := r.sched()
+		return s.Current != "" && r.train(s.Seq).Kind == "replacement"
+	})
+	id := "rec:" + repoHex(r.repo) + ":1"
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(r.rowBytes(id), &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["bystanders"]; !ok {
+		t.Fatal("the recovery row has no bystanders to drop")
+	}
+	delete(m, "bystanders")
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.rawPut(id, raw)
+	r.ci(func(union.Job) candidate.Conclusion { return candidate.ConclusionFailure })
+	r.settled()
+	if got := r.stopReason(); got != "replacement-failed" {
+		t.Fatalf("stop = %q", got)
+	}
+	if n, ok := r.pendingOf(b); !ok || n != 1 {
+		t.Errorf("B: finished %d, pending %v: a row without bystanders counts every feature", n, ok)
+	}
+}
+
+// TestUpgrade_LastAbortWithoutAtDecodes: a schedule row from before the abort backoff has a last abort with no time: it
+// decodes, and no backoff applies to it (P6).
+func TestUpgrade_LastAbortWithoutAtDecodes(t *testing.T) { // P6, PIP-11
+	t.Parallel()
+	r, a := oneFeatureTrain(t)
+	r.anc.denyPair(a.sha, sha(3))
+	r.mustReread()
+	r.wantState(1, "aborted")
+	id := "sched:" + repoHex(r.repo)
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(r.rowBytes(id), &m); err != nil {
+		t.Fatal(err)
+	}
+	var la map[string]json.RawMessage
+	if err := json.Unmarshal(m["last_abort"], &la); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := la["at"]; !ok {
+		t.Fatal("the last abort has no time to drop")
+	}
+	delete(la, "at")
+	var err error
+	if m["last_abort"], err = json.Marshal(la); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.rawPut(id, raw)
+	// New inputs are tried at once, as before: no time to back off from.
+	r.cands.set(union.Candidate{SHA: sha(4), ArtifactDigest: digest(2)}, nil)
+	r.trees.set(sha(4), mkTree(t, r.flags))
+	r.anc.denyPair(a.sha, sha(4))
+	r.clock.Advance(time.Minute)
+	r.mustReread()
+	if n := r.trainRows(); n != 2 {
+		t.Errorf("%d train rows, want a second aborted row with no backoff", n)
+	}
+}

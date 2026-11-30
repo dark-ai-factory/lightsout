@@ -145,7 +145,7 @@ func checkFullScheduleRow(t *testing.T, idChar, textChar string) {
 	row := scheduleRow{
 		V: payloadVersion, Repo: strings.Repeat("r", 256), Seq: 2_000_000_000, Current: train, LastSlot: now, After: now,
 		LastRun:   &lastRun{Train: train, Started: now, Finished: now},
-		LastAbort: &lastAbort{Fingerprint: hash, Train: train}, PendingFull: true, FullEpoch: 2_000_000_000,
+		LastAbort: &lastAbort{Fingerprint: hash, Train: train, At: now}, PendingFull: true, FullEpoch: 2_000_000_000,
 		Recovery: recoveryID(forge.RepoID(strings.Repeat("r", 256)), 2_000_000_000), Epoch: strings.Repeat("f", 32),
 		Stop: &lineStop{
 			Train: train, Recovery: recoveryID(forge.RepoID(strings.Repeat("r", 256)), 2_000_000_000), Reason: reasonRecoveryRowDamaged, Since: now,

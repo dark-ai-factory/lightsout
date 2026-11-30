@@ -81,6 +81,8 @@ type stopSpec struct {
 	attrs  map[string]string
 	// checks are the check IDs of the train that caused the stop, besides those of the recovery's own failed train.
 	checks []string
+	// exempt are the nodes the failed train does not count: the bystanders of a proposal (see [counted]).
+	exempt map[string]bool
 }
 
 // stopLine stops the line on the failed train of the recovery (REC-4). It runs in the deciding transaction: it makes no
@@ -93,14 +95,22 @@ func (r *reread) stopLine(ctx context.Context, rec *recoveryRow, reason string) 
 // stopLineChecks is [reread.stopLine] with the failing checks of another train, a failed replacement say, which the stop
 // names besides those of the recovery's own.
 func (r *reread) stopLineChecks(ctx context.Context, rec *recoveryRow, reason string, checks []string) error {
-	return r.applyStop(ctx, stopSpec{train: rec.Failed, rec: rec, feats: rec.Features, cand: rec.Candidate, policy: rec.Policy, reason: reason, checks: checks})
+	exempt := map[string]bool{}
+	for _, n := range rec.Bystanders {
+		exempt[n] = true
+	}
+	return r.applyStop(ctx, stopSpec{train: rec.Failed, rec: rec, feats: rec.Features, cand: rec.Candidate, policy: rec.Policy, reason: reason, checks: checks, exempt: exempt})
 }
 
-// stopOnTrain stops the line on a finished train that began no recovery. checks are its failing checks.
-func (r *reread) stopOnTrain(ctx context.Context, t *trainRow, reason string, checks []string) error {
-	return r.applyStop(ctx, stopSpec{train: t.ID, feats: t.Features, cand: t.Candidate, policy: t.Policy, reason: reason, checks: checks})
+// stopOnTrain stops the line on a finished train that began no recovery. checks are its failing checks, and exempt the
+// nodes it does not count.
+func (r *reread) stopOnTrain(ctx context.Context, t *trainRow, reason string, checks []string, exempt map[string]bool) error {
+	return r.applyStop(ctx, stopSpec{train: t.ID, feats: t.Features, cand: t.Candidate, policy: t.Policy, reason: reason, checks: checks, exempt: exempt})
 }
 
+// applyStop records the stop. The failed train's features have waited through it: each counts the train once, as after
+// any blocked train, and one at the limit is parked (P6). A bystander of a failed proposal (sp.exempt) counts nothing,
+// and neither does a feature this re-read already carried.
 func (r *reread) applyStop(ctx context.Context, sp stopSpec) error {
 	if err := r.ensureEpoch(); err != nil {
 		return err
@@ -110,7 +120,7 @@ func (r *reread) applyStop(ctx context.Context, sp stopSpec) error {
 		// parked, as after any blocked train (P6).
 		for i := range r.sched.Pending {
 			e := &r.sched.Pending[i]
-			if r.carried[e.Node] || !slices.ContainsFunc(sp.feats, func(f trainFeature) bool { return f.Node == e.Node && f.RunID == e.RunID }) {
+			if r.carried[e.Node] || sp.exempt[e.Node] || !slices.ContainsFunc(sp.feats, func(f trainFeature) bool { return f.Node == e.Node && f.RunID == e.RunID }) {
 				continue
 			}
 			e.Train = sp.train

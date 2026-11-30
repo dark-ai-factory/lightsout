@@ -169,6 +169,7 @@ func TestTrain_AbortDoesNotLivelock(t *testing.T) { // P6
 	r.cands.set(union.Candidate{SHA: sha(4), ArtifactDigest: digest(2)}, nil)
 	r.trees.set(sha(4), mkTree(t, r.flags))
 	r.anc.denyPair(a.sha, sha(4))
+	r.clock.Advance(2 * time.Hour) // past the backoff that follows an abort
 	for range 5 {
 		r.tick()
 	}

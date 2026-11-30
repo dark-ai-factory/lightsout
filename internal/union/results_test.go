@@ -198,6 +198,25 @@ func wantMismatchBlocks(t *testing.T, mut func(*union.Execution)) {
 	}
 }
 
+// wantMismatchRecorded asserts a blocked train whose every job was recorded as an audited mismatch, never a pass.
+func wantMismatchRecorded(t *testing.T, r *rig, v trainView) {
+	t.Helper()
+	if v.State != "blocked" {
+		t.Fatalf("state = %s: a success without a live job passed", v.State)
+	}
+	for _, j := range v.Jobs {
+		if j.Recorded == nil || j.Recorded.Conclusion != "mismatch" {
+			t.Errorf("job %+v was not recorded as a mismatch", j)
+		}
+	}
+	if len(r.audits("union-result-mismatch")) == 0 {
+		t.Error("a mismatch was not audited")
+	}
+	if ok, _ := r.svc.Qualified(t.Context(), r.repo, v.Legs["exact"]); ok {
+		t.Error("a blocked train qualified its exact manifest")
+	}
+}
+
 func TestTrain_SuccessWithoutLiveJobIsNotPass(t *testing.T) { // PIP-2, CON-4, SEC-11
 	t.Parallel()
 	cases := map[string]struct {
@@ -232,19 +251,14 @@ func TestTrain_SuccessWithoutLiveJobIsNotPass(t *testing.T) { // PIP-2, CON-4, S
 				return ex, true
 			})
 			v := r.finishTrain()
-			if v.State != "blocked" {
-				t.Fatalf("state = %s: a success without a live job passed", v.State)
-			}
-			for _, j := range v.Jobs {
-				if j.Recorded == nil || j.Recorded.Conclusion != "mismatch" {
-					t.Errorf("job %+v was not recorded as a mismatch", j)
+			wantMismatchRecorded(t, r, v)
+			if name == "dangling superseded" {
+				// A bad supersession is final: it is not retried, and the note names it.
+				for _, j := range v.Jobs {
+					if j.Note != "supersession" || j.Attempt != 1 {
+						t.Errorf("job %+v: want note supersession and no retry", j)
+					}
 				}
-			}
-			if len(r.audits("union-result-mismatch")) == 0 {
-				t.Error("a mismatch was not audited")
-			}
-			if ok, _ := r.svc.Qualified(t.Context(), r.repo, v.Legs["exact"]); ok {
-				t.Error("a blocked train qualified its exact manifest")
 			}
 			if name == "job of another repo" {
 				r.costs.mu.Lock()

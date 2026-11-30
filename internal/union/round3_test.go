@@ -5,6 +5,7 @@ package union_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -197,8 +198,9 @@ func TestSwitchQualification_ProposalSettingSwitchOffDoesNotQualify(t *testing.T
 	if err != nil || q.Status == "union-qualified" || q.ManifestID != "" {
 		t.Errorf("qualification = %+v, %v: the exact manifest has the switch off", q, err)
 	}
-	if n, ok := r.pendingOf(a); !ok || n != 1 {
-		t.Errorf("A is carried: finished %d, pending %v", n, ok)
+	// The proposal set A off and no failing leg turned it on: the train is no evidence about A, and does not count it (P6).
+	if n, ok := r.pendingOf(a); !ok || n != 0 {
+		t.Errorf("A is counted: finished %d, pending %v", n, ok)
 	}
 	for _, l := range r.labels(a) {
 		t.Errorf("label %q on a feature the train did not qualify", l)
@@ -235,5 +237,85 @@ func TestPropose_DormantDependencyCannotTurnOnUnacceptedSwitch(t *testing.T) { /
 	bad := r.manifestOf(sha(3), digest(1), map[string]string{"featA": "on", "featB": "on"})
 	if ok, err := r.svc.Qualified(ctx, r.repo, bad.ID()); err != nil || ok {
 		t.Errorf("Qualified(featB on) = %v, %v", ok, err)
+	}
+}
+
+func TestPropose_DependencyCannotTurnOnUnacceptedSwitch(t *testing.T) { // PIP-5, SEC-11
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	a := r.newFeature("a", "featA") // featB has no feature that passed
+	r.pass(a, "run-a")
+	req := r.aloneRequest("firing", a, map[string]string{"featA": "on", "featB": "on"})
+	req.Dependencies = []candidate.Dependency{{Switch: "featA", When: "on", Requires: "featB", Is: "on"}}
+	if err := r.svc.Propose(ctx, r.repo, req); err != nil {
+		t.Fatal(err)
+	}
+	r.startTrain()
+	r.ci(allSuccess)
+	v := r.finishTrain()
+	if got := r.audits("proposal-rejected"); len(got) != 1 {
+		t.Fatalf("proposal-rejected audits = %+v", got)
+	}
+	if len(r.sched().Proposals) != 0 {
+		t.Error("the rejected proposal was not consumed")
+	}
+	for _, m := range v.Manifests {
+		for _, fv := range r.manifest(m.ID).Flags() {
+			if fv.Key == "featB" && fv.Mode == candidate.ModeFixed && fv.Variant == "on" {
+				t.Errorf("manifest %s fixes featB on", m.ID)
+			}
+		}
+	}
+	bad := r.manifestOf(sha(3), digest(1), map[string]string{"featA": "on", "featB": "on"})
+	if ok, err := r.svc.Qualified(ctx, r.repo, bad.ID()); err != nil || ok {
+		t.Errorf("Qualified(featB on) = %v, %v", ok, err)
+	}
+}
+
+func TestRecovery_DormantProposalDependencyNeverReachesProbes(t *testing.T) { // PIP-5, REC-1
+	t.Parallel()
+	r := newRig(t)
+	a := r.newFeature("a", "featA")
+	c := r.newFeature("c", "prereq") // an accepted bystander of the proposal; featB has no feature that passed
+	r.pass(a, "run-a")
+	r.pass(c, "run-c")
+	req := r.aloneRequest("a-alone", a, map[string]string{"featA": "on"})
+	req.Dependencies = []candidate.Dependency{{Switch: "prereq", When: "on", Requires: "featB", Is: "on"}}
+	if err := r.svc.Propose(t.Context(), r.repo, req); err != nil {
+		t.Fatal(err)
+	}
+	r.ci(failsWhen("featA"))
+	v := r.startTrain()
+	if _, built := v.Legs["all-on"]; built || !slices.Equal(v.Unsatisfiable["all-on"], []string{candidate.UnsatUnacceptedPrerequisite}) {
+		t.Fatalf("legs = %v, unsatisfiable = %v: all-on would turn on featB, which no feature owns", v.Legs, v.Unsatisfiable)
+	}
+	if v.Legs["exact"] == "" {
+		t.Fatalf("legs = %v: the exact leg must be built", v.Legs)
+	}
+	r.settled()
+	failed := r.wantState(1, "blocked")
+	if !failed.RecoveryStarted {
+		t.Fatalf("train 1 started no recovery: %+v", failed)
+	}
+	rec := r.recovery(1)
+	if _, ok := rec.Target["featB"]; ok {
+		t.Errorf("target = %v: it sets featB", rec.Target)
+	}
+	if len(rec.Probes) == 0 {
+		t.Error("the recovery ran no probe")
+	}
+	if got := r.stopReason(); got == "probe-rejected" {
+		t.Errorf("stop = %q: a probe was built from a dependency that turns on an unaccepted switch", got)
+	}
+	for _, p := range rec.Probes {
+		if p.Manifest == "" {
+			continue
+		}
+		for _, fv := range r.manifest(p.Manifest).Flags() {
+			if fv.Key == "featB" && fv.Mode == candidate.ModeFixed && fv.Variant == "on" {
+				t.Errorf("probe %s fixes featB on", p.Train)
+			}
+		}
 	}
 }

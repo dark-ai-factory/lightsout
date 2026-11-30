@@ -384,7 +384,12 @@ func (r *reread) finish() func(ctx context.Context, tx store.Txn) error {
 			return perr
 		}
 		r.sched.normalize()
-		if now, merr := json.Marshal(r.sched); merr == nil && !bytes.Equal(now, r.before) {
+		now, merr := json.Marshal(r.sched)
+		if merr != nil {
+			// A schedule that cannot be encoded is never written beside the train row it describes, nor skipped.
+			return fmt.Errorf("encode the schedule row: %w", merr)
+		}
+		if !bytes.Equal(now, r.before) {
 			r.sched.V = payloadVersion
 			if perr := putRow(ctx, tx, scheduleRowID(r.repo), r.repo, r.sched, held); perr != nil {
 				return perr
@@ -459,7 +464,11 @@ func (r *reread) putTrains(ctx context.Context, tx store.Txn) error {
 		}
 	}
 	if r.cur != nil {
-		if now, err := json.Marshal(r.cur.row); err == nil && !bytes.Equal(now, r.curBefore) {
+		now, err := json.Marshal(r.cur.row)
+		if err != nil {
+			return fmt.Errorf("encode a train row: %w", err)
+		}
+		if !bytes.Equal(now, r.curBefore) {
 			return putRow(ctx, tx, trainRowID(r.repo, r.cur.row.Seq), r.repo, r.cur.row, r.cur.held)
 		}
 	}

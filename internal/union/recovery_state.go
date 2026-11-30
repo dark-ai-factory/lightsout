@@ -103,6 +103,10 @@ type recoveryRow struct {
 	SearchGates []string `json:"search_gates,omitempty"`
 	// Proposed says the failed train ran a proposal: Target is then the exact configuration of a replacement.
 	Proposed bool `json:"proposed,omitempty"`
+	// Bystanders are the nodes of the features of a proposal train that its configurations did not turn on in a failing
+	// leg: a stop or the replacement does not count the failed train for them (P6, PIP-5). Sorted, at most
+	// [MaxTrainFeatures], in validID form. A row from before they were recorded has none and counts every feature.
+	Bystanders []string `json:"bystanders,omitempty"`
 	// Target are the explicit switch values T of the configuration that failed and that probes derive from: the exact
 	// configuration's, or the all-on leg's when only that failed. Only values the manifest fixes are kept: a value that
 	// stays as the flag defines it (it may have targeting) is never copied as an override. Resolved is the variant each
@@ -197,7 +201,19 @@ type inverseRow struct {
 	Unsubmitted bool `json:"unsubmitted,omitempty"`
 }
 
+// badBystanders reports whether the bystanders are not a sorted list of distinct nodes, at most [MaxTrainFeatures].
+func (r *recoveryRow) badBystanders() bool {
+	return len(r.Bystanders) > MaxTrainFeatures || !slices.IsSorted(r.Bystanders) ||
+		len(slices.Compact(slices.Clone(r.Bystanders))) != len(r.Bystanders) ||
+		slices.ContainsFunc(r.Bystanders, func(n string) bool { return !validID(n) })
+}
+
 func (r *recoveryRow) normalize() {
+	slices.Sort(r.Bystanders)
+	r.Bystanders = slices.Compact(r.Bystanders)
+	if len(r.Bystanders) == 0 {
+		r.Bystanders = nil
+	}
 	r.Features = nonNilOf(r.Features)
 	r.Contains = nonNilOf(r.Contains)
 	r.ExpandMerges = nonNilOf(r.ExpandMerges)
@@ -250,6 +266,8 @@ func (s *Service) decodeRecovery(h heldRow, repo forge.RepoID, seq int) (recover
 		len(r.Order) > MaxTrainFeatures || len(r.Changes) > MaxSuspects || len(r.Probes) > MaxProbesLimit || len(r.Culprits) > MaxTrainFeatures ||
 		len(r.Resolved) > maxTargetValues || len(r.ReplaceBase) > maxTargetValues || len(r.InverseHistory) > MaxInverseAttempts:
 		return bad("over a limit")
+	case r.badBystanders():
+		return bad("bad bystanders")
 	case r.Lo < 0 || r.Hi < r.Lo || r.Attempts < 0 || r.Attempts > 1<<20:
 		return bad("bad search bounds")
 	case r.Method != "" && r.Method != methodSwitchOff && r.Method != methodSourceRevision && r.Method != methodInverse,

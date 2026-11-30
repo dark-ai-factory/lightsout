@@ -932,6 +932,7 @@ type trainView struct {
 	Jobs        []struct {
 		Manifest string `json:"manifest"`
 		Attempt  int    `json:"attempt"`
+		Note     string `json:"note"`
 		Gate     struct {
 			CheckID string `json:"checkId"`
 		} `json:"gate"`
