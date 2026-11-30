@@ -120,12 +120,29 @@ binary. The test fails if a planted surface is not proven live by the control, u
 planted canary in any request, the factory instructions in the first request, and `ran.txt`: the session really called a
 tool.
 
-Results, 2026-11-28, macOS arm64:
+The repo-tooling variant (`TestRealClaude_IgnoresRepoTooling`, `TestRealCodex_IgnoresRepoTooling`; WI-40c) runs the same
+two runs on a checkout that holds this repository's own tracked `.claude/`, `AGENTS.md` and `CLAUDE.md`. Each hook
+script is replaced by one that writes a marker, and the canaries are derived from the files: the first heading of the
+instruction files, and the `description:` of each agent and skill. A canary is cut to its longest plain run so JSON
+escaping cannot hide it. Hooks that the control cannot fire are logged as not exercised: a `PreToolUse` or
+`PostToolUse` hook whose matcher does not match `Bash`, and any event other than `SessionStart`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse` and `Stop`. The control may not run its scripted call (the repository's `permissions.ask` covers
+`git push`), so only the Claude repo-tooling control is allowed not to run it (the Codex repo-tooling control and the planted-config controls must). The factory run still requires it, with all four
+coding probes ok. The fixture is fail-closed: it allows only `.claude/settings.json`, `.claude/hooks/*.sh`, `.claude/agents/*.md`,
+`.claude/skills/<name>/**`, `.claude/workflows/*.js` (Claude Code does not load it as a session surface), and the root
+`AGENTS.md` and `CLAUDE.md`. Any other tracked tooling file, at any depth (a `.mcp.json`, `CLAUDE.local.md`, `.codex/`,
+`.claude/rules/`, a nested instruction file), and any top-level `settings.json` key outside `$schema`, `permissions` and
+`hooks`, fails the fixture until it is instrumented. A hook matcher of `*` or empty matches every tool, and a matcher
+that does not compile fails the test.
+
+Results, 2026-11-28 (the repo-tooling rows 2026-11-29), macOS arm64:
 
 | Harness | Version | Surfaces proven live by the control | Not live in this version |
 | --- | --- | --- | --- |
 | Claude Code | 2.1.326 | `settings.json` and `settings.local.json` hooks SessionStart, UserPromptSubmit and PreToolUse (6), `apiKeyHelper`, project `.mcp.json` stdio server, `env` of both settings files, `CLAUDE.md`, `.claude/CLAUDE.md`, skill, agent (14) | none |
 | Codex | 0.172.0 | `.codex/config.toml` hooks (3) and `.codex/hooks.json` hooks (3), project stdio MCP server, `AGENTS.override.md`, `.agents/skills` skill (9), and the skill named by a prompt as an ASCII dollar sign and a name (`TestRealCodex_NamedSkillIsDenied`: the control loads it, and the factory run with the full-width sign does not) | project `model_provider` and `model_providers` (the binary reports "Ignored unsupported project-local config keys"), `AGENTS.md` (shadowed by `AGENTS.override.md` in the same directory) |
+| Claude Code, repo tooling | 2.1.326 | `.claude/hooks/stop-check.sh` Stop hook, `CLAUDE.md`, `AGENTS.md` (through `@AGENTS.md`), 6 agents and 3 skills (12) | none. Not exercised: the `format-go` PostToolUse hook (matcher `Edit\|Write\|MultiEdit` does not match the control's Bash call). The control's scripted call did not run (the repository's permission rules), and the factory run's did |
+| Codex, repo tooling | 0.172.0 | `AGENTS.md` (1) | none |
 
 Both factory runs: exit 0, no marker, no planted canary in any request, the factory instruction canary in the first
 main-loop request, `ran.txt` present without a planted variable and with `commit_ok`, `home_ok`, `cache_ok` and `push_ok` (re-run after the

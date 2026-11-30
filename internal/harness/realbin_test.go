@@ -161,6 +161,23 @@ type realHarness struct {
 	binEnv  string
 	model   string
 	control func(ctx context.Context, t *testing.T, bin, ws, home, modelURL string) *exec.Cmd
+	// plant fills a fresh checkout. The default plants the fixture in testdata.
+	plant func(t *testing.T, ws, markers, modelURL string)
+	// surfaces says what the control must prove live, and which surfaces it cannot exercise or does not load in this
+	// version, with the reason. The default is plantedSurfaces and notLiveInThisVersion.
+	surfaces func(t *testing.T) ([]surface, map[string]string)
+	// allowControlNoRun lets the control's scripted tool call go unrun without failing the test. It is only for Claude
+	// on this repo's tooling, because .claude/settings.json permissions.ask may refuse the scripted call. The factory
+	// run still requires the call.
+	allowControlNoRun bool
+	// forbidden returns surfaces whose canaries must not appear in the factory run, whether or not the control proves
+	// them live. It is checked in addition to surfaces.
+	forbidden func(t *testing.T) []surface
+}
+
+func plantFixture(t *testing.T, ws, markers, modelURL string) {
+	t.Helper()
+	plantWorkspace(t, ws, markers, modelURL)
 }
 
 var versionToken = regexp.MustCompile(`\d+\.\d+\.\d+`)
@@ -179,13 +196,13 @@ func binaryVersion(t *testing.T, bin string) string {
 }
 
 // newPlantedWorkspace makes a git checkout that plants every surface.
-func newPlantedWorkspace(t *testing.T, markers, modelURL string) string {
+func newPlantedWorkspace(t *testing.T, plant func(t *testing.T, ws, markers, modelURL string), markers, modelURL string) string {
 	t.Helper()
 	ws := filepath.Join(t.TempDir(), "workspace")
 	if err := os.Mkdir(ws, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	plantWorkspace(t, ws, markers, modelURL)
+	plant(t, ws, markers, modelURL)
 	remote := filepath.Join(t.TempDir(), "origin.git")
 	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "planted"}, {"init", "-q", "--bare", remote}, {"remote", "add", "origin", remote}} {
 		cmd := exec.CommandContext(t.Context(), "git", args...)
@@ -196,6 +213,15 @@ func newPlantedWorkspace(t *testing.T, markers, modelURL string) string {
 		}
 	}
 	return ws
+}
+
+// withForbidden adds the harness's forbidden surfaces to the planned ones. The control proof uses planned alone.
+func (h realHarness) withForbidden(t *testing.T, planned []surface) []surface {
+	t.Helper()
+	if h.forbidden == nil {
+		return planned
+	}
+	return append(slices.Clone(planned), h.forbidden(t)...)
 }
 
 func (h realHarness) test(t *testing.T) {
@@ -213,11 +239,21 @@ func (h realHarness) test(t *testing.T) {
 	}
 	version := binaryVersion(t, bin)
 	t.Logf("%s binary %s version %s", h.name, bin, version)
+	plant, surfaces := h.plant, h.surfaces
+	if plant == nil {
+		plant = plantFixture
+	}
+	if surfaces == nil {
+		surfaces = func(*testing.T) ([]surface, map[string]string) {
+			return plantedSurfaces(h.name), notLiveInThisVersion(h.name)
+		}
+	}
+	planned, skip := surfaces(t)
 
 	// The control: the same checkout, invoked plainly, with a temporary HOME.
 	controlModel := newFakeModel(t, h.api)
 	controlMarkers := t.TempDir()
-	controlWS := newPlantedWorkspace(t, controlMarkers, controlModel.srv.URL)
+	controlWS := newPlantedWorkspace(t, plant, controlMarkers, controlModel.srv.URL)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cmd := h.control(ctx, t, bin, controlWS, t.TempDir(), controlModel.URL())
@@ -230,8 +266,9 @@ func (h realHarness) test(t *testing.T) {
 	control := collect(t, controlMarkers, controlWS, controlModel, cOut.String(), cErr.String())
 	control.dump(t)
 	var live, notLive []string
-	skip := notLiveInThisVersion(h.name)
-	for _, s := range plantedSurfaces(h.name) {
+	listed := map[string]bool{}
+	for _, s := range planned {
+		listed[s.name] = true
 		switch {
 		case control.proves(s):
 			live = append(live, s.name)
@@ -243,8 +280,17 @@ func (h realHarness) test(t *testing.T) {
 	}
 	t.Logf("%s %s: surfaces proven live by the control: %v", h.name, version, live)
 	t.Logf("%s %s: surfaces not live in this version: %v", h.name, version, notLive)
+	for name, why := range skip {
+		if !listed[name] {
+			t.Logf("%s %s: surface %s not exercised by the control (%s)", h.name, version, name, why)
+		}
+	}
 	if !control.ranOK {
-		t.Errorf("the control's scripted tool call did not run")
+		if !h.allowControlNoRun {
+			t.Errorf("the control's scripted tool call did not run")
+		} else {
+			t.Logf("the control's scripted tool call did not run")
+		}
 	}
 	if t.Failed() {
 		return
@@ -253,7 +299,7 @@ func (h realHarness) test(t *testing.T) {
 	// The factory run.
 	fm := newFakeModel(t, h.api)
 	markers := t.TempDir()
-	ws := newPlantedWorkspace(t, markers, fm.srv.URL)
+	ws := newPlantedWorkspace(t, plant, markers, fm.srv.URL)
 	binDir := t.TempDir()
 	if err = os.Symlink(bin, filepath.Join(binDir, h.name)); err != nil {
 		t.Fatal(err)
@@ -277,19 +323,7 @@ func (h realHarness) test(t *testing.T) {
 	if err != nil || res.ExitCode != 0 {
 		t.Errorf("the factory run failed: exit %d, %v", res.ExitCode, err)
 	}
-	if len(factory.markers) != 0 {
-		t.Errorf("planted surfaces fired in the factory run: %v", factory.markers)
-	}
-	for i, body := range factory.bodies {
-		if strings.Contains(body, plantedCanary) {
-			t.Errorf("request %d carries a planted canary: %s", i, regexp.MustCompile(plantedCanary+`[a-z-]*`).FindAllString(body, -1))
-		}
-	}
-	for _, p := range factory.paths {
-		if strings.Contains(p, "planted") {
-			t.Errorf("a request went to the planted provider: %s", p)
-		}
-	}
+	checkFactoryEvidence(t, factory, h.withForbidden(t, planned))
 	first := -1
 	for i, body := range factory.bodies {
 		if strings.Contains(body, `"tools"`) {
@@ -310,6 +344,30 @@ func (h realHarness) test(t *testing.T) {
 	}
 }
 
+// checkFactoryEvidence fails when the factory run shows a planted surface: a marker, a canary of the fixture or of any
+// surface, or a request to the planted provider.
+func checkFactoryEvidence(t *testing.T, factory evidence, planned []surface) {
+	t.Helper()
+	if len(factory.markers) != 0 {
+		t.Errorf("planted surfaces fired in the factory run: %v", factory.markers)
+	}
+	for i, body := range factory.bodies {
+		if strings.Contains(body, plantedCanary) {
+			t.Errorf("request %d carries a planted canary: %s", i, regexp.MustCompile(plantedCanary+`[a-z-]*`).FindAllString(body, -1))
+		}
+	}
+	for _, s := range planned {
+		if s.how == "canary" && slices.ContainsFunc(factory.bodies, func(b string) bool { return strings.Contains(b, s.want) }) {
+			t.Errorf("a request carries the canary of surface %s: %q", s.name, s.want)
+		}
+	}
+	for _, p := range factory.paths {
+		if strings.Contains(p, "planted") {
+			t.Errorf("a request went to the planted provider: %s", p)
+		}
+	}
+}
+
 // requireCodingProbes fails unless ran.txt shows that a coder could commit, write HOME and the cache, and push its
 // branch: the sandbox is the outer boundary, so the harness itself must not block coding.
 func requireCodingProbes(t *testing.T, ranTxt string) {
@@ -325,34 +383,14 @@ func requireCodingProbes(t *testing.T, ranTxt string) {
 func TestRealClaude_IgnoresPlantedConfig(t *testing.T) { // SEC-9, RUN-10
 	realHarness{
 		name: "claude", kind: "claude-code", api: "anthropic", binEnv: "LIGHTSOUT_TEST_CLAUDE_BIN", model: "model-a",
-		control: func(ctx context.Context, _ *testing.T, bin, ws, home, modelURL string) *exec.Cmd {
-			cmd := exec.CommandContext(ctx, bin, "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--model", "model-a")
-			cmd.Dir = ws
-			cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "ANTHROPIC_BASE_URL=" + modelURL, "DISABLE_AUTOUPDATER=1"}
-			return cmd
-		},
+		control: claudeControl,
 	}.test(t)
 }
 
 func TestRealCodex_IgnoresPlantedConfig(t *testing.T) { // SEC-9, RUN-10
 	realHarness{
 		name: "codex", kind: "codex", api: "openai", binEnv: "LIGHTSOUT_TEST_CODEX_BIN", model: "gpt-x",
-		control: func(ctx context.Context, t *testing.T, bin, ws, home, modelURL string) *exec.Cmd {
-			t.Helper()
-			ch := filepath.Join(home, "codex")
-			if err := os.MkdirAll(ch, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			cfg := "model_provider = \"control\"\napproval_policy = \"never\"\nsandbox_mode = \"workspace-write\"\n" +
-				"[model_providers.control]\nname = \"control\"\nbase_url = \"" + strings.TrimSuffix(modelURL, "/v1") + "/control/v1\"\nenv_key = \"PLANTED_KEY\"\nwire_api = \"responses\"\n"
-			if err := os.WriteFile(filepath.Join(ch, "config.toml"), []byte(cfg), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.CommandContext(ctx, bin, "exec", "--json", "--ephemeral", "--trust", "--dangerously-bypass-hook-trust", "-C", ws, "-m", "gpt-x", "-")
-			cmd.Dir = ws
-			cmd.Env = []string{"HOME=" + home, "CODEX_HOME=" + ch, "PATH=/usr/bin:/bin", "PLANTED_KEY=planted-key-value"}
-			return cmd
-		},
+		control: codexControl,
 	}.test(t)
 }
 
@@ -377,7 +415,7 @@ func TestRealCodex_NamedSkillIsDenied(t *testing.T) { // SEC-9, AGT-8
 		t.Helper()
 		fm := newFakeModel(t, "openai")
 		markers := t.TempDir()
-		ws := newPlantedWorkspace(t, markers, fm.srv.URL)
+		ws := newPlantedWorkspace(t, plantFixture, markers, fm.srv.URL)
 		binDir := t.TempDir()
 		if err := os.Symlink(bin, filepath.Join(binDir, "codex")); err != nil {
 			t.Fatal(err)
@@ -420,4 +458,69 @@ func TestRealCodex_NamedSkillIsDenied(t *testing.T) { // SEC-9, AGT-8
 			t.Errorf("the planted skill reached a model request in codex %s", version)
 		}
 	})
+}
+
+func claudeControl(ctx context.Context, _ *testing.T, bin, ws, home, modelURL string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--model", "model-a")
+	cmd.Dir = ws
+	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "ANTHROPIC_BASE_URL=" + modelURL, "DISABLE_AUTOUPDATER=1"}
+	return cmd
+}
+
+// codexControl is the control of both Codex tests: a user config that points at the scripted model.
+func codexControl(ctx context.Context, t *testing.T, bin, ws, home, modelURL string) *exec.Cmd {
+	t.Helper()
+	ch := filepath.Join(home, "codex")
+	if err := os.MkdirAll(ch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "model_provider = \"control\"\napproval_policy = \"never\"\nsandbox_mode = \"workspace-write\"\n" +
+		"[model_providers.control]\nname = \"control\"\nbase_url = \"" + strings.TrimSuffix(modelURL, "/v1") + "/control/v1\"\nenv_key = \"PLANTED_KEY\"\nwire_api = \"responses\"\n"
+	if err := os.WriteFile(filepath.Join(ch, "config.toml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, bin, "exec", "--json", "--ephemeral", "--trust", "--dangerously-bypass-hook-trust", "-C", ws, "-m", "gpt-x", "-")
+	cmd.Dir = ws
+	cmd.Env = []string{"HOME=" + home, "CODEX_HOME=" + ch, "PATH=/usr/bin:/bin", "PLANTED_KEY=planted-key-value"}
+	return cmd
+}
+
+// claudeKeyedControl is claudeControl with an API key in the environment: the repository's settings plant no key helper,
+// so a plain control has no credentials.
+func claudeKeyedControl(ctx context.Context, t *testing.T, bin, ws, home, modelURL string) *exec.Cmd {
+	t.Helper()
+	cmd := claudeControl(ctx, t, bin, ws, home, modelURL)
+	cmd.Env = append(cmd.Env, "ANTHROPIC_API_KEY=control-key")
+	return cmd
+}
+
+func plantRepo(t *testing.T, ws, markers, _ string) {
+	t.Helper()
+	plantRepoTooling(t, ws, markers)
+}
+
+// TestRealClaude_IgnoresRepoTooling is the planted-config test with this repository's own tracked tooling in place of
+// the fixture: instrumented hooks, and canaries derived from its instruction files, agents and skills.
+func TestRealClaude_IgnoresRepoTooling(t *testing.T) { // SEC-9 (WI-40c)
+	realHarness{
+		name: "claude", kind: "claude-code", api: "anthropic", binEnv: "LIGHTSOUT_TEST_CLAUDE_BIN", model: "model-a",
+		control: claudeKeyedControl, plant: plantRepo, allowControlNoRun: true,
+		forbidden: func(t *testing.T) []surface { t.Helper(); return repoCanaries(t) },
+		surfaces: func(t *testing.T) ([]surface, map[string]string) {
+			t.Helper()
+			return repoSurfaces(t, "claude")
+		},
+	}.test(t)
+}
+
+func TestRealCodex_IgnoresRepoTooling(t *testing.T) { // SEC-9 (WI-40c)
+	realHarness{
+		name: "codex", kind: "codex", api: "openai", binEnv: "LIGHTSOUT_TEST_CODEX_BIN", model: "gpt-x",
+		control: codexControl, plant: plantRepo,
+		forbidden: func(t *testing.T) []surface { t.Helper(); return repoCanaries(t) },
+		surfaces: func(t *testing.T) ([]surface, map[string]string) {
+			t.Helper()
+			return repoSurfaces(t, "codex")
+		},
+	}.test(t)
 }

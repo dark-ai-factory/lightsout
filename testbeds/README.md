@@ -325,19 +325,60 @@ no-active-policy.
 
 What it declares, and why:
 
-- Every path is writable (`**`). The contract covers the whole repository (CON-1). The baseline's protected paths
-  (`.github/workflows/**`, `.github/actions/**`, CODEOWNERS files) and the contract file itself are always forbidden to a change that is not
-  a contract proposal (CON-6).
-- These paths are sensitive, so a change there needs the security reviewer's sign-off (SEC-5): `internal/**`,
-  `cmd/**`, `api/**`, `testbeds/dogfood/**`, `testbeds/cmd/**`, `scripts/**`, `tools/**`, `.claude/**`, `Makefile`,
-  `.golangci.yml`, `GNUmakefile`, `vendor/**`, `testbeds/vendor/**`, `go.work`, `go.work.sum`, `AGENTS.md`, `CLAUDE.md`, `go.mod`, `go.sum`, `testbeds/go.mod`, `testbeds/go.sum`, `testbeds/rulesets/**`,
-  `testbeds/switchesk8s/**`, `.github/dependabot.yml`, `.gitattributes` files at any depth and
-  `.pre-commit-config.yaml`. `GNUmakefile`, `vendor/**` and `go.work` are there because they override the build: GNU make
-  prefers `GNUmakefile`, a `vendor/` directory switches Go to `-mod=vendor` without a `go.sum` check, and `go.work`
-  redirects modules. The agent instruction and config files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
-  `AGENTS.override.md`, `GEMINI.md` at any depth, `.mcp.json`, `.codex/**`, `.gemini/**`, `PRD.md` and
-  `docs/backlog.md`) are there because they steer the contributor agents and the work-item driver (SEC-1, SEC-9). This is an interim control: WI-40c makes the guardrail paths protected. Only the
-  generated Go file `internal/api/gen/api.gen.go` counts as generated code.
+- Writable is an allowlist: `README.md`, `.editorconfig` and Markdown files under `docs/` (`docs/**/*.md`). The contract covers the whole
+  repository (CON-1), but a path that is neither writable nor protected resolves to no access and fails Verify, so a
+  new file anywhere else is blocked. Adding one takes two steps. First an owner proposal makes the path writable
+  (`.factory.yaml`) or protected (the install baseline). Then a separate change adds the file. A proposal that adds an
+  uncovered file beside protected paths is rejected as `mixed`, and the file alone as `not-a-proposal`. `TestRepoContract_CoversEveryPath` asserts that
+  every file in the repository is writable or protected. The install baseline's protected paths
+  (`baseline.protected` in `testbeds/dogfood/install.yaml`) and the contract file itself are forbidden to a change
+  that is not a contract proposal (CON-6), and a protected entry inside `docs/**` still wins. WI-40c made the
+  guardrail code and everything that judges, builds or steers it protected, in these groups:
+  - CI definitions, actions and ownership: `.github/**` (which also covers `dependabot.yml` and
+    `copilot-instructions.md`), `.github/workflows/**`, `.github/actions/**` and the CODEOWNERS files. A change there
+    can edit the job that judges it.
+  - The factory's own code and API: `internal/**`, `cmd/**`, `api/**` and `**/*.go`. Any Go file compiles into the test
+    gate's `go test ./...` and runs in `make check` on contributor hosts.
+  - What the CI gates execute: `**/Makefile` and `**/GNUmakefile` (protected matching folds case, so `makefile` is
+    covered), `scripts/**`, `tools/**`, `**/.golangci.*` (the pinned golangci-lint prefers `.golangci.json`, `.toml`
+    and `.yaml` over `.golangci.yml`, and the Makefile also passes `--config .golangci.yml`), `go.mod`, `go.sum`,
+    `go.work`, `go.work.sum` and `vendor/**` at any depth, `.gitattributes` and `.gitignore` at any depth, `.gitmodules`
+    and `.lfsconfig`. GNU make prefers `GNUmakefile`, a `vendor/` directory switches Go to `-mod=vendor` without a
+    `go.sum` check, and `go.work` redirects modules.
+  - The product documents `PRD.md`, `docs/backlog.md` and `docs/design/**`: `.claude/skills/drive-backlog` and
+    `.claude/workflows/work-item.js` take work items and plans from them.
+  - `testbeds/**`: the testbeds run on hosts that hold the App keys, and this file is the owner's activation runbook.
+  - Contributor agent tooling and what runs on contributor hosts (SEC-9): `.claude/**`, `CLAUDE.md`, `CLAUDE.local.md`,
+    `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`, `.mcp.json`, `.codex/**`, `.gemini/**`, `.agents/**`, `.agent/**`,
+    `.cursor/**`, `.vscode/**`, `.envrc`, `.devcontainer/**`, `*.code-workspace`, `.idea/**`, `mise.toml`,
+    `.mise.toml`, `.tool-versions`, `.cursorrules`, `.windsurfrules`, `.windsurf/**`, `.clinerules`, `.junie/**`,
+    `.kiro/**`, `.roo/**`, `.husky/**`, `lefthook.yml`, `WARP.md`, `CRUSH.md` and `QWEN.md` at any depth, `AGENT.md` at any depth, and `.pre-commit-config.yaml`.
+  - Under `docs/`: dot-paths (`docs/**/.*` and `docs/**/.*/**`, which are tool configs such as `docs/.mise/config.toml`)
+    and the community files GitHub reads from `docs/` (`SECURITY.md`, `CONTRIBUTING.md`, `SUPPORT.md`,
+    `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `ISSUE_TEMPLATE.md`, `pull_request_template.md`, `PULL_REQUEST_TEMPLATE/**` and `ISSUE_TEMPLATE/**`).
+  - The project licence: `LICENSE` and `NOTICE` (Apache-2.0, NFR-7; the licence is an owner decision).
+
+  So product PRs can now change only `README.md`, `.editorconfig` and the Markdown files under `docs/` that are not
+  protected (everything except `docs/CODEOWNERS`, `docs/backlog.md`, `docs/design/**`, the community files and dot-paths
+  listed above). A non-Markdown file under `docs/` resolves to no access and fails `path-access`. Every other change is an
+  owner-led protected proposal. A protected proposal that also touches a still-writable path (`README.md`,
+  `.editorconfig` or other `docs/**/*.md`) is rejected as `mixed` and must be split. A proposal that touches only protected
+  paths, for example code plus `docs/design/x.md` and `docs/backlog.md`, is a valid protected proposal.
+- The sensitive list in `.factory.yaml` keeps SEC-5 review on the guardrails as defence in depth. No entry is
+  sensitive-only today. `TestRepoContract_SensitiveListIsProtectedOrRecorded` fails when a sensitive entry is not
+  contained in a protected pattern and is not recorded in `sensitiveOnly`, so the next entry cannot slip through.
+- The protected set guards the PR and Verify path: a product PR to any of these paths fails Verify, and only an
+  owner-led protected proposal can change them. It does not by itself stop a deployed factory from running a merged
+  change. `dogfood run` (`testbeds/dogfood/run.go`) builds `./cmd/factory` and serves `install.yaml` from the local
+  checkout's HEAD with both App keys, so the operator must run it from a reviewed commit of the default branch.
+  Follow-up: the launcher does not yet enforce that check.
+- The probe files under `testbeds/dogfood` are protected, so a probe PR also fails protected-path once a policy is
+  active. That is harmless.
+- SEC-9 for this repository: a factory coding harness launched on a checkout of it loads none of its contributor
+  tooling. `TestRun_RepoToolingCheckout_FakeHarness` shows that the bundle, argv and
+  environment stay bare over the real repo tooling (`assertSEC9`), and `TestRepoTooling_FixturePlantsHooksAndInstructions`
+  checks the fixture. The evidence that hooks and instructions do not load is the real-binary
+  `TestRealClaude_IgnoresRepoTooling` and `TestRealCodex_IgnoresRepoTooling` (`make test-harness`). Only the generated Go file `internal/api/gen/api.gen.go` counts as generated code.
 - The mandatory verify gates are the `lint`, `test`, `postgres`, `actionlint` and `dco` jobs of
   `.github/workflows/ci.yml`. The install baseline adds `secret-scan` and `vuln`. The pins in the contract must agree
   with the `gateRegistry` of `testbeds/dogfood/install.yaml`, or the gate is not registered (CON-4).
@@ -379,11 +420,6 @@ Activation is blocked until all of these land:
   so approval requires `secret-scan` and `vuln` to pass, and an in-repo `ci.yml` job is always unpinned, which blocks
   it.
 - WI-40ba: a `secret-scan` job exists in that pinned workflow.
-- WI-40c: make every path on the sensitive list above protected, or record in WI-40c, path by path, why one may stay
-  sensitive-only. These must not be left sensitive-only: `cmd/**` (it wires the authorizer, gates and activator),
-  `.claude/**` and `.pre-commit-config.yaml` (they run on contributor hosts), the agent instruction files, `go.mod`,
-  `go.sum`, `go.work`, `vendor/**` and `GNUmakefile`. Until then a product change could weaken them after
-  activation, with only the SEC-5 reviewer in the way.
 
 The steps:
 

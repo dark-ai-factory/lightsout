@@ -25,22 +25,22 @@ build: ## Build bin/factory
 	go build -trimpath -ldflags '$(LDFLAGS)' -o bin/factory ./cmd/factory
 
 fmt: ## Format all Go files
-	$(GOLANGCI) fmt
+	$(GOLANGCI) fmt --config .golangci.yml
 
 fmt-files: ## Format only FILES="a.go b.go" (no spaces in paths)
 	@test -n "$$FILES" || { echo "usage: make fmt-files FILES=\"a.go b.go\"" >&2; exit 2; }
-	@set -f; set -- $$FILES; $(GOLANGCI) fmt -- "$$@"
+	@set -f; set -- $$FILES; $(GOLANGCI) fmt --config .golangci.yml -- "$$@"
 
 fmt-check: ## Fail with a diff if any file is unformatted
-	@rc=0; out=$$($(GOLANGCI) fmt --diff) || rc=$$?; \
+	@rc=0; out=$$($(GOLANGCI) fmt --config .golangci.yml --diff) || rc=$$?; \
 	if [ -n "$$out" ]; then echo "$$out"; echo "files are not formatted; run 'make fmt'" >&2; exit 1; fi; \
 	if [ "$$rc" -ne 0 ]; then echo "formatter failed (exit $$rc)" >&2; exit 1; fi
 
 lint: ## Run golangci-lint
-	$(GOLANGCI) run
+	$(GOLANGCI) run --config .golangci.yml
 
 lint-fix: ## Run golangci-lint with auto-fix
-	$(GOLANGCI) run --fix
+	$(GOLANGCI) run --config .golangci.yml --fix
 
 test: ## Run tests with race detector
 	go test -race -shuffle=on -count=1 ./...
@@ -58,7 +58,14 @@ test-postgres: ## Run the store, event-loop, activation, intake, quota, cost, ru
 # Not part of check: it needs the pinned binaries. CLAUDE_BIN and CODEX_BIN are the paths of Claude Code and Codex.
 test-harness: ## Run the real-binary SEC-9 tests (set CLAUDE_BIN and CODEX_BIN to the pinned binaries)
 	@test -n "$$CLAUDE_BIN" -a -n "$$CODEX_BIN" || { echo "CLAUDE_BIN and CODEX_BIN must name the pinned binaries" >&2; exit 2; }
-	LIGHTSOUT_TEST_CLAUDE_BIN="$$CLAUDE_BIN" LIGHTSOUT_TEST_CODEX_BIN="$$CODEX_BIN" go test -race -count=1 -v -run 'TestReal(Claude|Codex)_' ./internal/harness/
+	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; rc=0; \
+	LIGHTSOUT_TEST_CLAUDE_BIN="$$CLAUDE_BIN" LIGHTSOUT_TEST_CODEX_BIN="$$CODEX_BIN" go test -race -count=1 -v -run 'TestReal(Claude|Codex)_' ./internal/harness/ > "$$out" 2>&1 || rc=$$?; \
+	cat "$$out"; if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
+	if grep -q -- '--- SKIP' "$$out"; then grep -- '--- SKIP' "$$out"; echo "real-binary SEC-9 tests were skipped" >&2; exit 1; fi; \
+	if grep -q -- 'no tests to run' "$$out"; then echo "the -run pattern matched no real-binary SEC-9 test" >&2; exit 1; fi; \
+	for t in TestRealClaude_IgnoresRepoTooling TestRealCodex_IgnoresRepoTooling; do \
+		grep -q -- "--- PASS: $$t" "$$out" || { echo "$$t did not pass (it was not run)" >&2; exit 1; }; \
+	done
 
 test-sec11: ## Run the SEC-11 security regression suite (set LIGHTSOUT_TEST_POSTGRES_URL to include PostgreSQL)
 	go test -race -shuffle=on -count=1 ./internal/secregress/...

@@ -4,12 +4,15 @@
 # Verify answers no-active-policy. The gates name the jobs of .github/workflows/ci.yml. That workflow runs in the
 # repository at the candidate commit, so each in-repo gate obligation is blocked with reason `missing` and its
 # evidence contains `unpinned`, until the gates move to a pinned reusable workflow (docs/design/gates.md "Pinning";
-# WI-13a). The sensitive list is the interim guardrail set until WI-40c protects those paths (SEC-5). The pins below must agree with the gateRegistry of
-# testbeds/dogfood/install.yaml. See the "The lightsout contract (WI-40b)" section of testbeds/README.md.
+# WI-13a). The install baseline in testbeds/dogfood/install.yaml protects the guardrail paths, the contributor tooling and
+# PRD.md, docs/backlog.md and docs/design/** (WI-40c). Writable is an allowlist (README.md, .editorconfig and
+# Markdown files under docs/), so a path that is neither writable nor protected resolves to no access and fails Verify. Protected entries
+# inside docs/** still win. The sensitive list keeps SEC-5 review on the guardrails as defence in depth. The pins below
+# must agree with the gateRegistry of testbeds/dogfood/install.yaml. See the "The lightsout contract (WI-40b)" section of testbeds/README.md.
 apiVersion: factory/v1alpha1
 kind: Contract
 paths:
-  writable: ["**"]
+  writable: ["README.md", ".editorconfig", "docs/**/*.md"]
   sensitive:
     - "internal/**"
     - "cmd/**"
@@ -21,6 +24,7 @@ paths:
     - ".claude/**"
     - "Makefile"
     - ".golangci.yml"
+    - "**/.golangci.*"
     - "AGENTS.md"
     - "CLAUDE.md"
     - "**/CLAUDE.md"

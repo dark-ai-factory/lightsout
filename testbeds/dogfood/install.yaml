@@ -44,12 +44,95 @@ baseline:
   union: []
   reviewers: { pr: pr-reviewer, security: security-reviewer }
   knownAgents: []
+  # CON-6: a product PR to any of these paths fails Verify, and only an owner-led protected proposal can change them.
+  # This guards the PR and Verify path only. `dogfood run` (testbeds/dogfood/run.go) builds ./cmd/factory and serves this
+  # file from the local checkout's HEAD with both App keys, so the operator must run it from a reviewed commit of the
+  # default branch. The launcher does not yet enforce that (follow-up).
   protected:
+    # CI definitions, actions and ownership (the defaults)
+    - ".github/**"
     - ".github/workflows/**"
     - ".github/actions/**"
     - ".github/CODEOWNERS"
     - "CODEOWNERS"
     - "docs/CODEOWNERS"
+    # The factory's own code and API (WI-40c). Any Go file compiles into the test gate's `go test ./...` and runs in `make check` on contributor hosts
+    - "internal/**"
+    - "cmd/**"
+    - "api/**"
+    - "**/*.go"
+    # What the CI gates execute (CON-6 "CI definitions", resolved fail-closed). Protected matching folds case, so Makefile also covers makefile
+    - "**/Makefile"
+    - "**/GNUmakefile"
+    - "scripts/**"
+    - "tools/**"
+    - "**/.golangci.*"
+    - "**/go.mod"
+    - "**/go.sum"
+    - "**/go.work"
+    - "**/go.work.sum"
+    - "**/vendor/**"
+    - "**/.gitattributes"
+    - "**/.gitignore"
+    - ".gitmodules"
+    - ".lfsconfig"
+    # The product documents: .claude/skills/drive-backlog and .claude/workflows/work-item.js take work items and plans from them
+    - "PRD.md"
+    - "docs/backlog.md"
+    - "docs/design/**"
+    # Testbeds run on hosts that hold the App keys, and testbeds/README.md is the owner's activation runbook
+    - "testbeds/**"
+    # Contributor agent tooling (SEC-9) and what runs on contributor hosts
+    - "**/.claude/**"
+    - "**/CLAUDE.md"
+    - "**/CLAUDE.local.md"
+    - "**/AGENTS.md"
+    - "**/AGENTS.override.md"
+    - "**/GEMINI.md"
+    - "**/.mcp.json"
+    - "**/.codex/**"
+    - "**/.gemini/**"
+    - "**/.agents/**"
+    - "**/.agent/**"
+    - "**/AGENT.md"
+    - "**/.cursor/**"
+    - "**/.vscode/**"
+    - "**/.envrc"
+    - ".pre-commit-config.yaml"
+    # Other editors, agents, toolchain managers and hook runners that run or load repo files on contributor hosts
+    - "**/.devcontainer/**"
+    - "**/*.code-workspace"
+    - "**/.idea/**"
+    - "**/mise.toml"
+    - "**/.mise.toml"
+    - "**/.tool-versions"
+    - "**/.cursorrules"
+    - "**/.windsurfrules"
+    - "**/.windsurf/**"
+    - "**/.clinerules"
+    - "**/.junie/**"
+    - "**/.kiro/**"
+    - "**/.roo/**"
+    - "**/.husky/**"
+    - "**/lefthook.yml"
+    - "**/WARP.md"
+    - "**/CRUSH.md"
+    - "**/QWEN.md"
+    # GitHub reads its community files from docs/, and dot-paths under docs/ are tool configs
+    - "docs/**/.*"
+    - "docs/**/.*/**"
+    - "docs/SECURITY.md"
+    - "docs/CONTRIBUTING.md"
+    - "docs/SUPPORT.md"
+    - "docs/CODE_OF_CONDUCT.md"
+    - "docs/GOVERNANCE.md"
+    - "docs/ISSUE_TEMPLATE.md"
+    - "docs/pull_request_template.md"
+    - "docs/PULL_REQUEST_TEMPLATE/**"
+    - "docs/ISSUE_TEMPLATE/**"
+    # The project licence (Apache-2.0, NFR-7) is an owner decision, so a product PR cannot change it
+    - "LICENSE"
+    - "NOTICE"
 gateRegistry:
   - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "secret-scan" }
   - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "vuln" }

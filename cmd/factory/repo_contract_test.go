@@ -10,6 +10,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -119,9 +121,10 @@ func TestRepoContract_ValidatesUnderDogfoodInstall(t *testing.T) { // CON-1, CON
 	}
 }
 
-func TestRepoContract_CoversEveryPath(t *testing.T) { // CON-1
-	t.Parallel()
-	pol := repoPolicy(t)
+// checkProtectedGuardrailPaths checks the first group of paths: README.md stays writable and the guardrail code is
+// protected (WI-40c).
+func checkProtectedGuardrailPaths(t *testing.T, pol *contract.Policy) {
+	t.Helper()
 	for _, path := range []string{
 		"README.md", "go.mod", "internal/switches/check.go", "testbeds/dogfood/run.go", "api/openapi.yaml",
 		"internal/api/gen/api.gen.go", "internal/api/gen/generate.go", "internal/api/gen/cfg.yaml",
@@ -130,14 +133,51 @@ func TestRepoContract_CoversEveryPath(t *testing.T) { // CON-1
 		if err != nil {
 			t.Fatalf("ForPath(%s): %v", path, err)
 		}
-		if !pp.Covered || pp.Access != contract.AccessWritable || pp.AccessSource != contract.FileName {
-			t.Errorf("%s: covered=%v access=%v source=%q, want covered, writable from %s",
-				path, pp.Covered, pp.Access, pp.AccessSource, contract.FileName)
+		// The guardrail code is protected (WI-40c); only README.md stays writable from .factory.yaml.
+		if path == "README.md" {
+			if !pp.Covered || pp.Access != contract.AccessWritable || pp.AccessSource != contract.FileName {
+				t.Errorf("%s: covered=%v access=%v source=%q, want covered, writable from %s",
+					path, pp.Covered, pp.Access, pp.AccessSource, contract.FileName)
+			}
+		} else if !pp.Covered || !pp.Protected || pp.Access != contract.AccessForbidden || pp.AccessSource != contract.SourceProtected {
+			t.Errorf("%s: covered=%v protected=%v access=%v source=%q, want covered, protected, forbidden from %s",
+				path, pp.Covered, pp.Protected, pp.Access, pp.AccessSource, contract.SourceProtected)
 		}
+		// Generated is computed independently of Protected.
 		if got, want := pp.Generated.Value, path == "internal/api/gen/api.gen.go"; got != want {
 			t.Errorf("%s: generated = %v, want %v", path, got, want)
 		}
 	}
+}
+
+// TestRepoContract_WritableAllowlist shows the positive side of the allowlist: the writable files resolve to writable
+// access from the contract file, and the licence is protected.
+func TestRepoContract_WritableAllowlist(t *testing.T) { // CON-1, CON-7
+	t.Parallel()
+	pol := repoPolicy(t)
+	for _, p := range []string{"README.md", ".editorconfig", "docs/notes.md", "docs/a/b.md"} {
+		pp, err := pol.ForPath(p)
+		if err != nil {
+			t.Fatalf("ForPath(%s): %v", p, err)
+		}
+		if !pp.Covered || pp.Access != contract.AccessWritable || pp.AccessSource != contract.FileName || pp.Protected {
+			t.Errorf("%s: covered=%v access=%v source=%q protected=%v, want covered, writable from %s, not protected",
+				p, pp.Covered, pp.Access, pp.AccessSource, pp.Protected, contract.FileName)
+		}
+	}
+	pp, err := pol.ForPath("LICENSE")
+	if err != nil {
+		t.Fatalf("ForPath(LICENSE): %v", err)
+	}
+	if !pp.Protected || pp.Access != contract.AccessForbidden {
+		t.Errorf("LICENSE: protected=%v access=%v, want protected and forbidden", pp.Protected, pp.Access)
+	}
+}
+
+func TestRepoContract_CoversEveryPath(t *testing.T) { // CON-1
+	t.Parallel()
+	pol := repoPolicy(t)
+	checkProtectedGuardrailPaths(t, pol)
 	// The generated entry is the exact path: another .gen.go file in the directory is hand-written code. ForPath does
 	// not stat files, so the path need not exist.
 	if pp, err := pol.ForPath("internal/api/gen/other.gen.go"); err != nil {
@@ -146,25 +186,44 @@ func TestRepoContract_CoversEveryPath(t *testing.T) { // CON-1
 		t.Error("internal/api/gen/other.gen.go is generated, want only api.gen.go")
 	}
 
+	// Walk what is committed or staged, which is what CI and Verify see. Untracked scratch files do not fail make check.
+	if _, err := os.Lstat(filepath.Join(repoRoot, ".git")); errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("not a git checkout: %v", err)
+	} else if err != nil {
+		t.Fatalf("stat .git: %v", err)
+	}
+	abs, err := filepath.Abs(repoRoot)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", repoRoot, err)
+	}
+	// safe.directory is passed explicitly: HOME is a tempdir, so a global safe.directory setting is not read, and git
+	// would refuse a checkout owned by another user (a container or CI mount).
+	cmd := exec.CommandContext(t.Context(), "git", "-c", "safe.directory="+abs, "-C", repoRoot, "ls-files", "-z", "--cached")
+	cmd.Env = []string{"HOME=" + t.TempDir(), "GIT_CONFIG_NOSYSTEM=1", "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("git ls-files: %v: %s", err, errb.String())
+	}
 	var walked int
-	err := fs.WalkDir(os.DirFS(repoRoot), ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, path := range strings.Split(out.String(), "\x00") {
+		if path == "" {
+			continue
 		}
-		if d.IsDir() {
-			if path == ".git" || path == "bin" {
-				return fs.SkipDir
-			}
-			return nil
+		fi, err := os.Lstat(filepath.Join(repoRoot, path))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // staged for deletion
+		} else if err != nil {
+			t.Fatalf("lstat %s: %v", path, err)
 		}
-		if path == ".git" || !d.Type().IsRegular() {
-			return nil
+		if !fi.Mode().IsRegular() {
+			continue
 		}
 		walked++
 		pp, err := pol.ForPath(path)
 		if err != nil {
 			t.Errorf("ForPath(%s): %v", path, err)
-			return nil
+			continue
 		}
 		switch {
 		case !pp.Covered:
@@ -174,10 +233,6 @@ func TestRepoContract_CoversEveryPath(t *testing.T) { // CON-1
 		default:
 			t.Errorf("%s: access %v (protected %v), want writable or protected-forbidden", path, pp.Access, pp.Protected)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk: %v", err)
 	}
 	if walked < 100 {
 		t.Errorf("walked only %d files: is the repository root wrong?", walked)
@@ -374,7 +429,7 @@ func TestRepoContract_ProtectedPaths(t *testing.T) { // CON-6, SEC-11
 	}
 }
 
-func TestRepoContract_SensitivePaths(t *testing.T) { // SEC-5: interim control until WI-40c protects these paths
+func TestRepoContract_SensitivePaths(t *testing.T) { // SEC-5: defence in depth beside the protected set (WI-40c)
 	t.Parallel()
 	pol := repoPolicy(t)
 	root := os.DirFS(repoRoot)
@@ -822,7 +877,7 @@ func TestRepoContract_BootstrapProposalPlan(t *testing.T) { // CON-2, CON-6, CON
 		changes map[string]string
 		want    activation.Reason
 	}{
-		{"a product change beside the contract", map[string]string{".factory.yaml": edited, "internal/x/x.go": "package x\n// edit\n"}, activation.ReasonMixed},
+		{"a product change beside the contract", map[string]string{".factory.yaml": edited, "README.md": "changed\n"}, activation.ReasonMixed},
 		{"a product change alone", map[string]string{"README.md": "changed\n"}, activation.ReasonNotProposal},
 		{
 			"a gate the install registry does not know (CON-4)",
