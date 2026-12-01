@@ -25,10 +25,11 @@ import (
 
 // ---- a rig on the production pool ----
 
-// lateRunner is the pool's runner, set after the rig exists. It counts finished runs.
+// lateRunner is the pool's runner, set after the rig exists. It counts started and finished runs.
 type lateRunner struct {
 	mu       sync.Mutex
 	rn       dispatch.Runner
+	started  atomic.Int64
 	finished atomic.Int64
 }
 
@@ -36,6 +37,7 @@ func (l *lateRunner) Run(ctx context.Context, job acceptance.Job) error {
 	l.mu.Lock()
 	rn := l.rn
 	l.mu.Unlock()
+	l.started.Add(1)
 	defer l.finished.Add(1)
 	return rn.Run(ctx, job)
 }
@@ -66,6 +68,7 @@ func (p *poolRef) Dispatch(ctx context.Context, job acceptance.Job) error {
 func (p *poolRef) Admit(ctx context.Context) (func(), error) { return p.cur.Load().Admit(ctx) }
 
 // poolRig is a rig whose Dispatcher and Admission are the production dispatch.Pool, with a runner of the test's choice.
+// The rig's fake dispatcher (r.disp) is bypassed here, so attemptCalls, attemptJobs and runLatest do not apply to it.
 type poolRig struct {
 	*rig
 	ref     *poolRef
@@ -129,6 +132,22 @@ func (pr *poolRig) waitFinished(n int64) {
 	for pr.late.finished.Load() < n {
 		if time.Now().After(deadline) {
 			pr.t.Fatalf("%d runs finished, want %d", pr.late.finished.Load(), n)
+		}
+		runtime.Gosched()
+	}
+}
+
+// waitSettled waits until the current run's latest attempt is recorded or released and the pool's runner has returned from it. The deadline is only a failsafe.
+func (pr *poolRig) waitSettled() {
+	pr.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		a := pr.attempts()
+		if len(a) > 0 && (a[len(a)-1].Recorded || a[len(a)-1].Released != "") && pr.late.started.Load() == pr.late.finished.Load() {
+			return
+		}
+		if time.Now().After(deadline) {
+			pr.t.Fatalf("attempts not settled: %+v, started %d, finished %d", a, pr.late.started.Load(), pr.late.finished.Load())
 		}
 		runtime.Gosched()
 	}
@@ -721,21 +740,28 @@ func TestScheduler_ShortOutageRecoversWithBackoff(t *testing.T) { // P6, PIP-15
 	}, nil)
 	start = pr.now()
 	pr.startedRun()
-	runs := int64(0)
-	for i := 0; i < 20 && pr.row().State != "passed"; i++ {
-		runs++
-		pr.waitFinished(runs)
+	for i := 0; ; i++ {
+		if i == 6 {
+			t.Fatalf("not passed after %d looks: attempts %+v", i, pr.attempts())
+		}
+		pr.waitSettled()
 		pr.mustReread() // the wake after the release or the record
 		if pr.row().State == "passed" {
 			break
 		}
-		pr.advanceToNextLook()
-		pr.mustReread()
-		if pr.attemptCalls(len(pr.attempts())) == 0 {
-			runs-- // a backoff wait: nothing was dispatched
-		}
+		pr.advanceToNextLook() // the retry backoff
+		pr.mustReread()        // grants and dispatches the next attempt
 	}
 	pr.wantState("passed")
+	a := pr.attempts()
+	if len(a) != 3 || a[0].Released != holdout.ReleaseUnavailable || a[1].Released != holdout.ReleaseUnavailable ||
+		!a[2].Recorded || !a[2].Passed || a[2].Released != "" {
+		t.Errorf("attempts %+v, want two unavailable releases then a recorded pass", a)
+	}
+	// Attempt 1 is released at start with a 1x backoff, attempt 2 a backoff later with 2x: 3x in all.
+	if got, want := pr.now().Sub(start), acceptance.DefaultRetryBackoff*3; got != want {
+		t.Errorf("clock moved %v, want %v", got, want)
+	}
 	if len(pr.pager.all()) != 0 || len(pr.repairs.all()) != 0 || pr.row().Repairs != 0 {
 		t.Errorf("pages %d, repairs %d, want none", len(pr.pager.all()), len(pr.repairs.all()))
 	}
