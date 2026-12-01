@@ -126,8 +126,10 @@ type rig struct {
 	envs  *environments
 	logs  *bytes.Buffer
 	job   acceptance.Job
-	rd    *holdout.Reader
-	ho    *acceptancetest.Holdouts
+	// cfgText is the pinned canonical switch configuration the driver is handed; a test may replace it.
+	cfgText string
+	rd      *holdout.Reader
+	ho      *acceptancetest.Holdouts
 	// now is the fake clock, in unix nanoseconds. deadline is how far ahead of it in.Deadline is; the default leaves
 	// every run chargeable.
 	now      atomic.Int64
@@ -143,7 +145,7 @@ func (r *rig) clock() time.Time { return time.Unix(0, r.now.Load()).UTC() }
 func (r *rig) setClock(t time.Time) { r.now.Store(t.UnixNano()) }
 
 func (r *rig) input() acceptance.DriverInput {
-	return acceptance.DriverInput{Job: r.job, Bindings: r.rd.Bindings(), Deadline: r.clock().Add(r.deadline)}
+	return acceptance.DriverInput{Job: r.job, SwitchConfig: r.cfgText, Bindings: r.rd.Bindings(), Deadline: r.clock().Add(r.deadline)}
 }
 
 func newRig(t *testing.T) *rig {
@@ -163,21 +165,22 @@ func newRigWith(t *testing.T, bindings []holdout.Binding) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest, err := cfg.Digest()
+	text, err := cfg.Canonical()
 	if err != nil {
 		t.Fatal(err)
 	}
+	digest := acceptance.SwitchConfigDigest(text)
 	ho := acceptancetest.New(t, "r1", 7, holdout.Bundle{
 		Scenarios: bindings,
 		Files:     []holdout.File{{Path: "tests/" + canary + "_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package t // " + canary)}},
 	})
-	job := ho.Grant(acceptancetest.Pins{RunID: "run-1", SwitchKey: switchKey, CandidateSHA: sha1, ArtifactDigest: artifact, SwitchConfigDigest: digest}, 1)
+	job := ho.Grant(acceptancetest.Pins{RunID: "run-1", SwitchKey: switchKey, CandidateSHA: sha1, ArtifactDigest: artifact, SwitchConfigDigest: digest, SwitchConfig: text}, 1)
 	rd, err := ho.Store.Open(t.Context(), holdout.Credential("runner:"+job.Assignment), job.RunID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tr.calls = 0
-	r := &rig{t: t, trees: tr, envs: &environments{env: &fakeEnv{}}, logs: &bytes.Buffer{}, job: job, rd: rd, ho: ho, deadline: time.Hour}
+	r := &rig{t: t, trees: tr, envs: &environments{env: &fakeEnv{}}, logs: &bytes.Buffer{}, job: job, cfgText: rd.Pins().SwitchConfig, rd: rd, ho: ho, deadline: time.Hour}
 	r.setClock(epoch)
 	return r
 }
@@ -259,7 +262,7 @@ func TestDriver_EnvironmentGetsPublicPinsOnly(t *testing.T) { // AGT-2, SEC-11
 	if text := fmt.Sprintf("%#v", spec); strings.Contains(text, canary) {
 		t.Errorf("the spec holds a canary: %s", text)
 	}
-	if len(spec.Switch.Overrides) != 1 || spec.Switch.Overrides[0] != (candidates.Override{Key: switchKey, Variant: "on"}) {
+	if len(spec.Switch.Overrides) != 1 || spec.Switch.Overrides[0] != (acceptance.Override{Key: switchKey, Variant: "on"}) {
 		t.Errorf("switch overrides = %+v, want the on variant", spec.Switch.Overrides)
 	}
 	want := driver.Spec{Repo: "r1", RunID: "run-1", Attempt: 1, CandidateSHA: sha1, ArtifactDigest: artifact, Switch: spec.Switch}
@@ -299,6 +302,115 @@ func TestDriver_SwappedSwitchKeyIsJobMismatch(t *testing.T) { // PIP-3, SEC-10
 				t.Error("an environment was provisioned for a mismatched job")
 			}
 		})
+	}
+}
+
+// pinnedConfig is a canonical configuration with the given fields and its digest.
+func pinnedConfig(t *testing.T, sha, flagSet, key string) (text, digest string) {
+	t.Helper()
+	c := acceptance.SwitchConfig{
+		V: acceptance.SwitchConfigVersion, SHA: sha, FlagSet: flagSet, Feature: key,
+		Overrides: []acceptance.Override{{Key: key, Variant: "on"}},
+	}
+	text, err := c.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text, acceptance.SwitchConfigDigest(text)
+}
+
+func TestLayered_PinnedConfigMismatchRefused(t *testing.T) { // WI-24cj, PIP-3, SEC-10
+	t.Parallel()
+	cases := map[string]func(t *testing.T, r *rig){
+		"text does not match the digest": func(t *testing.T, r *rig) {
+			t.Helper()
+			r.job.SwitchConfigDigest = "sha256:" + strings.Repeat("9", 64)
+		},
+		"a config SHA other than the job's": func(t *testing.T, r *rig) {
+			t.Helper()
+			flagSet := mustConfig(t, r.cfgText).FlagSet
+			r.cfgText, r.job.SwitchConfigDigest = pinnedConfig(t, strings.Repeat("b", 40), flagSet, switchKey)
+		},
+		"a feature other than the job key": func(t *testing.T, r *rig) {
+			t.Helper()
+			flagSet := mustConfig(t, r.cfgText).FlagSet
+			r.cfgText, r.job.SwitchConfigDigest = pinnedConfig(t, sha1, flagSet, "other-feature")
+		},
+		"a valid other switch key swapped into both the job and the config": func(t *testing.T, r *rig) {
+			t.Helper()
+			flagSet := mustConfig(t, r.cfgText).FlagSet
+			r.job.SwitchKey = "switchkey-swap-valid-switch-untested"
+			r.cfgText, r.job.SwitchConfigDigest = pinnedConfig(t, sha1, flagSet, r.job.SwitchKey)
+		},
+		"non-canonical text": func(t *testing.T, r *rig) {
+			t.Helper()
+			r.cfgText += "\n"
+			r.job.SwitchConfigDigest = acceptance.SwitchConfigDigest(r.cfgText)
+		},
+		"a tree whose recomputed text differs": func(t *testing.T, r *rig) {
+			t.Helper()
+			r.cfgText, r.job.SwitchConfigDigest = pinnedConfig(t, sha1, "sha256:"+strings.Repeat("7", 64), switchKey)
+		},
+		// The digest is recomputed for the edited text, so only the byte comparison against the tree-derived
+		// configuration can refuse it (PIP-3, SEC-10, SEC-11).
+		"off variant": func(t *testing.T, r *rig) {
+			t.Helper()
+			cfg := mustConfig(t, r.cfgText)
+			cfg.Overrides[0].Variant = "off"
+			text, err := cfg.Canonical()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.cfgText, r.job.SwitchConfigDigest = text, acceptance.SwitchConfigDigest(text)
+		},
+		"empty text": func(t *testing.T, r *rig) {
+			t.Helper()
+			r.cfgText = ""
+		},
+	}
+	for name, mut := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			mut(t, r)
+			_, err := r.run(r.driver(allPass()))
+			if !errors.Is(err, acceptance.ErrJobMismatch) {
+				t.Fatalf("error = %v, want ErrJobMismatch", err)
+			}
+			if len(r.envs.specs) != 0 {
+				t.Error("an environment was provisioned for a mismatched pinned configuration")
+			}
+		})
+	}
+}
+
+func mustConfig(t *testing.T, text string) acceptance.SwitchConfig {
+	t.Helper()
+	c, err := acceptance.ParseSwitchConfig(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestLayered_SpecServesPinnedConfig(t *testing.T) { // PIP-3
+	t.Parallel()
+	r := newRig(t)
+	if _, err := r.run(r.driver(allPass())); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.envs.specs) != 1 {
+		t.Fatalf("%d provisions, want 1", len(r.envs.specs))
+	}
+	got, err := r.envs.specs[0].Switch.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != r.cfgText {
+		t.Errorf("the spec's configuration is %s, want the pinned %s", got, r.cfgText)
+	}
+	if diff := cmp.Diff(mustConfig(t, r.cfgText), r.envs.specs[0].Switch); diff != "" {
+		t.Errorf("spec switch (-pinned +got):\n%s", diff)
 	}
 }
 

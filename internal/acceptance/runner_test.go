@@ -19,6 +19,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/acceptance/acceptancetest"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/loop"
@@ -704,9 +705,11 @@ func TestRunner_SwappedRunIDRefused(t *testing.T) { // PIP-3, SEC-10
 	r.startedRun()
 	job := r.disp.all()[0]
 	const otherRun, otherAsg = "other-run", "other-asg"
+	otherCfg, _ := acceptancetest.SwitchConfig(t, job.CandidateSHA, job.SwitchKey)
 	g, err := r.ho.IssueGrant(t.Context(), "scheduler", holdout.RunRecord{
 		RunID: otherRun, Suite: r.suite, SuiteRevision: r.rev, IntentRevision: intentV1,
-		CandidateSHA: job.CandidateSHA, ArtifactDigest: job.ArtifactDigest, SwitchConfigDigest: job.SwitchConfigDigest, Assignment: otherAsg,
+		CandidateSHA: job.CandidateSHA, ArtifactDigest: job.ArtifactDigest, SwitchConfigDigest: job.SwitchConfigDigest,
+		SwitchKey: job.SwitchKey, SwitchConfig: otherCfg, Assignment: otherAsg,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -758,6 +761,11 @@ func TestRunner_SwappedIssueRefused(t *testing.T) { // PIP-15, SEC-10, P6
 	testSwappedJobRefused(t, func(j *acceptance.Job) { j.Issue++ })
 }
 
+func TestRunner_SwappedSwitchKeyRefused(t *testing.T) { // PIP-15, SEC-10, P6
+	t.Parallel()
+	testSwappedJobRefused(t, func(j *acceptance.Job) { j.SwitchKey = "other-switch" })
+}
+
 // truePinsStore ignores the pins the caller claims and sends the run record's real ones, so the store opens the
 // attempt and only the runner's own comparison can refuse the job.
 type truePinsStore struct {
@@ -778,6 +786,7 @@ func TestRunner_PostOpenJobBindingRefusesEachField(t *testing.T) { // PIP-3, SEC
 		"candidate sha":        func(j *acceptance.Job) { j.CandidateSHA = strings.Repeat("e", 40) },
 		"artifact digest":      func(j *acceptance.Job) { j.ArtifactDigest = "sha256:" + strings.Repeat("9", 64) },
 		"switch config digest": func(j *acceptance.Job) { j.SwitchConfigDigest = "sha256:" + strings.Repeat("9", 64) },
+		"switch key":           func(j *acceptance.Job) { j.SwitchKey = "other-switch" },
 	}
 	for name, swap := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -787,7 +796,7 @@ func TestRunner_PostOpenJobBindingRefusesEachField(t *testing.T) { // PIP-3, SEC
 			job := r.disp.all()[0]
 			truePins := holdout.JobPins{
 				Repo: job.Repo, Issue: job.Issue, CandidateSHA: job.CandidateSHA, ArtifactDigest: job.ArtifactDigest,
-				SwitchConfigDigest: job.SwitchConfigDigest,
+				SwitchConfigDigest: job.SwitchConfigDigest, SwitchKey: job.SwitchKey,
 			}
 			swap(&job)
 			w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}

@@ -968,6 +968,8 @@ func TestReplacementMustKeepThePinnedInputs(t *testing.T) { // INT-7
 		"candidate": func(r *holdout.RunRecord) { r.CandidateSHA = strings.Repeat("d", 40) },
 		"artifact":  func(r *holdout.RunRecord) { r.ArtifactDigest = "sha256:" + strings.Repeat("e", 64) },
 		"switches":  func(r *holdout.RunRecord) { r.SwitchConfigDigest = "sha256:" + strings.Repeat("f", 64) },
+		"key":       func(r *holdout.RunRecord) { r.SwitchKey = "feature-b" },
+		"config":    func(r *holdout.RunRecord) { r.SwitchConfig = `{"v":2}` },
 	} {
 		rr := runRecord(rev, "run-1", "asg-"+name)
 		mut(&rr)

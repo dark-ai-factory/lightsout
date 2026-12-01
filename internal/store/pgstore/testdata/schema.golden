@@ -226,9 +226,13 @@ column holdout_runs.candidate_sha type=text notnull=t default= generated= identi
 column holdout_runs.artifact_digest type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 column holdout_runs.switch_config_digest type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 column holdout_runs.assignment type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.switch_key type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_runs.switch_config type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 constraint holdout_runs.holdout_runs_issue_check type=c validated=t def=CHECK ((issue > 0))
 constraint holdout_runs.holdout_runs_pkey type=p validated=t def=PRIMARY KEY (run_id)
 constraint holdout_runs.holdout_runs_repo_issue_fkey type=f validated=t def=FOREIGN KEY (repo, issue) REFERENCES holdout_suites(repo, issue)
+constraint holdout_runs.holdout_runs_switch_config_check type=c validated=t def=CHECK ((octet_length(switch_config) <= 16384))
+constraint holdout_runs.holdout_runs_switch_key_check type=c validated=t def=CHECK ((octet_length(switch_key) <= 256))
 index holdout_runs.holdout_runs_pkey valid=t def=CREATE UNIQUE INDEX holdout_runs_pkey ON holdout_runs USING btree (run_id)
 index holdout_runs.holdout_runs_suite valid=t def=CREATE INDEX holdout_runs_suite ON holdout_runs USING btree (repo, issue)
 table holdout_suites relkind=r persistence=p am=heap

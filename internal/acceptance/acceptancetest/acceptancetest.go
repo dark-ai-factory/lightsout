@@ -110,19 +110,60 @@ func (h *Holdouts) Advance(d time.Duration) {
 	h.now = h.now.Add(d)
 }
 
-// Pins are the public inputs a run is granted for.
+// SwitchConfigText builds the canonical SwitchConfig v2 text that serves key on at sha, and its digest, so a fixture's
+// text and digest always agree. The flag set is a fixed digest; the text is valid for [holdout.RunRecord]. It fails
+// only for a sha or key that is not itself valid.
+func SwitchConfigText(sha, key string) (text, digest string, err error) {
+	cfg := acceptance.SwitchConfig{
+		V: acceptance.SwitchConfigVersion, SHA: sha, FlagSet: "sha256:" + strings.Repeat("d", 64), Feature: key,
+		Overrides: []acceptance.Override{{Key: key, Variant: "on"}},
+	}
+	if text, err = cfg.Canonical(); err != nil {
+		return "", "", err
+	}
+	return text, acceptance.SwitchConfigDigest(text), nil
+}
+
+// SwitchConfig is [SwitchConfigText] that fails the test on an error.
+func SwitchConfig(tb testing.TB, sha, key string) (text, digest string) {
+	tb.Helper()
+	text, digest, err := SwitchConfigText(sha, key)
+	if err != nil {
+		tb.Fatalf("switch config for %q at %q: %v", key, sha, err)
+	}
+	return text, digest
+}
+
+// Candidate is a candidate at sha with a verified-looking artifact digest and the consistent switch configuration text
+// and digest for key. It panics on a sha or key that is not valid, which is a bug in the fixture.
+func Candidate(sha, artifactDigest, key string) acceptance.Candidate {
+	text, digest, err := SwitchConfigText(sha, key)
+	if err != nil {
+		panic("acceptancetest: " + err.Error())
+	}
+	return acceptance.Candidate{SHA: sha, ArtifactDigest: artifactDigest, SwitchConfigDigest: digest, SwitchConfig: text}
+}
+
+// Pins are the public inputs a run is granted for. An empty SwitchConfig is the canonical text for CandidateSHA and
+// SwitchKey ([SwitchConfig]); SwitchConfigDigest is the caller's, because the holdout store pins the digest and the
+// text separately.
 type Pins struct {
 	RunID, SwitchKey                                 string
 	CandidateSHA, ArtifactDigest, SwitchConfigDigest string
+	SwitchConfig                                     string
 }
 
 // Grant issues attempt n of the run (attempt 1 starts it) and returns the job a dispatcher would hand the runner.
 func (h *Holdouts) Grant(p Pins, attempt int) acceptance.Job {
 	h.t.Helper()
 	asg := fmt.Sprintf("%s-asg-%d", p.RunID, attempt)
+	if p.SwitchConfig == "" {
+		p.SwitchConfig, _ = SwitchConfig(h.t, p.CandidateSHA, p.SwitchKey)
+	}
 	g, err := h.Store.IssueGrant(h.t.Context(), "scheduler", holdout.RunRecord{
 		RunID: p.RunID, Suite: h.Suite, SuiteRevision: h.Revision, IntentRevision: IntentRevision,
-		CandidateSHA: p.CandidateSHA, ArtifactDigest: p.ArtifactDigest, SwitchConfigDigest: p.SwitchConfigDigest, Assignment: asg,
+		CandidateSHA: p.CandidateSHA, ArtifactDigest: p.ArtifactDigest, SwitchConfigDigest: p.SwitchConfigDigest,
+		SwitchKey: p.SwitchKey, SwitchConfig: p.SwitchConfig, Assignment: asg,
 	})
 	if err != nil {
 		h.t.Fatalf("issue grant: %v", err)

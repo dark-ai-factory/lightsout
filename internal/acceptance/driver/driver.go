@@ -45,7 +45,7 @@ type Spec struct {
 	Attempt        int
 	CandidateSHA   string
 	ArtifactDigest string
-	Switch         candidates.SwitchConfig
+	Switch         acceptance.SwitchConfig
 }
 
 // Environment is a running candidate. The [Spec] it is provisioned from is public only, but executors send private case
@@ -161,7 +161,7 @@ func New(d Deps) (*Layered, error) {
 
 // Run implements [acceptance.Driver]. It returns only sentinels, possibly wrapped with fixed text: a layer with no
 // executor or a platform failure is [acceptance.ErrDriverUnavailable], a job whose switch cannot be served on, or whose
-// configuration is not the one granted, is [acceptance.ErrJobMismatch], and a report outside its layer is
+// pinned configuration is not the job's or the tree's, is [acceptance.ErrJobMismatch], and a report outside its layer is
 // [acceptance.ErrBadReport]. A candidate that is not serving is a report of "candidate-unavailable" and a nil error.
 //
 // Once an environment is provisioned, every normal return, error or not, hands its teardown to the runner as the
@@ -189,6 +189,16 @@ func (l *Layered) Run(ctx context.Context, in acceptance.DriverInput, rd *holdou
 		}
 	}
 	job := in.Job
+	// The pinned text is the holdout store's, but the driver does not trust that it is the job's or the tree's: it
+	// checks the digest, the SHA and the key, then re-derives the configuration and requires the same bytes (PIP-3,
+	// SEC-10). All of it happens before anything is provisioned.
+	if acceptance.SwitchConfigDigest(in.SwitchConfig) != job.SwitchConfigDigest {
+		return acceptance.Report{}, nil, fmt.Errorf("the pinned switch configuration is not the granted one: %w", acceptance.ErrJobMismatch)
+	}
+	pinned, err := acceptance.ParseSwitchConfig(in.SwitchConfig)
+	if err != nil || pinned.SHA != job.CandidateSHA || pinned.Feature != job.SwitchKey {
+		return acceptance.Report{}, nil, fmt.Errorf("the pinned switch configuration is not for this job: %w", acceptance.ErrJobMismatch)
+	}
 	cfg, err := candidates.SwitchConfigAt(ctx, l.d.Trees, job.Repo, job.CandidateSHA, job.SwitchKey)
 	switch {
 	case errors.Is(err, candidates.ErrNotServable):
@@ -197,13 +207,8 @@ func (l *Layered) Run(ctx context.Context, in acceptance.DriverInput, rd *holdou
 		l.d.Logger.ErrorContext(ctx, "acceptance_driver_config_failed")
 		return acceptance.Report{}, nil, fmt.Errorf("read the switch configuration: %w", acceptance.ErrDriverUnavailable)
 	}
-	digest, err := cfg.Digest()
-	switch {
-	case err != nil:
-		l.d.Logger.ErrorContext(ctx, "acceptance_driver_config_failed")
-		return acceptance.Report{}, nil, fmt.Errorf("digest the switch configuration: %w", acceptance.ErrDriverUnavailable)
-	case digest != job.SwitchConfigDigest:
-		return acceptance.Report{}, nil, fmt.Errorf("the switch configuration is not the granted one: %w", acceptance.ErrJobMismatch)
+	if text, cerr := cfg.Canonical(); cerr != nil || text != in.SwitchConfig {
+		return acceptance.Report{}, nil, fmt.Errorf("the tree does not define the pinned switch configuration: %w", acceptance.ErrJobMismatch)
 	}
 
 	if ctx.Err() != nil {

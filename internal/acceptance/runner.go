@@ -116,7 +116,7 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	}
 	rd, err := r.d.Store.OpenPinned(ctx, cred, job.RunID, job.Attempt, holdout.JobPins{
 		Repo: job.Repo, Issue: job.Issue, CandidateSHA: job.CandidateSHA, ArtifactDigest: job.ArtifactDigest,
-		SwitchConfigDigest: job.SwitchConfigDigest,
+		SwitchConfigDigest: job.SwitchConfigDigest, SwitchKey: job.SwitchKey,
 	})
 	if err != nil {
 		if errors.Is(err, holdout.ErrHalted) {
@@ -132,21 +132,23 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	// Defence in depth: the store already compared these fields in the Open transaction. RunID is checked because
 	// the reader was selected by job.RunID.
 	if job.RunID != pins.RunID || job.Repo != suite.Repo || job.Issue != suite.Issue || job.CandidateSHA != pins.CandidateSHA ||
-		job.ArtifactDigest != pins.ArtifactDigest || job.SwitchConfigDigest != pins.SwitchConfigDigest {
+		job.ArtifactDigest != pins.ArtifactDigest || job.SwitchConfigDigest != pins.SwitchConfigDigest ||
+		job.SwitchKey != pins.SwitchKey {
 		r.d.Logger.ErrorContext(ctx, "acceptance_job_mismatch")
 		// Release what was opened, named by the store's own values: the job is untrusted here.
 		r.release(ctx, cred, Job{RunID: pins.RunID, Attempt: job.Attempt, Repo: suite.Repo, Issue: suite.Issue}, holdout.ReleaseUnavailable)
 		return ErrJobMismatch
 	}
-	// Every field is taken from the pins except Attempt and Assignment, which Open already authenticated, and
-	// SwitchKey, which is unpinned and bound by the driver's digest check (see [Driver]).
+	// Every field is taken from the pins except Attempt and Assignment, which Open already authenticated. The switch
+	// key and the canonical configuration come from the store's record, so the driver never sees the job's claim.
 	in := DriverInput{
 		Job: Job{
 			RunID: pins.RunID, Attempt: job.Attempt, Assignment: job.Assignment, Repo: suite.Repo, Issue: suite.Issue,
-			SwitchKey: job.SwitchKey, CandidateSHA: pins.CandidateSHA, ArtifactDigest: pins.ArtifactDigest,
+			SwitchKey: pins.SwitchKey, CandidateSHA: pins.CandidateSHA, ArtifactDigest: pins.ArtifactDigest,
 			SwitchConfigDigest: pins.SwitchConfigDigest,
 		},
-		Bindings: rd.Bindings(),
+		SwitchConfig: pins.SwitchConfig,
+		Bindings:     rd.Bindings(),
 	}
 	ids := make([]string, 0, len(in.Bindings))
 	for _, b := range in.Bindings {

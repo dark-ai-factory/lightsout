@@ -196,13 +196,15 @@ func (r *leakRig) setCandidate(sha string) {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	digest, err := cfg.Digest()
+	text, err := cfg.Canonical()
 	if err != nil {
 		r.t.Fatal(err)
 	}
 	r.cands.mu.Lock()
 	defer r.cands.mu.Unlock()
-	r.cands.cand = acceptance.Candidate{SHA: sha, ArtifactDigest: "sha256:" + strings.Repeat("e", 64), SwitchConfigDigest: digest}
+	r.cands.cand = acceptance.Candidate{
+		SHA: sha, ArtifactDigest: "sha256:" + strings.Repeat("e", 64), SwitchConfigDigest: acceptance.SwitchConfigDigest(text), SwitchConfig: text,
+	}
 }
 
 // runOnPool re-reads the feature, which starts or retries a run and hands it to the pool, and waits for the pool's

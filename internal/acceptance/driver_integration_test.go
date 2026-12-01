@@ -82,11 +82,13 @@ func layeredCandidate(t *testing.T, r *rig, trees fixedTrees, sha string) accept
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest, err := cfg.Digest()
+	text, err := cfg.Canonical()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return acceptance.Candidate{SHA: sha, ArtifactDigest: candidateOf(sha).ArtifactDigest, SwitchConfigDigest: digest}
+	return acceptance.Candidate{
+		SHA: sha, ArtifactDigest: candidateOf(sha).ArtifactDigest, SwitchConfigDigest: acceptance.SwitchConfigDigest(text), SwitchConfig: text,
+	}
 }
 
 // layeredRigMargin is layeredRigWith with the runner's record margin.
@@ -212,18 +214,15 @@ func TestRunner_SwappedSwitchKeyRefusedByProductionDriver(t *testing.T) { // PIP
 			jobs := r.disp.all()
 			job := jobs[len(jobs)-1]
 			job.SwitchKey = key
-			// The store does not pin the switch key, so the attempt is opened; the runner releases it as unavailable, so
-			// the scheduler pages after its backoff instead of at ReportBy (WI-24cj, WI-24ca).
-			if err := rn.Run(t.Context(), job); !errors.Is(err, acceptance.ErrJobMismatch) {
-				t.Fatalf("error = %v, want ErrJobMismatch", err)
+			// The store pins the switch key (WI-24cj): OpenPinned refuses the job as pins before the attempt opens, so the
+			// production driver never sees it. The driver's own checks are covered by its package tests.
+			if err := rn.Run(t.Context(), job); !errors.Is(err, holdout.ErrDenied) {
+				t.Fatalf("error = %v, want ErrDenied", err)
 			}
 			if n := execs.Load(); n != 0 {
 				t.Errorf("%d executor runs for a swapped switch key", n)
 			}
-			if n := w.wakes.Load(); n != 1 {
-				t.Errorf("%d wakes, want 1 (the release wakes)", n)
-			}
-			r.wantOpenedNotRecorded(jobs[0])
+			r.wantUnopened(jobs[0])
 			r.mustReread()
 			if q, qerr := r.svc.Qualification(t.Context(), r.repo, r.issue.Number); qerr != nil || q.Passed {
 				t.Errorf("qualification = %+v, %v; want not passed", q, qerr)

@@ -180,12 +180,17 @@ type recordRow struct {
 	CandidateSHA       string           `json:"candidate_sha"`
 	ArtifactDigest     string           `json:"artifact_digest"`
 	SwitchConfigDigest string           `json:"switch_config_digest"`
+	// SwitchKey is the feature key the run was granted for, as the holdout store pinned it. The job carries it, so a
+	// later change of the plan's key cannot change what a redispatched job claims (PIP-15). The config text is not
+	// kept here: the holdout store holds it.
+	SwitchKey string `json:"switch_key,omitempty"`
 }
 
 func recordRowOf(rr holdout.RunRecord) recordRow {
 	return recordRow{
 		SuiteRevision: rr.SuiteRevision, IntentRevision: rr.IntentRevision, CandidateSHA: rr.CandidateSHA,
 		ArtifactDigest: rr.ArtifactDigest, SwitchConfigDigest: rr.SwitchConfigDigest,
+		SwitchKey: rr.SwitchKey,
 	}
 }
 

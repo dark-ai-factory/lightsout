@@ -196,9 +196,18 @@ func hoRun(rev holdout.Revision) holdout.RunRecord {
 	return holdout.RunRecord{
 		RunID: "run-1", Suite: hoSuite(7), SuiteRevision: rev, IntentRevision: hoIntent,
 		CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
-		SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-1",
+		SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), SwitchKey: hoSwitchKey, SwitchConfig: hoSwitchConfig,
+		Assignment: "asg-1",
 	}
 }
+
+// hoSwitchKey and hoSwitchConfig are a feature key and a canonical SwitchConfig v2 text. holdout must not import
+// acceptance, so the text is a literal.
+const (
+	hoSwitchKey    = "feature-a"
+	hoSwitchConfig = `{"v":2,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","flag_set":"sha256:` +
+		`cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","feature":"feature-a","overrides":[{"key":"feature-a","variant":"on"}]}`
+)
 
 // grant issues run-1 on assignment asg-1 for suite 7, the one every test here uses.
 func (e *hoEnv) grant(rev holdout.Revision) (holdout.Grant, error) {

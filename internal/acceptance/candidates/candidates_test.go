@@ -16,11 +16,13 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/acceptance/acceptancetest"
 	"github.com/elliott-davis/lightsout/internal/acceptance/candidates"
 	"github.com/elliott-davis/lightsout/internal/candidate"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/fake"
 	"github.com/elliott-davis/lightsout/internal/forge/gittree"
+	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/switches"
 )
 
@@ -231,7 +233,13 @@ func (r *pickerRig) picker(maxWalk int) *candidates.Picker {
 
 func (r *pickerRig) pick(contains ...string) (acceptance.Candidate, error) {
 	r.w.t.Helper()
-	return r.picker(0).Candidate(r.w.t.Context(), acceptance.CandidateRequest{Repo: r.w.repo, Contains: sorted(contains...), SwitchKey: switchKey})
+	return r.pickKey(switchKey, contains...)
+}
+
+// pickKey is pick for another switch key.
+func (r *pickerRig) pickKey(key string, contains ...string) (acceptance.Candidate, error) {
+	r.w.t.Helper()
+	return r.picker(0).Candidate(r.w.t.Context(), acceptance.CandidateRequest{Repo: r.w.repo, Contains: sorted(contains...), SwitchKey: key})
 }
 
 func (r *pickerRig) mustPick(want string, contains ...string) acceptance.Candidate {
@@ -370,7 +378,10 @@ func TestPicker_ConfigDigestIsTheSwitchOnConfig(t *testing.T) { // PIP-3
 		t.Fatal(err)
 	}
 	digest := func(variant string) string {
-		d, derr := candidates.SwitchConfig{SHA: m, FlagSet: flagSet, Overrides: []candidates.Override{{Key: switchKey, Variant: variant}}}.Digest()
+		d, derr := acceptance.SwitchConfig{
+			V: acceptance.SwitchConfigVersion, SHA: m, FlagSet: flagSet, Feature: switchKey,
+			Overrides: []acceptance.Override{{Key: switchKey, Variant: variant}},
+		}.Digest()
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -381,6 +392,89 @@ func TestPicker_ConfigDigestIsTheSwitchOnConfig(t *testing.T) { // PIP-3
 	}
 	if got.SwitchConfigDigest == digest("off") {
 		t.Error("the on and off configurations have the same digest")
+	}
+}
+
+func TestPicker_CandidateCarriesCanonicalConfig(t *testing.T) { // PIP-3, NFR-4
+	t.Parallel()
+	r := newPickerRig(t)
+	m := r.w.commit("m", goodFiles(), r.w.init)
+	r.w.setMain(m)
+	r.arts.claim(m)
+	c := r.mustPick(m, m)
+	if got := acceptance.SwitchConfigDigest(c.SwitchConfig); got != c.SwitchConfigDigest {
+		t.Errorf("digest of the text = %s, candidate carries %s", got, c.SwitchConfigDigest)
+	}
+	cfg, err := acceptance.ParseSwitchConfig(c.SwitchConfig)
+	if err != nil {
+		t.Fatalf("the candidate's text does not parse: %v", err)
+	}
+	if cfg.Feature != switchKey || cfg.SHA != m {
+		t.Errorf("config = %+v, want feature %q at %s", cfg, switchKey, m)
+	}
+}
+
+func TestPicker_SwitchBoundsMatchHoldout(t *testing.T) { // WI-24cj, PIP-3
+	t.Parallel()
+	pick := func(t *testing.T, key string, files map[string]string) (acceptance.Candidate, error) {
+		t.Helper()
+		r := newPickerRig(t)
+		m := r.w.commit("m", files, r.w.init)
+		r.w.setMain(m)
+		r.arts.claim(m)
+		return r.pickKey(key, m)
+	}
+	t.Run("a 256 byte key is accepted by the store", func(t *testing.T) {
+		t.Parallel()
+		key := strings.Repeat("k", 256)
+		c, err := pick(t, key, map[string]string{flagsPath: flagdDoc(map[string]string{key: offBool})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// IssueGrant validates the record against the store's own bounds and fails the test if it refuses it.
+		ho := acceptancetest.New(t, "r1", 7, holdout.Bundle{
+			Scenarios: []holdout.Binding{{ScenarioID: "SC-1", Layer: "go", Entry: "case-a"}},
+			Files:     []holdout.File{{Path: "tests/a_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package t")}},
+		})
+		ho.Grant(acceptancetest.Pins{
+			RunID: "run-1", SwitchKey: key, CandidateSHA: c.SHA, ArtifactDigest: c.ArtifactDigest,
+			SwitchConfigDigest: c.SwitchConfigDigest, SwitchConfig: c.SwitchConfig,
+		}, 1)
+	})
+	for name, key := range map[string]string{
+		"a 257 byte key": strings.Repeat("k", 257), "a 0x7f key": "dark\x7fmode", "a U+2028 key": "dark\u2028mode",
+		"a control key": "dark\nmode", "an empty key": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newPickerRig(t)
+			m := r.w.commit("m", goodFiles(), r.w.init)
+			r.w.setMain(m)
+			r.arts.claim(m)
+			_, err := r.pickKey(key, m)
+			if !errors.Is(err, candidates.ErrBadRequest) {
+				t.Errorf("error = %v, want ErrBadRequest", err)
+			}
+		})
+	}
+	for name, variant := range map[string]string{
+		"a 0x7f variant": `o\u007fn`, "a 257 byte variant": strings.Repeat("v", 257), "a U+2028 variant": `o\u2028n`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			doc := `{"state":"ENABLED","variants":{"` + variant + `":true,"off":false},"defaultVariant":"off"}`
+			r := newPickerRig(t)
+			files := map[string]string{flagsPath: flagdDoc(map[string]string{switchKey: doc})}
+			m := r.w.commit("m", files, r.w.init)
+			r.w.setMain(m)
+			r.arts.claim(m)
+			if _, err := r.pick(m); !errors.Is(err, acceptance.ErrCandidateUnavailable) {
+				t.Fatalf("error = %v, want ErrCandidateUnavailable", err)
+			}
+			if !strings.Contains(r.logs.String(), "switch_not_servable") {
+				t.Errorf("no switch_not_servable skip in the log: %q", r.logs.String())
+			}
+		})
 	}
 }
 
@@ -634,81 +728,32 @@ func TestAncestry_Contains(t *testing.T) { // PIP-3
 
 // ---- SwitchConfig ----
 
-func TestSwitchConfig_DigestStable(t *testing.T) { // PIP-3
+// A fixed tree and SHA give one fixed canonical text and digest. The literals were computed once, outside the test, so
+// a change to the format, the domain or the flag set digest fails here instead of following the code.
+func TestSwitchConfigAt_DigestIsPinnedV2(t *testing.T) { // PIP-3
 	t.Parallel()
-	one := candidates.SwitchConfig{
-		SHA: strings.Repeat("a", 40), FlagSet: "sha256:" + strings.Repeat("b", 64),
-		Overrides: []candidates.Override{{Key: "dark-mode", Variant: "on"}},
-	}
-	const golden = "sha256:7a4050f3e4350d9f5aab2945f68d233e6570ea9ff17eafd2c00f34242d109d09"
-	got, err := one.Digest()
+	w := newWorld(t)
+	m := w.commit("m", goodFiles(), w.init)
+	cfg, err := candidates.SwitchConfigAt(t.Context(), w.fg, w.repo, m, switchKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != golden {
-		t.Errorf("digest = %s, want the golden %s (a changed digest invalidates every pinned run)", got, golden)
+	text, err := cfg.Canonical()
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Run("two overrides digest and differ", func(t *testing.T) {
-		t.Parallel()
-		two := one
-		two.Overrides = []candidates.Override{{Key: "dark-mode", Variant: "on"}, {Key: "zeta", Variant: "on"}}
-		d, derr := two.Digest()
-		if derr != nil || d == got {
-			t.Errorf("digest = %q, %v", d, derr)
-		}
-	})
-	t.Run("another variant differs", func(t *testing.T) {
-		t.Parallel()
-		other := one
-		other.Overrides = []candidates.Override{{Key: "dark-mode", Variant: "off"}}
-		if d, derr := other.Digest(); derr != nil || d == got {
-			t.Errorf("digest = %q, %v", d, derr)
-		}
-	})
-	t.Run("HTML characters are not escaped", func(t *testing.T) {
-		t.Parallel()
-		c := one
-		c.Overrides = []candidates.Override{{Key: "a<b&c", Variant: "on"}}
-		body := `{"sha":"` + one.SHA + `","flag_set":"` + one.FlagSet + `","overrides":[{"key":"a<b&c","variant":"on"}]}`
-		if d, derr := c.Digest(); derr != nil || d != hashDomain("lightsout/acceptance/switch-config/v1\n", body) {
-			t.Errorf("digest = %q, %v", d, derr)
-		}
-	})
-	t.Run("another domain differs", func(t *testing.T) {
-		t.Parallel()
-		// The same canonical bytes under another domain digest differently: the domain is part of the input.
-		body := `{"sha":"` + one.SHA + `","flag_set":"` + one.FlagSet + `","overrides":[{"key":"dark-mode","variant":"on"}]}`
-		if d := hashDomain("lightsout/acceptance/switch-config/v1\n", body); d != got {
-			t.Fatalf("the documented encoding digests to %s, not %s", d, got)
-		}
-		if d := hashDomain("lightsout/acceptance/other/v1\n", body); d == got {
-			t.Error("another domain gives the same digest")
-		}
-	})
-	for name, mut := range map[string]func(c *candidates.SwitchConfig){
-		"unsorted": func(c *candidates.SwitchConfig) {
-			c.Overrides = []candidates.Override{{Key: "b", Variant: "on"}, {Key: "a", Variant: "on"}}
-		},
-		"duplicate": func(c *candidates.SwitchConfig) {
-			c.Overrides = []candidates.Override{{Key: "a", Variant: "on"}, {Key: "a", Variant: "off"}}
-		},
-		"empty":           func(c *candidates.SwitchConfig) { c.Overrides = nil },
-		"empty key":       func(c *candidates.SwitchConfig) { c.Overrides = []candidates.Override{{Variant: "on"}} },
-		"empty variant":   func(c *candidates.SwitchConfig) { c.Overrides = []candidates.Override{{Key: "a"}} },
-		"short SHA":       func(c *candidates.SwitchConfig) { c.SHA = "abc" },
-		"bad flag set":    func(c *candidates.SwitchConfig) { c.FlagSet = "sha256:xyz" },
-		"upper-case SHA":  func(c *candidates.SwitchConfig) { c.SHA = strings.Repeat("A", 40) },
-		"empty flag set":  func(c *candidates.SwitchConfig) { c.FlagSet = "" },
-		"missing sha256:": func(c *candidates.SwitchConfig) { c.FlagSet = strings.Repeat("b", 64) },
-	} {
-		t.Run("invalid: "+name, func(t *testing.T) {
-			t.Parallel()
-			c := one
-			mut(&c)
-			if d, derr := c.Digest(); derr == nil {
-				t.Errorf("digest %s of an invalid configuration", d)
-			}
-		})
+	const (
+		wantText   = `{"v":2,"sha":"c15dd5cc76ab06bc06dc64d7973a9d12e7e0fa68","flag_set":"sha256:f2d0698c6e432b9c3268c877bac1932c55bc08936ac2cda98fe70a3e38a3d4b0","feature":"dark-mode","overrides":[{"key":"dark-mode","variant":"on"}]}`
+		wantDigest = "sha256:8405ad29c3e617a99ab50db2f4f36044d9576962bedb6728221c9fa5e3d2b0ea"
+	)
+	if text != wantText {
+		t.Errorf("canonical = %s\nwant      %s", text, wantText)
+	}
+	if got := acceptance.SwitchConfigDigest(text); got != wantDigest {
+		t.Errorf("digest = %s, want %s", got, wantDigest)
+	}
+	if got := hashDomain("lightsout/acceptance/switch-config/v2\n", text); got != wantDigest {
+		t.Errorf("the v2 domain's hash of the text = %s, want %s", got, wantDigest)
 	}
 }
 
@@ -729,7 +774,7 @@ func TestSwitchConfigAt_PickerAndDriverAgree(t *testing.T) { // PIP-3
 	if da == "" || da != db {
 		t.Errorf("digests %q and %q", da, db)
 	}
-	if len(a.Overrides) != 1 || a.Overrides[0] != (candidates.Override{Key: switchKey, Variant: "on"}) || a.SHA != m {
+	if len(a.Overrides) != 1 || a.Overrides[0] != (acceptance.Override{Key: switchKey, Variant: "on"}) || a.SHA != m || a.Feature != switchKey {
 		t.Errorf("config = %+v", a)
 	}
 	if _, err := candidates.SwitchConfigAt(t.Context(), w.fg, w.repo, m, "missing"); !errors.Is(err, candidates.ErrNotServable) {

@@ -131,8 +131,9 @@ func validate(req acceptance.CandidateRequest) error {
 	switch {
 	case req.Repo == "":
 		return fmt.Errorf("%w: no repository", ErrBadRequest)
-	case req.SwitchKey == "":
-		return fmt.Errorf("%w: no switch key", ErrBadRequest)
+	case !acceptance.ValidSwitchText(req.SwitchKey):
+		// The same predicate as the configuration's, so the picker never builds a config the holdout store rejects.
+		return fmt.Errorf("%w: the switch key is not valid text", ErrBadRequest)
 	case len(req.Contains) == 0:
 		return fmt.Errorf("%w: no merges", ErrBadRequest)
 	}
@@ -257,11 +258,13 @@ func (p *Picker) qualify(ctx context.Context, req acceptance.CandidateRequest, s
 	if err != nil {
 		return acceptance.Candidate{}, false, err
 	}
-	cd, err := cfg.Digest()
+	text, err := cfg.Canonical()
 	if err != nil {
-		return acceptance.Candidate{}, false, fmt.Errorf("digest the switch configuration: %w", err)
+		return acceptance.Candidate{}, false, fmt.Errorf("encode the switch configuration: %w", err)
 	}
-	return acceptance.Candidate{SHA: sha, ArtifactDigest: digest, SwitchConfigDigest: cd}, true, nil
+	return acceptance.Candidate{
+		SHA: sha, ArtifactDigest: digest, SwitchConfigDigest: acceptance.SwitchConfigDigest(text), SwitchConfig: text,
+	}, true, nil
 }
 
 func (p *Picker) skip(ctx context.Context, sha, reason string) {

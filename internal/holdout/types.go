@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"math"
 	"slices"
 	"strconv"
@@ -25,9 +26,11 @@ const (
 	MaxBundleBytes  = 64 << 20
 	MaxScenarios    = 256
 	MaxPrivateCases = 256 // per scenario
-	maxFieldBytes   = 256
-	maxReasonBytes  = 2048
-	maxIntentBytes  = 128
+	// MaxSwitchConfigBytes bounds the canonical switch configuration JSON a run record carries (PIP-3).
+	MaxSwitchConfigBytes = 16 << 10
+	maxFieldBytes        = 256
+	maxReasonBytes       = 2048
+	maxIntentBytes       = 128
 )
 
 // SuiteID names one suite: one per feature issue (or authorized fix).
@@ -143,7 +146,12 @@ type RunRecord struct {
 	CandidateSHA       string // 40 or 64 lowercase hex
 	ArtifactDigest     string // "sha256:<hex>"
 	SwitchConfigDigest string // "sha256:<hex>"
-	Assignment         string // the runner assignment for this attempt
+	// SwitchKey is the feature switch key the run serves on (public). A job is refused unless it names this key.
+	SwitchKey string
+	// SwitchConfig is the canonical switch configuration JSON the run was granted with (public; PIP-3). The auditor
+	// reads what ran from it; it is append-only with the record.
+	SwitchConfig string
+	Assignment   string // the runner assignment for this attempt
 }
 
 // RunPins are the public inputs a run is pinned to (INT-7). A [Reader] carries them so the runner can check that the
@@ -158,22 +166,27 @@ type RunPins struct {
 	CandidateSHA       string
 	ArtifactDigest     string
 	SwitchConfigDigest string
+	SwitchKey          string
+	SwitchConfig       string
 }
 
 // JobPins are the public pins a runner job claims for its run. [Store.OpenPinned] refuses a job whose pins differ
-// from the run record's. There is no SwitchKey because the store does not pin it.
+// from the run record's, including the feature switch key. A pins refusal still releases the attempt as
+// [ReleasePins] and counts toward MaxAttempts; the gain is no file read and no wait until ReportBy.
 type JobPins struct {
 	Repo               forge.RepoID
 	Issue              int
 	CandidateSHA       string
 	ArtifactDigest     string
 	SwitchConfigDigest string
+	SwitchKey          string
 }
 
 // matches reports whether every pin equals the run record's.
 func (p JobPins) matches(r RunRecord) bool {
 	return p.Repo == r.Suite.Repo && p.Issue == r.Suite.Issue && p.CandidateSHA == r.CandidateSHA &&
-		p.ArtifactDigest == r.ArtifactDigest && p.SwitchConfigDigest == r.SwitchConfigDigest
+		p.ArtifactDigest == r.ArtifactDigest && p.SwitchConfigDigest == r.SwitchConfigDigest &&
+		p.SwitchKey != "" && p.SwitchKey == r.SwitchKey
 }
 
 // Grant is the right to open one suite revision for one attempt of one run.
@@ -526,6 +539,10 @@ func (r RunRecord) validate() error {
 		return invalidf("artifact digest")
 	case !validDigest(r.SwitchConfigDigest, "sha256:"):
 		return invalidf("switch config digest")
+	case !validText(r.SwitchKey, maxFieldBytes):
+		return invalidf("switch key")
+	case !validText(r.SwitchConfig, MaxSwitchConfigBytes) || !json.Valid([]byte(r.SwitchConfig)):
+		return invalidf("switch config")
 	case !validText(r.Assignment, maxFieldBytes):
 		return invalidf("assignment")
 	}

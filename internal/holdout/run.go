@@ -69,6 +69,7 @@ func (s *Store) IssueGrant(ctx context.Context, cred Credential, rr RunRecord) (
 		attrs := map[string]string{
 			attrRevision: string(rr.SuiteRevision), attrRunID: clean(rr.RunID), attrAttempt: strconv.Itoa(attempt),
 			"candidate": rr.CandidateSHA, "artifact": rr.ArtifactDigest, "switch_config": rr.SwitchConfigDigest,
+			"switch_key":      clean(rr.SwitchKey),
 			"intent_revision": clean(rr.IntentRevision), "assignment": clean(rr.Assignment),
 		}
 		s.commitTx(buf, w, op, rr.Suite, attrs)
@@ -288,6 +289,7 @@ func pinsOf(r RunRecord) RunPins {
 	return RunPins{
 		RunID: r.RunID, Suite: r.Suite, SuiteRevision: r.SuiteRevision, IntentRevision: r.IntentRevision,
 		CandidateSHA: r.CandidateSHA, ArtifactDigest: r.ArtifactDigest, SwitchConfigDigest: r.SwitchConfigDigest,
+		SwitchKey: r.SwitchKey, SwitchConfig: r.SwitchConfig,
 	}
 }
 

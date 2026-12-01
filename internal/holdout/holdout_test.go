@@ -245,9 +245,19 @@ func runRecord(rev holdout.Revision, runID, assignment string) holdout.RunRecord
 		CandidateSHA:       strings.Repeat("a", 40),
 		ArtifactDigest:     "sha256:" + strings.Repeat("b", 64),
 		SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64),
+		SwitchKey:          testSwitchKey,
+		SwitchConfig:       testSwitchConfig,
 		Assignment:         assignment,
 	}
 }
+
+// testSwitchKey and testSwitchConfig are a feature key and a canonical SwitchConfig v2 text. holdout must not import
+// acceptance, so the text is a literal; only its JSON validity and bounds matter here.
+const (
+	testSwitchKey    = "feature-a"
+	testSwitchConfig = `{"v":2,"sha":"` + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + `","flag_set":"sha256:` +
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" + `","feature":"feature-a","overrides":[{"key":"feature-a","variant":"on"}]}`
+)
 
 func (e *env) grant(rev holdout.Revision, runID, assignment string) holdout.Grant {
 	e.t.Helper()
@@ -742,6 +752,70 @@ func TestIssueGrantValidation(t *testing.T) { // INT-7
 	}
 }
 
+func TestRunRecord_ValidateSwitchFields(t *testing.T) { // PIP-3, NFR-4
+	t.Parallel()
+	cases := map[string]func(r *holdout.RunRecord){
+		"empty key":     func(r *holdout.RunRecord) { r.SwitchKey = "" },
+		"257 byte key":  func(r *holdout.RunRecord) { r.SwitchKey = strings.Repeat("k", 257) },
+		"key with 0x7f": func(r *holdout.RunRecord) { r.SwitchKey = "k\x7f" },
+		"empty config":  func(r *holdout.RunRecord) { r.SwitchConfig = "" },
+		"oversize": func(r *holdout.RunRecord) {
+			r.SwitchConfig = `"` + strings.Repeat("a", holdout.MaxSwitchConfigBytes) + `"`
+		},
+		"invalid JSON": func(r *holdout.RunRecord) { r.SwitchConfig = `{"v":2` },
+		"control char": func(r *holdout.RunRecord) { r.SwitchConfig = "{\"v\":2,\n\"x\":1}" },
+		"trailing NUL": func(r *holdout.RunRecord) { r.SwitchConfig = "{\"v\":2}\x00" },
+	}
+	for name, mut := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			rev := e.active()
+			rr := runRecord(rev, "run-1", "asg-1")
+			mut(&rr)
+			if _, err := e.store.IssueGrant(e.ctx(), "scheduler", rr); !errors.Is(err, holdout.ErrInvalid) {
+				t.Errorf("error = %v, want ErrInvalid", err)
+			}
+		})
+	}
+	e := newEnv(t)
+	rev := e.active()
+	rr := runRecord(rev, "run-ok", "asg-1")
+	rr.SwitchKey = strings.Repeat("k", 256)
+	if _, err := e.store.IssueGrant(e.ctx(), "scheduler", rr); err != nil {
+		t.Errorf("a 256-byte key: %v", err)
+	}
+}
+
+func TestIssueGrant_PersistsSwitchKeyAndCanonicalConfig(t *testing.T) { // PIP-3, NFR-4
+	t.Parallel()
+	e := newEnv(t)
+	rev := e.active()
+	rr := runRecord(rev, "run-1", "asg-1")
+	e.grant(rev, "run-1", "asg-1")
+	got := e.result(t).Record
+	if got.SwitchKey != rr.SwitchKey || got.SwitchConfig != rr.SwitchConfig {
+		t.Errorf("record = key %q config %q, want key %q config %q", got.SwitchKey, got.SwitchConfig, rr.SwitchKey, rr.SwitchConfig)
+	}
+	txt := e.auditText()
+	if !strings.Contains(txt, rr.SwitchKey) {
+		t.Error("the audit does not name the switch key")
+	}
+	if strings.Contains(txt, rr.SwitchConfig) || strings.Contains(txt, "flag_set") {
+		t.Error("the audit carries the config text")
+	}
+	for name, mut := range map[string]func(*holdout.RunRecord){
+		"key":    func(r *holdout.RunRecord) { r.SwitchKey = "feature-b" },
+		"config": func(r *holdout.RunRecord) { r.SwitchConfig = `{"v":2}` },
+	} {
+		bad := runRecord(rev, "run-1", "asg-"+name)
+		mut(&bad)
+		if _, err := e.store.IssueGrant(e.ctx(), "scheduler", bad); !errors.Is(err, holdout.ErrConflict) {
+			t.Errorf("retry with another %s: %v", name, err)
+		}
+	}
+}
+
 func TestProposeCAS(t *testing.T) { // INT-7
 	t.Parallel()
 	e := newEnv(t)
@@ -1096,6 +1170,7 @@ func TestOpen_ReaderCarriesRunPins(t *testing.T) { // PIP-3, SEC-10
 	want := holdout.RunPins{
 		RunID: rr.RunID, Suite: rr.Suite, SuiteRevision: rev, IntentRevision: rr.IntentRevision,
 		CandidateSHA: rr.CandidateSHA, ArtifactDigest: rr.ArtifactDigest, SwitchConfigDigest: rr.SwitchConfigDigest,
+		SwitchKey: rr.SwitchKey, SwitchConfig: rr.SwitchConfig,
 	}
 	opened := *e.now
 	rd1, err := e.store.Open(e.ctx(), "runner-a", "run-1", 1)

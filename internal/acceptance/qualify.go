@@ -79,7 +79,16 @@ func (s *Service) Qualification(ctx context.Context, repo forge.RepoID, number i
 	if !res.Final || !res.Passed || res.Record.CandidateSHA != run.Record.CandidateSHA || res.Revision != run.Record.SuiteRevision ||
 		res.Suite != (holdout.SuiteID{Repo: repo, Issue: number}) || res.Record.RunID != run.RunID ||
 		res.Record.IntentRevision != view.Intent.Revision ||
-		res.Record.ArtifactDigest != run.Record.ArtifactDigest || res.Record.SwitchConfigDigest != run.Record.SwitchConfigDigest {
+		res.Record.ArtifactDigest != run.Record.ArtifactDigest || res.Record.SwitchConfigDigest != run.Record.SwitchConfigDigest ||
+		res.Record.SwitchKey != view.Key || res.Record.SwitchKey != run.Record.SwitchKey {
+		return Qualification{Reason: QualRunNotFinal}, nil
+	}
+	// The stored config text is the evidence of what was served: it must parse strictly, hash to its digest and name
+	// this run's candidate and feature key (PIP-3, NFR-4, SEC-10).
+	cfg, perr := ParseSwitchConfig(res.Record.SwitchConfig)
+	bound := perr == nil && SwitchConfigDigest(res.Record.SwitchConfig) == res.Record.SwitchConfigDigest &&
+		cfg.SHA == res.Record.CandidateSHA && cfg.Feature == res.Record.SwitchKey
+	if !bound {
 		return Qualification{Reason: QualRunNotFinal}, nil
 	}
 	return Qualification{

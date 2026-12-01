@@ -51,7 +51,7 @@ Bounds: ≤ 1024 files, ≤ 4 MiB per file, ≤ 64 MiB per bundle, ≤ 256 scena
    ID, one suite and one active revision, and expires. The orchestrator (WI-24) issues it; the store records it, and
    `Open` succeeds only for the runner identity bound to that run, before expiry, at most once per grant. The `Reader` is
    read-only and scoped to that revision's files. `OpenPinned` is `Open` with the job's claimed public pins (repo, issue,
-   candidate SHA, artifact digest, switch config digest), compared in the Open transaction after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and
+   candidate SHA, artifact digest, switch config digest, switch key), compared in the Open transaction after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and
    before the intent check, any file read and any state change. A
    mismatch is a bare `ErrDenied` with audit reason `pins`; nothing is opened or read. A job that is not the grant must
    not spend the one-shot attempt or block a successor. Open's other rules apply unchanged.
@@ -103,7 +103,8 @@ result doesn't echo the private text.
      session and assignment. The store takes a `Workload` only from the verifier, never from the caller's arguments.
      Service access is separate from `internal/authz`, which serves human decisions.
    - Grants are minted only by the `acceptance-scheduler` role (WI-24), from a **run record** that pins the candidate SHA,
-     artifact digest, switch-config digest, intent revision and suite revision: `IssueGrant(ctx, w, RunRecord)`.
+     artifact digest, switch-config digest, feature switch key, the canonical switch config JSON (PIP-3, persisted append-only
+     with the run), intent revision and suite revision: `IssueGrant(ctx, w, RunRecord)`.
    - A grant is redeemed **once per attempt**: `Open(ctx, w, grantID, attempt)`. Issuing a replacement attempt fences
      every earlier one, and only the current attempt may record an outcome: `RecordOutcome(ctx, w, grantID, attempt,
      outcome)`. Outcomes are stored, so a later correction can cite an authoritative failed run.
@@ -361,7 +362,7 @@ WI-24 adds what Acceptance needs of the store (PIP-3, PIP-15, SEC-11). They add 
 4. **`Reader.Bindings()`** returns a deep copy of the revision's scenario bindings, so the runner can check a driver's
    report against the bound scenarios. The result is private (entry and case IDs) and must never be logged.
    **`Reader.Pins()` and `Reader.ReportBy()`** return the run's public pins (run, suite revision, intent revision, candidate
-   SHA, artifact digest, switch config digest; deliberately no assignment) and the attempt's report deadline, so the runner can
+   SHA, artifact digest, switch config digest, switch key and the canonical switch config; deliberately no assignment) and the attempt's report deadline, so the runner can
    check its job against the grant and bound the driver by the deadline. The store already refused a job with other pins
    in `OpenPinned` (reason `pins`); the runner's comparison is defence in depth.
 5. **`RunResult` and `SettleRun`** (scheduler only, uniform `ErrDenied` for every other role before any backend read; an

@@ -159,6 +159,7 @@ func TestSEC11_CoderCannotReadPrivateFixture(t *testing.T) { // SEC-11, INT-6, A
 		rr := holdout.RunRecord{
 			RunID: "run-1", Suite: suite, SuiteRevision: rev, IntentRevision: intentV1, CandidateSHA: strings.Repeat("a", 40),
 			ArtifactDigest: "sha256:" + strings.Repeat("b", 64), SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-1",
+			SwitchKey: "dark-mode", SwitchConfig: `{"v":2}`,
 		}
 		if _, err := hs.IssueGrant(t.Context(), "scheduler", rr); err != nil {
 			t.Fatalf("issue grant: %v", err)

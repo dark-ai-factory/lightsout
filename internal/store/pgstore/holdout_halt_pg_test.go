@@ -152,6 +152,7 @@ func (e *hoEnv) openPinned(rev holdout.Revision) (*holdout.Reader, error) {
 	run := hoRun(rev)
 	return e.hs.OpenPinned(e.t.Context(), "runner:asg-1", "run-1", 1, holdout.JobPins{
 		Repo: hoRepo, Issue: 7, CandidateSHA: run.CandidateSHA, ArtifactDigest: run.ArtifactDigest, SwitchConfigDigest: run.SwitchConfigDigest,
+		SwitchKey: run.SwitchKey,
 	})
 }
 
@@ -253,6 +254,7 @@ func TestHoldoutPG_OpenPinnedPinsReleasePersists(t *testing.T) { // PIP-15, P6, 
 	run := hoRun(rev)
 	pins := holdout.JobPins{
 		Repo: hoRepo, Issue: 7, CandidateSHA: strings.Repeat("d", 40), ArtifactDigest: run.ArtifactDigest, SwitchConfigDigest: run.SwitchConfigDigest,
+		SwitchKey: run.SwitchKey,
 	}
 	if _, err := e.hs.OpenPinned(t.Context(), "runner:asg-1", "run-1", 1, pins); !errors.Is(err, holdout.ErrDenied) {
 		t.Fatalf("OpenPinned = %v, want ErrDenied", err)

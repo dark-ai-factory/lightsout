@@ -10,12 +10,15 @@ except inside the runner.
 - It runs only when the plan is **complete and handed off** (`PlanView.HandedOff`: the committed spec names the current
   plan revision) and **every planned pull request merged through Verify** (`PlanView.AcceptanceReady`, fed with what
   verify recorded: `Verifier.MergedPullRequest`).
-- A run records the **candidate SHA, the artifact digest, the switch config digest, the suite revision and the intent
-  revision** (the holdout store's `RunRecord`), and a per-scenario pass or fail.
+- A run records the **candidate SHA, the artifact digest, the feature switch key, the canonical switch config text with
+  its digest, the suite revision and the intent revision** (the holdout store's `RunRecord`), and a per-scenario pass or
+  fail. The config text is persisted in the append-only `holdout_runs` table, so an auditor reads what ran (PIP-3, NFR-4).
 - **Only an independent, final success qualifies the feature.** `Qualification(repo, number)` re-reads the plan, the row
   and the holdout store's own `RunResult`: the state is `passed`, the run passed at the current plan revision, the plan is
   still complete, handed off and merged, the approved scenarios are the run's, and the store says the run is final and
-  passed. A fix or a task is never run or qualified here (`not-a-feature`, WI-22a).
+  passed. The store's run must carry the plan's switch key and the scheduler row's switch config digest, and its stored
+  config text must parse strictly (canonical), hash to its recorded digest and name the run's candidate SHA and switch
+  key. Otherwise the answer is `run-not-final` (PIP-3, NFR-4, SEC-10). A fix or a task is never run or qualified here (`not-a-feature`, WI-22a).
 - A failure keeps the feature **dark and ineligible**. Acceptance never writes repo files or flags and never pushes: its
   forge port can comment and label, nothing else.
 
@@ -55,20 +58,20 @@ A re-read, in order:
    live intent leaves the block, its reason, its budget and its label as they were, and a held block stays on the
    poll until the live intent confirms (INT-9, SEC-10). Merged-without-pass and merge-ledger-full are checked first and stay
    (`TestRepair_CapLiftedByNewIntent`, `TestRepair_IntentResetRunnerUnavailableHeld`).
-4. **Cases.** No run, or a pass at an older plan revision, and ready: start (`initial` or `plan-change`). Running or
+4. **Cases.** No run, or a pass at an older plan revision or under a switch key other than the plan's current key, and ready: start (`initial` or `plan-change`). Running or
    retrying: poll. Repairing and ready: start on either trigger below. Blocked: a runner-unavailable block never starts here, even with no current run and even on a suite correction
    (`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`); other blocks start only on a suite correction.
    Passed at the current plan revision: a pass is **observed only when it stands, once per run** (below); otherwise
    it stays open on the poll.
 
 A pass **stands** when the plan is ready (complete, handed off, with an approved intent), the plan view names this
-place, the run is for the plan revision and the approved scenario revision in force, no repair is waiting, and the live
+place, the run is for the plan revision and the approved scenario revision in force, the run's pinned switch key is the plan's current key, no repair is waiting, and the live
 intent (`Deps.Intents`, the rule intake applies to Handoff, IssueGrant and Open) is not pending and is the revision
 the run was pinned to. A pass that does not stand keeps state `passed`, stays in the open set with
 `after = now + PollEvery`, and sets `wait_reason` to `intent-not-approved` (no intent, or a live intent that is pending
 or different) or `plan-not-ready`, with no receipt. The first look at which it stands tells the pass observers inside the
 `finish` transaction and records the run in `observed_run`; a later look at the same run only leaves the open set, so a
-run is observed once even when the plan flickers. A deferral of the observer rolls `observed_run` back with the rest.
+run is observed once even when the plan flickers. A pass that finishes after the plan's key changed is not observed: the feature stays open and the next look starts a `plan-change` run. A deferral of the observer rolls `observed_run` back with the rest.
 
 ### Pins and candidate selection
 
@@ -134,7 +137,7 @@ See step 3: the intent revision is the unit a budget belongs to. A new approved 
 ## The runner
 
 `Runner.Run(job)`: (1) halted: `ErrHalted`, nothing opened; (2) the runner credential for the job's assignment and
-`OpenPinned`. The job's repo, issue, candidate SHA, artifact digest and switch config digest are compared with the run
+`OpenPinned`. The job's repo, issue, candidate SHA, artifact digest, switch config digest and switch key are compared with the run
 record inside the Open transaction, after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and
 before the intent check, any file read and any state change. A difference is a bare `holdout.ErrDenied` (audit reason `pins`), returned as it is:
 nothing is opened, no private file is read and nothing is recorded or woken (PIP-15, SEC-10, P6). The dispatch pool classes a pins refusal
@@ -142,8 +145,9 @@ nothing is opened, no private file is read and nothing is recorded or woken (PIP
 holdout denial audit reason `pins`. An `OpenPinned` the store refuses as halted (WI-24cka) is `ErrHalted` joined with `holdout.ErrHalted`, with nothing opened, released or woken; the scheduler re-dispatches the unopened attempt after the resume. The pool classes that refusal `halted` (the refusal does not wrap `holdout.ErrDenied`, and `classOf` checks `acceptance.ErrHalted` first in any case), with audit reason `halted`, or `halt-unknown` when the state cannot be read; (3) **job binding, as
 defence in depth**: the job is compared again with `Reader.Pins()` and `Reader.Suite()` (run ID included, because the
 reader was selected by it). Any difference is `ErrJobMismatch`, with the static log message `acceptance_job_mismatch` and
-no attribute taken from the job; the driver is not called and nothing is recorded or woken. The `DriverInput.Job` is built
-from the pins, plus the attempt and assignment of the job (which `OpenPinned` authenticated) and its switch key; (4) **the deadline**: the driver's context ends
+no attribute taken from the job; the driver is not called and nothing is recorded or woken. The `DriverInput` is built
+from the pins, including the switch key and the pinned canonical config text (`DriverInput.SwitchConfig`), plus the
+attempt and assignment of the job (which `OpenPinned` authenticated); (4) **the deadline**: the driver's context ends
 at `Reader.ReportBy()` minus `RecordMargin` (default 30 seconds) on the runner's clock, with cause `ErrReportDeadline`
 (`context.Cause`), and `DriverInput.Deadline` carries that time. With no time left the driver is not
 called (`ErrDriverUnavailable`); (5) the `Driver`, called through a function that recovers a panic and discards its value
@@ -251,18 +255,37 @@ head's first-parent line (it came in through a second parent), only the head is 
 served on. Only an empty, complete `Commits` answer proves containment (`Ancestry.Contains`): an incomplete answer is
 "no". A failed read is returned and is not `ErrCandidateUnavailable`.
 
-**`SwitchConfig` v1.** The configuration a candidate runs with: the commit SHA, the digest of the tree's switch set
-(`switches.Set.Digest`) and the overrides (today the feature switch, served on: ENABLED, `defaultVariant` set to the
-variant whose value is true, no targeting). Every other flag is served as the tree defines it. The digest is
-`sha256` over `lightsout/acceptance/switch-config/v1\n` and the canonical JSON. `SwitchConfigAt` uses the default
-switches limits, as `candidate.Build` does, and `candidate.SwitchOnOff` is the same on/off rule, so the Picker and the
-driver cannot disagree. It is related to FLG-3 and `Manifest.Configuration()` only in intent: the PIP-5 matrix builds a
+**`SwitchConfig` v2** (`internal/acceptance/switchconfig.go`). The configuration a candidate runs with, as one JSON
+document with fields in this order: `v` (the version, 2), `sha` (the full commit SHA), `flag_set` (the digest of the
+tree's switch set, `switches.Set.Digest`), `feature` (the feature switch key) and `overrides` (exactly one entry in v2,
+`{feature, variant}`: the feature switch served ENABLED with `defaultVariant` set to the variant whose value is true, no
+targeting). Every other flag is served as the tree defines it.
+
+The canonical form is `encoding/json` with `SetEscapeHTML(false)` and no trailing newline, and it is the only accepted
+text: `ParseSwitchConfig` rejects unknown fields, trailing data, whitespace, reordered fields and duplicate keys by
+requiring `Canonical()` to equal the input byte for byte. The digest is `sha256` over `lightsout/acceptance/switch-config/v2\n`
+and that text (`SwitchConfigDigest`), so a v1 digest can never equal a v2 one. Keys and variants are 1 to 256 bytes, valid
+UTF-8, with no control character, no 0x7f and no U+2028 or U+2029. The 256-byte bound equals the holdout store's field
+bound and the canonical text is capped at the store's `MaxSwitchConfigBytes` (16 KiB); the rune set is slightly stricter than
+the store's, so the canonical bytes stay stable under `encoding/json` and a configuration the Picker builds is never
+one the store rejects. `SwitchConfigAt` (kept in `internal/acceptance/candidates`) uses the default switches limits,
+as `candidate.Build` does, and `candidate.SwitchOnOff` is the same on/off rule, so the Picker and the driver cannot
+disagree; a variant with no canonical form is `ErrNotServable`. The Picker returns the text with its digest
+(`Candidate.SwitchConfig`) and rejects a request whose switch key fails the same text rule.
+
+`holdout_runs.switch_key` and `holdout_runs.switch_config` are append-only like the rest of the row. Before it issues any
+grant, `grant()` binds the candidate: the text must parse, hash to the candidate's digest, name the candidate's SHA and
+name the plan's feature key, or the candidate is `ErrBadCandidate` and nothing is granted (SEC-10). The job then carries the
+key the run was granted for, from the run's record, so a later change of the plan's key cannot change what a redispatch
+claims. It is related to FLG-3 and `Manifest.Configuration()` only in intent: the PIP-5 matrix builds a
 manifest per leg from a verified artifact and a policy, which Acceptance does not have at this point, so Acceptance pins
 its own small configuration.
 
 **`Layered`** (`internal/acceptance/driver`). It groups the bindings by layer (an unknown layer is
-`ErrDriverUnavailable` before anything else), recomputes the switch configuration from the tree at the job's commit
-(`ErrNotServable` or a digest other than the job's is `ErrJobMismatch`, before provisioning), provisions an `Environment`
+`ErrDriverUnavailable` before anything else), validates the pinned config text before provisioning
+(its digest must equal the job's, it must parse and name the job's SHA and switch key, and the configuration re-derived
+from the tree at the job's commit must have the same bytes; any difference or `ErrNotServable` is `ErrJobMismatch`),
+provisions an `Environment`
 from a public-only `Spec` (AGT-2), runs each layer's `Executor` in sorted order outside the environment and tears the
 environment down with a context that is not cancelled. `ErrCandidateDown` from `Provision` or an executor is the
 candidate's failure: every scenario of the layer is `candidate-unavailable` and the error is nil, so it records and
@@ -307,6 +330,11 @@ merge fact is read; a feature row stored at another place is `not-passed` (a rea
 **live intent** through `Deps.Intents`: a pending edit, or an approved revision other than the plan view's and the run's,
 is `intent-changed` even when the plan view is stale (INT-9, SEC-10). A failure to read it is an error, not a
 qualification.
+
+The run must also carry the plan's current switch key and the scheduler row's switch config digest. Its stored config
+text must parse strictly (canonical), hash to its recorded digest, and name the run's candidate SHA and switch key.
+Otherwise the answer is `run-not-final` (PIP-3, NFR-4, SEC-10). A pass that finishes after the key changed is not
+observed: the feature stays open and the next look starts a `plan-change` run.
 
 ## Transfers
 
@@ -484,13 +512,11 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
 - **WI-24cg:** `picker-scheduler-integration`: the Picker is not tested through the scheduler.
 - **WI-24ch:** `driver-error-logged-thrice`: a driver error is logged at three layers.
 - **WI-24ci:** `recordmargin-vs-maxrunduration`: `RecordMargin` is not checked against `MaxRunDuration`.
-- **WI-24cj:** `switchconfig-no-prereq-closure`: `SwitchConfig` carries no prerequisite closure. Also, the holdout store
-  does not pin `SwitchKey`, which the scheduler reads live from the plan view, so a job with a changed key is refused only
-  after Open, by the driver's digest check. It burns the attempt until `ReportBy` and can reach a `MaxAttempts` page; it
-  never records a pass. Pinning the key belongs with persisting the canonical SwitchConfig. Since WI-24ca the runner releases
-  that attempt as `unavailable` when the driver refuses the job, so the owner is paged after the retry backoff and not at
-  `ReportBy`.
-- **The flag dependency closure is not served.** `SwitchConfig` overrides only the feature switch.
+- **Acceptance serves only the feature switch.** The prerequisite closure, the v3 format that carries dependencies, and
+  the rule for prerequisites owned by unaccepted features land with WI-26a (#163), which first produces and authorizes
+  plan dependencies.
+- **A pins refusal still counts an attempt** (WI-24ca semantics): the store releases it as `pins`, and it counts toward
+  `MaxAttempts`. Now that `jobOf` uses the pinned key, `JobPins.SwitchKey` catches only forged or stale jobs.
 - **The scheduler does not re-prove containment.** It validates the candidate's shape and trusts the `Candidates`
   contract; the Picker proves containment at pick time.
 - **Acceptance check runs** remain with WI-37e.

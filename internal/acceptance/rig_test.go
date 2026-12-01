@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/acceptance/acceptancetest"
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/authz"
 	"github.com/elliott-davis/lightsout/internal/forge"
@@ -202,7 +203,7 @@ func (f *fakeCands) set(c acceptance.Candidate, err error) {
 }
 
 func candidateOf(sha string) acceptance.Candidate {
-	return acceptance.Candidate{SHA: sha, ArtifactDigest: "sha256:" + strings.Repeat("e", 64), SwitchConfigDigest: "sha256:" + strings.Repeat("f", 64)}
+	return acceptancetest.Candidate(sha, "sha256:"+strings.Repeat("e", 64), "dark-mode")
 }
 
 type fakeDispatcher struct {
@@ -431,6 +432,9 @@ func failing(ids ...string) driverStep {
 type countingHoldouts struct {
 	acceptance.Holdouts
 	grants, settles, results atomic.Int64
+	// granted keeps each record IssueGrant was asked for, in order.
+	grantedMu sync.Mutex
+	granted   []holdout.RunRecord
 	// afterGrant, when set, runs after each IssueGrant (a halt that flips between the grant and the dispatch).
 	afterGrant func()
 	// tamper, when set, edits each RunResult the store returns, as a store that answered for another run would.
@@ -442,6 +446,9 @@ type countingHoldouts struct {
 
 func (c *countingHoldouts) IssueGrant(ctx context.Context, cred holdout.Credential, rr holdout.RunRecord) (holdout.Grant, error) {
 	n := c.grants.Add(1)
+	c.grantedMu.Lock()
+	c.granted = append(c.granted, rr)
+	c.grantedMu.Unlock()
 	if c.failGrant != nil {
 		if err := c.failGrant(n); err != nil {
 			return holdout.Grant{}, err

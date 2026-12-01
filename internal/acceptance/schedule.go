@@ -542,7 +542,7 @@ func (p *pass) dispatch(ctx context.Context) error {
 		// fail-closed backstop: nothing more to do until the owner acts.
 		p.remove = true
 		return p.syncLabel(ctx)
-	case r.Current == nil || r.Current.Verdict == verdictPassed && r.PassedPlanRevision != p.view.Revision:
+	case r.Current == nil || r.Current.Verdict == verdictPassed && (r.PassedPlanRevision != p.view.Revision || r.Current.Record.SwitchKey != p.view.Key):
 		basis := basisInitial
 		if r.Current != nil {
 			basis = basisPlanChange
@@ -591,7 +591,7 @@ func (p *pass) dispatch(ctx context.Context) error {
 // live intent is read here only when every other condition holds, and not again if the intent reset (step 3) already
 // read it in this pass; keepPassOpen's wait reason depends on whether it was read.
 func (p *pass) passStands(ctx context.Context, run *runRow) (bool, error) {
-	if !p.ready || p.view.Repo != p.repo || p.view.Number != p.number || run.PlanRevision != p.view.Revision ||
+	if !p.ready || p.view.Repo != p.repo || p.view.Number != p.number || run.PlanRevision != p.view.Revision || run.Record.SwitchKey != p.view.Key ||
 		p.view.Intent == nil || run.Record.IntentRevision != p.view.Intent.Revision || p.hasNewRepair(run) {
 		return false, nil
 	}
@@ -865,6 +865,13 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	if !validSHA(cand.SHA) || !validDigest(cand.ArtifactDigest) || !validDigest(cand.SwitchConfigDigest) {
 		return runRow{}, ErrBadCandidate
 	}
+	// Bind the config text to its digest, its SHA and the feature key before any grant: the holdout store persists
+	// the text and pins the key, so a candidate that names one config and carries another must never be granted
+	// (PIP-3, SEC-10).
+	cfg, err := ParseSwitchConfig(cand.SwitchConfig)
+	if err != nil || SwitchConfigDigest(cand.SwitchConfig) != cand.SwitchConfigDigest || cfg.SHA != cand.SHA || cfg.Feature != p.view.Key {
+		return runRow{}, ErrBadCandidate
+	}
 	haltRev, gerr := p.s.guard(ctx)
 	if gerr != nil {
 		return runRow{}, gerr
@@ -872,7 +879,7 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	rr := holdout.RunRecord{
 		RunID: runID, Suite: p.suite(), SuiteRevision: st.Head, IntentRevision: p.view.Intent.Revision,
 		CandidateSHA: cand.SHA, ArtifactDigest: cand.ArtifactDigest, SwitchConfigDigest: cand.SwitchConfigDigest,
-		Assignment: assignmentOf(runID, 1),
+		SwitchKey: p.view.Key, SwitchConfig: cand.SwitchConfig, Assignment: assignmentOf(runID, 1),
 	}
 	g, err := p.s.d.Holdouts.IssueGrant(ctx, cred, rr)
 	if reason, ok := grantWait(err); ok {
@@ -950,7 +957,7 @@ func (p *pass) dispatchJob(ctx context.Context, run *runRow, adopted *holdout.Ru
 func (p *pass) jobOf(run *runRow) Job {
 	return Job{
 		RunID: run.RunID, Attempt: run.Attempt, Assignment: run.Assignment, Repo: p.repo, Issue: p.number,
-		SwitchKey: p.view.Key, CandidateSHA: run.Record.CandidateSHA, ArtifactDigest: run.Record.ArtifactDigest,
+		SwitchKey: run.Record.SwitchKey, CandidateSHA: run.Record.CandidateSHA, ArtifactDigest: run.Record.ArtifactDigest,
 		SwitchConfigDigest: run.Record.SwitchConfigDigest,
 	}
 }
@@ -1304,7 +1311,7 @@ func (p *pass) passed(ctx context.Context, res holdout.RunResult) error {
 		return err
 	}
 	p.record(from, "passed", run, nil)
-	if run.PlanRevision != p.view.Revision || p.hasNewRepair(run) || p.view.Intent != nil && run.Record.IntentRevision != p.view.Intent.Revision {
+	if run.PlanRevision != p.view.Revision || run.Record.SwitchKey != p.view.Key || p.hasNewRepair(run) || p.view.Intent != nil && run.Record.IntentRevision != p.view.Intent.Revision {
 		// The pass is for an older plan or intent, or a repair merged while it ran: the feature stays in the open set
 		// and the next look runs the plan change or the rerun.
 		p.after = p.now()

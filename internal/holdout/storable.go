@@ -174,6 +174,8 @@ func (c *storableCheck) run(run *RunState) {
 	c.text(rr.CandidateSHA)
 	c.text(rr.ArtifactDigest)
 	c.text(rr.SwitchConfigDigest)
+	c.text(rr.SwitchKey)
+	c.text(rr.SwitchConfig)
 	c.text(rr.Assignment)
 	last := 0
 	for i := range run.Attempts {

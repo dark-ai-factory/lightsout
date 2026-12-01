@@ -21,7 +21,7 @@ import (
 func jobPinsOf(rr holdout.RunRecord) holdout.JobPins {
 	return holdout.JobPins{
 		Repo: rr.Suite.Repo, Issue: rr.Suite.Issue, CandidateSHA: rr.CandidateSHA,
-		ArtifactDigest: rr.ArtifactDigest, SwitchConfigDigest: rr.SwitchConfigDigest,
+		ArtifactDigest: rr.ArtifactDigest, SwitchConfigDigest: rr.SwitchConfigDigest, SwitchKey: rr.SwitchKey,
 	}
 }
 
@@ -38,6 +38,7 @@ func TestOpenPinned_MatchingPinsOpens(t *testing.T) { // PIP-15, SEC-10
 	want := holdout.RunPins{
 		RunID: rr.RunID, Suite: rr.Suite, SuiteRevision: rev, IntentRevision: rr.IntentRevision,
 		CandidateSHA: rr.CandidateSHA, ArtifactDigest: rr.ArtifactDigest, SwitchConfigDigest: rr.SwitchConfigDigest,
+		SwitchKey: rr.SwitchKey, SwitchConfig: rr.SwitchConfig,
 	}
 	if diff := cmp.Diff(want, rd.Pins()); diff != "" {
 		t.Errorf("pins (-want +got):\n%s", diff)
@@ -61,6 +62,8 @@ func TestOpenPinned_MismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-
 		"candidate sha":        func(p *holdout.JobPins) { p.CandidateSHA = "e" + p.CandidateSHA[1:] },
 		"artifact digest":      func(p *holdout.JobPins) { p.ArtifactDigest = "sha256:" + strings.Repeat("9", 64) },
 		"switch config digest": func(p *holdout.JobPins) { p.SwitchConfigDigest = "" },
+		"switch key":           func(p *holdout.JobPins) { p.SwitchKey = "other-feature" },
+		"empty switch key":     func(p *holdout.JobPins) { p.SwitchKey = "" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -92,6 +95,31 @@ func TestOpenPinned_MismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-
 			wantPinsReleased(t, e, rr, filesBefore)
 		})
 	}
+}
+
+func TestOpenPinned_SwappedSwitchKeyRefusedUnopened(t *testing.T) { // WI-24cj, SEC-10, PIP-15
+	t.Parallel()
+	e := newEnv(t)
+	rev := e.active()
+	rr := runRecord(rev, "run-1", "asg-1")
+	e.grant(rev, "run-1", "asg-1")
+	bad := jobPinsOf(rr)
+	bad.SwitchKey = "swapped-feature"
+	filesBefore := e.backend.files.Load()
+	rd, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad)
+	if err != holdout.ErrDenied { //nolint:errorlint // identity is the point: the bare sentinel
+		t.Fatalf("error = %v, want the bare ErrDenied", err)
+	}
+	if rd != nil {
+		t.Error("a reader came back with the denial")
+	}
+	if at := e.result(t).Attempts[0]; at.Opened {
+		t.Errorf("attempt = %+v, want unopened", at)
+	}
+	if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"pins"}) {
+		t.Errorf("denied reasons = %v, want [pins]", got)
+	}
+	wantPinsReleased(t, e, rr, filesBefore)
 }
 
 func TestOpenPinned_OtherRefusalsTakePrecedenceOverPins(t *testing.T) { // SEC-10, NFR-4

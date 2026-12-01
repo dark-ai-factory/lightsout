@@ -60,9 +60,14 @@ type CandidateRequest struct {
 
 // Candidate is the exact build to run Acceptance against.
 type Candidate struct {
-	SHA                string
-	ArtifactDigest     string
+	SHA            string
+	ArtifactDigest string
+	// SwitchConfigDigest must equal [SwitchConfigDigest] of SwitchConfig. The scheduler refuses a candidate whose
+	// text does not hash to it, or whose text does not parse, name SHA and serve the request's SwitchKey.
 	SwitchConfigDigest string
+	// SwitchConfig is the canonical switch configuration text ([SwitchConfig.Canonical]). The holdout store persists it
+	// with the run (PIP-3).
+	SwitchConfig string
 }
 
 // PassObservation says a feature's acceptance passed for good: the run is final, for the current plan and intent,
@@ -167,9 +172,11 @@ type RunnerStore interface {
 // outside the candidate's sandbox and sees private bindings and files through rd. A report holds scenario IDs, pass
 // flags and symptoms only; an error is never echoed (it may hold private text).
 //
-// A Driver must bind Job.SwitchKey. It is the one job field the holdout store does not pin, so the driver recomputes
-// the switch configuration at Job.CandidateSHA for Job.SwitchKey and compares its digest with Job.SwitchConfigDigest.
-// On a mismatch, or for a switch that cannot be served on, it returns [ErrJobMismatch].
+// Job.SwitchKey is pinned by the holdout store, like every other job field, and DriverInput.SwitchConfig is the
+// store's pinned canonical text. A Driver must check that text against the job: its digest must equal
+// Job.SwitchConfigDigest, and it must parse with Job.CandidateSHA and Job.SwitchKey. It must then re-derive the
+// configuration from the tree at the pinned SHA and require the same bytes, so what it serves is what the tree defines.
+// On any mismatch, or for a switch that cannot be served on, it returns [ErrJobMismatch].
 //
 // The error contract: a report's per-scenario symptoms are the candidate's failures. [ErrDriverUnavailable],
 // [ErrJobMismatch], [ErrBadReport] (a report the driver itself found malformed, such as a scenario outside its

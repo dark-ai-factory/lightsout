@@ -16,7 +16,8 @@ var (
 	// ErrCandidateUnavailable is what a [Candidates] returns, wrapped, when no default-branch commit contains every
 	// merge, has a verified artifact and serves the switch on. The scheduler waits and asks again.
 	ErrCandidateUnavailable = errors.New("acceptance: no candidate is available")
-	// ErrBadCandidate says a candidate carries a malformed SHA or digest.
+	// ErrBadCandidate says a candidate carries a malformed SHA or digest, or a switch config text that does not parse
+	// strictly, does not hash to its digest, or does not name the candidate's SHA and the plan's feature key.
 	ErrBadCandidate = errors.New("acceptance: malformed candidate")
 	// ErrBadReport says a driver's report does not fit the bound scenarios. Nothing was recorded.
 	ErrBadReport = errors.New("acceptance: malformed driver report")
@@ -55,8 +56,11 @@ type Job struct {
 // DriverInput is what the driver gets: the job and the private bindings. It is private and stays inside the
 // [Runner], which runs outside the candidate's sandbox.
 type DriverInput struct {
-	Job      Job
-	Bindings []holdout.Binding
+	Job Job
+	// SwitchConfig is the canonical switch configuration text the holdout store pinned for the run (PIP-3). The driver
+	// verifies it against the job and the tree; see [Driver].
+	SwitchConfig string
+	Bindings     []holdout.Binding
 	// Deadline is when the driver's ctx ends (the report deadline less the record margin), on the runner's clock.
 	Deadline time.Time
 }

@@ -35,6 +35,14 @@ const (
 	reviewerAgent = "rev-agent"
 )
 
+// switchKey and switchConfig are a feature key and a canonical SwitchConfig v2 text (PIP-3). holdout must not import
+// acceptance, so the text is a literal; the backend stores it verbatim.
+const (
+	switchKey    = "feature-a"
+	switchConfig = `{"v":2,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","flag_set":"sha256:` +
+		`cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","feature":"feature-a","overrides":[{"key":"feature-a","variant":"on"}]}`
+)
+
 var (
 	suiteA = holdout.SuiteID{Repo: repoID, Issue: 1}
 	suiteB = holdout.SuiteID{Repo: repoID, Issue: 2}
@@ -142,7 +150,7 @@ func fullState() holdout.State {
 				Record: holdout.RunRecord{
 					RunID: run1, Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
 					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
-					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-1",
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), SwitchKey: switchKey, SwitchConfig: switchConfig, Assignment: "asg-1",
 				},
 				Attempts: []holdout.AttemptState{
 					{
@@ -162,7 +170,7 @@ func fullState() holdout.State {
 				Record: holdout.RunRecord{
 					RunID: "run-legacy", Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
 					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
-					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-l1",
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), SwitchKey: switchKey, SwitchConfig: switchConfig, Assignment: "asg-l1",
 				},
 				Attempts: []holdout.AttemptState{{
 					Number: 1, Assignment: "asg-l1", Session: "s-l1", ExpiresAt: at.Add(time.Hour), Opened: true,
@@ -173,7 +181,7 @@ func fullState() holdout.State {
 				Record: holdout.RunRecord{
 					RunID: "run-pass", Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
 					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
-					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-p1",
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), SwitchKey: switchKey, SwitchConfig: switchConfig, Assignment: "asg-p1",
 				},
 				Attempts: []holdout.AttemptState{{
 					Number: 1, Assignment: "asg-p1", Session: "s-p1", ExpiresAt: at.Add(time.Hour), Opened: true,
@@ -185,7 +193,7 @@ func fullState() holdout.State {
 				Record: holdout.RunRecord{
 					RunID: "run-released", Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
 					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
-					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-r1",
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), SwitchKey: switchKey, SwitchConfig: switchConfig, Assignment: "asg-r1",
 				},
 				Attempts: []holdout.AttemptState{
 					{Number: 1, Assignment: "asg-r1", ExpiresAt: at.Add(time.Hour), Released: holdout.ReleasePins, ReleasedAt: at.Add(time.Minute)},

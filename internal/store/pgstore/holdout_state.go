@@ -309,7 +309,7 @@ func loadDisclosures(ctx context.Context, q queryer, st *holdout.State, repo str
 func loadRuns(ctx context.Context, q queryer, st *holdout.State, repo string, issue int) error {
 	rows, err := q.Query(ctx, `
 SELECT run_id, rec_run_id, rec_repo, rec_issue, suite_revision, intent_revision, candidate_sha, artifact_digest,
-       switch_config_digest, assignment
+       switch_config_digest, switch_key, switch_config, assignment
 FROM holdout_runs WHERE repo = $1 AND issue = $2`, repo, issue)
 	if err != nil {
 		return holdoutErr("holdout load runs", err)
@@ -320,7 +320,7 @@ FROM holdout_runs WHERE repo = $1 AND issue = $2`, repo, issue)
 		var r holdout.RunState
 		rr := &r.Record
 		if err = rows.Scan(&id, &rr.RunID, &recRepo, &rr.Suite.Issue, &rev, &rr.IntentRevision, &rr.CandidateSHA,
-			&rr.ArtifactDigest, &rr.SwitchConfigDigest, &rr.Assignment); err != nil {
+			&rr.ArtifactDigest, &rr.SwitchConfigDigest, &rr.SwitchKey, &rr.SwitchConfig, &rr.Assignment); err != nil {
 			return holdoutErr("holdout scan run", err)
 		}
 		rr.Suite.Repo, rr.SuiteRevision = forgeRepo(recRepo), holdout.Revision(rev)
@@ -537,10 +537,10 @@ func (w *diffWriter) runs(ctx context.Context, before, st *holdout.State) {
 		}
 		rr := st.Runs[id].Record
 		w.exec(ctx, `INSERT INTO holdout_runs (repo, issue, run_id, rec_run_id, rec_repo, rec_issue, suite_revision, intent_revision,
-  candidate_sha, artifact_digest, switch_config_digest, assignment)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+  candidate_sha, artifact_digest, switch_config_digest, switch_key, switch_config, assignment)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
 			id, rr.RunID, string(rr.Suite.Repo), rr.Suite.Issue, string(rr.SuiteRevision), rr.IntentRevision, rr.CandidateSHA,
-			rr.ArtifactDigest, rr.SwitchConfigDigest, rr.Assignment)
+			rr.ArtifactDigest, rr.SwitchConfigDigest, rr.SwitchKey, rr.SwitchConfig, rr.Assignment)
 	}
 	old := func(id string, i int) *holdout.AttemptState {
 		if r := before.Runs[id]; r != nil && i < len(r.Attempts) {

@@ -20,6 +20,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/acceptance/acceptancetest"
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/fake"
@@ -99,7 +100,7 @@ func (c *candidates) set(sha string) {
 }
 
 func candidateOf(sha string) acceptance.Candidate {
-	return acceptance.Candidate{SHA: sha, ArtifactDigest: "sha256:" + strings.Repeat("e", 64), SwitchConfigDigest: "sha256:" + strings.Repeat("f", 64)}
+	return acceptancetest.Candidate(sha, "sha256:"+strings.Repeat("e", 64), featureSwitchKey)
 }
 
 // dispatcher records the jobs it is given and, when next is set, hands them on to it.
