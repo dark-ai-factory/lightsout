@@ -280,8 +280,12 @@ func (r *reread) startUnflaggedProbe(ctx context.Context, rec *recoveryRow, idx 
 // unflaggedCulprit acts on the change the search found: C_Hi, the first commit whose build fails the release defaults
 // (REC-2). A change the factory did not merge, or one that carried a flag, is not one it can answer. The checks that
 // need no probe run first, so a change that cannot be answered spends none. Then a fresh confirming run of the commit's
-// build must fail too: a failure that does not reproduce blames nothing.
+// build must fail too: a failure that does not reproduce blames nothing. When no build of the source revision exists, the
+// commit at the passing bound Lo must pass again in a fresh probe before an inverse is submitted.
 func (r *reread) unflaggedCulprit(ctx context.Context, rec *recoveryRow) error {
+	// Culprits are re-derived on every pass until a method is committed, so one left by a replacement that could not
+	// start never stays on a row stopped later.
+	rec.Culprits = nil
 	if rec.Hi < 1 || rec.Hi > len(rec.Changes) {
 		return r.stopLine(ctx, rec, reasonRecoveryRowDamaged)
 	}
@@ -323,16 +327,40 @@ func (r *reread) unflaggedCulprit(ctx context.Context, rec *recoveryRow) error {
 	if probeVerdict(rec, probeConfirm) != verdictBad {
 		return r.stopLine(ctx, rec, reasonRecoveryRowDamaged)
 	}
-	rec.Culprits = []culpritRow{{Number: c.Number, Node: c.Node, Reason: reasonCulprit, Change: &c}}
+	if hasProbe(rec, probeConfirmLo) {
+		// Starting the confirm-lo committed the recovery to the inverse: the source revision is not asked again.
+		if probeVerdict(rec, probeConfirmLo) != verdictGood {
+			return r.stopLine(ctx, rec, reasonRecoveryRowDamaged)
+		}
+		rec.Culprits = []culpritRow{{Number: c.Number, Node: c.Node, Reason: reasonCulprit, Change: &c}}
+		r.intendInverse(rec, 1)
+		return nil
+	}
 	cand, ok, err := r.sourceRevision(ctx, rec, c)
 	if err != nil {
 		return err
 	}
 	if ok {
+		rec.Culprits = []culpritRow{{Number: c.Number, Node: c.Node, Reason: reasonCulprit, Change: &c}}
 		return r.startUnflaggedReplacement(ctx, rec, cand, methodSourceRevision, rec.Contains)
 	}
-	r.intendInverse(rec, 1)
-	return nil
+	if len(rec.Probes) >= r.s.cfg.MaxProbes {
+		return r.stopLine(ctx, rec, reasonProbeCap)
+	}
+	sha := rec.Base.Candidate.SHA
+	if rec.Lo > 0 {
+		sha = rec.Changes[rec.Lo-1].SHA
+	}
+	lo, ok, err := r.pinnedCandidate(ctx, sha)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return r.stopLine(ctx, rec, reasonProbeArtifactMissing)
+	}
+	// An inverse lands on the default branch before any replacement is judged, so the passing bound must reproduce too
+	// (REC-2, P4).
+	return r.startUnflaggedProbe(ctx, rec, rec.Lo, lo, probeConfirmLo)
 }
 
 // intendInverse records the decision to use an inverse change, and the attempt to ask for, before any call of the port

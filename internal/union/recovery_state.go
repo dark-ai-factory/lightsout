@@ -78,6 +78,8 @@ const (
 	probeSearch  = ""
 	probeConfirm = "confirm"
 	probeSolo    = "solo"
+	// probeConfirmLo is a fresh run of the commit at the final Lo before an inverse, on unflagged rows only.
+	probeConfirmLo = "confirm-lo"
 )
 
 // recoveryRow is the payload of "rec:<repohex>:<seq>": the recovery of the failed train with that sequence number.
@@ -168,9 +170,12 @@ type probeRow struct {
 	Verdict  string   `json:"verdict"`
 	Manifest string   `json:"manifest"`
 	Switches []string `json:"switches"`
-	// Role is probeSearch (empty), probeConfirm (a fresh run of the configuration at Hi) or probeSolo (the culprit
-	// switch with only what it needs on).
+	// Role is probeSearch (empty), probeConfirm (a fresh run of the configuration at Hi), probeConfirmLo (a fresh run of
+	// the commit at Lo) or probeSolo (the culprit switch with only what it needs on).
 	Role string `json:"role,omitempty"`
+	// Gates are the sorted, distinct gateDigests of the search gates this probe definitely failed, recorded only on a bad
+	// probe.
+	Gates []string `json:"gates,omitempty"`
 }
 
 type culpritRow struct {
@@ -241,7 +246,7 @@ var (
 	recoveryPhases = []string{phaseProbing, phaseInverse, phaseReplacing, phaseRecovered, phaseStopped}
 	inverseStates  = []string{string(InversePending), string(InverseConflict), string(InverseVerifyFailed), string(InverseClosed), string(InverseMerged)}
 	verdictsOK     = []string{verdictGood, verdictBad, verdictInconclusive, verdictPending, verdictRefused}
-	probeRoles     = []string{probeSearch, probeConfirm, probeSolo}
+	probeRoles     = []string{probeSearch, probeConfirm, probeSolo, probeConfirmLo}
 	gateDigestText = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	outcomeText    = regexp.MustCompile(`^[a-z0-9-]{0,64}$`)
 )
@@ -325,46 +330,89 @@ func searchGates(gates []contract.GateRef) ([]string, bool) {
 	return out, len(out) <= maxFailingChecks
 }
 
+// badGatesAtHi are the search gates a confirming probe must overlap: the gates the bad search probe at Hi failed, or,
+// when none is recorded (Hi never moved), the failed train's own failing search gates. A legacy bad search probe with no
+// gates matches nothing, so the row fails closed.
+func badGatesAtHi(r *recoveryRow) []string {
+	if i := slices.IndexFunc(r.Probes, func(p probeRow) bool {
+		return p.Role == probeSearch && p.Index == r.Hi && p.Verdict == verdictBad
+	}); i >= 0 {
+		return r.Probes[i].Gates
+	}
+	return r.SearchGates
+}
+
 // searchInvariant checks the search gates and the probes: it returns what is wrong, or "".
 func (r *recoveryRow) searchInvariant() string {
 	if len(r.SearchGates) > maxFailingChecks || slices.ContainsFunc(r.SearchGates, func(g string) bool { return !gateDigestText.MatchString(g) }) {
 		return "bad search gates"
 	}
-	confirms, solos := 0, 0
+	roles := map[string]int{}
 	for i := range r.Probes {
-		p := &r.Probes[i]
-		if !slices.Contains(verdictsOK, p.Verdict) || p.Index < 0 || len(p.Train) > store.MaxKeyBytes || len(p.Manifest) > store.MaxKeyBytes || len(p.Switches) > MaxTrainFeatures {
-			return "bad probe"
+		if what := r.probeInvariant(&r.Probes[i]); what != "" {
+			return what
 		}
-		if !slices.Contains(probeRoles, p.Role) {
-			return "bad probe role"
-		}
-		if p.Role != probeSearch && (p.Index != r.Hi || r.Hi-r.Lo > 1) {
-			return "a confirming or solo probe off the final bound"
-		}
-		switch p.Role {
-		case probeConfirm:
-			confirms++
-		case probeSolo:
-			solos++
-			if r.Kind != recSwitched {
-				return "a solo probe on an unflagged row"
-			}
-		}
-		switch {
-		case p.Verdict == verdictRefused && p.Role != probeSolo:
-			return "a refused probe that is not solo"
-		case p.Verdict == verdictRefused && (p.Train != "" || p.Manifest != ""):
-			return "a refused probe with a train"
-		case p.Train == "" && (p.Verdict != verdictRefused || p.Role != probeSolo):
-			return "a probe with no train"
-		}
+		roles[r.Probes[i].Role]++
 	}
-	if confirms > 1 || solos > 1 {
+	if roles[probeConfirm] > 1 || roles[probeSolo] > 1 || roles[probeConfirmLo] > 1 {
 		return "a probe role twice"
 	}
-	if r.Current == "" && slices.ContainsFunc(r.Probes, func(p probeRow) bool { return p.Role == probeConfirm && p.Verdict == verdictPending }) {
-		return "a pending confirming probe with no train running"
+	if roles[probeConfirmLo] > 0 && !slices.ContainsFunc(r.Probes, func(p probeRow) bool {
+		return p.Role == probeConfirm && p.Index == r.Hi && p.Verdict == verdictBad
+	}) {
+		return "a passing-bound probe with no bad confirming probe"
+	}
+	if slices.ContainsFunc(r.Probes, func(p probeRow) bool {
+		return (p.Role == probeConfirm || p.Role == probeConfirmLo) && p.Verdict == verdictPending && p.Train != r.Current
+	}) {
+		return "a pending confirming probe that is not the train running"
+	}
+	return ""
+}
+
+// probeInvariant checks one probe on its own: its fields, gates, bound and role. It returns what is wrong, or "".
+func (r *recoveryRow) probeInvariant(p *probeRow) string {
+	if !slices.Contains(verdictsOK, p.Verdict) || p.Index < 0 || len(p.Train) > store.MaxKeyBytes || len(p.Manifest) > store.MaxKeyBytes || len(p.Switches) > MaxTrainFeatures {
+		return "bad probe"
+	}
+	if !slices.Contains(probeRoles, p.Role) {
+		return "bad probe role"
+	}
+	if len(p.Gates) > 0 && (p.Verdict != verdictBad || len(p.Gates) > maxFailingChecks || !slices.IsSorted(p.Gates) ||
+		len(slices.Compact(slices.Clone(p.Gates))) != len(p.Gates) ||
+		slices.ContainsFunc(p.Gates, func(g string) bool { return !gateDigestText.MatchString(g) || !slices.Contains(r.SearchGates, g) })) {
+		return "bad probe gates"
+	}
+	switch p.Role {
+	case probeConfirm:
+		if p.Index != r.Hi || r.Hi-r.Lo > 1 {
+			return "a confirming or solo probe off the final bound"
+		}
+		if p.Verdict == verdictBad && !slices.ContainsFunc(p.Gates, func(g string) bool { return slices.Contains(badGatesAtHi(r), g) }) {
+			return "a bad confirming probe that did not fail the gates of the bad run at Hi"
+		}
+	case probeSolo:
+		if p.Index != r.Hi || r.Hi-r.Lo > 1 {
+			return "a confirming or solo probe off the final bound"
+		}
+		if r.Kind != recSwitched {
+			return "a solo probe on an unflagged row"
+		}
+	case probeConfirmLo:
+		if p.Index != r.Lo || r.Hi-r.Lo != 1 {
+			return "a passing-bound probe off the final bound"
+		}
+		if r.Kind != recUnflagged {
+			return "a passing-bound probe on a row that is not unflagged"
+		}
+	}
+	switch {
+	case p.Verdict == verdictRefused && p.Role != probeSolo:
+		return "a refused probe that is not solo"
+	case p.Verdict == verdictRefused && (p.Train != "" || p.Manifest != ""):
+		return "a refused probe with a train"
+	case p.Train == "" && (p.Verdict != verdictRefused || p.Role != probeSolo):
+		return "a probe with no train"
 	}
 	return ""
 }
@@ -414,6 +462,14 @@ func (r *recoveryRow) kindInvariant() string {
 		return "a switch-off recovery that is not switched"
 	case r.Inverse != nil && r.Inverse.Unsubmitted && r.Phase != phaseInverse:
 		return "an inverse not yet submitted outside the inverse phase"
+	}
+	// Only intendInverse writes these fields, and it runs after a good passing-bound probe at Lo (REC-2, P4).
+	if r.Phase == phaseInverse || r.Method == methodInverse || r.Inverse != nil {
+		if !slices.ContainsFunc(r.Probes, func(p probeRow) bool {
+			return p.Role == probeConfirmLo && p.Index == r.Lo && p.Verdict == verdictGood
+		}) {
+			return "an inverse with no confirmed passing bound"
+		}
 	}
 	return ""
 }

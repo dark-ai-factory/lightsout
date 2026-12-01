@@ -36,6 +36,7 @@ type recView struct {
 		Manifest string   `json:"manifest"`
 		Switches []string `json:"switches"`
 		Role     string   `json:"role"`
+		Gates    []string `json:"gates"`
 	} `json:"probes"`
 	Culprits []struct {
 		Node      string `json:"node"`

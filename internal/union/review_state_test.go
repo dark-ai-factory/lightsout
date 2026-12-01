@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,60 @@ func TestSchedule_UnknownRowFailsClosed(t *testing.T) { // REC-4
 				}
 			}
 			r.assertFailsClosed(id, before)
+		})
+	}
+}
+
+// A stop with a well-formed reason this version does not know came from a newer version: the row fails closed and is never
+// rebuilt, so its queue is not lost. A reason that is malformed is damage and is rebuilt (REC-4).
+func TestSchedule_UnknownStopReasonFailsClosed(t *testing.T) { // REC-4
+	t.Parallel()
+	plant := func(t *testing.T, reason string) (*rig, string) {
+		t.Helper()
+		r, _ := oneFeatureTrain(t)
+		r.startTrain()
+		id := "sched:" + repoHex(r.repo)
+		r.tamper(id, func(m jsonObject) {
+			m.set("stop", map[string]any{"reason": reason})
+			m.set("expand_pending", []any{map[string]any{"change": "c-1", "expand_merge": "m-1", "train": "", "manifest": ""}})
+		})
+		return r, id
+	}
+	t.Run("a reason of a newer version", func(t *testing.T) {
+		t.Parallel()
+		r, id := plant(t, "some-future-reason")
+		before := bytes.Clone(r.rowBytes(id))
+		var held struct {
+			Pending       []json.RawMessage `json:"pending"`
+			ExpandPending []json.RawMessage `json:"expand_pending"`
+		}
+		if err := json.Unmarshal(before, &held); err != nil || len(held.Pending) == 0 || len(held.ExpandPending) == 0 {
+			t.Fatalf("the planted row: %v, %d pending, %d expand pending", err, len(held.Pending), len(held.ExpandPending))
+		}
+		for range 3 {
+			r.clock.Advance(3 * time.Hour)
+			if _, err := r.fn(); !errors.Is(err, union.ErrCorrupt) {
+				t.Fatalf("RereadTrain = %v, want ErrCorrupt", err)
+			}
+			if err := r.reread(); !errors.Is(err, union.ErrCorrupt) {
+				t.Fatalf("reread = %v, want ErrCorrupt", err)
+			}
+		}
+		if !bytes.Equal(r.rowBytes(id), before) {
+			t.Error("the schedule row was written over")
+		}
+		if len(r.audits("line-stop")) != 0 || len(r.pager.lineStopPages()) != 0 {
+			t.Error("the line was stopped on a row that was not damaged")
+		}
+	})
+	for name, reason := range map[string]string{"in capitals": "Some-Future-Reason", "over 64 characters": strings.Repeat("a", 65)} {
+		t.Run("a malformed reason "+name, func(t *testing.T) {
+			t.Parallel()
+			r, _ := plant(t, reason)
+			r.mustReread()
+			if s := r.sched(); s.Stop == nil || s.Stop.Reason != "schedule-damaged" {
+				t.Fatalf("schedule = %+v, want a rebuilt row stopped as damaged", s)
+			}
 		})
 	}
 }

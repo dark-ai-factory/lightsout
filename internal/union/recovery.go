@@ -416,25 +416,43 @@ func (r *reread) judgeProbe(ctx context.Context, lt *loadedTrain, view PolicyVie
 		r.wait()
 		return nil
 	case candidate.VerdictQualified:
-		return r.completeProbe(ctx, lt, q, verdictGood, "")
+		return r.completeProbe(ctx, lt, q, verdictGood, "", nil)
 	case candidate.VerdictBlocked:
 	}
 	failing := []candidate.FailingConfiguration{{Legs: lt.matrix.LegsOf(m.ID()), Manifest: m.ID(), Gates: q.Failing}}
 	definite := definiteFailures(lt, failing)[m.ID()]
-	switch {
-	case len(definite) == 0:
-		return r.completeProbe(ctx, lt, q, verdictInconclusive, reasonProbeInconclusive)
-	case slices.ContainsFunc(definite, func(g contract.GateRef) bool { return slices.Contains(r.rec.SearchGates, gateDigest(g)) }):
-		return r.completeProbe(ctx, lt, q, verdictBad, "")
+	if len(definite) == 0 {
+		return r.completeProbe(ctx, lt, q, verdictInconclusive, reasonProbeInconclusive, nil)
 	}
-	// A gate the failed train did not fail is no evidence about the failure being searched for (REC-1, REC-2).
-	return r.completeProbe(ctx, lt, q, verdictInconclusive, reasonProbeUnrelatedFailure)
+	var hits []string
+	for _, g := range definite {
+		if d := gateDigest(g); slices.Contains(r.rec.SearchGates, d) {
+			hits = append(hits, d)
+		}
+	}
+	slices.Sort(hits)
+	hits = slices.Compact(hits)
+	if len(hits) == 0 {
+		// A gate the failed train did not fail is no evidence about the failure being searched for (REC-1, REC-2).
+		return r.completeProbe(ctx, lt, q, verdictInconclusive, reasonProbeUnrelatedFailure, nil)
+	}
+	i := slices.IndexFunc(r.rec.Probes, func(p probeRow) bool { return p.Train == lt.row.ID })
+	if i < 0 {
+		return fmt.Errorf("%w: probe %s is not in its recovery", ErrCorrupt, lt.row.ID)
+	}
+	if r.rec.Probes[i].Role == probeConfirm && !slices.ContainsFunc(hits, func(g string) bool { return slices.Contains(badGatesAtHi(r.rec), g) }) {
+		// Two different search gates failed once each, so neither reproduced (P4).
+		return r.completeProbe(ctx, lt, q, verdictInconclusive, reasonFailureNotReproduced, nil)
+	}
+	return r.completeProbe(ctx, lt, q, verdictBad, "", hits)
 }
 
 // completeProbe records a probe's verdict and moves the search. reason is the stop of an inconclusive verdict. A
 // confirming probe never moves the bounds: a good one stops the line (the failure did not reproduce), a bad one is the
-// second failed run of the configuration at Hi. A solo probe is evidence for the receipt alone.
-func (r *reread) completeProbe(ctx context.Context, lt *loadedTrain, q candidate.Qualification, verdict, reason string) error {
+// second failed run of the configuration at Hi. A solo probe is evidence for the receipt alone. A confirming probe of the
+// passing bound stops the line when it fails (REC-2). gates are the search gates a bad probe failed; any other verdict
+// records none.
+func (r *reread) completeProbe(ctx context.Context, lt *loadedTrain, q candidate.Qualification, verdict, reason string, gates []string) error {
 	t, rec := &lt.row, r.rec
 	from := t.State
 	t.State, t.Finished, t.Reason = stateBlocked, r.now, "probe-"+verdict
@@ -454,6 +472,9 @@ func (r *reread) completeProbe(ctx context.Context, lt *loadedTrain, q candidate
 		return fmt.Errorf("%w: probe %s is not in its recovery", ErrCorrupt, t.ID)
 	}
 	rec.Probes[i].Verdict = verdict
+	if verdict == verdictBad {
+		rec.Probes[i].Gates = slices.Clone(gates)
+	}
 	idx, role := rec.Probes[i].Index, rec.Probes[i].Role
 	r.wake = true
 	// The stop names the probe's failing checks besides those of the failed train (REC-4).
@@ -461,8 +482,15 @@ func (r *reread) completeProbe(ctx context.Context, lt *loadedTrain, q candidate
 	switch {
 	case verdict == verdictInconclusive:
 		return r.stopLineChecks(ctx, rec, reason, checks)
+	case role == probeConfirmLo && verdict == verdictBad && idx == 0:
+		// The base is the passing bound and it fails again: the same stop as a bad base search probe (REC-2, P4).
+		return r.stopLineChecks(ctx, rec, reasonEligibleBaseFails, checks)
+	case role == probeConfirmLo && verdict == verdictBad:
+		return r.stopLineChecks(ctx, rec, reasonLoNotReproduced, checks)
 	case role == probeConfirm && verdict == verdictGood:
 		return r.stopLineChecks(ctx, rec, reasonFailureNotReproduced, checks)
+	case role == probeConfirmLo:
+		// A good passing-bound run is recorded and nothing more: the next re-read submits the inverse.
 	case role != probeSearch:
 		// A bad confirming probe and a solo probe are recorded and nothing more: Hi stays, and neither stops the line.
 	case idx == 0 && verdict == verdictBad && rec.Kind == recSwitched:
@@ -573,6 +601,9 @@ func (r *reread) ejectChange(ctx context.Context, lt *loadedTrain) error {
 		"number": strconv.Itoa(c.Number), "sha": c.SHA, "failed": rec.Failed, "probe": confirmTrain(rec), attrRecovery: rec.ID, "method": rec.Method,
 		"replacement_sha": t.Candidate.SHA, "replacement_artifact": t.Candidate.Artifact,
 	}
+	if pass := passTrain(rec); pass != "" {
+		attrs["pass_probe"] = pass
+	}
 	if rec.Method == methodInverse && rec.Inverse != nil {
 		attrs["inverse_pr"], attrs["merge_sha"], attrs["verify_run"] = strconv.Itoa(rec.Inverse.PR), rec.Inverse.MergeSHA, rec.Inverse.VerifyRun
 	}
@@ -591,6 +622,16 @@ func (r *reread) ejectChange(ctx context.Context, lt *loadedTrain) error {
 func confirmTrain(rec *recoveryRow) string {
 	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool {
 		return p.Role == probeConfirm && p.Index == rec.Hi && p.Verdict == verdictBad
+	}); i >= 0 {
+		return rec.Probes[i].Train
+	}
+	return ""
+}
+
+// passTrain is the train ID of the good confirming probe of the passing bound, or "".
+func passTrain(rec *recoveryRow) string {
+	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool {
+		return p.Role == probeConfirmLo && p.Index == rec.Lo && p.Verdict == verdictGood
 	}); i >= 0 {
 		return rec.Probes[i].Train
 	}

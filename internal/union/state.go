@@ -528,6 +528,10 @@ func (s *Service) decodeSchedule(h heldRow, repo forge.RepoID) (scheduleRow, err
 		seen[e.Node] = true
 	}
 	if err := r.checkRecoveryFields(h.row.ID); err != nil {
+		if errors.Is(err, errFutureStop) {
+			// As with an unknown field or version, the row is never overwritten (REC-4): no rebuild.
+			return scheduleRow{}, err
+		}
 		return scheduleRow{}, fmt.Errorf("%w: %w", errRebuild, err)
 	}
 	r.normalize()
@@ -556,12 +560,19 @@ func (s *Service) newEpoch() (string, error) {
 
 var epochPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// errFutureStop marks a stop with a well-formed reason this version does not know. It is returned wrapping [ErrCorrupt]
+// and never [errRebuild].
+var errFutureStop = errors.New("stop reason unknown to this version")
+
 // checkRecoveryFields validates the fields recovery added to the schedule row.
 func (r *scheduleRow) checkRecoveryFields(id string) error {
 	bad := func(what string) error { return fmt.Errorf("%w: row %s has a bad %s", ErrCorrupt, id, what) }
 	switch {
 	case r.Epoch != "" && !epochPattern.MatchString(r.Epoch):
 		return bad("epoch")
+	case r.Stop != nil && r.Stop.Reason != "" && !stopReasonOK(r.Stop.Reason) && outcomeText.MatchString(r.Stop.Reason):
+		// A stop from a newer version fails closed: this version cannot tell what it means, so it never rebuilds the row.
+		return fmt.Errorf("%w: row %s has a stop from a newer version (%w)", ErrCorrupt, id, errFutureStop)
 	case r.Stop != nil && (!stopReasonOK(r.Stop.Reason) || len(r.Stop.Train) > store.MaxKeyBytes || len(r.Stop.Recovery) > store.MaxKeyBytes ||
 		len(r.Stop.LastEligible) > store.MaxKeyBytes):
 		return bad("stop")

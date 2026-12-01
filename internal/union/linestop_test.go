@@ -98,13 +98,13 @@ func TestLineStop_PagesOwnerWithAttemptsChecksAndLastEligible(t *testing.T) { //
 	for _, a := range st.Attempts {
 		kinds = append(kinds, a.Kind)
 	}
-	if !slices.Equal(kinds, []string{"probe", "probe", "confirming-probe", "inverse"}) {
+	if !slices.Equal(kinds, []string{"probe", "probe", "confirming-probe", "confirming-pass-probe", "inverse"}) {
 		t.Fatalf("attempts = %+v", st.Attempts)
 	}
 	if a := st.Attempts[0]; a.Train != rec.Probes[0].Train || a.Manifest != rec.Probes[0].Manifest || a.Verdict != "good" || a.Change != s.changes[0].Number {
 		t.Errorf("the first attempt = %+v", a)
 	}
-	if a := st.Attempts[3]; a.Change != s.culprit().Number || a.Verdict != "pending" {
+	if a := st.Attempts[4]; a.Change != s.culprit().Number || a.Verdict != "pending" {
 		t.Errorf("the inverse attempt = %+v", a)
 	}
 	wantKey := "union-page:line-stop:" + s.sched().Epoch + ":" + rec.ID
@@ -233,7 +233,7 @@ func TestLineStop_NoRecoveryWhileStopped(t *testing.T) { // REC-4
 	for range 5 {
 		s.tick()
 	}
-	if s.hasRecovery(stopSeq+1) || s.sched().Recovery != "" || len(s.seqsOfKind("probe")) != 3 {
+	if s.hasRecovery(stopSeq+1) || s.sched().Recovery != "" || len(s.seqsOfKind("probe")) != 4 {
 		t.Error("a recovery began while the line was stopped")
 	}
 	if got := s.audits("recovery-started"); len(got) != 1 {

@@ -268,7 +268,8 @@ type StopDetail struct {
 }
 
 // Attempt is one thing recovery tried. Kind is probe, confirming-probe (a fresh run of the failing configuration),
-// solo-probe (the culprit switch with only what it needs on), replacement or inverse.
+// confirming-pass-probe (a fresh run of the commit at the passing bound, before an inverse), solo-probe (the culprit switch
+// with only what it needs on), replacement or inverse.
 type Attempt struct {
 	Kind, Train, Manifest string
 	Switches              []string

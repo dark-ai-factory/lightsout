@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,9 @@ import (
 	"github.com/elliott-davis/lightsout/internal/store"
 )
 
-// fullRecoveryRow fills every list of the recovery row to its limit with the longest strings the checks admit.
+// fullRecoveryRow fills every list of the recovery row to its limit with the longest strings the checks admit. It is the
+// inverse-shaped worst case: a passing-bound probe that is good and so carries no gates. The other worst case, a
+// source-revision row whose passing-bound probe is bad and fully gated, is built from it in the test.
 func fullRecoveryRow(idChar, textChar string) recoveryRow {
 	id := strings.Repeat(idChar, maxID)
 	text := strings.Repeat(textChar, MaxProposalText)
@@ -66,13 +69,18 @@ func fullRecoveryRow(idChar, textChar string) recoveryRow {
 		rec.Changes = append(rec.Changes, changeRow{Number: 2_000_000_000 + i, Node: id, SHA: hash, Flagged: true})
 	}
 	for i := range maxFailingChecks {
-		rec.SearchGates = append(rec.SearchGates, strings.Repeat(fmt.Sprintf("%x", i%16), 64))
+		rec.SearchGates = append(rec.SearchGates, fmt.Sprintf("%064x", i))
 	}
 	for i := range MaxProbesLimit {
-		p := probeRow{Train: train, Index: MaxSuspects, Verdict: verdictInconclusive, Manifest: "sha256:" + hash}
-		if i == 0 {
+		// Every probe but the passing-bound one is bad and names all the search gates, the longest a probe's gates can be.
+		p := probeRow{Train: train, Index: MaxSuspects, Verdict: verdictBad, Manifest: "sha256:" + hash, Gates: slices.Clone(rec.SearchGates)}
+		switch i {
+		case 0:
 			// The one confirming probe a row may have.
 			p.Role = probeConfirm
+		case 1:
+			// The one passing-bound probe a row may have: at Lo, and good, as an inverse requires.
+			p.Role, p.Index, p.Verdict, p.Gates = probeConfirmLo, MaxSuspects-1, verdictGood, nil
 		}
 		for range MaxTrainFeatures {
 			p.Switches = append(p.Switches, text)
@@ -82,6 +90,9 @@ func fullRecoveryRow(idChar, textChar string) recoveryRow {
 	return rec
 }
 
+// GateDigestForTest lets the tests of package union_test compute the digest a probe records.
+func GateDigestForTest(g contract.GateRef) string { return gateDigest(g) }
+
 func forgeRepo(s string) forge.RepoID { return forge.RepoID(s) }
 
 // TestRecoveryRow_FullRowFitsAPayload fills every list of the recovery row to its limit with the longest strings the
@@ -89,25 +100,37 @@ func forgeRepo(s string) forge.RepoID { return forge.RepoID(s) }
 func TestRecoveryRow_FullRowFitsAPayload(t *testing.T) { // REC-1, REC-2
 	t.Parallel()
 	rec := fullRecoveryRow("n", "k")
+	// The other worst case: no inverse, and a bad passing-bound probe that carries every search gate.
+	alt := fullRecoveryRow("n", "k")
+	alt.Method, alt.Inverse, alt.InverseHistory = methodSourceRevision, nil, nil
+	alt.Probes[1].Verdict = verdictBad
+	alt.Probes[1].Gates = slices.Clone(alt.SearchGates)
+	repo := strings.Repeat("r", 256)
+	s := &Service{}
+	for name, shape := range map[string]recoveryRow{"inverse": rec, "non-inverse": alt} {
+		raw, err := json.Marshal(shape)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("a full %s recovery row is %d bytes of %d", name, len(raw), store.MaxPayloadBytes)
+		if len(raw) >= store.MaxPayloadBytes {
+			t.Fatalf("a full %s recovery row is %d bytes, over the %d limit", name, len(raw), store.MaxPayloadBytes)
+		}
+		row := store.Row{Kind: store.KindTrain, ID: recoveryRowID(forgeRepo(repo), 2_000_000_000), Repo: repo, SchemaVersion: 1, Payload: raw}
+		if err = row.Validate(); err != nil {
+			t.Errorf("a full %s recovery row does not validate: %v", name, err)
+		}
+		if _, err = s.decodeRecovery(heldRow{row: row, exists: true}, forgeRepo(repo), 2_000_000_000); err != nil {
+			t.Fatalf("a full %s row does not decode: %v", name, err)
+		}
+	}
+	// A row over any limit does not decode.
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("a full recovery row is %d bytes of %d", len(raw), store.MaxPayloadBytes)
-	if len(raw) >= store.MaxPayloadBytes {
-		t.Fatalf("a full recovery row is %d bytes, over the %d limit", len(raw), store.MaxPayloadBytes)
-	}
-	repo := strings.Repeat("r", 256)
 	row := store.Row{Kind: store.KindTrain, ID: recoveryRowID(forgeRepo(repo), 2_000_000_000), Repo: repo, SchemaVersion: 1, Payload: raw}
-	if err = row.Validate(); err != nil {
-		t.Errorf("a full recovery row does not validate: %v", err)
-	}
-	// It decodes, and a row over any limit does not.
-	s := &Service{}
 	h := heldRow{row: row, exists: true}
-	if _, err = s.decodeRecovery(h, forgeRepo(repo), 2_000_000_000); err != nil {
-		t.Fatalf("a full row does not decode: %v", err)
-	}
 	over := rec
 	over.Changes = append(over.Changes, changeRow{Number: 1, SHA: "x"})
 	if raw, err = json.Marshal(over); err != nil {
@@ -157,6 +180,8 @@ func TestRecoveryRow_KindInvariantsAreChecked(t *testing.T) { // REC-4
 		},
 		"an inverse with its change": func(r *recoveryRow) {
 			*r = smallRow(recUnflagged)
+			r.Changes, r.Hi = []changeRow{*change}, 1
+			r.SearchGates, r.Probes = []string{strings.Repeat("a", 64)}, []probeRow{badConfirmAtHi(1, 1), goodConfirmLo(0)}
 			r.Phase, r.Culprits = phaseInverse, []culpritRow{{Number: 1, Node: "I_1", Reason: reasonCulprit, Change: change}}
 		},
 	}
@@ -241,8 +266,19 @@ func searchedRow() recoveryRow {
 	return rec
 }
 
+// badConfirmAtHi is a bad confirming probe that failed the one search gate the rows of these tests carry.
+func badConfirmAtHi(seq, hi int) probeRow {
+	p := confirmProbe(seq)
+	p.Index = hi
+	return p
+}
+
+func goodConfirmLo(lo int) probeRow {
+	return probeRow{Train: trainName(forgeRepo("r"), 9), Index: lo, Verdict: verdictGood, Role: probeConfirmLo}
+}
+
 func confirmProbe(seq int) probeRow {
-	return probeRow{Train: trainName(forgeRepo("r"), seq), Index: 1, Verdict: verdictBad, Role: probeConfirm}
+	return probeRow{Train: trainName(forgeRepo("r"), seq), Index: 1, Verdict: verdictBad, Role: probeConfirm, Gates: []string{strings.Repeat("a", 64)}}
 }
 
 func TestRecoveryRow_SearchGatesOverLimitIsCorrupt(t *testing.T) { // REC-1, REC-2
@@ -404,7 +440,7 @@ func TestRecoveryRow_PendingConfirmWithNoTrainRunningIsCorrupt(t *testing.T) { /
 	t.Parallel()
 	rec := searchedRow()
 	p := confirmProbe(5)
-	p.Verdict = verdictPending
+	p.Verdict, p.Gates = verdictPending, nil
 	rec.Probes = append(rec.Probes, p)
 	if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("a pending confirming probe with no current train = %v, want ErrCorrupt", err)
@@ -460,6 +496,7 @@ func TestStopReasons_EveryReasonIsListed(t *testing.T) { // REC-4
 		reasonChangesInconsistent, reasonInverseUnavailable, reasonInverseTimeout, reasonInverseConflictCap,
 		reasonInverseVerifyFailed, reasonInverseClosed, reasonInverseUnverified, reasonTrainRowDamaged, reasonRecoveryRowDamaged,
 		reasonScheduleRewound, reasonScheduleDamaged, reasonPolicyChanged, reasonFailureNotReproduced, reasonProbeUnrelatedFailure,
+		reasonLoNotReproduced,
 	} {
 		if !stopReasonOK(reason) {
 			t.Errorf("the stop reason %q is not in stopReasons", reason)
@@ -486,5 +523,203 @@ func TestRecoveryRow_BystandersAreChecked(t *testing.T) { // REC-4
 	rec.Bystanders = []string{"n1", "n2"}
 	if err := decodeRow(t, rec); err != nil {
 		t.Errorf("sorted distinct bystanders: %v", err)
+	}
+}
+
+// passBoundRow is an unflagged row at the end of its search with every probe the inverse path runs: a good probe at Lo, a
+// bad one at Hi, the bad confirming probe at Hi and the good passing-bound probe at Lo. It decodes.
+func passBoundRow() recoveryRow {
+	rec := smallRow(recUnflagged)
+	gate := strings.Repeat("a", 64)
+	rec.Changes = []changeRow{{Number: 1, Node: "I_1", SHA: strings.Repeat("a", 40)}, {Number: 2, Node: "I_2", SHA: strings.Repeat("b", 40)}}
+	rec.Lo, rec.Hi = 1, 2
+	rec.SearchGates = []string{gate}
+	train := func(n int) string { return trainName(forgeRepo("r"), n) }
+	rec.Probes = []probeRow{
+		{Train: train(4), Index: 1, Verdict: verdictGood},
+		{Train: train(5), Index: 2, Verdict: verdictBad, Gates: []string{gate}},
+		{Train: train(6), Index: 2, Verdict: verdictBad, Role: probeConfirm, Gates: []string{gate}},
+		{Train: train(7), Index: 1, Verdict: verdictGood, Role: probeConfirmLo},
+	}
+	return rec
+}
+
+func TestRecoveryRow_PassBoundAndGatesInvariants(t *testing.T) { // REC-1, REC-2
+	t.Parallel()
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	other := trainName(forgeRepo("r"), 99)
+	const (
+		confirm   = 2
+		confirmLo = 3
+	)
+	tests := map[string]struct {
+		edit func(*recoveryRow)
+		want string
+	}{
+		"confirm-lo off Lo":                   {func(r *recoveryRow) { r.Probes[confirmLo].Index = 2 }, "passing-bound"},
+		"confirm-lo with Hi-Lo of 0":          {func(r *recoveryRow) { r.Lo, r.Probes[confirmLo].Index = 2, 2 }, "passing-bound"},
+		"confirm-lo with Hi-Lo of 2":          {func(r *recoveryRow) { r.Lo, r.Probes[0].Index, r.Probes[confirmLo].Index = 0, 0, 0 }, "final bound"},
+		"confirm-lo on a switched row":        {switchedPassBound, "not unflagged"},
+		"two confirm-lo":                      {func(r *recoveryRow) { r.Probes = append(r.Probes, r.Probes[confirmLo]) }, "twice"},
+		"confirm-lo with no bad confirm":      {func(r *recoveryRow) { r.Probes = slices.Delete(r.Probes, confirm, confirm+1) }, "no bad confirming"},
+		"confirm-lo with a good confirm":      {func(r *recoveryRow) { r.Probes[confirm].Verdict, r.Probes[confirm].Gates = verdictGood, nil }, "no bad confirming"},
+		"pending confirm-lo, no current":      {func(r *recoveryRow) { r.Probes[confirmLo].Verdict = verdictPending }, "not the train running"},
+		"pending confirm-lo, another current": {func(r *recoveryRow) { r.Probes[confirmLo].Verdict, r.Current = verdictPending, other }, "not the train running"},
+		"pending confirm, no current":         {pendingConfirm(""), "not the train running"},
+		"pending confirm, another current":    {pendingConfirm(other), "not the train running"},
+		"gates on a good probe":               {func(r *recoveryRow) { r.Probes[0].Gates = []string{a} }, "probe gates"},
+		"gates not in the search gates":       {func(r *recoveryRow) { r.Probes[1].Gates = []string{b} }, "probe gates"},
+		"gates unsorted":                      {func(r *recoveryRow) { r.SearchGates, r.Probes[1].Gates = []string{a, b}, []string{b, a} }, "probe gates"},
+		"gates duplicated":                    {func(r *recoveryRow) { r.Probes[1].Gates = []string{a, a} }, "probe gates"},
+		"gates not 64 hex":                    {func(r *recoveryRow) { r.SearchGates, r.Probes[1].Gates = []string{"xyz"}, []string{"xyz"} }, "search gates"},
+		"gates in capitals": {func(r *recoveryRow) {
+			r.SearchGates, r.Probes[1].Gates = []string{strings.Repeat("A", 64)}, []string{strings.Repeat("A", 64)}
+		}, "search gates"},
+		"65 gates":                               {tooManyGates, "gates"},
+		"a bad confirm with empty gates":         {func(r *recoveryRow) { r.Probes[confirm].Gates = nil }, "did not fail the gates"},
+		"a bad confirm that shares no gate":      {nonOverlappingConfirm, "did not fail the gates"},
+		"a bad confirm and a legacy bad search":  {func(r *recoveryRow) { r.Probes[1].Gates = nil }, "did not fail the gates"},
+		"a confirm-lo with gates on a good pass": {func(r *recoveryRow) { r.Probes[confirmLo].Gates = []string{a} }, "probe gates"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rec := passBoundRow()
+			tc.edit(&rec)
+			err := decodeRow(t, rec)
+			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("decode = %v, want ErrCorrupt mentioning %q", err, tc.want)
+			}
+		})
+	}
+	t.Run("a row with every probe decodes", func(t *testing.T) {
+		t.Parallel()
+		if err := decodeRow(t, passBoundRow()); err != nil {
+			t.Errorf("decode = %v", err)
+		}
+	})
+	t.Run("a pending confirm-lo that is the train running decodes", func(t *testing.T) {
+		t.Parallel()
+		rec := passBoundRow()
+		rec.Probes[confirmLo].Verdict, rec.Current = verdictPending, rec.Probes[confirmLo].Train
+		if err := decodeRow(t, rec); err != nil {
+			t.Errorf("decode = %v", err)
+		}
+	})
+	t.Run("a bad confirm at the head matches the failed train's gates", func(t *testing.T) {
+		t.Parallel()
+		// Hi never moved: there is no bad search probe, and the failed train's search gates are the reference.
+		rec := passBoundRow()
+		rec.Probes = slices.Delete(rec.Probes, 1, 2)
+		rec.Probes[1].Gates = []string{a}
+		if err := decodeRow(t, rec); err != nil {
+			t.Errorf("decode = %v", err)
+		}
+	})
+}
+
+func switchedPassBound(r *recoveryRow) {
+	r.Kind = recSwitched
+	r.Changes = nil
+	r.Features = []trainFeature{{Node: "n1", Number: 1, RunID: "r1", SwitchKey: "k1"}, {Node: "n2", Number: 2, RunID: "r2", SwitchKey: "k2"}}
+	r.Order = []string{"n1", "n2"}
+}
+
+func pendingConfirm(current string) func(*recoveryRow) {
+	return func(r *recoveryRow) {
+		r.Probes = slices.Delete(r.Probes, 3, 4)
+		r.Probes[2].Verdict, r.Probes[2].Gates, r.Current = verdictPending, nil, current
+	}
+}
+
+func tooManyGates(r *recoveryRow) {
+	r.SearchGates = nil
+	for i := range maxFailingChecks + 1 {
+		r.SearchGates = append(r.SearchGates, fmt.Sprintf("%064x", i))
+	}
+	r.Probes[1].Gates = slices.Clone(r.SearchGates)
+}
+
+func nonOverlappingConfirm(r *recoveryRow) {
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	r.SearchGates = []string{a, b}
+	r.Probes[1].Gates = []string{a}
+	r.Probes[2].Gates = []string{b}
+}
+
+// An unflagged row at the inverse with no good passing-bound probe at Lo is corrupt: only intendInverse writes the
+// inverse fields, and it runs after one (REC-2, P4).
+func TestRecoveryRow_InverseWithoutConfirmedPassingBoundIsCorrupt(t *testing.T) { // REC-2, P4
+	t.Parallel()
+	change := changeRow{Number: 1, Node: "I_1", SHA: strings.Repeat("a", 40)}
+	row := func(probes ...probeRow) recoveryRow {
+		r := smallRow(recUnflagged)
+		r.Changes, r.Hi, r.SearchGates = []changeRow{change}, 1, []string{strings.Repeat("a", 64)}
+		r.Probes = append([]probeRow{badConfirmAtHi(1, 1)}, probes...)
+		r.Phase, r.Culprits = phaseInverse, []culpritRow{{Number: 1, Node: "I_1", Reason: reasonCulprit, Change: &change}}
+		r.Inverse = &inverseRow{Attempt: 1, State: string(InverseConflict), Unsubmitted: true}
+		return r
+	}
+	lo := func(verdict string) probeRow {
+		p := goodConfirmLo(0)
+		p.Verdict = verdict
+		if verdict == verdictBad {
+			p.Gates = []string{strings.Repeat("a", 64)}
+		}
+		return p
+	}
+	if err := decodeRow(t, row(lo(verdictGood))); err != nil {
+		t.Fatalf("a row with a good passing-bound probe = %v", err)
+	}
+	pending := lo(verdictPending)
+	pendingRow := row(pending)
+	pendingRow.Current = pending.Train
+	for name, rec := range map[string]recoveryRow{
+		"no passing-bound probe": row(),
+		"a bad one":              row(lo(verdictBad)),
+		"an inconclusive one":    row(lo(verdictInconclusive)),
+		"a pending one":          pendingRow,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := decodeRow(t, rec); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "confirmed passing bound") {
+				t.Errorf("decode = %v, want ErrCorrupt about the passing bound", err)
+			}
+		})
+	}
+	// Each of the three markers of the inverse (the inverse phase, the inverse method and an inverse record) is enough
+	// on its own, so each is tried without the others, next to a good passing-bound probe that must decode: only the
+	// missing probe is what refuses the row.
+	plain := func() recoveryRow {
+		r := smallRow(recUnflagged)
+		r.Changes, r.Hi, r.SearchGates = []changeRow{change}, 1, []string{strings.Repeat("a", 64)}
+		r.Probes = []probeRow{badConfirmAtHi(1, 1)}
+		r.Culprits = []culpritRow{{Number: 1, Node: "I_1", Reason: reasonCulprit, Change: &change}}
+		return r
+	}
+	markers := map[string]func(*recoveryRow){
+		"the inverse phase alone": func(r *recoveryRow) { r.Phase = phaseInverse },
+		"the replacing phase with an inverse record": func(r *recoveryRow) {
+			r.Phase, r.Replacement = phaseReplacing, trainName(forgeRepo("r"), 4)
+			r.Inverse = &inverseRow{Attempt: 1, State: string(InverseMerged)}
+		},
+		"the recovered phase with the inverse method": func(r *recoveryRow) { r.Phase, r.Method = phaseRecovered, methodInverse },
+		"the stopped phase with the inverse method":   func(r *recoveryRow) { r.Phase, r.Method = phaseStopped, methodInverse },
+	}
+	for name, mark := range markers {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			with := plain()
+			mark(&with)
+			with.Probes = append(with.Probes, goodConfirmLo(0))
+			if err := decodeRow(t, with); err != nil {
+				t.Fatalf("with a good passing-bound probe = %v", err)
+			}
+			without := plain()
+			mark(&without)
+			if err := decodeRow(t, without); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "confirmed passing bound") {
+				t.Errorf("decode = %v, want ErrCorrupt about the passing bound", err)
+			}
+		})
 	}
 }

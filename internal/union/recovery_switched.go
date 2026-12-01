@@ -302,9 +302,17 @@ func (r *reread) recoverSwitched(ctx context.Context, rec *recoveryRow) error {
 	return r.switchedReplacement(ctx, rec)
 }
 
+// boundOf is the bound a probe of the role sits at: Lo for the passing-bound confirmation, Hi for the others.
+func boundOf(rec *recoveryRow, role string) int {
+	if role == probeConfirmLo {
+		return rec.Lo
+	}
+	return rec.Hi
+}
+
 // probeVerdict is the verdict of the probe with the role at the final bound, or "" when there is none.
 func probeVerdict(rec *recoveryRow, role string) string {
-	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool { return p.Role == role && p.Index == rec.Hi }); i >= 0 {
+	if i := slices.IndexFunc(rec.Probes, func(p probeRow) bool { return p.Role == role && p.Index == boundOf(rec, role) }); i >= 0 {
 		return rec.Probes[i].Verdict
 	}
 	return ""
@@ -312,7 +320,7 @@ func probeVerdict(rec *recoveryRow, role string) string {
 
 // hasProbe reports whether the row records a probe with the role, at the final bound.
 func hasProbe(rec *recoveryRow, role string) bool {
-	return slices.ContainsFunc(rec.Probes, func(p probeRow) bool { return p.Role == role && p.Index == rec.Hi })
+	return slices.ContainsFunc(rec.Probes, func(p probeRow) bool { return p.Role == role && p.Index == boundOf(rec, role) })
 }
 
 // soloVerdict is the verdict of the solo probe, or "" when there is none.

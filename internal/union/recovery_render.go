@@ -90,6 +90,9 @@ func renderChangeEjected(rec *recoveryRow, c changeRow, probe, replacement *trai
 	} else {
 		w.linef("- confirming probe: none recorded")
 	}
+	if id := passTrain(rec); id != "" {
+		w.linef("- passing bound confirmed: train %s", code(id, 200))
+	}
 	w.linef("- replacement train: %s, exact manifest %s, qualified", code(replacement.ID, 200), code(replacement.Legs["exact"], idLimit))
 	w.linef("- replacement candidate: %s, artifact %s", code(replacement.Candidate.SHA, 80), code(replacement.Candidate.Artifact, 80))
 	if rec.Method == methodInverse && rec.Inverse != nil {

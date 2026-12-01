@@ -47,10 +47,14 @@ const (
 	reasonRecoveryRowDamaged         = "recovery-row-damaged"
 	reasonScheduleRewound            = "schedule-rewound"
 	reasonScheduleDamaged            = "schedule-damaged"
-	// reasonFailureNotReproduced: the confirming run of the configuration at the final bound passed, so the bad result
-	// that set that bound (the failed train's own, or a search probe's) did not reproduce and nothing is blamed
-	// (REC-1, REC-2).
+	// reasonFailureNotReproduced: the confirming run of the configuration at the final bound passed, or failed only
+	// search gates the bad run at Hi did not fail, so the bad result that set that bound (the failed train's own, or a
+	// search probe's) did not reproduce and nothing is blamed (REC-1, REC-2).
 	reasonFailureNotReproduced = "failure-not-reproduced"
+	// reasonLoNotReproduced: with Lo > 0, the fresh run of the commit at the passing bound Lo failed a search gate, so
+	// the single pass that set Lo did not reproduce, and nothing is reverted. At the base (Lo == 0) a bad passing-bound
+	// probe stops with eligible-base-fails instead, as a bad base search probe does (REC-2, P4).
+	reasonLoNotReproduced = "pass-not-reproduced"
 	// reasonProbeUnrelatedFailure: a probe failed only gates the failed train did not fail, so it says nothing about the
 	// search (REC-1, REC-2).
 	reasonProbeUnrelatedFailure = "probe-unrelated-failure"
@@ -65,6 +69,7 @@ var stopReasons = []string{
 	reasonChangesInconsistent, reasonInverseUnavailable, reasonInverseTimeout, reasonInverseConflictCap,
 	reasonInverseVerifyFailed, reasonInverseClosed, reasonInverseUnverified, reasonTrainRowDamaged, reasonRecoveryRowDamaged,
 	reasonScheduleRewound, reasonScheduleDamaged, reasonPolicyChanged, reasonFailureNotReproduced, reasonProbeUnrelatedFailure,
+	reasonLoNotReproduced,
 }
 
 func stopReasonOK(s string) bool { return slices.Contains(stopReasons, s) }
@@ -372,6 +377,8 @@ func (r *reread) attemptsOf(ctx context.Context, rec *recoveryRow) ([]Attempt, e
 			kind = "confirming-probe"
 		case probeSolo:
 			kind = "solo-probe"
+		case probeConfirmLo:
+			kind = "confirming-pass-probe"
 		}
 		a := Attempt{Kind: kind, Train: p.Train, Manifest: p.Manifest, Switches: slices.Clone(p.Switches), Verdict: p.Verdict}
 		if rec.Kind == recUnflagged && p.Index >= 1 && p.Index <= len(rec.Changes) {

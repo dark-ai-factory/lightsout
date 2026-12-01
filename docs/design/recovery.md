@@ -57,8 +57,12 @@ build (unflagged), but:
   solo probe (REC-1, below), whose refusal is an answer.
 - A probe has a **role**. The search probes have none. A **confirming probe** (`confirm`) is a fresh run of the configuration (or commit) at the
   final `Hi`, and a **solo probe** (`solo`, switched only) is the isolation of the culprit. Both are recorded with `Index == Hi` and never move
-  the bounds. On the page their attempts are `confirming-probe` and `solo-probe`; a search probe is `probe`.
-- Every probe row counts toward `MaxProbes`: the search, the confirming and the solo probe alike.
+  the bounds. The **passing-bound probe** (`confirm-lo`, unflagged rows only) is a fresh run of the commit at the final `Lo` before an inverse
+  (REC-2, below): it is recorded with `Index == Lo` and `Hi - Lo == 1`, at most one per row, and only after a bad confirming probe. On the page
+  their attempts are `confirming-probe`, `solo-probe` and `confirming-pass-probe`; a search probe is `probe`.
+- Every probe row counts toward `MaxProbes`: the search, the confirming, the passing-bound and the solo probe alike.
+- A **bad** probe records `probes[].gates`: the sorted, distinct digests of the search gates it definitely failed (at most 64, every one in
+  `search_gates`). A probe that is not bad has none.
 
 **Blame needs two failed runs of the same configuration.** When the search ends (`Hi - Lo == 1`) nothing is blamed yet: a **fresh confirming
 probe** of the configuration at `Hi` runs first, even when a search probe at `Hi` was bad (and for `Hi = |S|`, or the failed head commit, it is
@@ -66,9 +70,18 @@ the failed train's own configuration run again). A confirming probe that is `goo
 or a search probe's) did not reproduce, so the cause of the failed train's failure is unknown, and nothing is ejected, reverted or labelled, and the failed train's features are carried as for any stop. A bad one is the
 second failed run, and only then does the recovery act. A confirming probe that is inconclusive stops as any probe does.
 
+**The confirming probe must fail a gate the bad run at `Hi` failed.** A confirming probe that fails search gates counts as bad only when it
+shares at least one of them with the reference: the gates (`probes[].gates`) of the bad search probe at `Hi`, or, when `Hi` never moved and there is
+no such probe, the failed train's own `search_gates` (so at the head every search-gate hit matches by design). Two different search gates that
+failed once each reproduced neither, so the confirming probe is inconclusive and the line stops, `failure-not-reproduced` (P4). A bad confirming
+probe in a stored row that has no gates, or none that overlap the reference, is a damaged row (`recovery-row-damaged`), and a legacy bad search
+probe with no gates matches nothing, so such a row fails closed.
+
 **Executor constraint (WI-26b).** A confirming probe is a **fresh run** with job keys that differ from the failed train's and from every other
 train's (the key carries the train and the epoch). The executor must dispatch it and read its result, and must never answer it from a cached
-result for the same manifest ID, or the two runs would be one run read twice and the confirmation would prove nothing.
+result for the same manifest ID, or the two runs would be one run read twice and the confirmation would prove nothing. This covers the
+passing-bound probe (`confirm-lo`) too: it runs the same manifest as the good search probe at `Lo`, so the executor must dispatch it fresh and never
+answer it from that probe's cached result for the same manifest ID.
 
 A **replacement** is a train with `Kind` replacement: the failed train's features minus the culprits, on a candidate and exact
 configuration the recovery chose, judged as a normal train (all four legs). If it qualifies it is **settled as a normal train**, sets
@@ -170,12 +183,26 @@ contains it and the base does not (`changes-inconsistent`); a change that cannot
 runs at index `Hi`: for `Hi == n` it is the failed train's own candidate and artifact, run again (never asked for from `TrainCandidate`), else
 a fresh request for `C_Hi`'s build, pinned to that commit (a candidate whose SHA is not `C_Hi`, or no build, stops with `probe-artifact-missing`).
 The scheduler does not compare that artifact with the search probe's, so the Candidates adapter (WI-26b) must return the same artifact for the same commit. A good one stops the line, `failure-not-reproduced`; only a bad one goes on. With a
-single change there is no search probe, and the confirmation is the only probe.
+single change there is no search probe, and the confirmation is the only probe. The confirmation must also share a search gate with the bad run at
+`Hi` (see "Probes and replacements").
 
 **Source revision** (preferred): `TrainCandidate{Contains: the failed train's, Excludes: [culprit]}`; the ancestry must prove it contains
 every commit and excludes the culprit, and that it is the failed commit or an ancestor of it (so it carries nothing the failed train never had),
 else it is refused and never used. The replacement carries the failed train's features and its
 proposal if it ran one (method `source-revision`).
+
+**Passing bound re-run before an inverse** (REC-2, P4). This is a provisional, conservative choice pending the owner's ruling on #239: removing it would let an inverse rest on one passing run. An inverse lands on the default branch before any replacement is judged, so the single
+pass that set `Lo` must reproduce too. When `sourceRevision` gives no build, a **passing-bound probe** (`confirm-lo`) runs first: a fresh run of the
+release defaults of the commit at `Lo` (the base commit when `Lo == 0`), on its pinned build asked for with `TrainCandidate{At: sha}` exactly as every
+search probe is. Its outcomes: good records it, and the inverse is submitted; a definite failure of a search gate stops the line,
+`pass-not-reproduced` (the pass did not reproduce, nothing is reverted, no culprit is kept), except at the base (`Lo == 0`), where it stops with
+`eligible-base-fails`, as a bad base search probe does; inconclusive or a failure of only other gates stop as
+any probe does (`probe-inconclusive`, `probe-unrelated-failure`); `MaxProbes` used up stops with `probe-cap`; no build, a build of another commit or a
+malformed digest at that commit stops with `probe-artifact-missing`. It runs only when `sourceRevision` gives no build; the switched and
+source-revision paths do not run it, and rest on one pass at `Lo` plus a qualifying replacement. Once the probe is recorded the recovery is committed to the
+inverse: the source revision is not asked again, and a stored row whose passing-bound probe is neither good nor pending is damaged
+(`recovery-row-damaged`). Culprits are re-derived on every pass until a method is committed, so one left by a replacement that could not start
+never stays on a row stopped later. The receipt and the audit of the ejected change cite the probe (`pass_probe`, "passing bound confirmed").
 
 **Inverse** (REC-3), when there is no such build: with `Inverses` nil the line stops (`inverse-unavailable`). The re-read
 that decides to use an inverse only records the decision (method `inverse`, phase `inverse`, attempt 1 marked `unsubmitted`) and wakes; the next
@@ -223,8 +250,8 @@ with no change records number 0 and an empty commit), and nothing is owed or lab
 
 | Row | Limit |
 | --- | --- |
-| `rec:<repohex>:<seq>` (recovery) | features <= 64, contains <= 64 + 256, expand merges <= 256, failing checks <= 64 (<= 128 bytes), search gates <= 64 (64 lowercase hex digits each, the digests of the gate keys: a train that fails more than 64 distinct gates on the searched leg stops with `target-too-large` and is never truncated), target, resolved and replace-base values <= 256 each, dependencies <= 64, order <= 64, changes <= `MaxSuspects` (128), probes <= 32, culprits <= 64, inverse history <= 8. Worst case 537,161 bytes of the 1 MiB (`TestRecoveryRow_FullRowFitsAPayload`). |
-| schedule row | adds `Recovery`, `Stop` (with its failing checks, <= 64, and the last resume's inputs), `LastEligible`, `Epoch`, `Owed` (<= `MaxOwed` = 4); worst case 954,493 bytes (`TestScheduleRow_FullRowFitsAPayload`). |
+| `rec:<repohex>:<seq>` (recovery) | features <= 64, contains <= 64 + 256, expand merges <= 256, failing checks <= 64 (<= 128 bytes), search gates <= 64 (64 lowercase hex digits each, the digests of the gate keys: a train that fails more than 64 distinct gates on the searched leg stops with `target-too-large` and is never truncated), target, resolved and replace-base values <= 256 each, dependencies <= 64, order <= 64, changes <= `MaxSuspects` (128), probes <= 32 (each bad probe with up to 64 `gates`), culprits <= 64, inverse history <= 8. Worst case 677,997 bytes of the 1 MiB (a non-inverse row with a bad, fully gated passing-bound probe; the inverse-shaped worst case is 674,435) (`TestRecoveryRow_FullRowFitsAPayload`). |
+| schedule row | adds `Recovery`, `Stop` (with its failing checks, <= 64, and the last resume's inputs), `LastEligible`, `Epoch`, `Owed` (<= `MaxOwed` = 4); worst case 954,531 bytes (`TestScheduleRow_FullRowFitsAPayload`). |
 | train row | adds `Kind`, `Recovery`, `Ejects` (<= 64), `RecoveryStarted`, `Epoch`; every new field is omitted when empty. |
 | feature row | adds `Ejected`. |
 
@@ -275,11 +302,11 @@ reasons are fixed codes:
 `no-eligible-manifest`, `changes-unavailable`, `too-many-changes`, `no-suspect-change`, `eligible-base-fails`, `unattributed-change`,
 `flagged-change-fails-release-defaults`, `changes-inconsistent`, `inverse-unavailable`, `inverse-timeout`, `inverse-conflict-cap`,
 `inverse-verify-failed`, `inverse-closed`, `inverse-unverified`, `policy-changed`, `train-row-damaged`, `recovery-row-damaged`,
-`schedule-rewound`, `schedule-damaged`, `failure-not-reproduced`, `probe-unrelated-failure`.
+`schedule-rewound`, `schedule-damaged`, `failure-not-reproduced`, `probe-unrelated-failure`, `pass-not-reproduced`.
 
 **Two phases.** The owner is told by a *later* re-read, so the stop is committed first. At the start of a re-read, a stop that is not `Paged` is
 announced behind the halt rule: a page (key above, `ReasonLineStop`, with a `StopDetail` of public IDs and fixed codes only: the failed
-train, the reason, the last eligible manifest, the failing check IDs stored on the stop and every attempt (kind `probe`, `confirming-probe`, `solo-probe`, `replacement` or `inverse`): each probe with its manifest and switches,
+train, the reason, the last eligible manifest, the failing check IDs stored on the stop and every attempt (kind `probe`, `confirming-probe`, `confirming-pass-probe`, `solo-probe`, `replacement` or `inverse`): each probe with its manifest and switches,
 the replacement with its exact manifest and verdict, and each inverse attempt with its change number, pull request and state) and a receipt (marker of the failed train, event `line-stop`) on each issue of the failed train; then
 `Paged` is set and `line-stop-paged` appended. Any error returns the error with `Paged` false, so the loop retries with the same keys.
 
@@ -356,6 +383,9 @@ receipt). Nothing else clears it. `Service.LineStop` reports it.
 - **A failure is blamed only when it reproduces** (REC-1, REC-2, P4): a flaky failure of the failed train, or of one search probe, used to eject
   an innocent feature or revert an innocent change. The confirming probe, the gate-key match of probes and the honest outcomes above came
   from that defect (WI-27a).
+- **The passing bound is re-run before an inverse** (REC-2, P4): the inverse path runs a fresh probe of the commit at `Lo`
+  (`confirm-lo`) before it submits anything, and a pass that does not reproduce stops the line (`pass-not-reproduced`). `confirm-lo` is a
+  provisional, conservative choice pending the owner's ruling on #239 (WI-27ad): removing it would let an inverse rest on one passing run.
 
 ## Rollback
 
@@ -371,6 +401,18 @@ that recovery up, so the rollback fails closed. **Rolling back from WI-27a to WI
 that has searched carries `search_gates`. Once no recovery row with these fields exists (every recovery is recovered or stopped and the line is
 clear), rolling back is safe. Only a pre-WI-27a row that still has a probe to judge fails closed; a row already in the inverse or replacing phase at the upgrade finishes on WI-27 semantics, where blame rested on one failed run. No deployment runs `union.Service` before WI-26b, so no such row exists in practice.
 
+WI-27ad adds `probes[].gates`, the probe role `confirm-lo`, the overlap invariant on bad confirming probes and the stop reason
+`pass-not-reproduced`. A WI-27a binary reads a recovery row with any of them as `recovery-row-damaged`, and **rebuilds** a schedule whose stop has
+the new reason (it is not one it knows), losing the queue, so **rolling back to WI-27a while either exists is unsupported**. From WI-27ad on, a
+stop reason that is well formed but that the binary does not know fails closed and is never overwritten, as an unknown field or version does
+(REC-4, `TestSchedule_UnknownStopReasonFailsClosed`). No deployment runs `union.Service` before WI-26b.
+
+Forward upgrade: a recovery row written before WI-27ad that has a bad confirming probe (which never has gates) or an inverse phase or method
+decodes as `recovery-row-damaged` in every phase, and an inverse row must carry a good `confirm-lo` at `Lo`. Consequences: an inverse or replacing
+row stops and leaves an already-submitted inverse as it is. An owed recovered row is audited `ejection-announcement-lost`, and its receipt and
+label are never posted. An unpaged stopped row pages with no attempts. This supersedes WI-27a's rule that post-probe rows finish on WI-27
+semantics, and it is accepted because no deployment runs `union.Service` before WI-26b.
+
 ## Residuals and owners
 
 - Production adapters for `Changes`, `Inverses`, `At` and `Excludes` (a customer-CI-aware `Candidates`): **WI-26b**.
@@ -380,12 +422,15 @@ clear), rolling back is safe. Only a pre-WI-27a row that still has a probe to ju
 - A `Changes` list that leaves a commit out (the chain is proved, completeness is not); WI-26b.
 - The scheduler-side lookup of an inverse's Verify verdict (`VerifyRun`); WI-26b.
 - MET-3 and MET-8 (recovery metrics) and drill tagging of probes.
-- **A flaky pass at `Lo` can still shift blame**: a search probe that passes by luck moves `Lo` up, the confirmation at `Hi` is bad, and the
-  wrong change or feature is blamed. On the switched path, the replacement then fails and the line stops (`replacement-failed`), and nothing is
-  ejected. On the unflagged path with no source-revision build, an inverse of the wrongly blamed change is submitted and may merge into the
-  default branch before the replacement is judged. The replacement then fails (the real cause is still in) and the line stops. If the
-  replacement also passes by luck, the innocent change is recorded as ejected. A confirming run at `Lo` (or requiring a source-revision replacement to qualify before any inverse is submitted) is a WI-27a follow-up (`flaky-lo-inverse-innocent`).
+- **A flaky pass at `Lo` still shifts blame, less often.** The inverse path now needs two passing runs at `Lo`, so a culprit at `Lo` that passes with
+  probability p still shifts blame about p times as often as before (the pass must reproduce). The switched and source-revision paths rest on one
+  pass at `Lo` plus a qualifying replacement.
+- **The gate overlap rule can stop the line on a real culprit** that fails different search gates on each run (`failure-not-reproduced`). That fails closed.
+- **The `MaxProbes` floor** (WI-26b checklist, #164) must count the base probe, `log2(MaxSuspects)` search probes, the confirming probe and the
+  passing-bound probe.
 - The unflagged confirming probe below the head is not checked to run the search probe's artifact; WI-26b (follow-up `unflagged-confirm-same-artifact`).
+  The same gap covers `confirm-lo`: its build is not compared with the artifact whose pass set `Lo` (`rec.Base.Candidate` when `Lo == 0`, else the
+  candidate of the train of the `Lo` search probe).
 - **The interaction partner is not identified.** `culprit-with-earlier` (and `culprit-unisolated`, which says even less) says the failure needs earlier features, not which. A feature that
   repeatedly breaks another may be the one ejected each time.
 - **Off-side requirements of a feature being on, and requirements through non-feature switches, are not in the order.** The candidate refuses

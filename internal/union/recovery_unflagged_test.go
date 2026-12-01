@@ -44,7 +44,13 @@ var errNoBuild = errors.New("no build")
 // train's CI is the scene's: a build in bad fails the unit gate, whatever the switches.
 func newScene(t *testing.T, mut func(*scene)) *scene {
 	t.Helper()
-	r := newRig(t)
+	return newSceneWith(t, nil, mut)
+}
+
+// newSceneWith is [newScene] with a change to the service's configuration.
+func newSceneWith(t *testing.T, cfg func(*union.Config), mut func(*scene)) *scene {
+	t.Helper()
+	r := newRigWith(t, rigOpts{cfg: cfg})
 	s := &scene{rig: r, failedSHA: sha(6), bad: map[string]bool{sha(5): true, sha(6): true}, built: map[string]string{}}
 	d := r.newFeature("d", "featA")
 	r.pass(d, "run-d")
