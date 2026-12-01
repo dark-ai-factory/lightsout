@@ -734,36 +734,170 @@ func clipText(s string, n int) string {
 }
 
 // phasesHold checks the both-phases rule (PIP-9): a contract-phase change is assigned to a train strictly later than
-// the qualified expand train, so no train holds both. An assignment for this train whose expand train is not strictly
-// earlier and qualified aborts it. The expand train is found in the index of finished trains, or, when the index no
-// longer reaches it, by reading its train row: an evicted train is not a both-phases abort.
+// the qualified expand train, so no train holds both. The train's durable assignment index and the assign rows it
+// lists are authoritative; the schedule's capped list is only a cross-check, so an assignment that left the cache is
+// still rechecked. The expand train must be a qualified train of the queue's own work whose exact manifest is the
+// expand row's, as [Service.existing] requires. Damage or any disagreement aborts this train, not the repo: the
+// caller pages it (both-phases), the line does not stop, and the next train starts once its inputs change, as after
+// any abort. This detects damage and lost writes, not an actor who can rewrite the assign, expand and index rows
+// together. A lost index row is detected only while the schedule cache still holds one of the train's assignments;
+// once the cache is evicted or rebuilt, a missing index row reads as no assignments and the recheck passes.
 func (r *reread) phasesHold(ctx context.Context, t *trainRow) (bool, error) {
+	r.tassignSeq, r.tassignHeld, r.tassignRead = 0, heldRow{}, false
 	if t.Kind != "" {
 		// An assignment never holds a probe or a replacement (see [Service.existing]): the change is assigned again.
 		return true, nil
 	}
-	for _, a := range r.sched.ContractAssignments {
-		if a.Train != t.ID {
-			continue
+	var reason, change string
+	err := r.s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		var terr error
+		reason, change, terr = r.gatherPhases(ctx, tx, t)
+		return terr
+	})
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("recheck both phases: %w", err)
+	case reason != "":
+		attrs := []any{"train_seq", t.Seq, "reason", reason}
+		if validID(change) {
+			attrs = append(attrs, "change", change)
 		}
-		seq, ok := seqOf(r.repo, a.ExpandTrain)
-		if !ok || seq >= t.Seq {
-			return false, nil
-		}
-		var verdict string
-		if i := r.sched.finishedIndex(a.ExpandTrain); i >= 0 {
-			verdict = r.sched.Finished[i].Verdict
-		} else {
-			var err error
-			if verdict, err = r.s.stateOf(ctx, r.repo, seq); err != nil {
-				return false, fmt.Errorf("read an expand train: %w", err)
-			}
-		}
-		if verdict != stateQualified {
-			return false, nil
-		}
+		r.s.cfg.Logger.WarnContext(ctx, "union_assignment_damaged", attrs...)
+		return false, nil
 	}
 	return true, nil
+}
+
+// gatherPhases is the evidence of phasesHold in one transaction. A transient error is returned; damage (anything that
+// wraps [ErrCorrupt]) and a failed check are reported as a fixed reason code and the change involved, so the closure
+// can run again with fresh memos. An empty reason means the assignments hold.
+func (r *reread) gatherPhases(ctx context.Context, tx store.Txn, t *trainRow) (reason, change string, err error) {
+	idx, held, found, err := r.s.readTrainAssignRow(ctx, tx, r.repo, t.Seq)
+	if err != nil {
+		if errors.Is(err, ErrCorrupt) {
+			return "index_damaged", "", nil
+		}
+		return "", "", err
+	}
+	r.tassignSeq, r.tassignHeld, r.tassignRead = t.Seq, held, true
+	if !found {
+		idx = trainAssignRow{}
+	}
+	cached := map[string]assignment{}
+	for _, c := range r.sched.ContractAssignments {
+		if c.Train == t.ID {
+			cached[c.Change] = c
+		}
+	}
+	for change := range cached {
+		if _, listed := slices.BinarySearch(idx.Changes, change); !listed {
+			return "cache_not_indexed", change, nil
+		}
+	}
+	pc := phaseCheck{r: r, tx: tx, t: t, cached: cached, expandRows: map[string]expandRow{}, expandHits: map[int]expandHit{}}
+	for _, change := range idx.Changes {
+		reason, cerr := pc.check(ctx, change)
+		if cerr != nil || reason != "" {
+			return reason, change, cerr
+		}
+	}
+	return "", "", nil
+}
+
+// Reason codes of a damaged assignment, logged by phasesHold. They are fixed strings, never payload text.
+const (
+	reasonAssignDamaged  = "assign_damaged"
+	reasonExpandDamaged  = "expand_damaged"
+	reasonExpandMismatch = "expand_train_mismatch"
+)
+
+// phaseCheck checks the assignments of one train, with memos of the expand rows and trains it has loaded.
+type phaseCheck struct {
+	r          *reread
+	tx         store.Txn
+	t          *trainRow
+	cached     map[string]assignment
+	expandRows map[string]expandRow
+	expandHits map[int]expandHit
+}
+
+// check returns the reason code the assignment of the change is damaged or disagrees with its evidence, or "" if it
+// holds. The error is transient.
+func (pc *phaseCheck) check(ctx context.Context, change string) (reason string, err error) {
+	h, gerr := getRow(ctx, pc.tx, assignRowID(pc.r.repo, change))
+	if gerr != nil {
+		if errors.Is(gerr, ErrCorrupt) {
+			return reasonAssignDamaged, nil
+		}
+		return "", gerr
+	}
+	if !h.exists {
+		return "assign_missing", nil
+	}
+	var a assignRow
+	derr := decodeStrict(h.row.Payload, &a)
+	if derr != nil {
+		return reasonAssignDamaged, nil //nolint:nilerr // a row that does not decode is damage, which is this check's result
+	}
+	if a.V != payloadVersion || a.Change != change || !commitSHA.MatchString(a.ExpandMerge) {
+		return reasonAssignDamaged, nil
+	}
+	if a.Train != pc.t.ID {
+		return "assign_mismatch", nil
+	}
+	eseq, eok := seqOf(pc.r.repo, a.ExpandTrain)
+	if _, tok := seqOf(pc.r.repo, a.Train); !tok || !eok || eseq >= pc.t.Seq {
+		return "expand_train_not_earlier", nil
+	}
+	if c, inCache := pc.cached[change]; inCache && (c.ExpandMerge != a.ExpandMerge || c.ExpandTrain != a.ExpandTrain) {
+		return "cache_disagrees", nil
+	}
+	return pc.checkExpand(ctx, a)
+}
+
+// checkExpand checks the expand row of the assignment and the train it names, as [Service.existing] does. It returns a
+// reason code, or "" if they hold.
+func (pc *phaseCheck) checkExpand(ctx context.Context, a assignRow) (reason string, err error) {
+	er, seen := pc.expandRows[a.ExpandMerge]
+	if !seen {
+		row, _, found, rerr := pc.r.s.readExpandRow(ctx, pc.tx, pc.r.repo, a.ExpandMerge)
+		if rerr != nil {
+			if errors.Is(rerr, ErrCorrupt) {
+				return reasonExpandDamaged, nil
+			}
+			return "", rerr
+		}
+		if !found {
+			return "expand_missing", nil
+		}
+		er = row
+		pc.expandRows[a.ExpandMerge] = er
+	}
+	if er.Train != a.ExpandTrain {
+		return reasonExpandMismatch, nil
+	}
+	hit, seen := pc.expandHits[er.Seq]
+	if !seen {
+		h, found, lerr := pc.r.s.loadQualifiedExpand(ctx, pc.tx, pc.r.repo, er.Seq)
+		if lerr != nil {
+			if errors.Is(lerr, ErrCorrupt) {
+				return reasonExpandDamaged, nil
+			}
+			return "", lerr
+		}
+		if !found {
+			return "expand_train_not_qualified", nil
+		}
+		hit = h
+		pc.expandHits[er.Seq] = hit
+	}
+	if hit.train != er.Train {
+		return reasonExpandMismatch, nil
+	}
+	if hit.exact != er.Manifest {
+		return "expand_manifest_mismatch", nil
+	}
+	return "", nil
 }
 
 // fingerprintOf hashes everything that decides what a train would be, so the same inputs are recognized (P6).

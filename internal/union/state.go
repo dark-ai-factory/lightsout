@@ -13,6 +13,7 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/candidate"
@@ -239,6 +240,34 @@ type assignRow struct {
 	ExpandMerge string `json:"expand_merge"`
 	ExpandTrain string `json:"expand_train"`
 	Train       string `json:"train"`
+}
+
+// trainAssignRow is the durable index of the contract-phase changes assigned to one train, sorted. It is written in
+// the transaction of each assign row, and phasesHold reads it instead of the capped schedule cache (PIP-9).
+type trainAssignRow struct {
+	V       int      `json:"v"`
+	Train   string   `json:"train"`
+	Changes []string `json:"changes"`
+}
+
+// readTrainAssignRow reads and validates the assignment index of the train with the sequence number. A row that does
+// not decode strictly, or is not a sorted, duplicate-free list of 1 to [MaxTrainAssignments] valid changes of that
+// train, is [ErrCorrupt]. The message never carries the payload.
+func (s *Service) readTrainAssignRow(ctx context.Context, tx store.Txn, repo forge.RepoID, seq int) (trainAssignRow, heldRow, bool, error) {
+	id := trainAssignRowID(repo, seq)
+	h, err := getRow(ctx, tx, id)
+	if err != nil || !h.exists {
+		return trainAssignRow{}, h, false, err
+	}
+	var row trainAssignRow
+	derr := decodeStrict(h.row.Payload, &row)
+	if derr != nil || row.V != payloadVersion || row.Train != trainName(repo, seq) ||
+		len(row.Changes) < 1 || len(row.Changes) > MaxTrainAssignments ||
+		!slices.IsSortedFunc(row.Changes, strings.Compare) || slices.ContainsFunc(row.Changes, func(c string) bool { return !validID(c) }) ||
+		len(slices.Compact(slices.Clone(row.Changes))) != len(row.Changes) {
+		return trainAssignRow{}, h, false, fmt.Errorf("%w: row %s is damaged", ErrCorrupt, id)
+	}
+	return row, h, true, nil
 }
 
 // featureRow is the durable row of a feature node: the latest finished train that carried it, its verdict, and
@@ -550,10 +579,6 @@ func (r *scheduleRow) checkRecoveryFields(id string) error {
 
 func (r *scheduleRow) pendingIndex(node string) int {
 	return slices.IndexFunc(r.Pending, func(e pendingEntry) bool { return e.Node == node })
-}
-
-func (r *scheduleRow) finishedIndex(id string) int {
-	return slices.IndexFunc(r.Finished, func(e finishedEntry) bool { return e.ID == id })
 }
 
 // unresolvedExpand counts the expand merges still waiting for a qualified train.

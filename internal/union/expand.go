@@ -40,6 +40,9 @@ var (
 	// a published or an ejected candidate), or the stored record is missing or damaged ([verify.ErrNonswitchRecordDamaged], which the
 	// error then also wraps). It is final: nothing re-creates a record the factory did not store at the intent. Nothing was written.
 	ErrExpandRecordMissing = errors.New("union: the factory holds no non-switchable record of the merged expand change")
+	// ErrContractTrainFull means the train the change would be assigned to already lists [MaxTrainAssignments] changes.
+	// It is retryable once that train starts or is skipped. Nothing was written.
+	ErrContractTrainFull = errors.New("union: the next train holds the most contract assignments")
 )
 
 // errExpandBound is the internal signal that an expand row appeared since it was read: the lookup runs again, and the
@@ -59,13 +62,22 @@ type expandHit struct {
 
 // qualifiedExpandAt loads the train of the sequence number in its own transaction. A train that did not qualify, or a
 // probe or a replacement, is no evidence of an expand: only a train of the queue's own work is. Damage is an error.
-func (s *Service) qualifiedExpandAt(ctx context.Context, repo forge.RepoID, seq int) (expandHit, bool, error) {
-	var lt loadedTrain
-	if err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+func (s *Service) qualifiedExpandAt(ctx context.Context, repo forge.RepoID, seq int) (hit expandHit, found bool, err error) {
+	err = s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
 		var gerr error
-		lt, gerr = s.loadTrain(ctx, tx, repo, seq)
+		hit, found, gerr = s.loadQualifiedExpand(ctx, tx, repo, seq)
 		return gerr
-	}); err != nil {
+	})
+	if err != nil {
+		return expandHit{}, false, err
+	}
+	return hit, found, nil
+}
+
+// loadQualifiedExpand is [Service.qualifiedExpandAt] inside the caller's transaction.
+func (s *Service) loadQualifiedExpand(ctx context.Context, tx store.Txn, repo forge.RepoID, seq int) (expandHit, bool, error) {
+	lt, err := s.loadTrain(ctx, tx, repo, seq)
+	if err != nil {
 		return expandHit{}, false, err
 	}
 	if lt.row.State != stateQualified || lt.row.Kind != "" {
@@ -230,6 +242,8 @@ func (s *Service) expandRecord(ctx context.Context, repo forge.RepoID, expandPR 
 // means Verify has not recorded the merge, [ErrExpandRecordMissing] (final, also for a record row that is missing or damaged) that it holds no usable record of it, and
 // [ErrExpandMergeUnbound] that the record does not bind to the merge, the pull request, the change, the head or the
 // contract's migration, or that the merge had no pass of the factory. None of them queues or writes anything.
+// [ErrContractTrainFull] means the next train's assignment index lists [MaxTrainAssignments] changes already: it is
+// retryable once that train starts or is skipped, and nothing is written.
 func (s *Service) AssignContractTrain(ctx context.Context, repo forge.RepoID, contract nonswitch.Declaration, expandPR int) (nonswitch.ContractAssignment, error) {
 	change := contract.Change
 	if !validID(change) {
@@ -462,6 +476,9 @@ func (s *Service) writeAssignment(ctx context.Context, repo forge.RepoID, sched 
 		case er.Manifest != hit.exact:
 			return fmt.Errorf("%w: the expand row of %s does not agree with train %d", ErrCorrupt, rec.ExpandMerge, hit.seq)
 		}
+		if ierr := s.indexAssignment(ctx, tx, repo, seq, rec); ierr != nil {
+			return ierr
+		}
 		sched.ContractAssignments = slices.DeleteFunc(sched.ContractAssignments, func(a assignment) bool { return a.Change == rec.Change })
 		sched.ContractAssignments = append(sched.ContractAssignments, assignment{
 			Change: rec.Change, ExpandMerge: rec.ExpandMerge, ExpandTrain: rec.ExpandTrain, Train: rec.Train,
@@ -487,6 +504,27 @@ func (s *Service) writeAssignment(ctx context.Context, repo forge.RepoID, sched 
 		}
 		return s.appendAssigned(ctx, tx, repo, rec, hit.exact, replaced)
 	})
+}
+
+// indexAssignment lists the change in its train's durable assignment index, if it is not listed, and refuses it with
+// [ErrContractTrainFull] when the index is full. It runs after the schedule row is read: that is the lock order.
+func (s *Service) indexAssignment(ctx context.Context, tx store.Txn, repo forge.RepoID, seq int, rec assignRow) error {
+	idx, held, found, err := s.readTrainAssignRow(ctx, tx, repo, seq)
+	if err != nil {
+		return err
+	}
+	pos, listed := slices.BinarySearch(idx.Changes, rec.Change)
+	if listed {
+		return nil
+	}
+	if len(idx.Changes) >= MaxTrainAssignments {
+		return ErrContractTrainFull
+	}
+	if !found {
+		idx = trainAssignRow{V: payloadVersion, Train: rec.Train}
+	}
+	idx.Changes = slices.Insert(idx.Changes, pos, rec.Change)
+	return putRow(ctx, tx, trainAssignRowID(repo, seq), repo, idx, held)
 }
 
 // appendAssigned appends the audit record of an assignment.
@@ -538,17 +576,6 @@ func (s *Service) queueExpand(ctx context.Context, repo forge.RepoID, sched sche
 		return err
 	}
 	return ErrExpandNotQualified
-}
-
-// stateOf is the state of the train row of the sequence number.
-func (s *Service) stateOf(ctx context.Context, repo forge.RepoID, seq int) (string, error) {
-	var state string
-	err := s.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
-		row, gerr := s.loadTrainRow(ctx, tx, repo, seq)
-		state = row.State
-		return gerr
-	})
-	return state, err
 }
 
 // writeSchedule puts the schedule row in its own transaction if it is still as read.

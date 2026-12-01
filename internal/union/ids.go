@@ -72,6 +72,11 @@ func assignRowID(repo forge.RepoID, change string) string {
 	return "assign:" + repoHex(repo) + ":" + hex.EncodeToString(sum[:])
 }
 
+// trainAssignRowID is the durable index of the contract-phase changes assigned to a train.
+func trainAssignRowID(repo forge.RepoID, seq int) string {
+	return "tassign:" + repoHex(repo) + ":" + strconv.Itoa(seq)
+}
+
 // ErrUnknownTrain means a train ID is not one of this repository's.
 var ErrUnknownTrain = errors.New("union: unknown train")
 

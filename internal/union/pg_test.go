@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 
@@ -304,6 +306,57 @@ func TestPG_ConcurrentAssignmentsAgree(t *testing.T) { // PIP-9
 	}
 	if n := len(r.audits("contract-train-assigned")); n != 1 {
 		t.Errorf("audit records = %d, want 1", n)
+	}
+}
+
+// TestPG_ConcurrentDistinctAssignmentsIndexed races eight assignments of distinct changes to the same next train: the
+// train's index row is read and written under the schedule row's lock order, so none is lost (PIP-9).
+func TestPG_ConcurrentDistinctAssignmentsIndexed(t *testing.T) { // PIP-9
+	r := pgRig(t)
+	r.pass(r.newFeature("a", "featA"), "run-a")
+	r.startTrain()
+	r.ci(allSuccess)
+	if v := r.finishTrain(); v.State != "qualified" {
+		t.Fatalf("state = %s", v.State)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var g errgroup.Group
+	var want []string
+	for i := range 8 {
+		change := fmt.Sprintf("c-%d", i)
+		want = append(want, change)
+		g.Go(func() error {
+			return retried(t, func() error {
+				_, err := r.assign(ctx, change, expandMerge)
+				return err
+			})
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	row, ok := r.rowRaw(tassignRowOf(r))
+	if !ok {
+		t.Fatal("no assignment index row for train 2")
+	}
+	var idx struct {
+		Changes []string `json:"changes"`
+	}
+	if err := json.Unmarshal(row.Payload, &idx); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, idx.Changes); diff != "" {
+		t.Errorf("index changes (-want +got):\n%s", diff)
+	}
+	for _, c := range want {
+		ar, aok := r.rowRaw(assignRowOf(r, c))
+		var a struct {
+			Train string `json:"train"`
+		}
+		if !aok || json.Unmarshal(ar.Payload, &a) != nil || a.Train != trainID(r, 2) {
+			t.Errorf("assign row of %s: exists %v, train %q, want %s", c, aok, a.Train, trainID(r, 2))
+		}
 	}
 }
 

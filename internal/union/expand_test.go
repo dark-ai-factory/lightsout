@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -472,16 +473,16 @@ func TestAssignContractTrain_IdempotentPastAssignmentCap(t *testing.T) { // PIP-
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range union.MaxAssignments {
-		if _, err = r.assign(ctx, fmt.Sprintf("c-%d", i), expandMerge); err != nil {
-			t.Fatal(err)
+	// One train's index holds MaxTrainAssignments, so the cache is overrun across two trains.
+	assignMany := func(from, n int) {
+		t.Helper()
+		for i := from; i < from+n; i++ {
+			if _, aerr := r.assign(ctx, fmt.Sprintf("c-%d", i), expandMerge); aerr != nil {
+				t.Fatal(aerr)
+			}
 		}
 	}
-	for _, a := range r.sched().ContractAssignments {
-		if a.Change == "c-first" {
-			t.Fatal("the first change is still in the list cache")
-		}
-	}
+	assignMany(0, union.MaxAssignments/2)
 	// Train 2, the first change's train, runs to a verdict, so it is behind the schedule's Seq. Without this advance the
 	// pre-fix code, which reassigned a change that the list cache had evicted to Seq+1, would still answer train 2.
 	b := r.newFeature("b", "featB")
@@ -492,6 +493,12 @@ func TestAssignContractTrain_IdempotentPastAssignmentCap(t *testing.T) { // PIP-
 	r.startTrain()
 	if v2 := r.finishTrain(); v2.ID != first {
 		t.Fatalf("train = %s, want the assigned %s", v2.ID, first)
+	}
+	assignMany(union.MaxAssignments/2, union.MaxAssignments/2+1)
+	for _, a := range r.sched().ContractAssignments {
+		if a.Change == "c-first" {
+			t.Fatal("the first change is still in the list cache")
+		}
 	}
 	records := len(r.audits("contract-train-assigned"))
 	again, err := r.assign(ctx, "c-first", expandMerge)
@@ -1767,5 +1774,584 @@ func wantBoundMergeNotShortcut(t *testing.T, bad func(m *verify.MergedChange)) {
 	}
 	if diff := cmp.Diff(before, r.sched()); diff != "" {
 		t.Errorf("the schedule changed (-before +after):\n%s", diff)
+	}
+}
+
+// ---- WI-26ha: the both-phases recheck reads the durable assignments ----
+
+// tassignRowOf is the assignment index row of train 2, the train the tests assign to.
+func tassignRowOf(r *rig) string {
+	return "tassign:" + repoHex(r.repo) + ":2"
+}
+
+func trainRowOf(r *rig) string { return "train:" + repoHex(r.repo) + ":1" }
+
+// evictCache empties the schedule's assignment cache and its finished index, as eviction or a rebuild would.
+func evictCache(r *rig) {
+	r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
+		m.set("contract_assignments", []any{})
+		m.set("finished", []any{})
+	})
+}
+
+// startTrain2 passes a new feature and runs the re-read that starts (or aborts) train 2.
+func startTrain2(r *rig) {
+	r.t.Helper()
+	b := r.newFeature("b", "featB")
+	r.pass(b, "run-b")
+	r.clock.Advance(3 * time.Hour)
+	r.mustReread()
+}
+
+// wantBothPhasesAbort checks that train 2 aborted for both-phases, no job went out for it, exactly one new
+// ReasonAborted page went out since pagesBefore, and the repo is not wedged: the line does not stop and the next train
+// starts once its inputs change, as after any abort.
+func wantBothPhasesAbort(r *rig, jobsBefore, pagesBefore int) {
+	r.t.Helper()
+	if v := r.wantState(2, "aborted"); v.Reason != "both-phases" {
+		r.t.Errorf("train 2 = %s %q, want a both-phases abort", v.State, v.Reason)
+	}
+	if n := len(r.disp.all()); n != jobsBefore {
+		r.t.Errorf("%d jobs dispatched, want %d", n, jobsBefore)
+	}
+	if n := r.pagesOfReason(union.ReasonAborted) - pagesBefore; n != 1 {
+		r.t.Errorf("%d new %s pages, want 1", n, union.ReasonAborted)
+	}
+}
+
+// hidingStore makes chosen rows read as absent: the store has no delete, and this is what a lost row looks like.
+type hidingStore struct {
+	store.Store
+	mu     sync.Mutex
+	hidden map[string]bool
+}
+
+func (h *hidingStore) hide(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hidden[id] = true
+}
+
+func (h *hidingStore) unhideAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hidden = map[string]bool{}
+}
+
+func (h *hidingStore) isHidden(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hidden[id]
+}
+
+func (h *hidingStore) Tx(ctx context.Context, fn func(ctx context.Context, tx store.Txn) error) error {
+	return h.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		return fn(ctx, hidingTxn{Txn: tx, h: h})
+	})
+}
+
+type hidingTxn struct {
+	store.Txn
+	h *hidingStore
+}
+
+func (t hidingTxn) Get(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	if t.h.isHidden(id) {
+		return store.Row{}, store.ErrNotFound
+	}
+	return t.Txn.Get(ctx, kind, id)
+}
+
+func (t hidingTxn) GetForShare(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	if t.h.isHidden(id) {
+		return store.Row{}, store.ErrNotFound
+	}
+	return t.Txn.GetForShare(ctx, kind, id)
+}
+
+func (t hidingTxn) GetForUpdate(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	if t.h.isHidden(id) {
+		return store.Row{}, store.ErrNotFound
+	}
+	return t.Txn.GetForUpdate(ctx, kind, id)
+}
+
+// qualifyTrain1Hiding is qualifyTrain1 on a store that can hide rows.
+func qualifyTrain1Hiding(t *testing.T) (*rig, *hidingStore) {
+	t.Helper()
+	hs := &hidingStore{hidden: map[string]bool{}}
+	r := newRigWith(t, rigOpts{store: func(t *testing.T, clock func() time.Time) store.Store {
+		t.Helper()
+		ms, err := memstore.New(clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ms.Close() })
+		hs.Store = ms
+		return hs
+	}})
+	r.pass(r.newFeature("a", "featA"), "run-a")
+	r.startTrain()
+	r.ci(allSuccess)
+	if v := r.finishTrain(); v.State != "qualified" {
+		t.Fatalf("train 1 = %s", v.State)
+	}
+	return r, hs
+}
+
+func TestTrain_EvictedAssignmentStillRechecked(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	other := "sha256:" + strings.Repeat("ab", 32)
+	tests := map[string]struct {
+		tamper func(r *rig, hs *hidingStore)
+		reason string
+	}{
+		"expand train is the contract train": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("expand_train", trainID(r, 2)) })
+		}, "expand_train_not_earlier"},
+		"train of another repo": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("train", "t:forged:9") })
+		}, "assign_mismatch"},
+		"train 99": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("train", trainID(r, 99)) })
+		}, "assign_mismatch"},
+		"train 1": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("train", trainID(r, 1)) })
+		}, "assign_mismatch"},
+		"other manifest": {func(r *rig, _ *hidingStore) {
+			r.tamper(expandRowOf(r, expandMerge), func(m jsonObject) { m.set("manifest", other) })
+		}, "expand_manifest_mismatch"},
+		"damaged manifest": {func(r *rig, _ *hidingStore) {
+			r.tamper(expandRowOf(r, expandMerge), func(m jsonObject) { m.set("manifest", "nope") })
+		}, "expand_damaged"},
+		"expand train is a probe": {func(r *rig, _ *hidingStore) {
+			r.tamper(trainRowOf(r), func(m jsonObject) { m.set("kind", "probe"); m.set("recovery", "r:x:1") })
+		}, "expand_train_not_qualified"},
+		"expand train is a replacement": {func(r *rig, _ *hidingStore) {
+			r.tamper(trainRowOf(r), func(m jsonObject) { m.set("kind", "replacement"); m.set("recovery", "r:x:1") })
+		}, "expand_train_not_qualified"},
+		"expand train is blocked": {func(r *rig, _ *hidingStore) {
+			r.tamper(trainRowOf(r), func(m jsonObject) { m.set("state", "blocked") })
+		}, "expand_train_not_qualified"},
+		"assign row version 2": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("v", 2) })
+		}, "assign_damaged"},
+		"assign row names another change": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("change", "zz") })
+		}, "assign_damaged"},
+		"assign row damaged expand merge": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("expand_merge", "nope") })
+		}, "assign_damaged"},
+		"assign row unknown field": {func(r *rig, _ *hidingStore) {
+			r.tamper(assignRowOf(r, "c"), func(m jsonObject) { m.set("extra", 1) })
+		}, "assign_damaged"},
+		"expand row names train 3": {func(r *rig, _ *hidingStore) {
+			r.tamper(expandRowOf(r, expandMerge), func(m jsonObject) {
+				m.set("train", trainID(r, 3))
+				m.set("seq", 3)
+			})
+		}, "expand_train_mismatch"},
+		"expand row hidden":               {func(r *rig, hs *hidingStore) { hs.hide(expandRowOf(r, expandMerge)) }, "expand_missing"},
+		"expand train row is undecodable": {func(r *rig, _ *hidingStore) { r.plant(trainRowOf(r), map[string]any{"state": 5}) }, "expand_damaged"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, hs := qualifyTrain1Hiding(t)
+			if train, err := r.assign(t.Context(), "c", expandMerge); err != nil || train != trainID(r, 2) {
+				t.Fatalf("assigned %q, %v", train, err)
+			}
+			evictCache(r)
+			tc.tamper(r, hs)
+			jobs := len(r.disp.all())
+			pages := r.pagesOfReason(union.ReasonAborted)
+			startTrain2(r)
+			wantBothPhasesAbort(r, jobs, pages)
+			wantDamage(t, damageLog(r), tc.reason, "c")
+		})
+	}
+}
+
+func TestTrain_EvictedLegitimateAssignmentStarts(t *testing.T) { // PIP-9
+	t.Parallel()
+	r, _ := qualifyTrain1(t)
+	if train, err := r.assign(t.Context(), "c", expandMerge); err != nil || train != trainID(r, 2) {
+		t.Fatalf("assigned %q, %v", train, err)
+	}
+	evictCache(r)
+	startTrain2(r)
+	if v := r.wantState(2, "running"); v.Reason == "both-phases" {
+		t.Errorf("train 2 = %+v", v)
+	}
+}
+
+func TestAssignContractTrain_WritesTrainAssignmentIndex(t *testing.T) { // PIP-9
+	t.Parallel()
+	r, _ := qualifyTrain1(t)
+	ctx := t.Context()
+	for _, c := range []string{"d", "c"} {
+		if train, err := r.assign(ctx, c, expandMerge); err != nil || train != trainID(r, 2) {
+			t.Fatalf("assign %s: %q, %v", c, train, err)
+		}
+	}
+	row, ok := r.rowRaw(tassignRowOf(r))
+	if !ok {
+		t.Fatal("no assignment index row for train 2")
+	}
+	var got struct {
+		V       int      `json:"v"`
+		Train   string   `json:"train"`
+		Changes []string `json:"changes"`
+	}
+	if err := json.Unmarshal(row.Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := got
+	want.V, want.Train, want.Changes = 1, trainID(r, 2), []string{"c", "d"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("index row (-want +got):\n%s", diff)
+	}
+	if _, err := r.assign(ctx, "c", expandMerge); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := r.rowRaw(tassignRowOf(r)); again.Version != row.Version {
+		t.Errorf("index version %d after a repeat assign, want %d", again.Version, row.Version)
+	}
+}
+
+func TestTrain_AssignmentIndexDamageAborts(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	many := make([]any, union.MaxTrainAssignments+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("c%04d", i)
+	}
+	tests := map[string]func(m jsonObject){
+		"unknown field":  func(m jsonObject) { m.set("extra", 1) },
+		"version 2":      func(m jsonObject) { m.set("v", 2) },
+		"wrong train":    func(m jsonObject) { m.set("train", "t:forged:2") },
+		"unsorted":       func(m jsonObject) { m.set("changes", []any{"d", "c"}) },
+		"duplicates":     func(m jsonObject) { m.set("changes", []any{"c", "c"}) },
+		"empty":          func(m jsonObject) { m.set("changes", []any{}) },
+		"null":           func(m jsonObject) { m.set("changes", nil) },
+		"invalid change": func(m jsonObject) { m.set("changes", []any{""}) },
+		"too many":       func(m jsonObject) { m.set("changes", many) },
+	}
+	for name, tamper := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, _ := qualifyTrain1(t)
+			if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
+				t.Fatal(err)
+			}
+			r.tamper(tassignRowOf(r), tamper)
+			if _, err := r.assign(t.Context(), "other", expandMerge); !errors.Is(err, union.ErrCorrupt) {
+				t.Errorf("assign past a damaged index: %v, want ErrCorrupt", err)
+			}
+			jobs := len(r.disp.all())
+			pages := r.pagesOfReason(union.ReasonAborted)
+			startTrain2(r)
+			wantBothPhasesAbort(r, jobs, pages)
+			wantDamage(t, damageLog(r), "index_damaged", "")
+		})
+	}
+}
+
+func TestTrain_DeletedAssignRowAbortsOnce(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	t.Run("deleted assign row", func(t *testing.T) {
+		t.Parallel()
+		r, hs := qualifyTrain1Hiding(t)
+		if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
+			t.Fatal(err)
+		}
+		evictCache(r)
+		hs.hide(assignRowOf(r, "c"))
+		jobs := len(r.disp.all())
+		pages := r.pagesOfReason(union.ReasonAborted)
+		startTrain2(r)
+		wantBothPhasesAbort(r, jobs, pages)
+		// The line does not stop, but the abort's fingerprint holds the next train back until an input changes.
+		r.finishTrain()
+		hs.unhideAll()
+		if train, err := r.assign(t.Context(), "c", expandMerge); err != nil || train != trainID(r, 3) {
+			t.Fatalf("assigned %q, %v, want train 3", train, err)
+		}
+		r.clock.Advance(3 * time.Hour)
+		r.mustReread()
+		if r.hasTrain(3) || r.sched().Seq != 2 {
+			t.Errorf("train 3 started with unchanged inputs (has row %v, seq %d)", r.hasTrain(3), r.sched().Seq)
+		}
+		c := r.newFeature("c", "prereq")
+		r.pass(c, "run-c")
+		r.clock.Advance(3 * time.Hour)
+		r.mustReread()
+		if v := r.wantState(3, "running"); v.Reason == "both-phases" {
+			t.Errorf("train 3 = %+v", v)
+		}
+	})
+	t.Run("index names a change never assigned", func(t *testing.T) {
+		t.Parallel()
+		r, _ := qualifyTrain1(t)
+		if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
+			t.Fatal(err)
+		}
+		r.tamper(tassignRowOf(r), func(m jsonObject) { m.set("changes", []any{"c", "never"}) })
+		jobs := len(r.disp.all())
+		pages := r.pagesOfReason(union.ReasonAborted)
+		startTrain2(r)
+		wantBothPhasesAbort(r, jobs, pages)
+	})
+}
+
+func TestTrain_CacheEntryNotInIndexAborts(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	tests := map[string]struct {
+		tamper func(r *rig)
+		reason string
+		change string
+	}{
+		"not in the index": {func(r *rig) {
+			r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
+				m.set("contract_assignments", []any{map[string]any{"change": "ghost", "expand_merge": expandMerge, "expand_train": trainID(r, 1), "train": trainID(r, 2)}})
+			})
+		}, "cache_not_indexed", "ghost"},
+		"expand train is train 0": {func(r *rig) {
+			r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
+				m.set("contract_assignments", []any{map[string]any{"change": "c", "expand_merge": expandMerge, "expand_train": trainID(r, 0), "train": trainID(r, 2)}})
+			})
+		}, "cache_disagrees", "c"},
+		"expand train is another train": {func(r *rig) {
+			r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
+				m.set("contract_assignments", []any{map[string]any{"change": "c", "expand_merge": expandMerge, "expand_train": trainID(r, 2), "train": trainID(r, 2)}})
+			})
+		}, "cache_disagrees", "c"},
+		"expand fields disagree": {func(r *rig) {
+			r.tamper("sched:"+repoHex(r.repo), func(m jsonObject) {
+				m.set("contract_assignments", []any{map[string]any{"change": "c", "expand_merge": sha(15), "expand_train": trainID(r, 1), "train": trainID(r, 2)}})
+			})
+		}, "cache_disagrees", "c"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, _ := qualifyTrain1(t)
+			if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
+				t.Fatal(err)
+			}
+			tc.tamper(r)
+			jobs := len(r.disp.all())
+			pages := r.pagesOfReason(union.ReasonAborted)
+			startTrain2(r)
+			wantBothPhasesAbort(r, jobs, pages)
+			wantDamage(t, damageLog(r), tc.reason, tc.change)
+		})
+	}
+}
+
+func TestAssignContractTrain_TrainAssignmentIndexFull(t *testing.T) { // PIP-9
+	t.Parallel()
+	r, _ := qualifyTrain1(t)
+	ctx := t.Context()
+	if _, err := r.assign(ctx, "c0", expandMerge); err != nil {
+		t.Fatal(err)
+	}
+	full := make([]any, union.MaxTrainAssignments)
+	for i := range full {
+		full[i] = fmt.Sprintf("f%04d", i)
+	}
+	r.tamper(tassignRowOf(r), func(m jsonObject) { m.set("changes", full) })
+	schedBefore, _ := r.rowRaw("sched:" + repoHex(r.repo))
+	audits := len(r.audits("contract-train-assigned"))
+	_, err := r.assign(ctx, "new", expandMerge)
+	if !errors.Is(err, union.ErrContractTrainFull) {
+		t.Fatalf("err = %v, want ErrContractTrainFull", err)
+	}
+	if _, ok := r.rowRaw(assignRowOf(r, "new")); ok {
+		t.Error("an assign row was written")
+	}
+	if after, _ := r.rowRaw("sched:" + repoHex(r.repo)); after.Version != schedBefore.Version {
+		t.Errorf("schedule version %d, want %d", after.Version, schedBefore.Version)
+	}
+	if got := len(r.audits("contract-train-assigned")); got != audits {
+		t.Errorf("audit records %d, want %d", got, audits)
+	}
+}
+
+// damageLog returns the union_assignment_damaged log record, and fails if there is not exactly one.
+func damageLog(r *rig) map[string]any {
+	r.t.Helper()
+	var found []map[string]any
+	for _, line := range strings.Split(r.logs.String(), "\n") {
+		var m map[string]any
+		if line == "" || json.Unmarshal([]byte(line), &m) != nil {
+			continue
+		}
+		if m["msg"] == "union_assignment_damaged" {
+			found = append(found, m)
+		}
+	}
+	if len(found) != 1 {
+		r.t.Fatalf("%d union_assignment_damaged records, want 1", len(found))
+	}
+	return found[0]
+}
+
+func TestTrain_DamageAbortNamesReason(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	other := "sha256:" + strings.Repeat("ab", 32)
+	tests := map[string]struct {
+		damage func(r *rig, hs *hidingStore)
+		reason string
+		secret string // payload text that must not reach the log
+	}{
+		"assign row hidden": {
+			damage: func(r *rig, hs *hidingStore) { hs.hide(assignRowOf(r, "c")) },
+			reason: "assign_missing",
+			secret: expandMerge,
+		},
+		"expand manifest mismatch": {
+			damage: func(r *rig, _ *hidingStore) {
+				r.tamper(expandRowOf(r, expandMerge), func(m jsonObject) { m.set("manifest", other) })
+			},
+			reason: "expand_manifest_mismatch",
+			secret: other,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, hs := qualifyTrain1Hiding(t)
+			if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
+				t.Fatal(err)
+			}
+			evictCache(r)
+			tc.damage(r, hs)
+			jobs := len(r.disp.all())
+			pages := r.pagesOfReason(union.ReasonAborted)
+			startTrain2(r)
+			wantBothPhasesAbort(r, jobs, pages)
+			rec := damageLog(r)
+			if rec["reason"] != tc.reason || rec["change"] != "c" {
+				t.Errorf("log reason %v change %v, want %s and c", rec["reason"], rec["change"], tc.reason)
+			}
+			line, _ := json.Marshal(rec)
+			if strings.Contains(string(line), tc.secret) {
+				t.Errorf("the log carries payload text: %s", line)
+			}
+		})
+	}
+}
+
+// fenceStore runs a hook once, right after the first transaction that read the row commits.
+type fenceStore struct {
+	store.Store
+	mu   sync.Mutex
+	id   string
+	hook func()
+}
+
+func (f *fenceStore) Tx(ctx context.Context, fn func(ctx context.Context, tx store.Txn) error) error {
+	read := false
+	err := f.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		return fn(ctx, fenceTxn{Txn: tx, f: f, read: &read})
+	})
+	if err != nil || !read {
+		return err
+	}
+	f.mu.Lock()
+	hook := f.hook
+	f.hook = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return nil
+}
+
+type fenceTxn struct {
+	store.Txn
+	f    *fenceStore
+	read *bool
+}
+
+func (t fenceTxn) Get(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	if id == t.f.id {
+		*t.read = true
+	}
+	return t.Txn.Get(ctx, kind, id)
+}
+
+func TestTrain_AssignmentIndexMovedAfterRecheckConflicts(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	fs := &fenceStore{}
+	r := newRigWith(t, rigOpts{store: func(t *testing.T, clock func() time.Time) store.Store {
+		t.Helper()
+		ms, err := memstore.New(clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ms.Close() })
+		fs.Store = ms
+		return fs
+	}})
+	r.pass(r.newFeature("a", "featA"), "run-a")
+	r.startTrain()
+	r.ci(allSuccess)
+	if v := r.finishTrain(); v.State != "qualified" {
+		t.Fatalf("train 1 = %s", v.State)
+	}
+	if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
+		t.Fatal(err)
+	}
+	b := r.newFeature("b", "featB")
+	r.pass(b, "run-b")
+	r.clock.Advance(3 * time.Hour)
+	jobs := len(r.disp.all())
+	pages := r.pagesOfReason(union.ReasonAborted)
+	fs.mu.Lock()
+	fs.id = tassignRowOf(r)
+	fs.hook = func() {
+		r.tamper(tassignRowOf(r), func(m jsonObject) { m.set("changes", []any{"c", "never"}) })
+	}
+	fs.mu.Unlock()
+	if err := r.reread(); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("reread = %v, want a conflict", err)
+	}
+	if r.hasTrain(2) {
+		t.Fatal("train 2 started on a stale recheck")
+	}
+	r.mustReread()
+	wantBothPhasesAbort(r, jobs, pages)
+}
+
+func TestTrain_LostIndexRowWithCachedAssignmentAborts(t *testing.T) { // PIP-9, SEC-11
+	t.Parallel()
+	r, hs := qualifyTrain1Hiding(t)
+	if _, err := r.assign(t.Context(), "c", expandMerge); err != nil {
+		t.Fatal(err)
+	}
+	hs.hide(tassignRowOf(r))
+	jobs := len(r.disp.all())
+	pages := r.pagesOfReason(union.ReasonAborted)
+	startTrain2(r)
+	wantBothPhasesAbort(r, jobs, pages)
+	if rec := damageLog(r); rec["reason"] != "cache_not_indexed" || rec["change"] != "c" {
+		t.Errorf("log reason %v change %v, want cache_not_indexed and c", rec["reason"], rec["change"])
+	}
+}
+
+// wantDamage checks the reason code and change of a union_assignment_damaged record. An empty change means the
+// record names none.
+func wantDamage(t *testing.T, rec map[string]any, reason, change string) {
+	t.Helper()
+	if rec["reason"] != reason {
+		t.Errorf("reason = %v, want %q", rec["reason"], reason)
+	}
+	got, has := rec["change"]
+	switch {
+	case change == "" && has:
+		t.Errorf("change = %v, want none", got)
+	case change != "" && got != change:
+		t.Errorf("change = %v, want %q", got, change)
 	}
 }

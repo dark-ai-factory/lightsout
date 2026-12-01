@@ -49,6 +49,9 @@ const (
 	MaxResolvedExpand = 128
 	// MaxAssignments is how many contract-phase assignments the schedule row keeps. The oldest is dropped.
 	MaxAssignments = 256
+	// MaxTrainAssignments is the most contract-phase changes one train's durable assignment index lists. Assignments
+	// past it are refused with [ErrContractTrainFull] until the train starts or is skipped.
+	MaxTrainAssignments = 256
 	// MaxOwed is the most recoveries whose ejection announcements the schedule keeps owed. One re-read announces them all
 	// before it does anything else, so more than one is a store that was damaged.
 	MaxOwed = 4

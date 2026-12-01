@@ -80,6 +80,10 @@ type reread struct {
 	featWrites []featureRow
 	// expandWrites are the expand rows of the merges this re-read's qualified train resolved (PIP-9): put only if absent.
 	expandWrites []expandRow
+	// tassignSeq, tassignHeld and tassignRead are the train assignment index phasesHold read, for check to fence.
+	tassignSeq  int
+	tassignHeld heldRow
+	tassignRead bool
 	// wake asks for another re-read of the train subject when the transaction commits: a train that just began has
 	// jobs to send.
 	wake   bool
@@ -415,6 +419,16 @@ func (r *reread) check(ctx context.Context, tx store.Txn) (heldRow, error) {
 	}
 	if held.version() != r.held.version() {
 		return heldRow{}, fmt.Errorf("%w: the union schedule moved since it was read", store.ErrConflict)
+	}
+	if r.tassignRead {
+		// This fences phasesHold, which reads outside the load transaction.
+		cur, gerr := getRow(ctx, tx, trainAssignRowID(r.repo, r.tassignSeq))
+		if gerr != nil {
+			return heldRow{}, gerr
+		}
+		if cur.version() != r.tassignHeld.version() {
+			return heldRow{}, fmt.Errorf("%w: the train's contract assignments moved since they were read", store.ErrConflict)
+		}
 	}
 	if r.cur != nil {
 		cur, gerr := getRow(ctx, tx, trainRowID(r.repo, r.cur.row.Seq))
