@@ -1058,3 +1058,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A deferral is filed when it is decided (AGT-5, note 81).** When a review round defers a finding to an existing issue, the factory posts it on that issue in the same step and links the key to the comment, so later rounds see it as tracked instead of re-raising or re-listing it.
 - **Note 79's cap rule applies to contract text too.** A last-round fix that only narrows docs or adapter contract wording is applied before the commit, not left as an untracked nit, because the next item (here WI-24cb) builds from that text.
+
+## 83. A question for the owner ended up as an untracked nit
+
+**What happened.** WI-24eba (4fc067c) lifts a runner-unavailable block on runner health or an admin clear (PIP-15, INT-9, P6, SEC-10). It closed after 4 review rounds with no follow-up issues, two wiring items each on WI-24b (#158) and WI-24cb (#281), and eight nits on #277.
+- **An owner question became a nit.** The planner read "an operator clears it" (#270) as "an installation admin", the most restrictive reading, and install.md had described admins as halt and resume only. Every round flagged that the owner should confirm this. It ended as an untracked nit (`operator-role-admin-only-ratify`) on #277, so nothing asks the owner.
+- **One receipt fix opened the next round's finding three times.** The lifted receipt was unstable in round 1, still produced two receipts after the round-2 fix, showed a stale budget after the round-3 fix, and in round 4 the docs no longer matched the edited-receipt case. Each round gave it a new key (notes 79, 82), and the reviewers split on severity in rounds 2 and 3.
+- **Decided alone again.** Codex and Gemini were out (notes 45–82), so the orchestrator settled each severity split by reproducing the defect with its own probe in a scratch copy.
+
+**Product implication.**
+- **An open owner question is a decision, not a nit (P7, AGT-5).** When a reviewer or planner says an interpretation needs the owner's confirmation, the factory raises it as a decision request with a testbed on the item's issue, the same way it raised #270, rather than recording it in a nit list that nobody reads.
+- **Note 79's parent key applies across a receipt's rounds.** A finding on the same receipt or state field that a previous fix touched carries the parent's key, so three rounds on one receipt trigger the design-ruling stop.
