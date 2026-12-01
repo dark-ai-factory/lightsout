@@ -1115,3 +1115,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A test that claims to close a finding must show it reaches the code (AGT-5).** When a finding names an untested branch, the factory checks the fix with a coverage profile or a mutation of that branch, not by the new test passing.
 - **A flake a reviewer reports outside the diff is recorded when it is seen.** The factory re-runs it once and, if it fails or cannot be re-run, adds it to the known-flake list with the package, test and item that saw it, so later runs can tell it from a regression.
+
+## 88. A nit had no slot in the review schema, so it was filed as rejected
+
+**What happened.** WI-18ae (6926cd5) fixes the serve verify rig flake that note 87 saw go unrecorded (#209, PIP-2, NFR-5). The diff is test-only and closed with no follow-ups and two nits on #209.
+- **The schema forced a wrong label.** The prd reviewer noted that the 15s `eventually()` bound only fails a hang. The orchestrator agreed it was a nit, but the round's output schema has a nit slot only under confirmed findings, so it went into `rejected` with a note asking the record step to treat it as a nit. It reached #209 only because the record step read the free-text field note.
+- **The fix was proven under load, outside the worktree.** The orchestrator built a `-race` test binary in the scratchpad and ran `TestServe_` as 8 parallel processes x 25 runs: 200/200 passed. The logs live only in the session scratchpad; the commit message carries the result.
+- **Decided alone again.** The reviewers agreed and Codex was at its limit (notes 86, 87), so no outside opinion was taken; the orchestrator checked the ordering claims itself in `internal/verify/member.go`.
+
+**Product implication.**
+- **Triage outcomes are a closed set the schema must cover (AGT-5, notes 84, 86).** Every reviewer finding ends as fix, follow-up, wiring, nit or rejected, at any confidence. The factory's round output has a slot for each, so a nit is never smuggled through `rejected` and recovered only from prose.
+- **Load proofs are kept as evidence.** When an item claims a flake fix by a stress run, the factory stores the run's summary (command, counts, CPU load) with the item's record, not only in an ephemeral scratch directory.
