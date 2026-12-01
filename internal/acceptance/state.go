@@ -53,6 +53,8 @@ const (
 	basisTransferred     = "transferred"
 	// basisCandidateWaitPaged is the basis of the record that notes the owner was paged for a candidate wait (PIP-15, P6).
 	basisCandidateWaitPaged = "candidate-wait-paged"
+	// basisAdmissionWedged is the basis of the record that notes the owner was paged for an admission wait (PIP-15, P6).
+	basisAdmissionWedged = "admission-wedged"
 	// basisRunnerLifted is the basis of the transition that lifts a runner-unavailable block (PIP-15, P6).
 	basisRunnerLifted = "runner-lifted"
 )
@@ -72,6 +74,10 @@ const eventTransferred = "transferred"
 // eventCandidatePagedPrefix starts the event of the receipt a candidate-wait page posts; the wait's start in Unix
 // nanoseconds follows, so each wait episode has its own receipt.
 const eventCandidatePagedPrefix = "candidate-paged-"
+
+// eventAdmissionPagedPrefix starts the event of the receipt an admission-wait page posts; the episode's start in Unix
+// nanoseconds follows, so each episode has its own receipt.
+const eventAdmissionPagedPrefix = "admission-paged-"
 
 // Run verdicts.
 const (
@@ -95,8 +101,8 @@ const (
 	waitRepairCap      = "repair-cap"
 	waitRunnerGone     = "runner-unavailable"
 	waitAwaitingRepair = "awaiting-repair"
-	// waitAwaitingRunner: a dead run's retry has waited past AdmissionWait for a runner; the owner was paged and the
-	// retry starts when one is free.
+	// waitAwaitingRunner: a dead run's retry, or a run waiting to start, has waited past AdmissionWait for a runner; the
+	// owner was paged and the retry or the start happens when one is free.
 	waitAwaitingRunner = "awaiting-runner"
 )
 
@@ -109,6 +115,17 @@ type candidateWait struct {
 	Set string `json:"set"`
 	// Paged says the owner was paged for this episode.
 	Paged bool `json:"paged,omitempty"`
+}
+
+// admissionWait is one episode of a run that waits to be admitted before its grant (PIP-15, P6).
+type admissionWait struct {
+	Since string `json:"since"`          // RFC3339Nano UTC: when the episode's clock started
+	Halt  string `json:"halt,omitempty"` // the halt revision read at the last refusal
+	Paged bool   `json:"paged,omitempty"`
+	// LastRefused is the latest non-halt refusal, RFC3339Nano UTC, kept only while the episode is paged (an unpaged
+	// refused pass that continues the episode (same halt revision) leaves the row unchanged; a paged one rewrites it once per pass). A paged episode with none for
+	// more than AdmissionWait is over, and the next refusal starts a fresh episode.
+	LastRefused string `json:"last_refused,omitempty"`
 }
 
 // featureRow is the payload of "f:<issue node ID>": a feature's acceptance state.
@@ -143,6 +160,13 @@ type featureRow struct {
 	// set it is bound to (Set) changes, it is replaced with a fresh episode (new Since, Paged cleared). Rows without it
 	// decode as before.
 	CandidateWait *candidateWait `json:"candidate_wait,omitempty"`
+	// AdmissionWait is set at the first non-halt refusal of a grant-path admission. It survives other waits and blocks,
+	// as CandidateWait does. It is cleared when Admit succeeds, when a run starts or is adopted, on a closed issue, and
+	// by a transfer (a fresh row). A different halt revision restarts the clock of an unpaged episode; a paged episode
+	// stays paged until it has had no refusal for more than AdmissionWait, when the next refusal starts a fresh one.
+	// Its last_refused is kept only while paged, so an unpaged refused pass that continues the episode (same halt revision) does not rewrite the row.
+	// Rows without it decode as before.
+	AdmissionWait *admissionWait `json:"admission_wait,omitempty"`
 	Current       *runRow        `json:"current"`
 	History       []runRow       `json:"history"`
 	// Transferred is the frozen note of a reset the transferred receipt has not been posted for yet. The reset commits it,
@@ -427,6 +451,15 @@ func decodeFeature(h heldRow, repo forge.RepoID, node string, number int) (featu
 	if f.CandidateWait != nil {
 		if _, err := time.Parse(time.RFC3339Nano, f.CandidateWait.Since); err != nil || !validDigest(f.CandidateWait.Set) {
 			return featureRow{}, nil, fmt.Errorf("acceptance row %s: malformed candidate wait", h.row.ID)
+		}
+	}
+	if f.AdmissionWait != nil {
+		_, err := time.Parse(time.RFC3339Nano, f.AdmissionWait.Since)
+		if err == nil && f.AdmissionWait.LastRefused != "" {
+			_, err = time.Parse(time.RFC3339Nano, f.AdmissionWait.LastRefused)
+		}
+		if err != nil {
+			return featureRow{}, nil, fmt.Errorf("acceptance row %s: malformed admission wait", h.row.ID)
 		}
 	}
 	if f.Repo != string(repo) || f.Issue != number {

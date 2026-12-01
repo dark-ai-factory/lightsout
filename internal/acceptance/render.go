@@ -369,6 +369,12 @@ func renderCandidatePaged() string {
 	return "Acceptance is still waiting: no merged build with a verified artifact and the switch on has become available, so the owner was paged. The run starts when one is available. The feature stays dark.\n"
 }
 
+// renderAdmissionPaged is the receipt for a run that has waited AdmissionWait to start because no runner was free. The
+// text is fixed, so a retry renders the same bytes.
+func renderAdmissionPaged() string {
+	return "Acceptance is waiting: no runner has been free to start a run, so the owner was paged. The run starts when a runner is free. The feature stays dark.\n"
+}
+
 // renderMergedWithoutPass is the receipt for the marker line of scope and event.
 func renderMergedWithoutPass(prs []int, scope, event string) string {
 	parts := make([]string, len(prs))

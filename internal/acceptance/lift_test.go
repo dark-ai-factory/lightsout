@@ -395,14 +395,13 @@ func TestRunnerBlock_LiftThenAdmissionRefusedOneReceipt(t *testing.T) { // PIP-1
 	r.mustReread() // the note settles
 	r.admit.refuse.Store(true)
 	for range 3 {
-		if err := r.reread(); err == nil {
-			t.Fatal("a refused admission did not defer the pass")
-		}
+		// A refusal that is not a halt commits the pass as a wait: the note is cleared and the episode starts.
+		r.mustReread()
 		if n := r.receipts("lifted"); n != 1 {
 			t.Fatalf("%d lifted receipts while admission is refused, want exactly 1", n)
 		}
-		if v := r.row(); v.Lifted == nil || v.State != "waiting" {
-			t.Fatalf("row = %+v, want the lift note kept until the pass commits", v)
+		if v := r.row(); v.Lifted != nil || v.State != "waiting" || v.AdmissionWait == nil {
+			t.Fatalf("row = %+v, want the lift note cleared, waiting, and an admission wait", v)
 		}
 	}
 	r.admit.refuse.Store(false)
@@ -484,7 +483,7 @@ func TestRunnerBlock_LiftedReceiptWaitsForTheResetOutcome(t *testing.T) { // PIP
 			t.Fatal(err)
 		}
 		r.mustReread() // the note settles
-		r.admit.refuse.Store(true)
+		r.admit.refuseForHalt()
 		if err := r.reread(); err == nil {
 			t.Fatal("a refused admission did not defer the pass")
 		}
@@ -495,7 +494,7 @@ func TestRunnerBlock_LiftedReceiptWaitsForTheResetOutcome(t *testing.T) { // PIP
 		r.plans.edit(func(v *intake.PlanView) { v.Intent.Revision = "intent-3" })
 		r.intents.set(pending("intent-2"))
 		_ = r.reread() // whatever the pass does, it posts no second receipt
-		r.admit.refuse.Store(false)
+		r.admit.admitAgain()
 		r.intents.set(holdout.IntentState{Approved: "intent-3", ScenarioIDs: []string{"persist", "toggle"}})
 		r.mustReread()
 		if n := r.receipts("lifted"); n != 1 {
@@ -549,7 +548,7 @@ func TestRunnerBlock_LiftedReceiptStableWhenRetryResets(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.mustReread() // the note settles
-	r.admit.refuse.Store(true)
+	r.admit.refuseForHalt()
 	if err := r.reread(); err == nil {
 		t.Fatal("a refused admission did not defer the pass")
 	}
@@ -557,7 +556,7 @@ func TestRunnerBlock_LiftedReceiptStableWhenRetryResets(t *testing.T) {
 		t.Fatalf("lifted receipts = %q, want exactly one saying '1 of 2 used'", b)
 	}
 	r.newIntent(r.runnerGoneCorrection(true))
-	r.admit.refuse.Store(false)
+	r.admit.admitAgain()
 	r.mustReread()
 	if n := r.receipts("lifted"); n != 1 {
 		t.Errorf("%d lifted receipts, want exactly 1", n)
@@ -580,7 +579,7 @@ func TestRunnerBlock_LiftedReceiptStableAcrossConfigChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.mustReread() // the note settles
-	r.admit.refuse.Store(true)
+	r.admit.refuseForHalt()
 	if err := r.reread(); err == nil {
 		t.Fatal("a refused admission did not defer the pass")
 	}
@@ -591,7 +590,7 @@ func TestRunnerBlock_LiftedReceiptStableAcrossConfigChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.svc = svc
-	r.admit.refuse.Store(false)
+	r.admit.admitAgain()
 	r.mustReread()
 	if b := r.liftedBodies(); len(b) != 1 || !strings.Contains(b[0], "1 of 2 used") {
 		t.Errorf("lifted receipts = %q, want exactly one with the original limit", b)
@@ -708,7 +707,7 @@ func TestRunnerBlock_EditedEarlierReceiptBlocksResettle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.mustReread() // the note settles
-	r.admit.refuse.Store(true)
+	r.admit.refuseForHalt()
 	if err := r.reread(); err == nil {
 		t.Fatal("a refused admission did not defer the pass")
 	}
@@ -720,7 +719,7 @@ func TestRunnerBlock_EditedEarlierReceiptBlocksResettle(t *testing.T) {
 		}
 	}
 	r.newIntent(r.runnerGoneCorrection(true))
-	r.admit.refuse.Store(false)
+	r.admit.admitAgain()
 	r.mustReread() // no re-settle: the posting pass runs
 	if v := r.wantState("running"); v.Lifted != nil {
 		t.Errorf("lift note = %+v, want the posting pass to have run", v.Lifted)

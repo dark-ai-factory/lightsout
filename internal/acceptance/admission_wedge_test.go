@@ -377,6 +377,38 @@ func TestNew_AdmissionWaitConfig(t *testing.T) { // P6 (AC8)
 			t.Errorf("error = %v, want it to name the negative configuration", err)
 		}
 	})
+	t.Run("not above twice PollEvery is rejected", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		cfg := r.cfg
+		cfg.PollEvery = time.Hour
+		cfg.AdmissionWait = 2 * time.Hour
+		_, err := acceptance.New(r.deps, cfg)
+		if err == nil || !strings.Contains(err.Error(), "must exceed twice PollEvery") {
+			t.Errorf("error = %v, want the AdmissionWait/PollEvery rejection", err)
+		}
+	})
+	t.Run("a huge PollEvery is rejected without overflow", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		cfg := r.cfg
+		cfg.PollEvery = time.Duration(1 << 62)
+		cfg.AdmissionWait = 0
+		_, err := acceptance.New(r.deps, cfg)
+		if err == nil || !strings.Contains(err.Error(), "AdmissionWait") || !strings.Contains(err.Error(), "must exceed twice PollEvery") {
+			t.Errorf("error = %v, want the AdmissionWait/PollEvery rejection", err)
+		}
+	})
+	t.Run("just above twice PollEvery is accepted", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		cfg := r.cfg
+		cfg.PollEvery = time.Hour
+		cfg.AdmissionWait = 2*time.Hour + time.Second
+		if _, err := acceptance.New(r.deps, cfg); err != nil {
+			t.Errorf("error = %v, want none", err)
+		}
+	})
 	for _, tc := range []struct {
 		name string
 		cfg  func(*acceptance.Config)

@@ -5,6 +5,7 @@ package acceptance
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -205,7 +206,8 @@ func (p *pass) run(ctx context.Context) error {
 		if p.held.exists && p.row.State != stateBlocked && p.row.WaitReason != waitClosed {
 			p.row.WaitReason = waitClosed
 		}
-		p.row.CandidateWait = nil // a reopened issue starts a fresh episode
+		p.row.CandidateWait = nil // a reopened issue starts fresh episodes
+		p.row.AdmissionWait = nil
 		p.remove = true
 		return nil
 	}
@@ -882,6 +884,91 @@ func (p *pass) candidateWait(ctx context.Context) error {
 	return p.wait(ctx, waitCandidate, nil)
 }
 
+// grantNotAdmitted handles a refused admission of a run that would start through grant (PIP-15, P6). A halt-caused
+// refusal is the plain deferral: no episode and nothing written. Any other refusal starts or continues an episode that
+// is persisted, so the pass commits as an ordinary wait, including whatever it decided before admission. Once the
+// episode has lasted AdmissionWait the owner is paged once, with one receipt and one audit record; the page does not
+// block and the run starts when admission succeeds. The one guard reads the halt revision with no I/O between it and the
+// page, and a different revision restarts the clock of an unpaged episode only. A paged episode with no refusal for more
+// than AdmissionWait starts a fresh one, so a later wedge pages again. The page is idempotent by its key (the
+// episode's start), the receipt's marker and the persisted Paged flag.
+func (p *pass) grantNotAdmitted(ctx context.Context, err error) error {
+	if errors.Is(err, loop.ErrHalted) {
+		return err
+	}
+	rev, gerr := p.s.guard(ctx)
+	if gerr != nil {
+		return gerr
+	}
+	now := p.now()
+	r := &p.row
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	restart := r.AdmissionWait == nil || (r.AdmissionWait.Halt != rev && !r.AdmissionWait.Paged)
+	if !restart && r.AdmissionWait.Paged {
+		last, lerr := time.Parse(time.RFC3339Nano, cmp.Or(r.AdmissionWait.LastRefused, r.AdmissionWait.Since))
+		if lerr != nil {
+			return fmt.Errorf("read the admission wait's last refusal: %w", lerr)
+		}
+		restart = now.Sub(last) > p.s.cfg.AdmissionWait // a paged episode with no refusal for the bound is over
+	}
+	switch {
+	case restart:
+		r.AdmissionWait = &admissionWait{Since: stamp, Halt: rev}
+	case r.AdmissionWait.Halt != rev:
+		r.AdmissionWait.Halt = rev
+	}
+	aw := r.AdmissionWait
+	since, perr := time.Parse(time.RFC3339Nano, aw.Since)
+	if perr != nil {
+		return fmt.Errorf("read the admission wait start: %w", perr)
+	}
+	p.after = now.Add(p.s.cfg.PollEvery)
+	switch {
+	case !aw.Paged && !now.Before(since.Add(p.s.cfg.AdmissionWait)):
+		if err := p.pageAdmissionWedged(ctx, aw, since); err != nil {
+			return err
+		}
+	case aw.Paged:
+		p.applyAdmissionWaitState()
+	}
+	if aw.Paged {
+		// Kept only while paged, so an unpaged refused pass that continues the episode (same halt revision) leaves the row unchanged; the gap rule reads it only then.
+		aw.LastRefused = stamp
+	}
+	return p.syncLabel(ctx)
+}
+
+// pageAdmissionWedged pages the owner for an admission-wait episode, posts the receipt and marks the episode paged. The
+// audit record follows the state change so its Target is the committed state.
+func (p *pass) pageAdmissionWedged(ctx context.Context, aw *admissionWait, since time.Time) error {
+	nanos := strconv.FormatInt(since.UnixNano(), 10)
+	pg := Page{Key: "acceptance-page:admission-wedged:" + p.scope() + ":" + nanos, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonAdmissionWedged}
+	if err := p.s.d.Pager.Page(ctx, pg); err != nil {
+		return fmt.Errorf("page the owner: %w", err)
+	}
+	if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), eventAdmissionPagedPrefix+nanos, renderAdmissionPaged()); err != nil {
+		return err
+	}
+	from := p.row.State
+	aw.Paged = true
+	p.applyAdmissionWaitState()
+	p.record(from, basisAdmissionWedged, nil, map[string]string{attrWaitReason: p.row.WaitReason, "waiting_since": aw.Since})
+	p.s.d.Logger.WarnContext(ctx, "acceptance_admission_wedged", "issue", p.number)
+	return nil
+}
+
+// applyAdmissionWaitState is wait()'s state rules without its receipt: the reason is awaiting-runner unless the feature
+// is blocked, and the state is waiting when no run is in the way.
+func (p *pass) applyAdmissionWaitState() {
+	r := &p.row
+	if r.State != stateBlocked {
+		r.WaitReason = waitAwaitingRunner
+	}
+	if r.Current == nil || r.Current.Verdict == verdictPassed || r.Current.Verdict == verdictAbandoned {
+		r.State = stateWaiting
+	}
+}
+
 func (p *pass) syncLabel(ctx context.Context) error {
 	if !p.held.exists && p.rowUnchanged() {
 		return nil // nothing was ever decided: no label either
@@ -993,6 +1080,7 @@ func (p *pass) start(ctx context.Context, basis string) error {
 	r.Current = &run
 	r.State, r.WaitReason = stateRunning, ""
 	r.CandidateWait = nil
+	r.AdmissionWait = nil
 	r.IntentRevision = p.view.Intent.Revision
 	p.record(from, basis, r.Current, extra)
 	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "running", renderRunning(r.Current, false, corrects, replaced)); err != nil {
@@ -1011,7 +1099,7 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 		return runRow{}, p.wait(ctx, waitNotReady, nil)
 	}
 	if err := p.admit(ctx); err != nil {
-		return runRow{}, err
+		return runRow{}, p.grantNotAdmitted(ctx, err)
 	}
 	cred, err := p.credential(ctx)
 	if err != nil {
@@ -1058,8 +1146,9 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	}, nil
 }
 
-// admit asks whether a runner could start now, before a grant is issued. A refusal is a deferral that counts no attempt:
-// the pass rolls back and the feature is read again later (P6).
+// admit asks whether a runner could start now, before a grant is issued. A refusal is returned as the deferred
+// RetryError, which counts no attempt: the retry path rolls the pass back and the feature is read again later (P6).
+// The grant path turns a non-halt refusal into an episode (see grantNotAdmitted).
 //
 // A pass holds at most one reservation: a second call in the same pass (a retry that abandons its run and starts a new
 // one) reuses it. The pass releases it when it ends (see releaseAdmission).
@@ -1072,6 +1161,7 @@ func (p *pass) admit(ctx context.Context) error {
 		return &loop.RetryError{After: p.s.cfg.PollEvery, Deferred: true, Err: errors.Join(ErrNotAdmitted, err)}
 	}
 	p.release = release
+	p.row.AdmissionWait = nil
 	return nil
 }
 
@@ -1408,7 +1498,7 @@ func (p *pass) notAdmitted(ctx context.Context, run *runRow, next int, due time.
 		attrs = map[string]string{}
 	}
 	attrs[attrWaitReason] = waitAwaitingRunner
-	p.record(from, "admission-wedged", run, attrs)
+	p.record(from, basisAdmissionWedged, run, attrs)
 	p.s.d.Logger.WarnContext(ctx, "acceptance_admission_wedged", "run_id", run.RunID)
 	p.after = p.now().Add(p.s.cfg.PollEvery)
 	return p.syncLabel(ctx)

@@ -433,3 +433,36 @@ func TestDecodeFeature_MalformedCandidateWait(t *testing.T) { // P6
 		t.Errorf("decode = %+v, %v; want an unpaged wait", f.CandidateWait, err)
 	}
 }
+
+func TestRender_AdmissionPagedFixedText(t *testing.T) { // PIP-15
+	t.Parallel()
+	const want = "Acceptance is waiting: no runner has been free to start a run, so the owner was paged. The run starts when a runner is free. The feature stays dark.\n"
+	if got := renderAdmissionPaged(); got != want {
+		t.Errorf("body = %q, want the fixed text", got)
+	}
+}
+
+func TestDecodeFeature_MalformedAdmissionWait(t *testing.T) { // PIP-15, P6 (AC9)
+	t.Parallel()
+	held := func(wait string) heldRow {
+		p := `{"v":` + strconv.Itoa(payloadVersion) + `,"node":"n1","repo":"o/r","issue":7,"state":"waiting"` + wait + `}`
+		return heldRow{row: store.Row{ID: "f:n1", Payload: []byte(p)}, exists: true}
+	}
+	for name, h := range map[string]heldRow{
+		"bad since":     held(`,"admission_wait":{"since":"not-a-time"}`),
+		"missing since": held(`,"admission_wait":{"halt":"rev-1"}`),
+		"bad last":      held(`,"admission_wait":{"since":"2026-12-01T10:00:00Z","last_refused":"not-a-time"}`),
+	} {
+		if _, _, err := decodeFeature(h, "o/r", "n1", 7); err == nil || !strings.Contains(err.Error(), "malformed admission wait") {
+			t.Errorf("%s: error = %v, want a malformed admission wait", name, err)
+		}
+	}
+	f, _, err := decodeFeature(held(`,"admission_wait":{"since":"2026-12-01T10:00:00.123456789Z","halt":"rev-1","paged":true}`), "o/r", "n1", 7)
+	if err != nil || f.AdmissionWait == nil || !f.AdmissionWait.Paged || f.AdmissionWait.Halt != "rev-1" {
+		t.Errorf("decode = %+v, %v; want a paged wait", f.AdmissionWait, err)
+	}
+	f, _, err = decodeFeature(held(""), "o/r", "n1", 7)
+	if err != nil || f.AdmissionWait != nil {
+		t.Errorf("decode = %+v, %v; want a row with no wait to decode as before", f.AdmissionWait, err)
+	}
+}

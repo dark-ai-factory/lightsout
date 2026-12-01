@@ -142,7 +142,7 @@ note alone (fixed text by kind, counts, never a login) and then starts the run (
 the `transferred` receipt works. While the view runs ahead of a pending live intent the note stays unsettled and waits. A retry
 posts nothing twice, even after a reset or a configuration change: the receipt shows the budget the run starts with, and the one
 exception is a receipt already made public by a pass that later rolled back, which is never rewritten (the note stays as it is, so the retry renders the same bytes and skips). A refused
-admission after the lift defers the pass with the receipt already posted. The lift sits after the ledger-full, offenders and
+admission after the lift commits the pass (the note is cleared and an admission-wait episode starts); a halt-caused refusal defers it with the receipt already posted. The lift sits after the ledger-full, offenders and
 intent-reset checks by position, so a merge without a pass still stays blocked. A lift without a reset keeps the repairs
 charged (`TestRunnerBlock_LiftWithoutResetKeepsRepairs`, `TestRunnerBlock_HealthyLiftAfterResetStartsFreshBudget`).
 
@@ -329,7 +329,8 @@ the runner's output (AGT-2). A report has no free-text field. The runner never e
 
 The scheduler asks `Admission.Admit` before it issues a grant: in `grant` after the intent check and before the
 credential and the candidate pick, and in `retryOrBlock` before it issues the next attempt's grant. A refusal returns
-`*loop.RetryError{Deferred: true, Err: errors.Join(ErrNotAdmitted, cause)}`: the pass rolls back, the feature row and the
+`*loop.RetryError{Deferred: true, Err: errors.Join(ErrNotAdmitted, cause)}`. That text holds for `retryOrBlock` and for
+halt-caused refusals only; a non-halt refusal in `grant` commits an admission-wait episode (below). Where the pass rolls back, the feature row and the
 open set are unchanged, nothing is posted, and no attempt is counted. A nil answer hands the pass one reservation and a `release` func. A pass holds at most one reservation (a retry that abandons its run and starts a new one in the same pass reuses it), and `RereadAcceptance` releases it when the pass ends, whatever the outcome: a dispatch, a wait, a deferral or rollback, or an error. `Dispatch` consumes nothing, and the reservation's TTL only covers a pass that crashed. The point is that a grant never waits for a free
 runner and expires unopened (P6). The dispatcher is not asked again for the dispatch call: a deferred `RetryError` from
 `Dispatch` passes through, and the next pass re-dispatches an unopened adopted attempt. `Admission` is required in
@@ -339,7 +340,7 @@ runner and expires unopened (P6). The dispatcher is not asked again for the disp
 ctx), or a healthy but full pool under sustained load (admission is not FIFO, so one retry can starve), would hold a
 dead run's retry for ever without a word. `Config.AdmissionWait` (default `DefaultAdmissionWait`, 2h) bounds it: the
 page means the retry has been refused for `AdmissionWait`. It must exceed `MaxRunDuration` + `TeardownTimeout` +
-`RecordMargin`, with headroom for queue depth. The retry's `due` time is when the attempt died: `ReleasedAt` for a
+`RecordMargin`, with headroom for queue depth. `New` also refuses an `AdmissionWait` not above twice `PollEvery`, as headroom for late passes and not a guarantee (a longer gap re-pages; see the WI-24ceb residual 1). The retry's `due` time is when the attempt died: `ReleasedAt` for a
 released attempt, `ReportBy` for an opened one that never reported, else the grant's `ExpiresAt`; after a backoff
 release (`unavailable` or `pins`) it is the end of the backoff. Once admission has refused for `AdmissionWait` past
 `due`, the pass pages the owner once per waited-on attempt (`next` = last attempt + 1; key
@@ -356,6 +357,34 @@ reason; a second wedge on the same run (a later attempt) pages again (`TestSched
 `TestScheduler_AdmissionWaitCountsFromDue`, `TestScheduler_AdmissionWedgeRecoversWhenAdmitted`,
 `TestScheduler_HaltedAdmissionNeverPagesWedge`, `TestScheduler_HungRunnerWedgesPoolPagesOwner`,
 `TestNew_AdmissionWaitConfig`, `TestScheduler_AdmissionWedgePagerErrorRetries`).
+
+**The grant-path bound (WI-24ceb, PIP-15, P6).** A run that would start through `grant` (the first run, a repair rerun, a
+plan-change run, the run after a lift) used to defer on a refusal and persist nothing, so a wedged pool stalled it for
+ever with no page. `grantNotAdmitted` gives it a persisted episode, `admission_wait` on the feature row
+(`since`, `halt`, `paged`, `last_refused`, kept only while the episode is paged, so an unpaged refused pass that continues the episode (same halt revision) leaves the row
+unchanged and a paged one still rewrites it once per pass), modelled on the candidate wait. A halt-caused refusal is still the plain deferral: no episode and
+nothing written. Any other refusal reads the halt revision once (a halt that flipped after `Admit` writes nothing) and
+starts the episode, or continues it; the pass then commits as an ordinary wait, including whatever it decided before
+admission (an intent reset, an archived run, the cleared lift note), with `PollEvery` as the next look. A different halt
+revision restarts the clock of an unpaged episode, so a halt never counts toward the bound; a paged episode stays paged
+and only takes the new revision. A paged episode with no refusal for more than `AdmissionWait` starts a fresh episode when
+the next refusal comes, so a later wedge pages again, and so does a halt longer than `AdmissionWait` over a paged episode
+(an unpaged episode has no such gap rule). The episode survives other waits and blocks, as the candidate wait does, so an hourly
+not-ready flicker does not hide a wedge. It is cleared when `Admit` succeeds, when a run starts or is adopted, on a
+closed issue, and by a transfer (a fresh row). Once it has lasted `AdmissionWait`, the pass pages the owner once
+(key `acceptance-page:admission-wedged:<scope>:<since-nanos>`, reason `ReasonAdmissionWedged`, no `RunRef`), posts one
+receipt (event `admission-paged-<since-nanos>`, fixed text) and writes one audit record with basis `admission-wedged`,
+`waiting_since`, and a Target of the committed state. The wait reason is `awaiting-runner` unless the feature is blocked, when the block's reason (e.g. `repair-cap`)
+and state are kept and recorded; the page never blocks or unblocks, and the run starts when admission succeeds. Before the bound a refused pass leaves the previous wait reason in place. The retry
+path (`retryOrBlock`, `notAdmitted`) is unchanged
+(`TestScheduler_NotAdmittedIssuesNoGrant`, `TestScheduler_GrantAdmissionWedgePagesOwnerOnce`,
+`TestScheduler_HungFinishedRunWedgesPoolPagesNewRun`, `TestScheduler_GrantAdmissionWedgeEveryStartPath`,
+`TestScheduler_GrantAdmissionHaltNeverPages`, `TestScheduler_GrantAdmissionWedgeRecoversAndPagesEachEpisode`,
+`TestScheduler_GrantAdmissionEpisodeSurvivesOtherWaits`, `TestScheduler_GrantAdmissionStalePagedEpisodeStartsFresh`,
+`TestScheduler_GrantAdmissionEpisodeClears`, `TestScheduler_GrantAdmissionBlockedCorrectionStart`,
+`TestScheduler_GrantAdmissionWedgePagerErrorRetries`,
+`TestScheduler_GrantAdmissionRefusalCommitsPriorDecisions`,
+`TestScheduler_GrantAdmissionLastRefusedOnlyWhilePaged`, `TestScheduler_GrantAdmissionOnePagePerContinuousWedge`, `TestDecodeFeature_MalformedAdmissionWait`).
 
 ## Production ports (WI-24c)
 
@@ -623,13 +652,21 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   empty after a restart, and does not cover qualification reads (artifact claim, verifier, tree) or the `toTry`
   listing, which every pick repeats; (4) a blocked feature whose suite correction waits on a candidate can also page.
 - **WI-24ce (done):** `admission-wedge-no-page` (`Config.AdmissionWait`, `ReasonAdmissionWedged`). Residuals: (1) a
-  feature with no run waits on admission without a page (low; listed once on #284, untracked); (2) the bound counts
+  feature with no run waits on admission without a page (resolved by WI-24ceb); (2) applies to the retry path only: the bound counts
   halted time, factory downtime and closed-issue time, so the first refused pass after a long halt, outage or reopen can
   page at once (low; listed once on #284, untracked); (3) on the WI-24b #158 checklist: refuse `AdmissionWait` <=
   `MaxRunDuration` + `TeardownTimeout` + `RecordMargin`, size it for queue depth, and start `Pool.Run` before the
   scheduler's first pass, because a pre-Run `Admit` returns `ErrBusy`/`ErrClosed`, which counts as a non-halt refusal;
   (4) a hung adapter keeps its worker until restart, and the pool's shutdown waits on it (the runner does not abandon
   drivers, by design).
+- **WI-24ceb (done):** `grant-admission-wait-no-page` (#297; the grant-path bound in `Config.AdmissionWait`).
+  Residuals: (1) factory downtime counts toward the bound, and a downtime or missed passes longer than `AdmissionWait` over a
+  paged wedge restart the episode, so it pages once more after another `AdmissionWait`; (2) a pool-wide wedge pages once per waiting feature, and
+  pool-side stuck-worker detection is not built; (3) an unpaged episode spans other waits and blocks, so the first refusal
+  after a long one can page at once (as WI-24cc); (4) the retry path still counts from due; (5) a halt between the page
+  and the commit rolls back `Paged`, so after the resume the episode restarts and can page once more, and the first
+  page has no audit record; (6) before the bound a refused pass leaves the previous wait reason in place; (7) a hung
+  adapter holds its worker until restart.
 - **WI-24cf (done):** `teardown-voids-report` and `slow-candidate-misattributed` (#285). Residuals: (1) an
   executor-infrastructure stall after the environment is up, with at least `MinTestBudget` spent, is charged `timeout`,
   bounded by the repair cap and page (#277); (2) WI-24ci makes an oversized suite non-chargeable, sized so the candidate cannot move the verdict;

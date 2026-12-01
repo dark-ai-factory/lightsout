@@ -6,6 +6,7 @@ package acceptance_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,22 +20,34 @@ func TestScheduler_NotAdmittedIssuesNoGrant(t *testing.T) { // P6, PIP-15
 	r := newRig(t)
 	r.mergeAll()
 	r.admit.refuse.Store(true)
-	before := r.snap()
-	_, err := r.fn()
-	var re *loop.RetryError
-	if !errors.As(err, &re) || !re.Deferred || !errors.Is(err, acceptance.ErrNotAdmitted) || !errors.Is(err, errNoRunner) {
-		t.Fatalf("error = %v, want a deferral wrapping ErrNotAdmitted and the cause", err)
+	t0 := r.now()
+	r.mustReread() // AC8: the refusal commits as an ordinary wait
+	v := r.wantState("waiting")
+	if v.AdmissionWait == nil || v.AdmissionWait.Since != t0.Format(time.RFC3339Nano) || v.AdmissionWait.Paged {
+		t.Errorf("admission wait = %+v, want an unpaged episode since %v", v.AdmissionWait, t0)
 	}
-	if got := r.snap(); got != before {
-		t.Errorf("a refused admission changed state:\nbefore %+v\nafter  %+v", before, got)
+	if after, ok := r.openAfter(r.issue.Number); !ok || !after.Equal(t0.Add(r.cfg.PollEvery)) {
+		t.Errorf("open-set entry due %v (%v), want now + PollEvery", after, ok)
+	}
+	if n := len(r.comments()); n != 0 {
+		t.Errorf("%d comments, want none", n)
+	}
+	if n := len(r.pager.all()); n != 0 {
+		t.Errorf("%d pages, want none", n)
+	}
+	if es := r.acceptanceAudit(""); len(es) != 0 {
+		t.Errorf("%d audit records, want none", len(es))
+	}
+	if ls := r.labels(); !slices.Equal(ls, []string{"lightsout:acceptance-waiting"}) {
+		t.Errorf("labels = %v, want acceptance-waiting", ls)
 	}
 	if r.hc.grants.Load() != 0 || len(r.disp.all()) != 0 || len(r.cands.reqs) != 0 {
 		t.Errorf("%d grants, %d jobs, %d candidate requests while not admitted", r.hc.grants.Load(), len(r.disp.all()), len(r.cands.reqs))
 	}
 	r.admit.refuse.Store(false)
 	r.mustReread()
-	if v := r.wantState("running"); v.Current.Attempt != 1 {
-		t.Errorf("attempt = %d, want 1", v.Current.Attempt)
+	if v := r.wantState("running"); v.Current.Attempt != 1 || v.AdmissionWait != nil {
+		t.Errorf("attempt = %d, admission wait = %+v; want attempt 1 and none", v.Current.Attempt, v.AdmissionWait)
 	}
 }
 

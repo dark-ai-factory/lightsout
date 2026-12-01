@@ -349,6 +349,19 @@ func (a *fakeAdmission) Admit(context.Context) (func(), error) {
 	return func() { once.Do(func() { a.releases.Add(1) }) }, nil
 }
 
+// refuseForHalt makes the pool refuse admission for the halt, as the real pool does while the installation is halted.
+func (a *fakeAdmission) refuseForHalt() {
+	cause := errors.Join(errNoRunner, loop.ErrHalted)
+	a.cause.Store(&cause)
+	a.refuse.Store(true)
+}
+
+// admitAgain makes the pool admit again.
+func (a *fakeAdmission) admitAgain() {
+	a.refuse.Store(false)
+	a.cause.Store(nil)
+}
+
 type fakeHalt struct {
 	halted     haltFlag
 	unreadable atomic.Bool
@@ -936,6 +949,13 @@ type rowView struct {
 		Since string `json:"since"`
 		Paged bool   `json:"paged"`
 	} `json:"candidate_wait"`
+	// AdmissionWait is the admission-wait episode of a run that waits to start (PIP-15, P6).
+	AdmissionWait *struct {
+		Since       string `json:"since"`
+		Halt        string `json:"halt"`
+		Paged       bool   `json:"paged"`
+		LastRefused string `json:"last_refused"`
+	} `json:"admission_wait"`
 	Current *struct {
 		RunID      string   `json:"run_id"`
 		Basis      string   `json:"basis"`

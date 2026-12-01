@@ -24,7 +24,8 @@ const (
 	DefaultMaxFencedAttempts = 10
 	// DefaultRetryBackoff is the wait before the next attempt after the first charged early release.
 	DefaultRetryBackoff = time.Minute
-	// DefaultAdmissionWait is how long a dead run's next attempt may wait for admission before the owner is paged.
+	// DefaultAdmissionWait is how long a dead run's next attempt, or a run waiting to start through grant, may be refused
+	// admission before the owner is paged.
 	DefaultAdmissionWait = 2 * time.Hour
 	// DefaultCandidateWait is how long a feature may wait for a candidate before the owner is paged, the same as
 	// union's artifact timeout.
@@ -58,11 +59,17 @@ type Config struct {
 	// RetryBackoff is the wait before the next attempt after a charged early release, doubled for each charged
 	// attempt, at most an hour. Default 1m.
 	RetryBackoff time.Duration
-	// AdmissionWait is how long a dead run's next attempt may be refused admission, counted from when it was due,
-	// before the owner is paged. The page means the retry has been refused for AdmissionWait, because the pool is
-	// wedged or starved under sustained load (admission is not FIFO). The run keeps waiting and is not blocked. It
-	// must exceed MaxRunDuration + TeardownTimeout + RecordMargin, with headroom for queue depth (WI-24b sets it).
-	// Zero means the default 2h.
+	// AdmissionWait bounds two things before the owner is paged: a dead run's next attempt, counted from when it was
+	// due (as before), and a run that waits to start through grant, counted from the first observed non-halt refusal.
+	// That clock survives other waits, restarts on a halt only while unpaged, restarts when a paged episode has had no
+	// refusal for more than AdmissionWait, and ends when admission succeeds, a run starts or the issue closes. The page
+	// means admission has been refused for AdmissionWait, because the pool is wedged or starved under sustained load
+	// (admission is not FIFO). The run keeps waiting and is not blocked. It must exceed MaxRunDuration +
+	// TeardownTimeout + RecordMargin, with headroom for queue depth (WI-24b sets it). New also refuses a value not
+	// above twice PollEvery, as minimum headroom and not a guarantee: the acceptance-poll task sleeps PollEvery after
+	// each run and only enqueues a reread, so on a continuous wedge two refusals can come up to about 2*PollEvery plus
+	// the poll's runtime and the reread latency apart. Size it well above that (the defaults are 1m/2h). A gap longer
+	// than AdmissionWait restarts a paged episode, which then pages once more. Zero means the default 2h.
 	AdmissionWait time.Duration
 	// CandidateWait is how long a feature may wait for a candidate before the owner is paged. It is counted from the
 	// first unavailable answer after the last candidate was found; the page does not block, and the run starts when a
@@ -182,6 +189,9 @@ func New(d Deps, cfg Config) (*Service, error) {
 	}
 	if cfg.MaxRunnerLifts == 0 {
 		cfg.MaxRunnerLifts = DefaultMaxRunnerLifts
+	}
+	if cfg.AdmissionWait-cfg.PollEvery <= cfg.PollEvery {
+		return nil, fmt.Errorf("acceptance: AdmissionWait (%v) must exceed twice PollEvery (%v)", cfg.AdmissionWait, cfg.PollEvery)
 	}
 	return &Service{d: d, cfg: cfg}, nil
 }
