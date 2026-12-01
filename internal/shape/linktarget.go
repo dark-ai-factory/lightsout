@@ -33,7 +33,7 @@ func foldedPath(p string) string {
 }
 
 // maxLinkTarget is the longest symlink target the probe reads (PATH_MAX). A longer one is a protected change without
-// being read, which keeps the walk of a target linear in a bounded size.
+// being read. That cap bounds the cost of the walk, which is not linear: each step hashes the whole folded key so far.
 const maxLinkTarget = 4096
 
 // linkSet is every symlink and gitlink path of both trees, on raw paths (deduplicated, since a retargeted link is in
@@ -91,19 +91,23 @@ func (ls linkSet) belowOtherThan(dir, selfRaw string) bool {
 // fails that test is a protected change. The target is walked one component at a time from the link's parent and
 // never cleaned: "a/b/../foo" with a/b a link leaves through the link, not to a/foo.
 //
-// A target is also an escape when it is empty, absolute, not valid UTF-8, or holds a backslash or a control
-// character; when a segment of it, or of the link's own directory, folds to nothing (".. ", an invisible name); when
-// a ".." follows a normal segment (only a leading run of ".." that pops the link's own parent directories is
-// allowed, so an accepted link cannot be repointed later by inserting a link on its path, which is itself a checked
-// change); when a ".." climbs above the root; when a prefix of the walk is a link of either tree; or when another
-// link lies strictly below the final path. The folded key is built incrementally, so the walk is linear in the
-// target's length.
+// A target is also an escape when it is empty, absolute, not valid UTF-8, or holds a backslash, a colon (a drive
+// letter or an NTFS stream) or a control character; when a segment of it, or of the link's own directory, folds to
+// nothing (".. ", an invisible name); when a ".." follows a normal segment (only a leading run of ".." that pops the
+// link's own parent directories is allowed, so an accepted link cannot be repointed later by inserting a link on its
+// path, which is itself a checked change); when a ".." climbs above the root; when a prefix of the walk is a link of
+// either tree, which includes the link's own directory and each of its prefixes and so covers a "." or a leading ".."
+// run that leaves the walk on a link; or when another link lies strictly below the final path. A new or changed
+// symlink under any directory that is, or folds onto, a link at either revision is therefore a protected change. Any
+// colon is rejected, even in a name that is valid on POSIX, because the tree may be checked out on Windows. Each step
+// hashes the whole folded key so far, so the walk is not linear; its cost is bounded by [maxLinkTarget] plus the
+// link's path length and by the read budget.
 func targetEscapes(p, target string, ls linkSet) bool {
 	if target == "" || target[0] == '/' || !utf8.ValidString(target) {
 		return true
 	}
 	for _, r := range target {
-		if r == '\\' || unicode.IsControl(r) {
+		if r == '\\' || r == ':' || unicode.IsControl(r) {
 			return true
 		}
 	}
@@ -125,6 +129,9 @@ func targetEscapes(p, target string, ls linkSet) bool {
 				return true
 			}
 			push(key)
+			if ls.keys[string(buf)] {
+				return true
+			}
 		}
 	}
 	pushed := false // a normal segment of the target has been pushed

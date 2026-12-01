@@ -242,6 +242,7 @@ func TestProtectedPath_ChangedSymlinkLeavingTreeBlocks(t *testing.T) { // CON-6,
 		{"empty", withLib, link("tools", ""), "tools"},
 		{"backslash", withLib, link("tools", `docs\..\x`), "tools"},
 		{"newline", withLib, link("tools", "docs\nx"), "tools"},
+		{"drive_letter", withLib, link("tools", "C:/Users/runner/src"), "tools"},
 		{"dotdot_after_segment", withDocs, link("tools", "a/b/../../etc"), "tools"},
 		{"dotdot_after_segment_in_tree", withDocs, link("tools", "docs/../README.md"), "tools"},
 		{"fold_dotdot_space", withLib, link("tools", ".. "), "tools"},
@@ -304,6 +305,38 @@ func TestProtectedPath_ChangedSymlinkLeavingTreeBlocks(t *testing.T) { // CON-6,
 	})
 }
 
+// A changed symlink whose own directory is, or folds onto, a link at either revision is a protected change, whatever
+// its target: a target of ".", a plain name or a leading ".." run resolves through that link.
+func TestProtectedPath_LinkUnderFoldedLinkDirBlocks(t *testing.T) { // CON-6, SEC-1
+	t.Parallel()
+	gitlinkA := func(b *tree) { b.gitlinkAt("A", strings.Repeat("1", 40)) }
+	tests := []struct {
+		name string
+		base func(*tree)
+		edit func(*tree)
+		want string
+	}{
+		{"gitlink_dir_plain_name", gitlinkA, link("a/tools", "x"), "a/tools"},
+		{"gitlink_dir_dotdot", gitlinkA, link("a/b/tools", ".."), "a/b/tools"},
+		{"symlink_dir_dot", func(b *tree) { b.put("docs/x.md", "x\n"); b.link("A", "docs") }, link("a/tools", "."), "a/tools"},
+		// Accepted fail-closed side effect: the new link's directory was a link in the baseline, so it is blocked.
+		{"cross_revision_dir_was_link", func(b *tree) { b.put("docs/x.md", "x\n"); b.link("a", "docs") }, func(t *tree) { t.rm("a"); t.link("a/l", "../docs") }, "a/l"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			base := newTree(baseFiles())
+			tt.base(base)
+			r := wildcardRig(t, base)
+			d := r.eval(r.edit(tt.edit))
+			res := d.want(t, GateProtectedPath, Blocked, ReasonProtectedPath)
+			if !contains(res.Paths, tt.want) {
+				t.Errorf("paths = %q, want %q among them", res.Paths, tt.want)
+			}
+		})
+	}
+}
+
 // A link whose path gains a link or gitlink ancestor is no longer a link in the candidate: the probe does not error,
 // and the new ancestor is the protected change.
 func TestProtectedPath_LinkUnderNewLinkAncestor(t *testing.T) { // CON-6, SEC-1
@@ -354,11 +387,24 @@ func TestTargetEscapes(t *testing.T) { // CON-6, SEC-1
 		want   bool
 	}{
 		{"dotdot_after_segment", "tools", "a/b/../x", nil, true},
+		{"drive_absolute", "tools/l", "C:/Windows/System32", nil, true},
+		{"drive_bare", "tools/l", "C:", nil, true},
+		{"drive_relative", "tools/l", "c:x", nil, true},
+		{"ntfs_stream", "tools/l", "x:y", nil, true},
+		// A colon blocks even in a POSIX-valid name, on purpose: the tree may be checked out on Windows.
+		{"posix_colon_name", "tools/l", "a:b/c", nil, true},
 		{"leading_dotdot_pops_parents", "svc/a/l", "../../README.md", nil, false},
 		{"fold_dot_space_segment", "tools", "third_party/. ", []string{"third_party/lib"}, true},
 		{"fold_in_link_dir", "\u200b/l", "README.md", nil, true},
 		{"folded_gitlink_shadows_self", "tools", ".", []string{"TOOLS"}, true},
 		{"quadratic_target", "tools", strings.Repeat("a/", 2000), nil, false},
+		{"link_dir_is_folded_link_dot", "a/l", ".", []string{"A", "a/l"}, true},
+		{"link_dir_is_folded_link_segment", "a/l", "x", []string{"A", "a/l"}, true},
+		{"dotdot_lands_on_folded_link", "a/b/l", "..", []string{"A", "a/b/l"}, true},
+		{"dotdot_lands_on_link", "a/b/l", "..", []string{"a", "a/b/l"}, true},
+		{"link_dir_is_link_deep", "a/b/l", "../x", []string{"a/b", "a/b/l"}, true},
+		{"link_dir_no_links", "a/b/l", "../x", []string{"a/b/l"}, false},
+		{"link_target_is_folded_link_above", "x/l", "../A", []string{"A"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

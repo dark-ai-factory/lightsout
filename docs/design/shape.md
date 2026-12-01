@@ -82,19 +82,24 @@ change on it (nothing is covered, CON-1). This package is never called without a
    - Besides the literal locations, every symlink and gitlink entry at the baseline and at the candidate is checked with
      `Policy.ProtectedLinks`. It covers patterns that start with a wildcard (`**/Makefile`, `**/.claude/**`,
      `**/vendor/**`): a link at a path such a pattern matches, or one that a pattern can reach below, is indirect. A
-     leading `**` run does not count as reaching below, because it would make every directory indirect. The
-     exemption is sound only for a symlink whose target resolves inside the tree without passing through, landing on or
-     containing another link. A changed symlink that fails that test is a protected change, and an unchanged one is
-     pinned by the baseline. The probe reads the target of each symlink the change adds, retargets or changes the kind
-     of (never an unchanged one, and each read is charged to the read budget, so an overrun is `too-complex`) and
-     resolves it one component at a time from the link's parent, on folded keys. The link is a protected change when
-     the target is empty, absolute, longer than 4096 bytes (PATH_MAX; it is not read at all when the link's size is
-     over that), not valid UTF-8, or holds NUL, a backslash or a control character; when a segment of the target or of
-     the link's own directory folds to nothing (`.. `, an invisible name); when a `..` follows a normal segment of the
-     target (only a leading run of `..` that pops the link's own parent directories is allowed, so an accepted,
-     unchanged link stays pinned: a later link insertion on its path is itself a checked change); when a `..` climbs
-     above the root; when any prefix of the walk equals a symlink or gitlink of either tree (checked before a later `..`, so
-     `a/b/../foo` with `a/b` a link is caught); or when a link of either tree lies strictly below the final path.
+     leading `**` run does not count as reaching below, because it would make every directory indirect. The exemption is
+     sound only for a symlink whose target resolves inside the tree without passing through, landing on or containing
+     another link. A changed symlink that fails that test is a protected change, and an unchanged one is pinned by the
+     baseline. The probe reads the target of each symlink the change adds, retargets or changes the kind of (never an
+     unchanged one, and each read is charged to the read budget, so an overrun is `too-complex`) and resolves it one
+     component at a time from the link's parent, on folded keys. The link is a protected change when the target is
+     empty, absolute, longer than 4096 bytes (PATH_MAX; it is not read at all when the link's size is over that), not
+     valid UTF-8, or holds NUL, a backslash, a colon (a drive letter or an NTFS stream) or a control character; when a
+     segment of the target or of the link's own directory folds to nothing (`.. `, an invisible name); when a `..`
+     follows a normal segment of the target (only a leading run of `..` that pops the link's own parent directories is
+     allowed, so an accepted, unchanged link stays pinned: a later link insertion on its path is itself a checked
+     change); when a `..` climbs above the root; when any prefix of the walk equals a symlink or gitlink of either tree
+     (checked before a later `..`, so `a/b/../foo` with `a/b` a link is caught); or when a link of either tree lies
+     strictly below the final path. The prefixes of the walk include every directory above the link (its own directory
+     and each prefix of it), so a target of `.`, a plain name or a leading `..` run that lands on a link is caught, for
+     example `a/tools -> x` with a gitlink `A` on a case-insensitive checkout. As a result, a changed symlink under a
+     directory that is, or folds onto, a link at either revision is a protected change. Any colon is rejected, even in a
+     name that is valid on POSIX, because the tree may be checked out on Windows.
      A gitlink's content is in another repository, so gitlinks follow a separate changed-gitlink rule: any gitlink that
      differs between the baseline and candidate trees (added, removed, replaced by another kind, or re-pointed at
      another commit) is a protected change that blocks `protected-path`, wherever it sits. Every changed gitlink blocks
