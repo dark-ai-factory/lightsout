@@ -719,7 +719,7 @@ any whose dependencies aren't done.
 | WI-28a | Production kagent transport and runtime attestation gates ([#99](https://github.com/elliott-davis/lightsout/issues/99)) | RUN-2, RUN-5, RUN-6, AGT-6, SEC-1, NFR-4 | WI-28 | todo |
 | WI-28b | Durable session bindings, RequestID dedupe and orphan reaping ([#100](https://github.com/elliott-davis/lightsout/issues/100)) | RUN-5, AGT-6, NFR-4 | WI-28 | todo |
 | WI-28c | Session pump ownership and Stop/Pump ordering ([#101](https://github.com/elliott-davis/lightsout/issues/101)) | AGT-6, NFR-4 | WI-28 | todo |
-| WI-28d | Runtime test determinism and missing denial tests ([#102](https://github.com/elliott-davis/lightsout/issues/102)) | SEC-11, RUN-2, RUN-6 | WI-28 | todo |
+| WI-28d | Runtime test determinism and missing denial tests ([#102](https://github.com/elliott-davis/lightsout/issues/102)) | SEC-11, RUN-2, RUN-6 (all partial) | WI-28 | done (0decd1f) |
 | WI-28e | Open PRD questions and traceability for RUN-5, AGT-6 and RUN-2 (user decision) ([#103](https://github.com/elliott-davis/lightsout/issues/103)) | RUN-5, AGT-6, RUN-2 | WI-28 | todo |
 | WI-28f | Session.Stop blocks past DetachTimeout behind an in-flight audit append ([#104](https://github.com/elliott-davis/lightsout/issues/104)) | RUN-2, NFR-4, SEC-6 | WI-28 | todo |
 | WI-28g | Refuse an empty admitted image in kagent Adapter.Start ([#105](https://github.com/elliott-davis/lightsout/issues/105)) | RUN-6 | WI-28 | todo |

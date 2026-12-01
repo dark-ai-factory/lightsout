@@ -1126,3 +1126,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **Triage outcomes are a closed set the schema must cover (AGT-5, notes 84, 86).** Every reviewer finding ends as fix, follow-up, wiring, nit or rejected, at any confidence. The factory's round output has a slot for each, so a nit is never smuggled through `rejected` and recovered only from prose.
 - **Load proofs are kept as evidence.** When an item claims a flake fix by a stress run, the factory stores the run's summary (command, counts, CPU load) with the item's record, not only in an ephemeral scratch directory.
+
+## 89. Each fix round moved a scan's edge, and a sibling scan's gap stayed in a round summary
+
+**What happened.** WI-28d (0decd1f) deflakes the stop-timeout test and pins kagent lookup and fake-import denials (SEC-11, RUN-2, RUN-6, all partial; #102). The diff is tests plus `docs/design/runtime.md`. It closed at the round cap with no follow-ups and five nits on #102.
+- **The fake-import walk swung between failing open and failing closed.** Round 2 skipped dot and underscore directories; the sec reviewer showed in a scratch module that `_shim`, `.dshim` and `testdata/tshim` packages still build into `cmd/factory`, so the skip was a hole. Round 3 walked them, and round 4 found three new latent edges of that wider walk: a nested clone without its own `go.mod` is still skipped, a malformed `.go` file under `testdata` fails the scan, and a worktree being removed can fail it mid-walk. The cap ended the run with all three as nits.
+- **A sibling scan kept the old rule.** The orchestrator noticed that `kagentViolations` still skips `testdata`, dot and underscore directories, and lint does not cover them either, so a kagent import there passes both depguard and the walker (RUN-8). It judged this low, below the filing floor, and left it only in the round summary.
+- **Outside opinion came from the second model.** Codex was at its weekly limit, so Gemini confirmed the round-3 hole and the fix.
+
+**Product implication.**
+- **A boundary scan's directory rule is defined once, from the build tool (SEC-11, RUN-8).** The factory derives "what can be linked" from `go list` (or the language's own package listing), not from hand-kept skip rules, and every boundary scan uses that one source, so a fix to one scan cannot leave its sibling behind.
+- **A gap the orchestrator notices is triaged like a reviewer finding (notes 86, 88).** Even below the filing floor it ends as a nit on the item's issue with its key, not only as prose in a round summary.
