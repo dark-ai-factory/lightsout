@@ -991,3 +991,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A finding that comes back after a fix needs a design ruling, not another patch (AGT-5).** When a key reappears after its fix round, the factory stops patching it. It asks for an explicit rule (for example, "a credit needs a durable reading taken before the fault") and the tests that enumerate its cases. Then it implements the rule in one step.
 - **A stated bound is a test.** A doc or comment that claims a bound ("at most one attempt early") gets a test that drives the worst case. Otherwise the claim is wording only, and reviewers find it wrong only at the last round.
 - **The commit gate runs the checks the diff needs (NFR-5, note 72).** A diff that touches store code cannot be committed until `test-postgres` has passed on the exact staged tree. A reviewer's partial run does not count.
+
+## 77. Four reviewers found the same low gaps, and the store-code merge condition was still prose
+
+**What happened.** WI-24cka (bf164f4) fenced the holdout store's `Open` and `OpenPinned` on the halt state (SEC-6, PIP-3, NFR-5) and closed after 3 rounds with no follow-ups and no nits.
+- **Most findings arrived twice.** In round 1 the doc wording finding came from both the Go reviewer and the stand-in, and two coverage gaps (`OpenPinned` halt coverage, runner recovery) each came from both the PRD and security reviewers. In round 2 the PRD and security reviewers again raised one new finding together (the pool's `halted` class untested). The orchestrator merged them by hand each round.
+- **The PostgreSQL check was still left to reviewers.** In round 1 the orchestrator rejected a "PG tests unverified" finding because the Go reviewer had run them green. In round 2 it did not run them and wrote that `make test-postgres` "before commit is still the standing merge condition". Note 76 asked for that gate. It still exists only as a sentence in a round summary.
+- **Decided alone again.** No reviewers disagreed, and Codex and Gemini were out (notes 45–76), so no outside opinion was taken on a security-relevant diff.
+
+**Product implication.**
+- **Overlapping reviewer scopes should be deduplicated before triage (note 7, note 75).** When two reviewers' scopes both cover a finding (PRD coverage and security denial tests, for example), the factory merges findings by location and fix before the orchestrator sees them, and records which reviewers raised each one.
+- **A merge condition is a gate, not a remark (NFR-5, note 76).** The checks a diff needs are derived from the files it touches and are run against the staged tree by the commit step. A round summary can't waive them or vouch for them.
