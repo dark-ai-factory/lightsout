@@ -84,6 +84,10 @@ type fakeGitHub struct {
 	// runs are the check runs posted to repository 7, and labels the labels posted per issue.
 	runs   []map[string]any
 	labels map[int][]string
+	// labelGate, when set, holds every POST of labels until it is closed or the request ends.
+	labelGate chan struct{}
+	// labelArrived, when set, is closed once when a gated label POST reaches the handler, before it blocks on labelGate.
+	labelArrived chan struct{}
 }
 
 // gqlRequest is a GraphQL request the fake received.

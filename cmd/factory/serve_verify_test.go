@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -136,6 +138,21 @@ func (f *fakeGitHub) verifyRoutes(mux *http.ServeMux) {
 		_, _ = io.WriteString(w, `{"total_count":0,"workflow_runs":[]}`)
 	})
 	mux.HandleFunc("POST /repositories/7/issues/{n}/labels", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		gate := f.labelGate
+		if gate != nil && f.labelArrived != nil {
+			close(f.labelArrived)
+			f.labelArrived = nil
+		}
+		f.mu.Unlock()
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		f.record(r)
 		n, _ := strconv.Atoi(r.PathValue("n"))
 		var in struct {
@@ -224,9 +241,46 @@ func repoRowExists(t *testing.T, st store.Store) bool {
 	return err == nil
 }
 
-// warmAndOpen runs the repository pass and a pull request pass: a push hint first (a cold start stalls, WI-18o), then
-// a pull_request hint, and waits for the verify check on the head.
-func (r *serveRig) warmAndOpen(run *running) []map[string]any {
+// prRowLabel is the verify label the committed row of pull request 9 of repository 7 records, and whether the row
+// exists. The label is "" until a pull request pass has recorded one, because a row can also exist with an empty label
+// (a merge records one, internal/verify/repo.go recordMerge).
+func prRowLabel(t *testing.T, st store.Store) (label string, exists bool) {
+	t.Helper()
+	var row store.Row
+	err := st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+		var gerr error
+		row, gerr = tx.Get(ctx, store.KindVerify, "7/n9")
+		return gerr
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return "", false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Label string `json:"label"`
+	}
+	if err = json.Unmarshal(row.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p.Label, true
+}
+
+// waitPRPass waits until a pull request pass of pull request 9 has recorded a label in its row. That happens only after
+// the label write returns, which is after the admission check write of the same re-read, so a test that reads the fake
+// GitHub after this sees both, which waiting for the first check run does not guarantee (WI-18ae).
+func (r *serveRig) waitPRPass(run *running) {
+	r.t.Helper()
+	eventually(r.t, "the pull request pass to record a label", func() bool {
+		label, _ := prRowLabel(r.t, run.app.st)
+		return label != ""
+	})
+}
+
+// warmAndDeliverOpen runs the repository pass and delivers the pull request opened hint: a push hint first (a cold
+// start stalls, WI-18o), then a pull_request hint. It does not wait for the pull request pass.
+func (r *serveRig) warmAndDeliverOpen(run *running) {
 	r.t.Helper()
 	r.gh.mu.Lock()
 	r.gh.issues[9] = fakeIssue{pr: true}
@@ -234,34 +288,99 @@ func (r *serveRig) warmAndOpen(run *running) []map[string]any {
 	r.deliver(run, "push", `{"installation":{"id":42},"repository":{"id":7},"ref":"refs/heads/main","after":"`+prBaseSHA+`"}`)
 	eventually(r.t, "the repository pass", func() bool { return repoRowExists(r.t, run.app.st) })
 	r.deliver(run, "pull_request", `{"action":"opened","installation":{"id":42},"repository":{"id":7},"pull_request":{"id":9000,"number":9}}`)
-	eventually(r.t, "the admission check", func() bool { return len(r.gh.runsOn(prHeadSHA)) > 0 })
+}
+
+// warmAndOpen runs the repository pass and a pull request pass, and waits for the pull request pass to commit, so the
+// admission check and the label are both written.
+func (r *serveRig) warmAndOpen(run *running) []map[string]any {
+	r.t.Helper()
+	r.warmAndDeliverOpen(run)
+	r.waitPRPass(run)
 	return r.gh.runsOn(prHeadSHA)
 }
 
-func TestServe_VerifyWritesAdmissionCheckWithWriterToken_PIP2(t *testing.T) {
+func TestServe_VerifyWritesAdmissionCheckWithWriterToken_PIP2(t *testing.T) { // PIP-2, WI-18ae
 	t.Parallel()
 	r := newServeRig(t)
 	run := r.start(listen(t))
 	runs := r.warmAndOpen(run)
+	if len(runs) == 0 {
+		t.Fatal("no admission check on the head")
+	}
 	out, _ := runs[0]["output"].(map[string]any)
 	if runs[0]["conclusion"] != "failure" || !strings.Contains(fmt.Sprint(out["title"]), "Install rules refused") {
 		t.Errorf("check = %v, want a failure naming the refused install rules", runs[0])
 	}
 	writeTok := "Bearer " + installationToken(github.WritePermissions())
-	n := 0
+	checkWrites, labelWrites := 0, 0
 	for _, q := range r.gh.allSeen() {
-		if q.Method == http.MethodPost && (q.Path == "/repositories/7/check-runs" || strings.HasSuffix(q.Path, "/labels")) {
-			n++
-			if q.Auth != writeTok {
-				t.Errorf("%s %s carried %q, want the write token", q.Method, q.Path, q.Auth)
-			}
+		if q.Method != http.MethodPost {
+			continue
+		}
+		switch q.Path {
+		case "/repositories/7/check-runs":
+			checkWrites++
+		case "/repositories/7/issues/9/labels":
+			labelWrites++
+		default:
+			continue
+		}
+		if q.Auth != writeTok {
+			t.Errorf("%s %s carried %q, want the write token", q.Method, q.Path, q.Auth)
 		}
 	}
 	if got := r.gh.unexpectedRequests(); len(got) > 0 {
 		t.Logf("requests no fake route answered: %v", got)
 	}
-	if n < 2 {
-		t.Errorf("%d writes seen, want a check run and a label with the write token", n)
+	if checkWrites < 1 {
+		t.Errorf("%d check run writes seen, want at least one with the write token", checkWrites)
+	}
+	if labelWrites < 1 {
+		t.Errorf("%d label writes seen, want at least one with the write token", labelWrites)
+	}
+	r.gh.mu.Lock()
+	labels := slices.Clone(r.gh.labels[9])
+	r.gh.mu.Unlock()
+	if !slices.Contains(labels, verify.LabelPrefix+"blocked") {
+		t.Errorf("labels on pull request 9 = %v, want %q", labels, verify.LabelPrefix+"blocked")
+	}
+}
+
+// TestServe_PRRowCommitsAfterLabelWrite_PIP2 guards the production ordering that waitPRPass relies on: the pull request
+// row commits only after the label write returns (internal/verify/member.go labelFor, then applyWork).
+func TestServe_PRRowCommitsAfterLabelWrite_PIP2(t *testing.T) { // PIP-2, NFR-5, WI-18ae
+	t.Parallel()
+	r := newServeRig(t)
+	gate := make(chan struct{})
+	arrived := make(chan struct{})
+	r.gh.mu.Lock()
+	r.gh.labelGate = gate
+	r.gh.labelArrived = arrived
+	r.gh.mu.Unlock()
+	run := r.start(listen(t))
+	// Registered after start so it runs before the server's cleanup (LIFO): shutdown never waits on a held handler.
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	r.warmAndDeliverOpen(run)
+	select {
+	case <-arrived:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the label write never reached the fake GitHub")
+	}
+	// The label write is now in flight and held. This rig has no candidates, so only the pull request pass writes the row.
+	if label, exists := prRowLabel(t, run.app.st); exists {
+		t.Fatalf("pull request row exists (label %q) while its label write is held: the row committed while its label write was still in flight, so waitPRPass does not cover the label", label)
+	}
+	release()
+	r.waitPRPass(run)
+	if got, _ := prRowLabel(t, run.app.st); got != "blocked" {
+		t.Errorf("row label = %q, want blocked", got)
+	}
+	r.gh.mu.Lock()
+	labels := slices.Clone(r.gh.labels[9])
+	r.gh.mu.Unlock()
+	if !slices.Contains(labels, verify.LabelPrefix+"blocked") {
+		t.Errorf("labels on pull request 9 = %v, want %q", labels, verify.LabelPrefix+"blocked")
 	}
 }
 
