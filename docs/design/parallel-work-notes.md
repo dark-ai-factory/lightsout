@@ -1080,3 +1080,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 
 **Product implication.**
 - **Every triage decision is carried forward as data, not prose (AGT-5, notes 81, 82).** When a round classifies a finding as wiring for another item or as an untracked nit, the factory adds it to the item's running record of wiring items and nits at that moment, so the recording step receives every round's decisions, not only the last round's.
+
+## 85. Paying down 22 owed outside reviews in one night
+
+**What happened.** For about two days, 22 items (WI-40c through WI-24eba) were reviewed only by the Claude stand-in, because Codex and Gemini were both out of quota. Gemini came back early on 2026-12-01, about 46 hours before its quota error said it would. The dispatcher held all new work and ran the 22 catch-up reviews one at a time, highest risk first, in roughly three hours. Each review was checked by a fresh verifier agent against main, using scratch tests where the rating mattered, and anything at medium or above was filed under the floor.
+- **Yield.** Gemini raised about 150 findings across the 22 commits. Most were already fixed by later items or already tracked. Three needed new tracking: #296 (a new medium in the protected-path engine), #276 (reopened: a transfer receipt can disclose a private repo's name) and #297 (new medium: a wedged pool never pages for first runs). Three times Gemini rated a finding P1 that the stand-in had missed or rated low, and in two of those the dispatcher's own 2026-11-30 triage had closed it as low.
+- **The triage held up overall.** Gemini re-raised about 20 of the 28 issues closed in that triage. Verifiers re-rated 2 as medium (#276 and the #284 nit that became #297) and confirmed the rest, with reasons: fail-closed behaviour, fixed later, bounded liveness, or an audit-detail gap.
+- **Gemini's ratings ran high.** Its P0s and P1s were mostly about code a later item had already changed (it reviewed each commit on its own) or about code that nothing calls yet. Without verification, its ratings would have reopened a dozen issues.
+
+**Product implication.**
+- **An independent model's ratings need a verifier against current code (AGT-5).** An outside reviewer looking at one commit can't see later fixes or what is wired, so the factory checks every outside finding against the live tree before acting on its severity.
+- **Re-check triage that drops findings.** When findings are dropped under a floor, the factory samples them for an independent re-review once one is available, and tracks how often a dropped finding comes back at medium. That rate is the measure of how well the floor is calibrated.
+- **Clear review debt in bursts when quota returns.** Holding live work and running catch-ups back to back, each verified, cleared two days of debt in a few hours without reopening noise.
