@@ -43,7 +43,8 @@ import (
 // until it returns, so it fails with [store.ErrRetry] at lock_timeout.
 //
 // The write transaction also serves the installation's halt row, and only that row, through [holdout.RowsTx], so
-// RecordOutcome can fence on the halt state in its own transaction (SEC-6). The lock order is: suite row FOR UPDATE,
+// RecordOutcome, Open and OpenPinned can fence on the halt state in its own transaction (SEC-6). The lock order is:
+// suite row FOR UPDATE,
 // then the halt row FOR SHARE (inside fn), then the decision chain's head, then commit. That matches the halt
 // transition (halt row FOR UPDATE, then the chain head), so the two cannot deadlock.
 //
@@ -329,7 +330,7 @@ func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn f
 	wtx := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{ctx: ctx, tx: tx, suite: suite}}
 	ferr := fn(&st, wtx)
 	if wtx.sticky != nil {
-		// A caller that wrapped the sticky error (RecordOutcome's fail-closed ErrHalted) keeps its own error.
+		// A caller that wrapped the sticky error (the fail-closed ErrHalted of RecordOutcome, Open and OpenPinned) keeps its own error.
 		if ferr != nil && errors.Is(ferr, wtx.sticky) {
 			return ferr
 		}

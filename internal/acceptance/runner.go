@@ -94,6 +94,8 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 // cause, after every bound scenario was recorded as failed with the symptom "unexpected-error". A halt the store
 // observes at record time (the halt landed after the post-driver check) is [ErrHalted] too, joined with
 // [holdout.ErrHalted]: nothing was recorded, the store has released the attempt fenced, and the scheduler is woken (SEC-6).
+// A halt the store observes at Open is [ErrHalted] joined with [holdout.ErrHalted] as well: nothing is opened, released or
+// woken, and the scheduler re-dispatches the unopened attempt after the resume (SEC-6).
 func (r *Runner) Run(ctx context.Context, job Job) error {
 	halted, err := r.d.Halt.HaltedNow(ctx)
 	if err != nil {
@@ -111,6 +113,11 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		SwitchConfigDigest: job.SwitchConfigDigest,
 	})
 	if err != nil {
+		if errors.Is(err, holdout.ErrHalted) {
+			// The store refused the open on a halt: nothing was opened, so there is nothing to release and nothing to wake (SEC-6).
+			r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+			return errors.Join(ErrHalted, err)
+		}
 		r.releaseAfterOpenError(ctx, cred, job, err)
 		return err
 	}

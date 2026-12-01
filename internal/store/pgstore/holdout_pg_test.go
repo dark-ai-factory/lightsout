@@ -107,7 +107,7 @@ func newHoEnv(t *testing.T, mod func(*pgstore.Config)) *hoEnv {
 	role := newRole(t, -1)
 	e.st = openAsRole(t, e.owner, role, e.clock.Now, mod)
 	e.runURL = roleURL(t, e.owner, role)
-	e.putHalt(hoInstall, false) // running, so RecordOutcome's halt fence passes
+	e.putHalt(false) // running, so RecordOutcome's halt fence passes
 	e.hs = e.build(e.st)
 	return e
 }

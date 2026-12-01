@@ -71,7 +71,7 @@ type HaltState interface {
 	// HaltedShared reads the halt state through r and keeps it share-locked until r's transaction ends.
 	// An error from reading through r must be returned wrapped with %w, never replaced or formatted with %v: a
 	// backend whose shared reader fails (pgstore's sticky transaction error) has to tell a failed halt read apart
-	// from other failures, and pgstore returns RecordOutcome's ErrHalted only when the error wraps the reader's.
+	// from other failures, and pgstore returns a runner call's ErrHalted (RecordOutcome, Open, OpenPinned) only when the error wraps the reader's.
 	HaltedShared(ctx context.Context, r store.SharedReader) (bool, error)
 	// HaltedNow reads the halt state in a transaction of its own.
 	HaltedNow(ctx context.Context) (bool, error)

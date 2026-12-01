@@ -450,3 +450,26 @@ WI-24ck's "a refused record leaves the outcome slot open until `ReportBy`" (item
    code produced the state. There is no backfill: an attempt stored before the migration was never released.
 8. **Rollback fails closed.** An older binary refuses to start against the newer schema (`checkApplied` refuses a
    schema newer than the binary knows), so it cannot ignore `holdout_releases` and treat a released attempt as open.
+
+## Revisions for WI-24cka (2026-11-30)
+WI-24cka fences `Open` and `OpenPinned` on the installation's halt state the way WI-24ck fenced `RecordOutcome` (SEC-6, PIP-3,
+NFR-5). SEC-6 stays partial: the merge window (WI-18u) and the session-fence wiring (WI-31, WI-33a) remain.
+
+1. **The halt read is in the Open write's own transaction.** `Open` and `OpenPinned` read the halt row through `RowsTx`
+   under a shared lock, with the same lock order as item 4 of WI-24ck (suite row `FOR UPDATE`, then the halt row
+   `FOR SHARE`, then the chain head). A halt transition therefore waits for an in-flight Open, and an Open that starts
+   after the halt reads it and opens nothing. The read is the last check, after the intent check and the file load, so
+   every other refusal (including a replay as `reused`) is decided first.
+2. **Refusals are `ErrHalted`**, which does not wrap `ErrDenied`, audited with reason `halted` (read as halted) or
+   `halt-unknown` (could not be read, fail closed). A durable backend whose write transaction is not a `RowsTx` fails
+   closed the same way, before any halt read.
+3. **The attempt stays unopened and unreleased.** The refusal sets no `Opened`, `Session` or `ReportBy`, returns no
+   Reader and appends no success entry. It is not released because `CheckStorable` refuses a release of an unopened
+   attempt for any cause except `pins`, and because it does not need one: an unopened attempt holds nothing (it blocks no
+   approval and no outcome), it still expires at `GrantTTL` like any unopened grant, and the scheduler sends the same
+   attempt again after the resume (the halt is credited, so it is not charged). `ErrHalted` from an Open proves nothing was opened.
+4. **A pins mismatch while halted** is decided before the halt read, so it still releases with cause `pins`.
+5. **Rejected alternative: release the refused attempt `fenced`.** It would need a storable and append-only rule change (a
+   release of an unopened attempt), and it would burn the attempt, so the run would need a new grant after every halt
+   that happened to land on a dispatch.
+6. **Caller rule.** `Open` must not be called while the caller holds the halt row's update lock in another transaction.

@@ -135,9 +135,9 @@ See step 3: the intent revision is the unit a budget belongs to. A new approved 
 `OpenPinned`. The job's repo, issue, candidate SHA, artifact digest and switch config digest are compared with the run
 record inside the Open transaction, after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and
 before the intent check, any file read and any state change. A difference is a bare `holdout.ErrDenied` (audit reason `pins`), returned as it is:
-nothing is opened, no private file is read and nothing is recorded or woken (PIP-15, SEC-10, P6). The dispatch pool classes it
+nothing is opened, no private file is read and nothing is recorded or woken (PIP-15, SEC-10, P6). The dispatch pool classes a pins refusal
 `denied` (like an expired or reused attempt) and no `acceptance_job_mismatch` line is logged; operators tell it apart by the
-holdout denial audit reason `pins`; (3) **job binding, as
+holdout denial audit reason `pins`. An `OpenPinned` the store refuses as halted (WI-24cka) is `ErrHalted` joined with `holdout.ErrHalted`, with nothing opened, released or woken; the scheduler re-dispatches the unopened attempt after the resume. The pool classes that refusal `halted` (the refusal does not wrap `holdout.ErrDenied`, and `classOf` checks `acceptance.ErrHalted` first in any case), with audit reason `halted`, or `halt-unknown` when the state cannot be read; (3) **job binding, as
 defence in depth**: the job is compared again with `Reader.Pins()` and `Reader.Suite()` (run ID included, because the
 reader was selected by it). Any difference is `ErrJobMismatch`, with the static log message `acceptance_job_mismatch` and
 no attribute taken from the job; the driver is not called and nothing is recorded or woken. The `DriverInput.Job` is built
@@ -170,7 +170,7 @@ by the post-driver check (6), or a record that the store refused as halted, as `
 detached from the job's, bounded by ten seconds; if it fails it is logged with a static message and the attempt falls back to
 its report deadline. There are two exceptions: after a record the store refused as halted, the scheduler is woken even if
 the repeat release fails; and after an Open error, a denied release (the open did not commit) is logged at debug level and
-wakes nothing. Nothing is released before the attempt is opened, after a credential error or an Open denial, when
+wakes nothing. Nothing is released before the attempt is opened, after a credential error, an Open denial or an Open halt refusal, when
 the outcome is uncertain, or after a record error that is not a halt. Only a report and `ErrCandidateDown` (a report of
 `candidate-unavailable`, from the production driver) record. `Halt` and `Clock` are required in `RunnerDeps`. A halt,
 fence or cancel that lands after check (6) does not stop `RecordOutcome` at the runner, but the store stops it

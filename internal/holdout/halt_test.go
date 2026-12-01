@@ -217,10 +217,12 @@ func TestRecordOutcome_HaltReadInWriteTx(t *testing.T) { // SEC-6, NFR-5
 		if _, err := e.store.Open(e.ctx(), "runner-a", "run-1", 1); err != nil {
 			t.Fatal(err)
 		}
+		shared0, now0 := e.halt.counts() // Open reads the halt state too
 		if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{Passed: true}); err != nil {
 			t.Fatal(err)
 		}
 		shared, now := e.halt.counts()
+		shared, now = shared-shared0, now-now0
 		if shared != 1 || now != 0 {
 			t.Errorf("HaltedShared calls = %d, HaltedNow calls = %d, want 1 and 0", shared, now)
 		}
@@ -233,11 +235,12 @@ func TestRecordOutcome_HaltReadInWriteTx(t *testing.T) { // SEC-6, NFR-5
 	t.Run("plain memholdout falls back to HaltedNow", func(t *testing.T) {
 		t.Parallel()
 		e, _ := openedEnv(t)
+		shared0, now0 := e.halt.counts() // Open reads the halt state too
 		if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{Passed: true}); err != nil {
 			t.Fatal(err)
 		}
-		if shared, now := e.halt.counts(); shared != 0 || now != 1 {
-			t.Errorf("HaltedShared calls = %d, HaltedNow calls = %d, want 0 and 1", shared, now)
+		if shared, now := e.halt.counts(); shared-shared0 != 0 || now-now0 != 1 {
+			t.Errorf("HaltedShared calls = %d, HaltedNow calls = %d, want 0 and 1", shared-shared0, now-now0)
 		}
 	})
 }
@@ -245,13 +248,15 @@ func TestRecordOutcome_HaltReadInWriteTx(t *testing.T) { // SEC-6, NFR-5
 func TestRecordOutcome_DurableWithoutRowsTxFailsClosed(t *testing.T) { // SEC-6
 	t.Parallel()
 	e := newEnv(t)
-	b := durableWrap{memholdout.New()}
-	e.store = e.storeOn(b) // setup store: not RequireDurable
+	inner := memholdout.New()
+	e.store = e.storeOn(inner) // setup store: the plain backend serves rows
 	rev := e.active()
 	e.grant(rev, "run-1", "asg-1")
 	if _, err := e.store.Open(e.ctx(), "runner-a", "run-1", 1); err != nil {
 		t.Fatal(err)
 	}
+	b := durableWrap{inner}
+	shared0, now0 := e.halt.counts() // the setup Open's reads
 	strict, err := holdout.New(holdout.Config{
 		Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: true,
@@ -266,21 +271,23 @@ func TestRecordOutcome_DurableWithoutRowsTxFailsClosed(t *testing.T) { // SEC-6
 	if got := reasonsOf(e.entries(), "holdout.record-outcome", "denied"); !slices.Equal(got, []string{"halt-unknown"}) {
 		t.Errorf("denied reasons = %v, want [halt-unknown]", got)
 	}
-	if shared, now := e.halt.counts(); shared != 0 || now != 0 {
-		t.Errorf("halt reads = %d, %d, want none", shared, now)
+	if shared, now := e.halt.counts(); shared != shared0 || now != now0 {
+		t.Errorf("halt reads = %d, %d, want none", shared-shared0, now-now0)
 	}
 }
 
 func TestRecordOutcome_DurableBackendWithoutRowsTxFailsClosedWithoutFlag(t *testing.T) { // SEC-6
 	t.Parallel()
 	e := newEnv(t)
-	b := durableWrap{memholdout.New()}
-	e.store = e.storeOn(b)
+	inner := memholdout.New()
+	e.store = e.storeOn(inner)
 	rev := e.active()
 	e.grant(rev, "run-1", "asg-1")
 	if _, err := e.store.Open(e.ctx(), "runner-a", "run-1", 1); err != nil {
 		t.Fatal(err)
 	}
+	b := durableWrap{inner}
+	shared0, now0 := e.halt.counts() // the setup Open's reads
 	lax, err := holdout.New(holdout.Config{
 		Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
@@ -295,8 +302,8 @@ func TestRecordOutcome_DurableBackendWithoutRowsTxFailsClosedWithoutFlag(t *test
 	if got := reasonsOf(e.entries(), "holdout.record-outcome", "denied"); !slices.Equal(got, []string{"halt-unknown"}) {
 		t.Errorf("denied reasons = %v, want [halt-unknown]", got)
 	}
-	if shared, now := e.halt.counts(); shared != 0 || now != 0 {
-		t.Errorf("halt reads = %d, %d, want none (HaltedNow must not be called)", shared, now)
+	if shared, now := e.halt.counts(); shared != shared0 || now != now0 {
+		t.Errorf("halt reads = %d, %d, want none (HaltedNow must not be called)", shared-shared0, now-now0)
 	}
 }
 

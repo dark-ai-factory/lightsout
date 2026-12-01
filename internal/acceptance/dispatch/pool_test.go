@@ -370,6 +370,38 @@ func TestPool_NeverRedispatchesOnOutcomeUncertain(t *testing.T) { // P6
 	}
 }
 
+func TestPool_ClassesStoreHaltRefusalHalted(t *testing.T) { // PIP-3, SEC-6
+	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"halt", errors.Join(acceptance.ErrHalted, holdout.ErrHalted)},
+		{"halt wins over denial", errors.Join(acceptance.ErrHalted, holdout.ErrHalted, holdout.ErrDenied)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGate(false)
+			g.err = tc.err
+			r := newPool(t, g, &haltFake{}, dispatch.Config{Workers: 1, Queue: 4})
+			r.start()
+			if err := r.pool.Dispatch(t.Context(), job("run-1", 1)); err != nil {
+				t.Fatal(err)
+			}
+			<-g.done
+			r.stop()
+			logs := r.logs.String()
+			if !strings.Contains(logs, `"class":"halted"`) {
+				t.Errorf("class halted not logged:\n%s", logs)
+			}
+			if strings.Contains(logs, `"class":"denied"`) {
+				t.Errorf("class denied logged:\n%s", logs)
+			}
+		})
+	}
+}
+
 func TestPool_LogsStaticMessagesOnly(t *testing.T) { // SEC-11
 	t.Parallel()
 	g := newGate(false)

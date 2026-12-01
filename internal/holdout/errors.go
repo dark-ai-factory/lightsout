@@ -41,7 +41,8 @@ var (
 	// ErrNotDurable means [Config.RequireDurable] is set and the backend does not store state durably.
 	ErrNotDurable = errors.New("holdout: backend is not durable")
 	// ErrHalted means the installation is halted, or its halt state could not be read, so [Store.RecordOutcome]
-	// recorded nothing, by this call or an earlier one, because every other refusal is checked first. It does not
+	// recorded nothing, by this call or an earlier one, or [Store.Open] and [Store.OpenPinned] opened nothing, because
+	// every other refusal is checked first. It does not
 	// wrap [ErrDenied], but the refusal is recorded on the denial chain with reason "halted" (read as halted) or
 	// "halt-unknown" (could not be read, fail closed) (SEC-6).
 	ErrHalted = errors.New("holdout: installation halted")

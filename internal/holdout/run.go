@@ -184,6 +184,12 @@ func (r reasonError) Error() string { return string(r) }
 // code goes to the audit log only. A backend failure is returned as an error, never as a denial. The attempt is
 // bound to the runner's session on first open, and a session that opened an earlier attempt of the run cannot open
 // a later one. A runner that has its job's pins calls [Store.OpenPinned], which adds the `pins` reason.
+//
+// A call while the installation is halted, or while the halt state cannot be read, is refused with [ErrHalted] (which
+// does not wrap [ErrDenied]; the audit reason is `halted` or `halt-unknown`) as the last check. The refusal opens
+// nothing, returns no Reader, and leaves the attempt unopened and unreleased, so the same attempt can be opened after
+// the resume. On a durable backend the halt row is read share-locked in the write's own transaction. Open must not be
+// called while the caller holds the halt row's update lock in another transaction (SEC-6, NFR-5).
 func (s *Store) Open(ctx context.Context, cred Credential, runID string, attempt int) (*Reader, error) { // INT-6
 	return s.open(ctx, cred, runID, attempt, nil)
 }
@@ -194,7 +200,10 @@ func (s *Store) Open(ctx context.Context, cred Credential, runID string, attempt
 // attempt early: it is released with cause pins (and a `released` audit entry), so the scheduler moves on and pages
 // within its backoff, not after GrantTTL. It still opens nothing (no session, no report deadline, no file read) and
 // never blocks a successor approval (PIP-15, SEC-10, P6). An expired, fenced or reused attempt with bad pins keeps
-// its own reason and is not released. Every other failure is as for Open.
+// its own reason and is not released. A pins mismatch is decided before the halt check, so it still releases with
+// cause pins while halted. A call while halted, or while the halt state cannot be read, is refused with [ErrHalted]
+// as the last check, opens nothing and leaves the attempt unopened and unreleased, as for Open (SEC-6, NFR-5).
+// Every other failure is as for Open.
 func (s *Store) OpenPinned(ctx context.Context, cred Credential, runID string, attempt int, want JobPins) (*Reader, error) {
 	return s.open(ctx, cred, runID, attempt, &want)
 }
@@ -240,6 +249,16 @@ func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt
 		files, ierr := loadFiles(tx, rec)
 		if ierr != nil {
 			return abort(ierr)
+		}
+		// Last check, right before the attempt is opened, so every other refusal is decided first and ErrHalted proves
+		// nothing was opened (SEC-6, NFR-5). The attempt stays unopened and unreleased: it holds nothing, and the scheduler
+		// sends it again after the resume.
+		halted, herr := s.haltedIn(ctx, tx)
+		if herr != nil {
+			return abort(fmt.Errorf("%w: %w", ErrHalted, herr))
+		}
+		if halted {
+			return reasonError(reasonHalted)
 		}
 		attrs := map[string]string{attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt)}
 		s.commitTx(buf, w, op, suite, attrs)

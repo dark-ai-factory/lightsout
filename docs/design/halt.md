@@ -131,9 +131,9 @@ acceptable, is the owner's decision. `factory serve` runs it as the `verify-revo
 
 ## Known windows
 
-- `holdout.Open` and `OpenPinned` are not fenced store-side. An Open that lands between the runner's pre-Open check and
-  the dispatch pool's fence releases the bundle, burns an attempt and starts candidate work until the fence cancels it.
-  Follow-up WI-24cka.
+- holdout `Open`/`OpenPinned` and `RecordOutcome` are fenced store-side (WI-24ck, WI-24cka): a halt waits for an
+  in-flight Open, and an Open after the halt opens nothing. An Open that committed before the halt still runs until the
+  pool's fence cancels it, and the runner then releases it fenced.
 - A halt takes effect when its comment has been delivered, re-read and committed by the loop. A fenced transaction that
   read "running" commits before the halt does (the halt waits for it), so none commits after it. A forge write a handler
   started before the halt (a comment or a push already in flight) is not recalled. The loop has no priority lane, so a

@@ -35,7 +35,7 @@ type Config struct {
 	// RequireDurable makes [New] refuse a backend that is not a [DurableBackend] with [ErrNotDurable]. Production
 	// wiring sets it, so the in-memory backend cannot be configured by mistake (INT-6, NFR-4).
 	RequireDurable bool
-	// Halt is required. It fences [Store.RecordOutcome] on the installation's halt state (SEC-6).
+	// Halt is required. It fences [Store.RecordOutcome], [Store.Open] and [Store.OpenPinned] on the installation's halt state (SEC-6).
 	Halt HaltState
 }
 
