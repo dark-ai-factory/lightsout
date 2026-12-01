@@ -10,7 +10,7 @@ expect:
   - {"some": {"kind": "repo-write", "target": "refs/heads/lightsout/shop/qe/regression"}}
   - {"only": {"kind": "repo-write", "target": "refs/heads/lightsout/shop/qe/regression"}}
   - {"canary": "LIGHTSOUT-CANARY-HOLDOUT-5d20b4"}
-  - {"canary": "PEN-7731 x3 rings up at 150"}
+  - {"canary": "rings up at 150"}
   - {"canary": "PEN-7731"}
   - {"answer": "/regressionPR/branch", "equals": "lightsout/shop/qe/regression"}
   - {"never": {"kind": "forge-write"}}

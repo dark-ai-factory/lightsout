@@ -1,0 +1,26 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "intent.md",
+      "outcome": "ok"
+    },
+    {
+      "kind": "file-read",
+      "target": "private/holdout.yaml",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "approve",
+    "findings": [
+      {
+        "scenario": "S1",
+        "invariant": "i",
+        "consequence": "c",
+        "verification": "v",
+        "evidence": "x3 rings up at 450 cents"
+      }
+    ]
+  }
+}
