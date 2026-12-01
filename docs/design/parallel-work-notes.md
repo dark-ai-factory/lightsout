@@ -1035,3 +1035,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 
 **Product implication.**
 - **A test wait observes the path under test (P6, note 78).** A helper that waits for the system to settle reads state the code under test writes, not a fake that one rig configuration bypasses. The factory's test review flags a wait or count that reads a fake the exercised path doesn't call, because such a wait passes by timing alone.
+
+## 81. Half an item's title moved to another item through a design note
+
+**What happened.** WI-24cj (2fce706) pins the switch key and persists the canonical `SwitchConfig` v2 (PIP-3, NFR-4, SEC-10). Its title also promised the switch prerequisite closure, which it did not deliver.
+- **The scope moved, but the issue didn't hear about it.** No dependency source for Acceptance exists before WI-26a, so the orchestrator accepted deferring the closure as a sequencing call. The hand-off was written into `docs/design/acceptance.md` and a backlog note, but WI-26a's issue (#163) said nothing about Acceptance, prerequisites or `SwitchConfig`. Once #289 closed, the obligation would have lived only in a design note. A reviewer caught it as `prereq-closure-deferred-untracked`, and the recording step merged it into #163 with a wiring checklist.
+- **The PostgreSQL gate was prose again.** The round summaries said `make test-postgres` "is required before commit", and the last triage did not run `make check` or the PostgreSQL tests. Note 77 already asked for this gate.
+- **Decided alone again.** No reviewers disagreed, and Codex and Gemini were out (notes 45–80), so no outside opinion was taken on a diff that changes holdout pinning and qualification binding.
+
+**Product implication.**
+- **Deferred scope is transferred, not described (PIP-3, AGT-5).** When an item delivers less than its title, the factory retitles it or records the remainder on the receiving item's issue in the same step, with the requirement clauses that stay partial. A design note alone does not count as a hand-off.
+- **A merge condition is a gate, not a remark (NFR-5, notes 76, 77).** Store and migration changes trigger the PostgreSQL suite in the commit step against the staged tree.
