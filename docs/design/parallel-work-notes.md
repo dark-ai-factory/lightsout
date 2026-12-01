@@ -1137,3 +1137,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A boundary scan's directory rule is defined once, from the build tool (SEC-11, RUN-8).** The factory derives "what can be linked" from `go list` (or the language's own package listing), not from hand-kept skip rules, and every boundary scan uses that one source, so a fix to one scan cannot leave its sibling behind.
 - **A gap the orchestrator notices is triaged like a reviewer finding (notes 86, 88).** Even below the filing floor it ends as a nit on the item's issue with its key, not only as prose in a round summary.
+
+## 90. A closed finding's remainder took a new key, and the probes that proved each finding were deleted
+
+**What happened.** WI-24dd (fe27962) audits a kept-open pass's wait, restores a pass on a plan revert and labels a withheld pass waiting (NFR-4, AGT-6, PIP-3; #265). It closed at the round cap with no follow-ups and two nits on #265.
+- **A finding was closed while its remainder lived on under another name.** Round 1 fixed `label-flip-unaudited` by writing a record when the forge label flipped. Round 2 marked that key closed and filed what was left (the record was decided from the forge label, so a rolled-back commit lost it) as a new key, `label-flip-record-rollback`. All four reviewers found that remainder independently, and the fix moved the decision onto a row field (`Shown`) committed with the record. The link between the two keys exists only in a round summary.
+- **Every finding was proven by a probe that no longer exists.** Each round's orchestrator reproduced findings (an immediate page two hours after a revert, a label flip with 0 audit records, 0 pass-stands records after a deferral and retry) and mutation-tested the `stateChanged` guard in scratch copies of the worktree, then deleted the probes. The results survive only as prose.
+- **Decided alone again.** Gemini rated the rollback and intent findings high where the others said medium or low; with Codex at its weekly limit (notes 86 to 89), the orchestrator settled severity on the evidence without an outside view.
+
+**Product implication.**
+- **A fix that leaves part of a finding open keeps the finding's identity (AGT-5).** The factory records the new key as a child of the old one, so the item's record shows that the original defect closed only when the remainder did, not one round earlier.
+- **Probe and mutation evidence is kept with the item, like load proofs (note 88).** A probe that confirms or closes a finding is stored as a patch with its result in the item's record, so a later item, a reviewer or the owner can re-run it instead of trusting a summary.
