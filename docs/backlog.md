@@ -307,6 +307,7 @@ any whose dependencies aren't done.
 | WI-40cc | path-access: block symlink, executable and gitlink entries at writable paths ([#226](https://github.com/dark-ai-factory/lightsout/issues/226)) | CON-7, SEC-1 | WI-40c | todo |
 | WI-40cd | dogfood run: require a reviewed default-branch HEAD before building and serving ([#227](https://github.com/dark-ai-factory/lightsout/issues/227)) | CON-6, SEC-10 (contributor tooling) | WI-40c | todo |
 | WI-40ce | Contributor `.claude/settings.json` ask list beyond `.golangci.yml` ([#228](https://github.com/dark-ai-factory/lightsout/issues/228)) | — (contributor tooling) | WI-40c | todo |
+| WI-40cf | Indirect protected-path probe skips patterns that start with a wildcard (root guardrail symlinks; Gemini catch-up) ([#296](https://github.com/dark-ai-factory/lightsout/issues/296)) | CON-6, SEC-1 | WI-40c | todo |
 
 - **WI-13** Every mandatory gate needs an execution record with its trusted producer, workflow identity, pinned
   revision, job identity, merge-group SHA, actual execution and explicit success. Skipped, neutral, missing, stale,
