@@ -1002,3 +1002,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **Overlapping reviewer scopes should be deduplicated before triage (note 7, note 75).** When two reviewers' scopes both cover a finding (PRD coverage and security denial tests, for example), the factory merges findings by location and fix before the orchestrator sees them, and records which reviewers raised each one.
 - **A merge condition is a gate, not a remark (NFR-5, note 76).** The checks a diff needs are derived from the files it touches and are run against the staged tree by the commit step. A round summary can't waive them or vouch for them.
+
+## 78. A fake hid the dedup under test, and a flake on main surfaced only in triage
+
+**What happened.** WI-24ce (01ae711) pages the owner when admission refuses a dead run's retry for longer than `AdmissionWait` (PIP-15, P6) and closed after 4 review rounds with one follow-up (WI-24cea, #295) and two nits on #284.
+- **The test fake did the code's job.** In round 2 the go and security reviewers found that the test `fakePager` dropped repeat pages by key, the same dedup the scheduler is meant to do. The orchestrator removed the scheduler's dedup in a scratch copy and no test failed except one reopen case. The fake was changed to record every call.
+- **The flake came from the orchestrator, not a reviewer.** While reproducing that finding with repeated runs, the orchestrator saw `TestScheduler_ShortOutageRecoversWithBackoff` fail (about 1 in 15 on the staged tree). It then reproduced it on main (1 in 30), so the flake predates this item. No reviewer ran the package more than once, and no issue tracked it.
+- **Severity split, decided alone again.** In round 1 two reviewers rated the per-run page key medium and two rated it low. In round 2 the fakePager finding split medium and low. The action was the same either way, and Codex and Gemini were out (notes 45–77), so no outside opinion was taken.
+
+**Product implication.**
+- **A fake records; it doesn't decide (P6).** A hand-written fake for an outbound port (pager, notifier, forge) records every call as made. Dedup, idempotency and rate rules belong to the code under test, and the factory's test review flags a fake that reimplements them, because then removing the real rule breaks no test.
+- **Repeated runs belong to the gate, not to whoever happens to triage (NFR-5, notes 33, 34).** The verify step runs each changed package several times with `-shuffle=on`, checks failures against a per-test flake baseline on main, and files a pre-existing flake against the package rather than the item that hit it.
