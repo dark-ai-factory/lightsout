@@ -10,7 +10,6 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -198,13 +197,20 @@ func TestHoldoutEncodingRefusesWhatDoesNotRoundTrip(t *testing.T) { // NFR-4
 type fakeTimers struct {
 	mu sync.Mutex
 	ch []chan time.Time
+	// changed is closed and replaced each time a timer is handed out, so waiters wake on the event without polling.
+	changed chan struct{}
 }
 
 func (f *fakeTimers) after(time.Duration) (<-chan time.Time, func() bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.changed == nil {
+		f.changed = make(chan struct{})
+	}
 	c := make(chan time.Time, 1)
 	f.ch = append(f.ch, c)
+	close(f.changed)
+	f.changed = make(chan struct{})
 	return c, func() bool { return true }
 }
 
@@ -212,6 +218,33 @@ func (f *fakeTimers) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.ch)
+}
+
+// gateFailsafe bounds every wait in the gate tests so a regression fails the subtest instead of hanging.
+const gateFailsafe = time.Minute
+
+// waitTimers blocks until n timers have been handed out. It waits for the event; the one-minute deadline is only a
+// failsafe so a broken test fails instead of hanging.
+func (f *fakeTimers) waitTimers(t *testing.T, n int) {
+	t.Helper()
+	failsafe := time.NewTimer(gateFailsafe)
+	defer failsafe.Stop()
+	for {
+		f.mu.Lock()
+		if f.changed == nil {
+			f.changed = make(chan struct{})
+		}
+		got, c := len(f.ch), f.changed
+		f.mu.Unlock()
+		if got >= n {
+			return
+		}
+		select {
+		case <-c:
+		case <-failsafe.C:
+			t.Fatalf("%d timers handed out, want %d", f.count(), n)
+		}
+	}
 }
 
 func (f *fakeTimers) fire(i int) {
@@ -226,18 +259,6 @@ func gateRefs(g *suiteGates) int {
 	return len(g.m)
 }
 
-// waitFor polls cond until it holds. It watches state the code under test changes from another goroutine.
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	for range 10000 {
-		if cond() {
-			return
-		}
-		runtime.Gosched()
-	}
-	t.Fatal("condition never held")
-}
-
 func TestSuiteGate(t *testing.T) { // INT-6
 	t.Parallel()
 	a := holdout.SuiteID{Repo: "github:1", Issue: 1}
@@ -246,15 +267,30 @@ func TestSuiteGate(t *testing.T) { // INT-6
 		rel func()
 		err error
 	}
-	// start acquires on a goroutine and returns its result channel once the waiter holds a timer.
-	start := func(g *suiteGates, ft *fakeTimers, ctx context.Context, s holdout.SuiteID, wantTimers int) <-chan result {
+	// start acquires on a goroutine and returns its result channel once the waiter holds a timer. It takes the
+	// calling subtest's t so a failure ends that subtest's goroutine.
+	start := func(t *testing.T, g *suiteGates, ft *fakeTimers, ctx context.Context, s holdout.SuiteID, wantTimers int) <-chan result {
+		t.Helper()
 		out := make(chan result, 1)
 		go func() {
 			rel, err := g.acquire(ctx, s, time.Hour)
 			out <- result{rel, err}
 		}()
-		waitFor(t, func() bool { return ft.count() >= wantTimers })
+		ft.waitTimers(t, wantTimers)
 		return out
+	}
+	// recv reads a waiter's result, failing the calling subtest if it does not arrive within gateFailsafe.
+	recv := func(t *testing.T, w <-chan result) result {
+		t.Helper()
+		failsafe := time.NewTimer(gateFailsafe)
+		defer failsafe.Stop()
+		select {
+		case r := <-w:
+			return r
+		case <-failsafe.C:
+			t.Fatalf("waiter did not return within %v", gateFailsafe)
+			return result{}
+		}
 	}
 
 	t.Run("timeout is ErrRetry and cleans up", func(t *testing.T) {
@@ -265,9 +301,9 @@ func TestSuiteGate(t *testing.T) { // INT-6
 		if err != nil {
 			t.Fatal(err)
 		}
-		w := start(g, ft, t.Context(), a, 2)
+		w := start(t, g, ft, t.Context(), a, 2)
 		ft.fire(1)
-		if r := <-w; !errors.Is(r.err, store.ErrRetry) {
+		if r := recv(t, w); !errors.Is(r.err, store.ErrRetry) {
 			t.Fatalf("waiter err = %v, want ErrRetry", r.err)
 		}
 		if n := gateRefs(g); n != 1 {
@@ -287,9 +323,9 @@ func TestSuiteGate(t *testing.T) { // INT-6
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
-		w := start(g, ft, ctx, a, 2)
+		w := start(t, g, ft, ctx, a, 2)
 		cancel()
-		if r := <-w; !errors.Is(r.err, context.Canceled) {
+		if r := recv(t, w); !errors.Is(r.err, context.Canceled) {
 			t.Fatalf("waiter err = %v, want context.Canceled", r.err)
 		}
 		rel()
@@ -323,9 +359,9 @@ func TestSuiteGate(t *testing.T) { // INT-6
 		if err != nil {
 			t.Fatal(err)
 		}
-		w := start(g, ft, t.Context(), a, 2)
+		w := start(t, g, ft, t.Context(), a, 2)
 		rel()
-		r := <-w
+		r := recv(t, w)
 		if r.err != nil {
 			t.Fatalf("waiter err = %v", r.err)
 		}
