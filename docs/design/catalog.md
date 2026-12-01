@@ -114,7 +114,7 @@ that used to be embedded in `internal/coder`, unchanged.
 ## The checks
 
 `catalog.CheckRole(cfg, role, src)` and `catalog.CheckInstall(cfg, src)` return `[]Problem{Role, Code, Message}` sorted by role
-then code, and an error only for a nil argument or a config without an install revision. `src` is a `catalog.Source`, which
+then code, and an error only for a nil argument. Neither needs an install revision, so a candidate config can be checked. `src` is a `catalog.Source`, which
 must return only a template whose digest equals the argument. It is not trusted: the checker hashes what it gets.
 
 | Code | Cause |
