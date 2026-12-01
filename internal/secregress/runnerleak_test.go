@@ -260,7 +260,7 @@ func (r *leakRig) driveProdScenario() {
 	r.wantState("repairing")
 
 	// Run 3: the platform fails three attempts running (a plain error, a panic, a plain error). Nothing is recorded, each
-	// attempt expires, and the owner is paged.
+	// attempt is released, and the owner is paged.
 	sha9 := strings.Repeat("9", 40)
 	r.mergePR(104, "repair-104", sha9)
 	r.setCandidate(sha9)

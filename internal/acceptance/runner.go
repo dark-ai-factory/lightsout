@@ -26,6 +26,10 @@ const recordAttempts = 3
 // recorded.
 const defaultRecordMargin = 30 * time.Second
 
+// releaseTimeout bounds the release of an attempt and the wake that follows it. It runs detached from the job's
+// context, which a fence or a shutdown has already cancelled (SEC-6).
+const releaseTimeout = 10 * time.Second
+
 // RunnerDeps are the runner's collaborators. All but RecordMargin are required.
 type RunnerDeps struct {
 	Store       RunnerStore
@@ -82,11 +86,14 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 // attempt is opened. [ErrJobMismatch] now comes from the post-Open defence-in-depth check or from the driver's
 // switch-key binding. A malformed report, from the driver or found by the runner, is [ErrBadReport].
 // An attempt the driver could not run (infrastructure, a panic, the deadline) is [ErrDriverUnavailable], and one cut
-// short by a halt, a fence or a shutdown is [ErrHalted]. All of these record nothing and wake nothing: the attempt
-// expires and the scheduler decides (PIP-15, SEC-6, P6). A driver error of any other kind is [ErrDriver], with no
+// short by a halt, a fence or a shutdown is [ErrHalted]. All of these record nothing. Once the attempt is open, the
+// runner releases it (cause unavailable, or fenced for a halt, a fence or a shutdown) and wakes the scheduler, so the
+// attempt stops holding the run and the scheduler decides at once; a release that fails is logged and the attempt
+// falls back to its deadline (PIP-15, SEC-6, P6). Nothing is released before the attempt is opened, after a credential
+// error or a denial from the store, or when the outcome is uncertain. A driver error of any other kind is [ErrDriver], with no
 // cause, after every bound scenario was recorded as failed with the symptom "unexpected-error". A halt the store
 // observes at record time (the halt landed after the post-driver check) is [ErrHalted] too, joined with
-// [holdout.ErrHalted]: nothing was recorded and nothing is woken (SEC-6).
+// [holdout.ErrHalted]: nothing was recorded, the store has released the attempt fenced, and the scheduler is woken (SEC-6).
 func (r *Runner) Run(ctx context.Context, job Job) error {
 	halted, err := r.d.Halt.HaltedNow(ctx)
 	if err != nil {
@@ -104,6 +111,7 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		SwitchConfigDigest: job.SwitchConfigDigest,
 	})
 	if err != nil {
+		r.releaseAfterOpenError(ctx, cred, job, err)
 		return err
 	}
 	// The job is untrusted until it matches what the holdout store granted (SEC-10).
@@ -113,6 +121,8 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	if job.RunID != pins.RunID || job.Repo != suite.Repo || job.Issue != suite.Issue || job.CandidateSHA != pins.CandidateSHA ||
 		job.ArtifactDigest != pins.ArtifactDigest || job.SwitchConfigDigest != pins.SwitchConfigDigest {
 		r.d.Logger.ErrorContext(ctx, "acceptance_job_mismatch")
+		// Release what was opened, named by the store's own values: the job is untrusted here.
+		r.release(ctx, cred, Job{RunID: pins.RunID, Attempt: job.Attempt, Repo: suite.Repo, Issue: suite.Issue}, holdout.ReleaseUnavailable)
 		return ErrJobMismatch
 	}
 	// Every field is taken from the pins except Attempt and Assignment, which Open already authenticated, and
@@ -133,6 +143,7 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	remaining := rd.ReportBy().Sub(r.d.Clock()) - r.d.RecordMargin
 	if remaining <= 0 {
 		r.d.Logger.ErrorContext(ctx, "acceptance_driver_unavailable")
+		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return ErrDriverUnavailable
 	}
 	dctx, cancel := context.WithTimeout(ctx, remaining)
@@ -141,11 +152,13 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	// A fence or shutdown (the parent context) or a halt means the run was cut short: record nothing (SEC-6).
 	if ctx.Err() != nil {
 		r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+		r.release(ctx, cred, job, holdout.ReleaseFenced)
 		return ErrHalted
 	}
 	halted, herr := r.d.Halt.HaltedNow(ctx)
 	if herr != nil || halted {
 		r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+		r.release(ctx, cred, job, holdout.ReleaseFenced)
 		if herr != nil {
 			return errors.Join(ErrHalted, fmt.Errorf("read halt state: %w", herr))
 		}
@@ -153,16 +166,19 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	}
 	if dctx.Err() != nil || errors.Is(derr, ErrDriverUnavailable) {
 		r.d.Logger.ErrorContext(ctx, "acceptance_driver_unavailable")
+		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return ErrDriverUnavailable
 	}
 	if errors.Is(derr, ErrJobMismatch) {
 		r.d.Logger.ErrorContext(ctx, "acceptance_job_mismatch")
+		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return ErrJobMismatch
 	}
-	// A report the driver found malformed is a platform fault, like one outcomeOf rejects: nothing is recorded or woken,
-	// so the coder is not charged (PIP-15, P6).
+	// A report the driver found malformed is a platform fault, like one outcomeOf rejects: nothing is recorded, the
+	// attempt is released and the scheduler woken, and the coder is not charged (PIP-15, P6).
 	if errors.Is(derr, ErrBadReport) {
 		r.d.Logger.ErrorContext(ctx, "acceptance_bad_report")
+		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return ErrBadReport
 	}
 	if derr != nil {
@@ -173,6 +189,7 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		rerr := r.record(ctx, cred, job, out)
 		if errors.Is(rerr, ErrHalted) {
 			r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+			r.releaseAfterHalt(ctx, cred, job)
 			return rerr
 		}
 		werr := r.wake(ctx, job)
@@ -183,11 +200,13 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	}
 	out, err := outcomeOf(ids, report)
 	if err != nil {
+		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return err
 	}
 	rerr := r.record(ctx, cred, job, out)
 	if errors.Is(rerr, ErrHalted) {
 		r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
+		r.releaseAfterHalt(ctx, cred, job)
 		return rerr
 	}
 	werr := r.wake(ctx, job)
@@ -206,6 +225,65 @@ func runDriver(ctx context.Context, d Driver, in DriverInput, rd *holdout.Reader
 		}
 	}()
 	return d.Run(ctx, in, rd)
+}
+
+// release ends an opened attempt the runner will record nothing for, then wakes the scheduler so it need not wait for the
+// attempt's deadline (PIP-15, P6). It runs detached from ctx, which a fence or a shutdown has cancelled, and bounded by
+// [releaseTimeout]. A failure is logged with a static message (the error text may hold private content, SEC-11), and
+// nothing is woken: the attempt falls back to its deadline. It reports whether the release succeeded.
+func (r *Runner) release(ctx context.Context, cred holdout.Credential, job Job, cause holdout.ReleaseCause) bool {
+	return r.releaseWith(ctx, cred, job, cause, false)
+}
+
+// releaseMaybeUnopened is [Runner.release] for an Open that returned an error: the open may not have committed, and
+// then the store refuses the release as not opened. That refusal is expected: it is logged at debug level, and nothing
+// is woken, because nothing changed.
+func (r *Runner) releaseMaybeUnopened(ctx context.Context, cred holdout.Credential, job Job, cause holdout.ReleaseCause) {
+	r.releaseWith(ctx, cred, job, cause, true)
+}
+
+// releaseAfterOpenError ends the attempt after an Open that failed. The store may have committed the open without
+// handing us a reader, so it is released, or it would hold the run until its deadline. A denial opened nothing, so
+// there is nothing to release. If the context ended, the cut was a fence or a shutdown, not a fault of the runner.
+func (r *Runner) releaseAfterOpenError(ctx context.Context, cred holdout.Credential, job Job, err error) {
+	if errors.Is(err, holdout.ErrDenied) {
+		return
+	}
+	cause := holdout.ReleaseUnavailable
+	if ctx.Err() != nil {
+		cause = holdout.ReleaseFenced
+	}
+	r.releaseMaybeUnopened(ctx, cred, job, cause)
+}
+
+// releaseAfterHalt releases fenced after the store refused a record as halted. The store has already released the
+// attempt fenced in its refusal transaction, so a repeat may fail, but the scheduler is woken either way (SEC-6, P6).
+func (r *Runner) releaseAfterHalt(ctx context.Context, cred holdout.Credential, job Job) {
+	if r.release(ctx, cred, job, holdout.ReleaseFenced) {
+		return
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	if err := r.wake(wctx, job); err != nil {
+		r.d.Logger.ErrorContext(wctx, "acceptance_wake_failed", "run_id", job.RunID, "attempt", job.Attempt)
+	}
+}
+
+func (r *Runner) releaseWith(ctx context.Context, cred holdout.Credential, job Job, cause holdout.ReleaseCause, mayBeUnopened bool) bool {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	if err := r.d.Store.ReleaseAttempt(rctx, cred, job.RunID, job.Attempt, cause); err != nil {
+		if mayBeUnopened && errors.Is(err, holdout.ErrDenied) {
+			r.d.Logger.DebugContext(rctx, "acceptance_release_not_opened", "run_id", job.RunID, "attempt", job.Attempt)
+			return false
+		}
+		r.d.Logger.ErrorContext(rctx, "acceptance_release_failed", "run_id", job.RunID, "attempt", job.Attempt, "cause", string(cause))
+		return false
+	}
+	if err := r.wake(rctx, job); err != nil {
+		r.d.Logger.ErrorContext(rctx, "acceptance_wake_failed", "run_id", job.RunID, "attempt", job.Attempt)
+	}
+	return true
 }
 
 func (r *Runner) wake(ctx context.Context, job Job) error {

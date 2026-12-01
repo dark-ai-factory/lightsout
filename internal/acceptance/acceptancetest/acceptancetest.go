@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -156,6 +157,14 @@ type Running struct {
 	mu     sync.Mutex
 	halted bool
 	err    error
+	rev    int
+}
+
+// StateNow implements [acceptance.HaltState]. The revision moves on every halt or resume transition.
+func (r *Running) StateNow(context.Context) (halted bool, revision string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.halted, "rev-" + strconv.Itoa(r.rev), r.err
 }
 
 // HaltedNow implements [acceptance.Halt].
@@ -169,6 +178,9 @@ func (r *Running) HaltedNow(context.Context) (bool, error) {
 func (r *Running) Halt() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.halted {
+		r.rev++
+	}
 	r.halted = true
 }
 
@@ -176,6 +188,9 @@ func (r *Running) Halt() {
 func (r *Running) Resume() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.halted {
+		r.rev++
+	}
 	r.halted, r.err = false, nil
 }
 

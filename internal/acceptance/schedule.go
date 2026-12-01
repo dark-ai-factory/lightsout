@@ -276,7 +276,7 @@ func (p *pass) transfer(ctx context.Context) error {
 		p.park()
 		return nil
 	}
-	if gerr := p.s.guard(ctx); gerr != nil {
+	if _, gerr := p.s.guard(ctx); gerr != nil {
 		return gerr // a halted pass writes nothing
 	}
 	old := p.row
@@ -427,7 +427,7 @@ func (p *pass) blockLedgerFull(ctx context.Context) error {
 	// The block is first set here, so the owner is paged once: nothing else would tell them the feature stopped.
 	key := "acceptance-page:ledger-full:" + p.scope()
 	if !slices.Contains(p.row.Paged, key) {
-		if err := p.s.guard(ctx); err != nil {
+		if _, err := p.s.guard(ctx); err != nil {
 			return err
 		}
 		pg := Page{Key: key, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonLedgerFull}
@@ -461,7 +461,7 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 		if slices.Contains(r.Paged, key) {
 			continue
 		}
-		if err := p.s.guard(ctx); err != nil {
+		if _, err := p.s.guard(ctx); err != nil {
 			return err
 		}
 		pg := Page{Key: key, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonMergedWithoutPass}
@@ -864,7 +864,8 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	if !validSHA(cand.SHA) || !validDigest(cand.ArtifactDigest) || !validDigest(cand.SwitchConfigDigest) {
 		return runRow{}, ErrBadCandidate
 	}
-	if gerr := p.s.guard(ctx); gerr != nil {
+	haltRev, gerr := p.s.guard(ctx)
+	if gerr != nil {
 		return runRow{}, gerr
 	}
 	rr := holdout.RunRecord{
@@ -882,7 +883,7 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	return runRow{
 		RunID: runID, Basis: basis, Record: recordRowOf(rr), PlanRevision: p.view.Revision, Contains: slices.Clone(p.contains),
 		Attempt: g.Attempt, Assignment: rr.Assignment, ExpiresAt: g.ExpiresAt.UTC().Format(time.RFC3339Nano),
-		Verdict: verdictRunning,
+		Verdict: verdictRunning, GrantHalt: haltRev,
 	}, nil
 }
 
@@ -924,17 +925,18 @@ func (p *pass) adopt(basis string, res *holdout.RunResult) runRow {
 	return run
 }
 
-// dispatchJob hands the current attempt to a runner. An adopted attempt that was opened or recorded is not sent
-// again (the dispatcher is idempotent anyway).
+// dispatchJob hands the current attempt to a runner. An adopted attempt that was opened, recorded or released is not
+// sent here (the dispatcher is idempotent anyway). An unopened attempt is also sent again on every later pass, see
+// [pass.redispatch].
 func (p *pass) dispatchJob(ctx context.Context, run *runRow, adopted *holdout.RunResult) error {
 	if adopted != nil {
 		a := adopted.Attempts[len(adopted.Attempts)-1]
-		if a.Opened || a.Recorded || adopted.Final {
+		if a.Opened || a.Recorded || a.Released != "" || adopted.Final {
 			run.Dispatched = true
 			return nil
 		}
 	}
-	if err := p.s.guard(ctx); err != nil {
+	if _, err := p.s.guard(ctx); err != nil {
 		return err
 	}
 	if err := p.s.d.Dispatcher.Dispatch(ctx, p.jobOf(run)); err != nil {
@@ -952,18 +954,38 @@ func (p *pass) jobOf(run *runRow) Job {
 	}
 }
 
-// afterOf is when a running run needs a look: an unopened attempt when its grant expires, an opened one when its report
-// deadline passes.
+// afterOf is when a running run needs a look: an opened attempt when its report deadline passes, and an unopened one
+// when its grant expires or at the next poll, whichever is first (see [pass.nextLook]).
 func (p *pass) afterOf(expires string, res *holdout.RunResult) time.Time {
 	if res != nil && len(res.Attempts) > 0 {
-		if a := res.Attempts[len(res.Attempts)-1]; a.Opened && !a.ReportBy.IsZero() {
+		a := res.Attempts[len(res.Attempts)-1]
+		if a.Released != "" {
+			// A released attempt is dead: the next pass runs retryOrBlock, which applies its own backoff.
+			return p.now()
+		}
+		if a.Opened && !a.ReportBy.IsZero() {
 			return a.ReportBy
 		}
 	}
-	if t, err := time.Parse(time.RFC3339Nano, expires); err == nil {
+	poll := p.now().Add(p.s.cfg.PollEvery)
+	if t, err := time.Parse(time.RFC3339Nano, expires); err == nil && t.Before(poll) {
 		return t
 	}
-	return p.now().Add(p.s.cfg.PollEvery)
+	return poll
+}
+
+// nextLook is when an attempt that is neither dead nor decided needs a look: an opened one at its report deadline, an
+// unopened one at the earlier of its grant's expiry and the next poll, because the unopened attempt is sent to the
+// runner again on every pass (PIP-15, P6).
+func (p *pass) nextLook(att holdout.AttemptResult) time.Time {
+	if att.Opened && !att.ReportBy.IsZero() {
+		return att.ReportBy
+	}
+	poll := p.now().Add(p.s.cfg.PollEvery)
+	if att.ExpiresAt.Before(poll) {
+		return att.ExpiresAt
+	}
+	return poll
 }
 
 // poll is step 6 for a run in flight.
@@ -978,7 +1000,7 @@ func (p *pass) poll(ctx context.Context) error {
 		return fmt.Errorf("read the run: %w", err)
 	}
 	if res.Settleable {
-		if gerr := p.s.guard(ctx); gerr != nil {
+		if _, gerr := p.s.guard(ctx); gerr != nil {
 			return gerr
 		}
 		if res, err = p.s.d.Holdouts.SettleRun(ctx, cred, run.RunID); err != nil {
@@ -988,7 +1010,8 @@ func (p *pass) poll(ctx context.Context) error {
 	return p.advance(ctx, res)
 }
 
-// advance applies a run result to a run in flight.
+// advance applies a run result to a run in flight. A released or lapsed attempt goes to [pass.retryOrBlock]; an unopened
+// current attempt is sent to the dispatcher again and looked at again within PollEvery (PIP-15, P6).
 func (p *pass) advance(ctx context.Context, res holdout.RunResult) error {
 	if res.Final {
 		return p.finalize(ctx, res)
@@ -999,33 +1022,117 @@ func (p *pass) advance(ctx context.Context, res holdout.RunResult) error {
 	}
 	cur := res.Attempts[len(res.Attempts)-1]
 	now := p.now()
-	dead := !cur.Opened && !now.Before(cur.ExpiresAt) || cur.Opened && !cur.Recorded && !now.Before(cur.ReportBy)
+	// A released attempt will record nothing (the runner or the store ended it early), so it is dead at once instead
+	// of at its grant or report deadline (PIP-15, P6).
+	dead := cur.Released != "" || !cur.Opened && !now.Before(cur.ExpiresAt) || cur.Opened && !cur.Recorded && !now.Before(cur.ReportBy)
 	if dead {
 		return p.retryOrBlock(ctx, res)
 	}
 	if cur.Number != run.Attempt || !cur.Opened && !cur.Recorded && !run.Dispatched {
 		// An earlier pass granted this attempt and failed before it recorded the row: finish that retry (PIP-15, P6).
-		return p.beginAttempt(ctx, run, cur, &res)
+		// The row holds no halt revision for it, so a halt that overlapped it cannot be told: it is charged.
+		var extra map[string]string
+		if cur.Number != run.Attempt {
+			// The store holds a later attempt than the row names, so no attempt is credited: the halt revision the failed
+			// pass read was not saved, and a halt cannot be placed before or after the earlier attempt's death. This fails
+			// closed and can page the owner up to one attempt early per failed pass.
+			// The count is of the attempts before the one this pass adopts, as retryOrBlock counts them.
+			before := holdout.RunResult{Attempts: res.Attempts[:len(res.Attempts)-1]}
+			var released holdout.ReleaseCause
+			if len(res.Attempts) >= 2 {
+				released = res.Attempts[len(res.Attempts)-2].Released
+			}
+			run.GrantHalt = ""
+			extra = retryExtra(chargedAttempts(before, run.HaltFenced, p.s.cfg.MaxFencedAttempts), released, false)
+		}
+		return p.beginAttempt(ctx, run, cur, &res, extra)
+	}
+	if !cur.Opened && !cur.Recorded {
+		// The pool's queue does not survive a fence, the end of Pool.Run or a restart, so an unopened current attempt is
+		// sent again on every pass. The dispatcher is idempotent by (RunID, Attempt) (PIP-15, P6).
+		if err := p.redispatch(ctx, run); err != nil {
+			return err
+		}
 	}
 	run.Attempt, run.Assignment, run.ExpiresAt = cur.Number, cur.Assignment, cur.ExpiresAt.UTC().Format(time.RFC3339Nano)
-	if cur.Opened && !cur.ReportBy.IsZero() {
-		p.after = cur.ReportBy
-	} else {
-		p.after = cur.ExpiresAt
-	}
+	p.after = p.nextLook(cur)
 	p.row.WaitReason = ""
 	return p.syncLabel(ctx)
 }
 
-// retryOrBlock: the current attempt is dead (never opened before its grant lapsed, or opened and never reported before
-// its deadline). The run gets another attempt until MaxAttempts, and then the owner is paged. The attempt count is the
-// holdout store's, never the row's: a grant that an earlier pass made and did not record is counted (PIP-15).
+// maxRetryBackoff caps the wait before the next attempt after a charged early release.
+const maxRetryBackoff = time.Hour
+
+// chargedAttempts counts the attempts of a run that use up MaxAttempts. Every attempt counts, except that, in attempt
+// order, an attempt released fenced or numbered in haltFenced is skipped, until maxFenced attempts were skipped. Past
+// that allowance they count too, so a loop of halts cannot hold a run open for ever (PIP-15, P6).
+func chargedAttempts(res holdout.RunResult, haltFenced []int, maxFenced int) int {
+	charged, skipped := 0, 0
+	for i := range res.Attempts {
+		a := &res.Attempts[i]
+		if (a.Released == holdout.ReleaseFenced || slices.Contains(haltFenced, a.Number)) && skipped < maxFenced {
+			skipped++
+			continue
+		}
+		charged++
+	}
+	return charged
+}
+
+// backoffAfter is the wait after the charged-th charged attempt: base, doubled for each earlier charged attempt, at
+// most an hour.
+func backoffAfter(base time.Duration, charged int) time.Duration {
+	d := base
+	for i := 1; i < charged && d < maxRetryBackoff; i++ {
+		d *= 2
+	}
+	return min(d, maxRetryBackoff)
+}
+
+// retryExtra is the attribute set of a runner-retry audit record.
+func retryExtra(charged int, released holdout.ReleaseCause, haltCredited bool) map[string]string {
+	extra := map[string]string{"charged": strconv.Itoa(charged)}
+	if released != "" {
+		extra["released"] = string(released)
+	}
+	if haltCredited {
+		extra["halt_fenced"] = "true"
+	}
+	return extra
+}
+
+// retryOrBlock: the current attempt is dead (released early, never opened before its grant lapsed, or opened and never
+// reported before its deadline). The run gets another attempt until MaxAttempts of them are charged, and then the owner
+// is paged. The attempt count is the holdout store's, never the row's: a grant that an earlier pass made and did not
+// record is counted (PIP-15). An attempt a halt overlapped (the halt revision moved since it was granted), or that
+// was released fenced, is not charged, up to MaxFencedAttempts. An attempt released unavailable or for its pins is
+// charged, but the next one waits an exponential backoff from the release, so a short outage does not use up the
+// cap in seconds (P6).
 func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 	r := &p.row
 	run := r.Current
 	from := r.State
-	last := res.Attempts[len(res.Attempts)-1].Number
-	if last < p.s.cfg.MaxAttempts {
+	cur := res.Attempts[len(res.Attempts)-1]
+	last := cur.Number
+	rev0, gerr := p.s.guard(ctx)
+	if gerr != nil {
+		return gerr
+	}
+	// Halt credit: a halt that came after the grant explains an attempt that never opened or never reported. A row
+	// that holds no revision for the attempt (an adopted grant) is never credited: fail closed.
+	haltCredited := cur.Released == "" && run.Attempt == last && run.GrantHalt != "" && rev0 != run.GrantHalt
+	if haltCredited && !slices.Contains(run.HaltFenced, last) {
+		run.HaltFenced = append(run.HaltFenced, last)
+	}
+	charged := chargedAttempts(res, run.HaltFenced, p.s.cfg.MaxFencedAttempts)
+	extra := retryExtra(charged, cur.Released, haltCredited)
+	if charged < p.s.cfg.MaxAttempts {
+		if cur.Released == holdout.ReleaseUnavailable || cur.Released == holdout.ReleasePins {
+			if until := cur.ReleasedAt.Add(backoffAfter(p.s.cfg.RetryBackoff, charged)); p.now().Before(until) {
+				p.after = until
+				return p.syncLabel(ctx)
+			}
+		}
 		next := last + 1
 		if err := p.admit(ctx); err != nil {
 			return err
@@ -1034,7 +1141,8 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 		if err != nil {
 			return err
 		}
-		if gerr := p.s.guard(ctx); gerr != nil {
+		haltRev, gerr := p.s.guard(ctx)
+		if gerr != nil {
 			return gerr
 		}
 		rr := res.Record
@@ -1053,11 +1161,9 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 		if err != nil {
 			return fmt.Errorf("issue the grant of the next attempt: %w", err)
 		}
+		run.GrantHalt = haltRev
 		att := holdout.AttemptResult{Number: g.Attempt, Assignment: rr.Assignment, ExpiresAt: g.ExpiresAt}
-		return p.beginAttempt(ctx, run, att, nil)
-	}
-	if err := p.s.guard(ctx); err != nil {
-		return err
+		return p.beginAttempt(ctx, run, att, nil, extra)
 	}
 	run.Attempt = last
 	pg := Page{Key: "acceptance-page:runner-unavailable:" + run.RunID, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonRunnerUnavailable, RunRef: run.RunID}
@@ -1065,19 +1171,45 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 		return fmt.Errorf("page the owner: %w", err)
 	}
 	r.State, r.WaitReason = stateBlocked, waitRunnerGone
-	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderRunnerGone(run, run.Attempt)); err != nil {
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderRunnerGone(run, charged)); err != nil {
 		return err
 	}
-	p.record(from, "runner-unavailable", run, nil)
+	p.record(from, "runner-unavailable", run, extra)
 	p.remove = true
 	return p.syncLabel(ctx)
+}
+
+// redispatch sends the current, unopened attempt to the runner again. A halted installation, a closed pool or a full
+// queue is a skip, not a failure: the next pass tries again at the next poll. It posts no receipt, records no audit
+// record and never touches run.Dispatched, so a long halt costs nothing but the dispatcher's own idempotence.
+func (p *pass) redispatch(ctx context.Context, run *runRow) error {
+	if _, gerr := p.s.guard(ctx); gerr != nil {
+		if deferred(gerr) {
+			return nil
+		}
+		return gerr
+	}
+	err := p.s.d.Dispatcher.Dispatch(ctx, p.jobOf(run))
+	if deferred(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("dispatch the runner: %w", err)
+	}
+	return nil
+}
+
+// deferred says err is a deferral that counts no attempt.
+func deferred(err error) bool {
+	var re *loop.RetryError
+	return errors.As(err, &re) && re.Deferred
 }
 
 // beginAttempt finishes a retry: the row takes the attempt the holdout store holds, the runner is sent it, and the
 // receipt, the audit record and the label follow. A fresh grant calls it with no result; a pass that finds an attempt
 // an earlier pass granted and did not record calls it with the result, so an attempt already opened is not sent
-// again. Every effect is idempotent by run and attempt.
-func (p *pass) beginAttempt(ctx context.Context, run *runRow, att holdout.AttemptResult, adopted *holdout.RunResult) error {
+// again. extra is public attributes for the audit record. Every effect is idempotent by run and attempt.
+func (p *pass) beginAttempt(ctx context.Context, run *runRow, att holdout.AttemptResult, adopted *holdout.RunResult, extra map[string]string) error {
 	r := &p.row
 	from := r.State
 	run.Attempt, run.Assignment, run.ExpiresAt = att.Number, att.Assignment, att.ExpiresAt.UTC().Format(time.RFC3339Nano)
@@ -1086,15 +1218,11 @@ func (p *pass) beginAttempt(ctx context.Context, run *runRow, att holdout.Attemp
 		return err
 	}
 	r.State, r.WaitReason = stateRetrying, ""
-	if att.Opened && !att.ReportBy.IsZero() {
-		p.after = att.ReportBy
-	} else {
-		p.after = att.ExpiresAt
-	}
+	p.after = p.nextLook(att)
 	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "retry-"+strconv.Itoa(att.Number), renderRunning(run, true, "", "")); err != nil {
 		return err
 	}
-	p.record(from, "runner-retry", run, nil)
+	p.record(from, "runner-retry", run, extra)
 	return p.syncLabel(ctx)
 }
 
@@ -1168,7 +1296,7 @@ func (p *pass) failed(ctx context.Context, res holdout.RunResult) error {
 	fbs := feedbackFor(run.RunID, run.Results, scenarios)
 	attrs := map[string]string{"failed": strings.Join(failed, ",")}
 	if r.Repairs < p.s.cfg.Repairs {
-		if err := p.s.guard(ctx); err != nil {
+		if _, err := p.s.guard(ctx); err != nil {
 			return err
 		}
 		req := RepairRequest{
@@ -1189,7 +1317,7 @@ func (p *pass) failed(ctx context.Context, res holdout.RunResult) error {
 		p.after = p.now().Add(p.s.cfg.PollEvery)
 		return p.syncLabel(ctx)
 	}
-	if err := p.s.guard(ctx); err != nil {
+	if _, err := p.s.guard(ctx); err != nil {
 		return err
 	}
 	pg := Page{Key: "acceptance-page:" + run.RunID, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonRepairCap, RunRef: run.RunID}

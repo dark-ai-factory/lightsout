@@ -157,9 +157,15 @@ type runRow struct {
 	Assignment   string           `json:"assignment"`
 	ExpiresAt    string           `json:"expires_at"`
 	Dispatched   bool             `json:"dispatched"`
-	Results      []ScenarioResult `json:"results"`
-	Verdict      string           `json:"verdict"`
-	Charged      bool             `json:"charged"`
+	// GrantHalt is the halt revision read just before the current attempt was granted. A later read that differs
+	// means a halt overlapped the attempt (PIP-15, SEC-6). A row without it fails closed: nothing is credited.
+	GrantHalt string `json:"grant_halt,omitempty"`
+	// HaltFenced are the attempt numbers a halt overlapped, which do not count toward MaxAttempts (bounded by
+	// MaxFencedAttempts).
+	HaltFenced []int            `json:"halt_fenced,omitempty"`
+	Results    []ScenarioResult `json:"results"`
+	Verdict    string           `json:"verdict"`
+	Charged    bool             `json:"charged"`
 }
 
 // recordRow is the public pins of a run, as the holdout store holds them.

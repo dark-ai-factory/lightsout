@@ -158,22 +158,30 @@ even a failed one**: the scheduler reads the outcome from the holdout store (P6)
 conflict) after a transient failure is `ErrOutcomeUncertain`, not a denial: the earlier attempt may have committed. A
 refusal on the first attempt is returned as it is. A failed record and a failed wake are joined.
 
-**The record-nothing contract.** A pre-Open refusal (a job whose pins differ from the grant) leaves the attempt unopened.
-It does not block a successor approval, and it lapses at `ExpiresAt` (`GrantTTL` after the grant), not `ReportBy`. With
-`GrantTTL` longer than `MaxRunDuration`, time to page for this class is up to `MaxAttempts` x `GrantTTL`. Production does
-not re-send a correct job for that attempt, and the attempt still counts toward `MaxAttempts` (WI-24ca). A post-Open
-mismatch, or the driver's switch-key mismatch, still expires at `ReportBy`. An unavailable driver, a job mismatch, a bad report, a panic, a deadline overrun, and a halt, fence
-or cancellation observed by the post-driver check (6) record nothing and wake nothing: the opened attempt expires at its report deadline and the scheduler counts
-it toward `MaxAttempts`, charging no repair (PIP-15). Only a report and `ErrCandidateDown` (a report of
-`candidate-unavailable`, from the production driver) record. `Halt` and `Clock` are required in `RunnerDeps`. A halt, fence or cancel that lands after check (6) does not stop
-`RecordOutcome` at the runner, but the store stops it (WI-24ck). `RecordOutcome` reads the halt row in its own
-transaction under a shared lock, after every other refusal. A halted state, or one that cannot be read, is
-`holdout.ErrHalted`, audited `halted` or `halt-unknown`. The runner returns `ErrHalted` (joined with `holdout.ErrHalted`),
-records nothing, wakes nothing and does not retry, even after a transient try: an earlier try that had committed would
-have been refused as `recorded`, so `ErrHalted` proves nothing was recorded (P6). The attempt stays opened, counts
-toward `MaxAttempts` (WI-24ca) and expires at `ReportBy`. A late failure is still refused `late` once the run is settled.
-The in-memory backend reads the halt state in a separate transaction (test only); a durable backend must serve the
-halt row in the write's transaction (`holdout.RowsTx`).
+**The record-nothing contract.** An attempt that will record nothing is released, so it ends at once and does not hold
+the run, a successor approval or the time to page (WI-24ca). A pre-Open refusal (a job whose pins differ from the grant)
+is refused by the store, which releases the unopened attempt with cause `pins`; the runner releases nothing and wakes
+nothing for an Open denial, and the scheduler sees the release at its next look (at most `PollEvery`). Once the attempt is
+opened, the runner releases it, and wakes the scheduler, for: an unavailable driver, a job mismatch (the post-Open check or
+the driver's switch-key check), a bad report, a panic, a deadline overrun, no time left for the driver, and an `OpenPinned`
+error that is not a denial (the open may have committed) as `fenced` if the job's context has ended (a fence or
+shutdown) and as `unavailable` otherwise; and for a halt, fence or cancellation observed
+by the post-driver check (6), or a record that the store refused as halted, as `fenced`. A release is made on a context
+detached from the job's, bounded by ten seconds; if it fails it is logged with a static message and the attempt falls back to
+its report deadline. There are two exceptions: after a record the store refused as halted, the scheduler is woken even if
+the repeat release fails; and after an Open error, a denied release (the open did not commit) is logged at debug level and
+wakes nothing. Nothing is released before the attempt is opened, after a credential error or an Open denial, when
+the outcome is uncertain, or after a record error that is not a halt. Only a report and `ErrCandidateDown` (a report of
+`candidate-unavailable`, from the production driver) record. `Halt` and `Clock` are required in `RunnerDeps`. A halt,
+fence or cancel that lands after check (6) does not stop `RecordOutcome` at the runner, but the store stops it
+(WI-24ck). `RecordOutcome` reads the halt row in its own transaction under a shared lock, after every other refusal. A
+halted state, or one that cannot be read, is `holdout.ErrHalted`, audited `halted` or `halt-unknown`. The runner returns
+`ErrHalted` (joined with `holdout.ErrHalted`), records nothing and does not retry, even after a transient try: an earlier
+try that had committed would have been refused as `recorded`, so `ErrHalted` proves nothing was recorded (P6). The store
+has already released a halted refusal as `fenced`, and a halt-unknown refusal leaves the attempt opened; either way the
+runner's own `fenced` release succeeds (a repeat is a success) and wakes the scheduler. A late failure is still refused
+`late` once the run is settled. The in-memory backend reads the halt state in a separate transaction (test only); a durable
+backend must serve the halt row in the write's transaction (`holdout.RowsTx`).
 
 **The Runner and the Driver run outside the candidate's sandbox.** Candidate code never sees the Reader, a credential or
 the runner's output (AGT-2). A report has no free-text field. The runner never echoes a driver's error text.
@@ -396,11 +404,17 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   refused `late`, so it is never evidence; the refusal is in the audit log only.
 - **Blocked features leave the open set.** A suite correction or a new plan revision does not wake a blocked feature by
   itself; the wiring of that wake is WI-24b.
-- **WI-24ca:** halt- or shutdown-fenced attempts and infrastructure failures still count toward `MaxAttempts`. They hold
-  the attempt, and the INT-9 approval of a successor suite revision, until `ReportBy`, because holdout has no early
-  release. Time to page is up to `MaxAttempts` x `MaxRunDuration` (`TestScheduler_DriverUnavailablePagesWithoutCharging`
-  pins this). A pre-Open `pins` refusal also holds the attempt until `ExpiresAt`. A store-side halt refusal of
-  `RecordOutcome` (WI-24ck) burns an attempt the same way.
+- **WI-24ca (done): attempts that will record nothing are released early.** The runner releases an opened attempt as
+  `fenced` (a halt, a fence or a shutdown) or `unavailable` (the driver could not produce a report), the holdout store
+  releases a halt-refused record as `fenced` and a pins-mismatched job as `pins`, and each release wakes the scheduler. A
+  released attempt is dead at once: it no longer holds the run, the INT-9 approval of a successor or the time to page.
+  Residuals are listed below.
+- **WI-24ca residuals.** (1) A crash outside a halt charges its attempt at `ReportBy`. (2) The runner declares `fenced`
+  for any cancellation and for its own halt reads, bounded by `MaxFencedAttempts`. (3) An unopened attempt costs one
+  audited `RunResult` per `PollEvery`. (4) `unusable`, `stale`, `pending`, `intent-unavailable` and `session` Open
+  denials are retried each poll until the grant expires. (5) A candidate that hangs to the driver deadline is classed
+  `unavailable` (WI-24cf, #285). (6) Up to `MaxAttempts` + `MaxFencedAttempts` retry receipts can be posted per run.
+  (7) Production `RunnerCredentials` must mint a session per assignment (WI-24b).
 - **WI-24cb:** the `Environments`, `Executors`, `Artifacts` and `Verifier` adapters do not exist yet; they need WI-28a,
   WI-30 and WI-25b. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
   candidate at `Endpoint()`, so an adapter must keep these invariants (acceptance criteria): the environment has no
@@ -417,13 +431,34 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
 - **WI-24cj:** `switchconfig-no-prereq-closure`: `SwitchConfig` carries no prerequisite closure. Also, the holdout store
   does not pin `SwitchKey`, which the scheduler reads live from the plan view, so a job with a changed key is refused only
   after Open, by the driver's digest check. It burns the attempt until `ReportBy` and can reach a `MaxAttempts` page; it
-  never records a pass. Pinning the key belongs with persisting the canonical SwitchConfig.
+  never records a pass. Pinning the key belongs with persisting the canonical SwitchConfig. Since WI-24ca the runner releases
+  that attempt as `unavailable` when the driver refuses the job, so the owner is paged after the retry backoff and not at
+  `ReportBy`.
 - **The flag dependency closure is not served.** `SwitchConfig` overrides only the feature switch.
 - **The scheduler does not re-prove containment.** It validates the candidate's shape and trusts the `Candidates`
   contract; the Picker proves containment at pick time.
 - **Acceptance check runs** remain with WI-37e.
-- **WI-24b must not wire acceptance into serve until WI-24cb, WI-24ca and WI-24eba have landed.**
-- A dispatch is re-sent when a re-read adopts a run whose attempt is not opened yet (idempotent by contract).
+- **WI-24b must not wire acceptance into serve until WI-24cb and WI-24eba have landed** (WI-24ca has).
+- **Re-dispatch and the next look (WI-24ca).** Every pass re-sends an unopened current attempt to the dispatcher only
+  (never a receipt, an audit record or `Dispatched`), because the pool's queue does not survive a fence, the end of
+  `Pool.Run` or a restart. A halted installation, a closed pool or a full queue is a skip, not a failure. An unopened
+  attempt is looked at every `PollEvery` (or at its grant's expiry if that is sooner), so a lost job is re-sent at most
+  `PollEvery` later. The dispatcher must be idempotent by (`RunID`, `Attempt`).
+- **Charged attempts (WI-24ca).** `MaxAttempts` counts charged attempts, from the holdout store's result and not the row's.
+  `chargedAttempts` counts every attempt except, in attempt order, those released `fenced` or numbered in the run row's
+  `halt_fenced`, until `MaxFencedAttempts` (default 10, cannot be switched off) were skipped; past that they count. The
+  halt-revision credit: the row keeps `grant_halt`, the halt revision read just before the attempt was granted. When an
+  attempt dies unreleased and a fresh read of the revision differs (a halt began after the grant, even one already lifted),
+  its number is added to `halt_fenced`; so a grant that expired during a halt longer than `GrantTTL` is not charged. A row
+  with no `grant_halt` (an adopted grant) is never credited. When a pass finds that the holdout store already holds a
+  later attempt than the row names (an earlier pass granted it and failed before saving the row), no attempt is credited:
+  the halt revision that pass read was not saved, so the credit fails closed, and such a double fault can page the owner
+  up to one attempt early. Infrastructure failures (`unavailable`) and pins refusals are
+  charged, but the next attempt waits `RetryBackoff` (default 1m), doubled for each charged attempt, at most an hour,
+  counted from the release, so a short outage does not use up the cap in seconds. The `runner-retry` and
+  `runner-unavailable` audit records carry `charged`, `released` (the cause) and `halt_fenced`; the runner-gone receipt
+  says the charged count. The halt credit can over-credit an attempt that died of its own fault before a later halt
+  began; the over-credit is bounded by `MaxFencedAttempts`.
 - Owned elsewhere: **WI-24a** INT-7 (the requalification that clears `not-attested`); **WI-24b** the serve wiring
   (`RequireDurable`, `MergeObservers`, the loop's `Acceptance` and `Task`); **WI-20b** the `Pager`; **WI-31** and **WI-20n** the repair pull requests,
   which are attributed to the feature and are not INT-15 replans; **WI-22a** the fix skip; **WI-26** `ManifestID` (done: union.md); and the

@@ -337,14 +337,14 @@ func TestPool_FenceCancelsInFlightAndDropsQueued(t *testing.T) { // SEC-6
 	}
 	r.stop()
 	ra, rb := ho.Result("run-a"), ho.Result("run-b")
-	if ra.Final || !ra.Attempts[0].Opened || ra.Attempts[0].Recorded {
-		t.Errorf("run-a = %+v, want an opened attempt with nothing recorded", ra.Attempts)
+	if ra.Final || !ra.Attempts[0].Opened || ra.Attempts[0].Recorded || ra.Attempts[0].Released != holdout.ReleaseFenced {
+		t.Errorf("run-a = %+v, want an opened attempt released fenced with nothing recorded", ra.Attempts)
 	}
 	if rb.Final || rb.Attempts[0].Opened {
 		t.Errorf("run-b = %+v, want an attempt that never opened", rb.Attempts)
 	}
-	if wake.Wakes() != 0 {
-		t.Errorf("%d wakes after a fence", wake.Wakes())
+	if wake.Wakes() != 1 {
+		t.Errorf("%d wakes after a fence, want 1 (the in-flight run's release)", wake.Wakes())
 	}
 	if !strings.Contains(r.logs.String(), "acceptance_dispatch_fenced") {
 		t.Errorf("the fence was not logged:\n%s", r.logs.String())

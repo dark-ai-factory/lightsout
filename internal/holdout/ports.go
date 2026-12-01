@@ -172,6 +172,12 @@ type AttemptState struct {
 	// Abandoned is set the first time a call observes an opened attempt past ReportBy with no outcome.
 	Abandoned bool
 	Outcome   *Outcome
+	// Released is why the attempt ended early without an outcome, or "" if it did not (PIP-15, P6). It is set once,
+	// together with ReleasedAt, and is exclusive with Abandoned and Outcome. Only a pins release is set on an
+	// unopened attempt.
+	Released ReleaseCause
+	// ReleasedAt is the store clock when Released was set.
+	ReleasedAt time.Time
 }
 
 // RunState is a run and its attempts, oldest first. The last attempt is the only current one.
@@ -218,14 +224,14 @@ func (s State) Clone() State {
 		c.Runs = make(map[string]*RunState, len(s.Runs))
 		for k, r := range s.Runs {
 			rc := RunState{Record: r.Record, Attempts: make([]AttemptState, len(r.Attempts))}
-			for i, a := range r.Attempts {
-				if a.Outcome != nil {
+			copy(rc.Attempts, r.Attempts)
+			for i := range rc.Attempts {
+				if a := &rc.Attempts[i]; a.Outcome != nil {
 					o := *a.Outcome
 					o.FailedScenarios = slices.Clone(o.FailedScenarios)
 					o.Symptoms = maps.Clone(o.Symptoms)
 					a.Outcome = &o
 				}
-				rc.Attempts[i] = a
 			}
 			c.Runs[k] = &rc
 		}

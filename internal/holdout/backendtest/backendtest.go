@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -179,6 +180,26 @@ func fullState() holdout.State {
 					ReportBy: at.Add(30 * time.Minute), Outcome: &holdout.Outcome{Passed: true},
 				}},
 			},
+			// Early releases (PIP-15, P6): an unopened attempt released pins, then opened ones released fenced and unavailable.
+			"run-released": {
+				Record: holdout.RunRecord{
+					RunID: "run-released", Suite: suiteA, SuiteRevision: rev("1"), IntentRevision: intent1,
+					CandidateSHA: strings.Repeat("a", 40), ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
+					SwitchConfigDigest: "sha256:" + strings.Repeat("c", 64), Assignment: "asg-r1",
+				},
+				Attempts: []holdout.AttemptState{
+					{Number: 1, Assignment: "asg-r1", ExpiresAt: at.Add(time.Hour), Released: holdout.ReleasePins, ReleasedAt: at.Add(time.Minute)},
+					{
+						Number: 2, Assignment: "asg-r2", Session: "s-r2x", ExpiresAt: at.Add(time.Hour), Opened: true,
+						ReportBy: at.Add(30 * time.Minute), Released: holdout.ReleaseFenced, ReleasedAt: at.Add(2*time.Minute + 123456*time.Microsecond),
+					},
+					{
+						Number: 3, Assignment: "asg-r3", Session: "s-r3x", ExpiresAt: at.Add(time.Hour), Opened: true,
+						ReportBy: at.Add(30 * time.Minute), Released: holdout.ReleaseUnavailable, ReleasedAt: at.Add(3 * time.Minute),
+					},
+					{Number: 4, Assignment: "asg-r4", ExpiresAt: at.Add(time.Hour)}, // granted, not opened or released
+				},
+			},
 		},
 		Disclosed:  map[string]bool{caseA2: true, "case-z": true},
 		LastReject: []string{sc1, sc2},
@@ -236,7 +257,18 @@ func commitFullWith(t *testing.T, b holdout.Backend, pre func(holdout.WriteTx)) 
 			}
 			return nil
 		},
-		func(st *holdout.State, _ holdout.WriteTx) error { // open, abandon and report
+		func(st *holdout.State, _ holdout.WriteTx) error { // open, abandon and report; an attempt is never opened and released in one write
+			for id, run := range fullState().Runs {
+				st.Runs[id].Attempts = slices.Clone(run.Attempts)
+				for i := range st.Runs[id].Attempts {
+					if a := &st.Runs[id].Attempts[i]; a.Opened {
+						a.Released, a.ReleasedAt = "", time.Time{}
+					}
+				}
+			}
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error { // release
 			for id, run := range fullState().Runs {
 				st.Runs[id].Attempts = run.Attempts
 			}

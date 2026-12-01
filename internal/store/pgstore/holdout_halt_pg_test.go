@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +172,59 @@ func TestHoldoutPG_RecordOutcomeHaltedRecordsNothing(t *testing.T) { // SEC-6
 		t.Fatalf("RecordOutcome = %v, want ErrHalted", err)
 	}
 	e.assertNothingRecorded(rev)
+	e.assertReleased(rev, holdout.ReleaseFenced, true, "holdout.released")
+}
+
+// assertReleased checks that the first attempt of run-1 is stored released with the cause, a release time, whether it
+// is opened, and exactly one audit entry for the release, now and after a restart.
+func (e *hoEnv) assertReleased(rev holdout.Revision, cause holdout.ReleaseCause, opened bool, target string) {
+	e.t.Helper()
+	for _, when := range []string{"before restart", "after restart"} {
+		if when == "after restart" {
+			e.restart()
+		}
+		at, _ := e.storedAttempt(rev)
+		if at.Released != cause || at.ReleasedAt.IsZero() || at.Opened != opened || at.Outcome != nil {
+			e.t.Errorf("%s: attempt = %+v; want released %q with a time, opened=%v, no outcome", when, at, cause, opened)
+		}
+		n := 0
+		entries := chain(e.t, e.st.Decisions(), e.clock.Now)
+		for i := range entries {
+			if entries[i].Target == target {
+				n++
+			}
+		}
+		if n != 1 {
+			e.t.Errorf("%s: %d %s entries, want 1", when, n, target)
+		}
+	}
+}
+
+func TestHoldoutPG_ReleaseAttemptPersists(t *testing.T) { // PIP-15, P6
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	rev := e.opened()
+	if err := e.hs.ReleaseAttempt(t.Context(), "runner:asg-1", "run-1", 1, holdout.ReleaseUnavailable); err != nil {
+		t.Fatalf("ReleaseAttempt = %v", err)
+	}
+	e.assertReleased(rev, holdout.ReleaseUnavailable, true, "holdout.release-attempt")
+}
+
+func TestHoldoutPG_OpenPinnedPinsReleasePersists(t *testing.T) { // PIP-15, P6, SEC-10
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	rev := e.active(7, "a")
+	if _, err := e.grant(rev); err != nil {
+		t.Fatal(err)
+	}
+	run := hoRun(rev)
+	pins := holdout.JobPins{
+		Repo: hoRepo, Issue: 7, CandidateSHA: strings.Repeat("d", 40), ArtifactDigest: run.ArtifactDigest, SwitchConfigDigest: run.SwitchConfigDigest,
+	}
+	if _, err := e.hs.OpenPinned(t.Context(), "runner:asg-1", "run-1", 1, pins); !errors.Is(err, holdout.ErrDenied) {
+		t.Fatalf("OpenPinned = %v, want ErrDenied", err)
+	}
+	e.assertReleased(rev, holdout.ReleasePins, false, "holdout.released")
 }
 
 func TestHoldoutPG_HaltWaitsForInFlightRecord(t *testing.T) { // SEC-6

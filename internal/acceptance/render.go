@@ -173,7 +173,7 @@ func (s *Service) postReceipt(ctx context.Context, repo forge.RepoID, issue int,
 	if marked {
 		s.d.Logger.WarnContext(ctx, "acceptance_receipt_mismatch")
 	}
-	if gerr := s.guard(ctx); gerr != nil {
+	if _, gerr := s.guard(ctx); gerr != nil {
 		return gerr
 	}
 	if _, err = s.d.Forge.CreateComment(ctx, repo, issue, body); err != nil {
@@ -194,7 +194,7 @@ func (s *Service) setLabel(ctx context.Context, repo forge.RepoID, issue forge.I
 			have = true
 			continue
 		}
-		if err := s.guard(ctx); err != nil {
+		if _, err := s.guard(ctx); err != nil {
 			return err
 		}
 		if err := s.d.Forge.RemoveLabel(ctx, repo, issue.Number, l); err != nil && !errors.Is(err, forge.ErrNotFound) {
@@ -202,7 +202,7 @@ func (s *Service) setLabel(ctx context.Context, repo forge.RepoID, issue forge.I
 		}
 	}
 	if !have {
-		if err := s.guard(ctx); err != nil {
+		if _, err := s.guard(ctx); err != nil {
 			return err
 		}
 		if err := s.d.Forge.AddLabels(ctx, repo, issue.Number, want); err != nil {

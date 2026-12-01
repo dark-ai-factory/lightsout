@@ -20,9 +20,11 @@ import (
 // Bundle, Files, Author and ProposedAt, its Review, a run's Record, and each attempt's Number, Assignment and
 // ExpiresAt. Grow-only: revisions, runs, attempts, the suite's Disclosed set. An attestation may be replaced but
 // never cleared. A record is born in its initial state: a new revision is proposed with no Review and no
-// Attestation, and a new attempt is unopened, not abandoned and has no outcome, Session or ReportBy, so a record
+// Attestation, and a new attempt is unopened, not abandoned and has no outcome, release, Session or ReportBy, so a record
 // cannot skip the transitions above by being created already advanced. An attempt may go from unopened to opened (and then keeps its Session and ReportBy), from not
-// abandoned to abandoned, and from no outcome to an outcome that is then fixed.
+// abandoned to abandoned, from no outcome to an outcome that is then fixed, and from not released to released (a
+// release is fixed once set, never comes with an outcome or an abandonment in the same write, and is born only
+// after the attempt).
 func CheckAppendOnly(before, after *State) error {
 	for id, old := range before.Revisions {
 		cur, ok := after.Revisions[id]
@@ -70,7 +72,8 @@ func checkNewRecords(before, after *State) error {
 			first = len(old.Attempts)
 		}
 		for i := first; i < len(cur.Attempts); i++ {
-			if a := &cur.Attempts[i]; a.Opened || a.Abandoned || a.Outcome != nil || a.Session != "" || !a.ReportBy.IsZero() {
+			if a := &cur.Attempts[i]; a.Opened || a.Abandoned || a.Outcome != nil || a.Session != "" || !a.ReportBy.IsZero() ||
+				a.Released != "" || !a.ReleasedAt.IsZero() {
 				return appendOnlyf("new attempt not fresh")
 			}
 		}
@@ -124,10 +127,16 @@ func checkRunAppendOnly(old, cur *RunState) error {
 			return appendOnlyf("attempt identity changed")
 		case o.Opened && !c.Opened:
 			return appendOnlyf("attempt reopened")
+		case !o.Opened && c.Opened && c.Released != "":
+			return appendOnlyf("attempt opened and released in one write")
 		case o.Opened && (o.Session != c.Session || !o.ReportBy.Equal(c.ReportBy)):
 			return appendOnlyf("attempt redemption changed")
 		case o.Abandoned && !c.Abandoned:
 			return appendOnlyf("attempt abandonment cleared")
+		case o.Released != "" && (c.Released != o.Released || !c.ReleasedAt.Equal(o.ReleasedAt)):
+			return appendOnlyf("attempt release changed or cleared")
+		case o.Released == "" && c.Released != "" && (c.Abandoned && !o.Abandoned || c.Outcome != nil && o.Outcome == nil):
+			return appendOnlyf("attempt released and settled in one write")
 		case o.Outcome != nil && (c.Outcome == nil || o.Outcome.Passed != c.Outcome.Passed ||
 			!slices.Equal(o.Outcome.FailedScenarios, c.Outcome.FailedScenarios) ||
 			!maps.Equal(o.Outcome.Symptoms, c.Outcome.Symptoms)):

@@ -170,6 +170,7 @@ const (
 	reasonFencedPass   = "fenced-pass"
 	reasonPins         = "pins"
 	reasonHalted       = "halted"
+	reasonReleased     = "released"
 )
 
 // reasonError is a runner refusal: it becomes a denial with this audit reason.
@@ -188,10 +189,12 @@ func (s *Store) Open(ctx context.Context, cred Credential, runID string, attempt
 }
 
 // OpenPinned is Open for a job that claims the run's public pins. A job whose pins differ is refused in the same
-// transaction, after the unknown-run, fence, assignment, reuse, expiry, usability and session checks and before the
-// intent check, any file read and any state change, as a bare [ErrDenied] with audit reason `pins`. So a
-// mismatched job neither uses up the attempt nor blocks a successor approval (PIP-15, SEC-10, P6). Every other failure
-// is as for Open.
+// transaction, after the unknown-run, fence, assignment, reuse, released, expiry, usability and session checks and
+// before the intent check and any file read, as a bare [ErrDenied] with audit reason `pins`. The refusal ends the
+// attempt early: it is released with cause pins (and a `released` audit entry), so the scheduler moves on and pages
+// within its backoff, not after GrantTTL. It still opens nothing (no session, no report deadline, no file read) and
+// never blocks a successor approval (PIP-15, SEC-10, P6). An expired, fenced or reused attempt with bad pins keeps
+// its own reason and is not released. Every other failure is as for Open.
 func (s *Store) OpenPinned(ctx context.Context, cred Credential, runID string, attempt int, want JobPins) (*Reader, error) {
 	return s.open(ctx, cred, runID, attempt, &want)
 }
@@ -211,6 +214,8 @@ func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt
 		switch {
 		case at.Opened:
 			return reasonError(reasonReused)
+		case at.Released != "":
+			return reasonError(reasonReleased)
 		case !s.cfg.Clock().Before(at.ExpiresAt):
 			return reasonError(reasonExpired)
 		case !rec.Status.usable():
@@ -219,7 +224,14 @@ func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt
 			return reasonError(reasonSession)
 		case want != nil && !want.matches(run.Record):
 			// After the checks above so a replay or an expired attempt keeps its own audit reason, but before the
-			// intent check, any file read and any state change, so a mismatched job spends nothing.
+			// intent check and any file read. The attempt ends here, unopened, so the scheduler need not wait for
+			// the grant to expire (PIP-15, P6).
+			at.Released = ReleasePins
+			at.ReleasedAt = s.cfg.Clock()
+			attrs := map[string]string{
+				attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt), attrCause: string(ReleasePins),
+			}
+			s.appendOK(buf, w, "released", suite, attrs)
 			return reasonError(reasonPins)
 		}
 		if _, ierr := s.intentCheck(ctx, rec); ierr != nil {
@@ -282,8 +294,12 @@ func newReader(suite SuiteID, rev Revision, files []File, bindings []Binding, pi
 //
 // A record while the installation is halted, or while the halt state cannot be read, is refused with [ErrHalted]
 // (which does not wrap [ErrDenied]; the refusal is recorded on the denial chain with reason "halted" when the state
-// read as halted and "halt-unknown" when it could not be read), records nothing, and leaves the outcome slot open until the attempt's report deadline: the attempt
-// stays opened and counts toward MaxAttempts. Every other refusal is decided first. On a durable backend the halt
+// read as halted and "halt-unknown" when it could not be read) and records no outcome. A halted refusal ends the
+// attempt: it is released with cause fenced and a `released` audit entry, so it no longer leaves the slot open until
+// ReportBy, and the scheduler does not charge it (PIP-15, P6). A halt-unknown refusal leaves the attempt opened,
+// and the runner releases it with [Store.ReleaseAttempt]. ErrHalted still proves nothing was recorded. An attempt
+// that was released, before or by this call, refuses every later record with reason `released`. Every other refusal
+// is decided first. On a durable backend the halt
 // row is read in the write's own transaction under a shared lock, so a halt commits either before the read (and the
 // record is refused) or after the record commits. RecordOutcome must not be called while the caller holds the halt
 // row's update lock in another transaction (SEC-6, NFR-5).
@@ -305,6 +321,8 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 			return reasonError(reasonSession)
 		case at.Outcome != nil:
 			return reasonError(reasonRecorded)
+		case at.Released != "":
+			return reasonError(reasonReleased)
 		case at.Abandoned, !s.cfg.Clock().Before(at.ReportBy):
 			// Once an approval has treated the attempt as abandoned it can never record, whatever this caller's
 			// clock says: a stepped-back clock or a slower replica must not land a failure on a superseded revision.
@@ -323,6 +341,14 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 			return abort(fmt.Errorf("%w: %w", ErrHalted, herr))
 		}
 		if halted {
+			// Nothing was recorded: end the attempt so it stops holding the run, a successor's approval and the
+			// time to page (PIP-15, P6). The state change commits with the refusal.
+			at.Released = ReleaseFenced
+			at.ReleasedAt = s.cfg.Clock()
+			attrs := map[string]string{
+				attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt), attrCause: string(ReleaseFenced),
+			}
+			s.appendOK(buf, w, "released", suite, attrs)
 			return reasonError(reasonHalted)
 		}
 		attrs := map[string]string{
@@ -334,6 +360,57 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 		if !out.Passed && rec.Status == StatusActive {
 			rec.Status = StatusFrozen
 		}
+		return nil
+	})
+}
+
+// ReleaseAttempt ends an opened attempt that will record nothing, so it stops holding the run, the successor's
+// approval (INT-9) and the time to page (PIP-15, P6). Only the acceptance runner bound to the attempt, in the session
+// that opened it, may call it, with cause [ReleaseFenced] or [ReleaseUnavailable]; any other cause is [ErrInvalid]
+// ([ReleasePins] is set only by [Store.OpenPinned]). Refusals are the bare [ErrDenied] with an audit reason: not
+// opened, session, recorded (an outcome exists), released (another cause), late (abandoned or at or past ReportBy).
+// A repeat with the same session and cause succeeds without a state change (audited with repeat=true).
+//
+// It does not read the halt state: it records no outcome, grants nothing, cannot make a run pass and only removes
+// the attempt's ability to record, so it is allowed while halted, like [Store.SettleRun] (SEC-6).
+func (s *Store) ReleaseAttempt(ctx context.Context, cred Credential, runID string, attempt int, cause ReleaseCause) error { // PIP-15, P6, SEC-6
+	const op = "release-attempt"
+	w, err := s.authorize(ctx, cred, op, nil, RoleAcceptanceRunner)
+	if err != nil {
+		return err
+	}
+	if cause != ReleaseFenced && cause != ReleaseUnavailable {
+		err = invalidf("release cause")
+		s.refused(ctx, w, op, SuiteID{}, err)
+		return err
+	}
+	suite, ok, err := s.runSuite(ctx, w, op, runID)
+	if !ok {
+		return err
+	}
+	return s.runnerStep(ctx, w, op, suite, runID, attempt, false, func(_ *RunState, _ WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf) error {
+		attrs := map[string]string{
+			attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt), attrCause: string(cause),
+		}
+		switch {
+		case !at.Opened:
+			return reasonError(reasonNotOpened)
+		case at.Session != w.Session:
+			return reasonError(reasonSession)
+		case at.Outcome != nil:
+			return reasonError(reasonRecorded)
+		case at.Released == cause:
+			attrs["repeat"] = "true"
+			s.commitTx(buf, w, op, suite, attrs)
+			return nil
+		case at.Released != "":
+			return reasonError(reasonReleased)
+		case at.Abandoned, !s.cfg.Clock().Before(at.ReportBy):
+			return reasonError(reasonLate)
+		}
+		s.commitTx(buf, w, op, suite, attrs)
+		at.Released = cause
+		at.ReleasedAt = s.cfg.Clock()
 		return nil
 	})
 }

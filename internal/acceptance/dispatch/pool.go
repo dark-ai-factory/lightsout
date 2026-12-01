@@ -10,8 +10,9 @@
 // reservation of the pass that dispatched it is released when that pass ends. The reservation TTL only covers a pass
 // that crashed. The pool is
 // idempotent by (RunID, Attempt), defers while the installation is halted, and is a [halt.Fencer]: a fence cancels the
-// jobs in flight and drops the queue. It never retries a job: an attempt that did not record expires, and the
-// scheduler decides what happens next. It logs static messages and public identifiers only; a runner's error text may
+// jobs in flight and drops the queue. It never retries a job: the runner releases an attempt it opened and recorded
+// nothing for, an unopened one is sent again by the scheduler on its next pass (the queue does not survive a fence, the
+// end of Run or a restart), and the scheduler decides what happens next (PIP-15, P6). It logs static messages and public identifiers only; a runner's error text may
 // hold private content (SEC-11).
 package dispatch
 
@@ -237,8 +238,9 @@ func (p *Pool) Dispatch(ctx context.Context, job acceptance.Job) error {
 }
 
 // Fence implements [halt.Fencer]: it cancels every job in flight and drops the queue. It is idempotent and calls
-// nothing outside the pool. A cancelled job records nothing (the runner checks its context after the driver), so its
-// attempt expires.
+// nothing outside the pool. A cancelled job records nothing (the runner checks its context after the driver) and
+// releases its attempt as fenced; a job that was only queued is dropped, and the scheduler sends its unopened attempt
+// again on a later pass.
 func (p *Pool) Fence(ctx context.Context) error {
 	p.mu.Lock()
 	n := len(p.queue) + len(p.inflight)
@@ -325,7 +327,7 @@ func (p *Pool) runJob(ctx context.Context, job acceptance.Job) {
 	if err == nil {
 		return
 	}
-	// Never the error text, and never a retry: the attempt expires if nothing was recorded (SEC-11, P6).
+	// Never the error text, and never a retry: the runner released the attempt if it recorded nothing (SEC-11, P6).
 	p.d.Logger.ErrorContext(ctx, "acceptance_run_failed", append(attrs, "class", classOf(err))...)
 }
 

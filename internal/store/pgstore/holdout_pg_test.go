@@ -752,6 +752,18 @@ func seedHoldout(t *testing.T, st *pgstore.Store) {
 			a.Outcome = &holdout.Outcome{FailedScenarios: []string{"SC-1"}, Symptoms: map[string]holdout.Symptom{"SC-1": holdout.SymptomMismatch}}
 			return nil
 		},
+		func(s *holdout.State, _ holdout.WriteTx) error { // grant a second run
+			s.Runs["run-r"] = &holdout.RunState{
+				Record:   holdout.RunRecord{RunID: "run-r", Suite: hoSuite(5), SuiteRevision: rev, Assignment: "asg-r"},
+				Attempts: []holdout.AttemptState{{Number: 1, Assignment: "asg-r", ExpiresAt: at}},
+			}
+			return nil
+		},
+		func(s *holdout.State, _ holdout.WriteTx) error { // release it (a job whose pins differed)
+			a := &s.Runs["run-r"].Attempts[0]
+			a.Released, a.ReleasedAt = holdout.ReleasePins, at.Add(time.Minute)
+			return nil
+		},
 	}
 	for i, step := range steps {
 		if err := st.Holdouts().Update(t.Context(), hoSuite(5), step); err != nil {
@@ -765,7 +777,7 @@ var holdoutInsertOnly = map[string]string{
 	"holdout_revisions": "author_session", "holdout_reviews": "reason", "holdout_attestations": "seq",
 	"holdout_disclosures": "case_id", "holdout_runs": "assignment", "holdout_attempts": "number",
 	"holdout_redemptions": "session", "holdout_abandonments": "number", "holdout_outcomes": "passed",
-	"holdout_outcome_symptoms": "symptom",
+	"holdout_outcome_symptoms": "symptom", "holdout_releases": "cause",
 }
 
 func holdoutRewriteQueries() []string {
@@ -1377,6 +1389,104 @@ func TestHoldoutSymptomsInsertOnly_PG(t *testing.T) { // PIP-15, NFR-4
 	} {
 		if _, err := rc.Exec(t.Context(), q); err == nil {
 			t.Errorf("%s was accepted", q)
+		}
+	}
+}
+
+// holdoutReleasedRun stores run-1 of suite 7 with three released attempts: an unopened one released pins, an opened
+// one released fenced and an opened one released unavailable. It returns the release time.
+func holdoutReleasedRun(t *testing.T, e *hoEnv) time.Time {
+	t.Helper()
+	rev := e.active(7, privMarker)
+	if _, err := e.grant(rev); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 30, 12, 0, 0, 123456000, time.UTC)
+	steps := []func(st *holdout.State, tx holdout.WriteTx) error{
+		func(st *holdout.State, _ holdout.WriteTx) error {
+			a := &st.Runs["run-1"].Attempts[0]
+			a.Released, a.ReleasedAt = holdout.ReleasePins, at
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error {
+			run := st.Runs["run-1"]
+			run.Attempts = append(run.Attempts,
+				holdout.AttemptState{Number: 2, Assignment: "asg-2", ExpiresAt: at.Add(time.Hour)},
+				holdout.AttemptState{Number: 3, Assignment: "asg-3", ExpiresAt: at.Add(time.Hour)})
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error {
+			run := st.Runs["run-1"]
+			for i := range 2 {
+				a := &run.Attempts[i+1]
+				a.Opened, a.Session, a.ReportBy = true, "s-"+a.Assignment, at.Add(time.Hour)
+			}
+			return nil
+		},
+		func(st *holdout.State, _ holdout.WriteTx) error { // an attempt is never opened and released in one write
+			run := st.Runs["run-1"]
+			for i, c := range []holdout.ReleaseCause{holdout.ReleaseFenced, holdout.ReleaseUnavailable} {
+				a := &run.Attempts[i+1]
+				a.Released, a.ReleasedAt = c, at.Add(time.Duration(i+1)*time.Minute)
+			}
+			return nil
+		},
+	}
+	for i, step := range steps {
+		if err := e.st.Holdouts().Update(t.Context(), hoSuite(7), step); err != nil {
+			t.Fatalf("release step %d: %v", i, err)
+		}
+	}
+	return at
+}
+
+// TestHoldoutPG_ReleaseRoundTrip: every release cause is stored with its time and read back across a restart
+// (PIP-15, P6).
+func TestHoldoutPG_ReleaseRoundTrip(t *testing.T) { // PIP-15, P6
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	at := holdoutReleasedRun(t, e)
+	e.restart()
+	want := []struct {
+		cause holdout.ReleaseCause
+		at    time.Time
+	}{{holdout.ReleasePins, at}, {holdout.ReleaseFenced, at.Add(time.Minute)}, {holdout.ReleaseUnavailable, at.Add(2 * time.Minute)}}
+	err := e.st.Holdouts().View(t.Context(), hoSuite(7), func(st *holdout.State, _ holdout.ReadTx) error {
+		got := st.Runs["run-1"].Attempts
+		if len(got) != len(want) {
+			t.Fatalf("attempts = %d, want %d", len(got), len(want))
+		}
+		for i, w := range want {
+			if got[i].Released != w.cause || !got[i].ReleasedAt.Equal(w.at) {
+				t.Errorf("attempt %d released %q at %v, want %q at %v", i+1, got[i].Released, got[i].ReleasedAt, w.cause, w.at)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHoldoutPG_ReleasesAppendOnly: the release table is insert-only, even for the table owner's statements the
+// runtime role can run (PIP-15, SEC-6).
+func TestHoldoutPG_ReleasesAppendOnly(t *testing.T) { // PIP-15, SEC-6
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	holdoutReleasedRun(t, e)
+	rc := admin(t, e.runURL)
+	for _, q := range []string{
+		`UPDATE holdout_releases SET cause = 'fenced'`, `DELETE FROM holdout_releases`, `TRUNCATE holdout_releases`,
+		`ALTER TABLE holdout_releases DISABLE TRIGGER USER`,
+	} {
+		if _, err := rc.Exec(t.Context(), q); err == nil {
+			t.Errorf("%s was accepted", q)
+		}
+	}
+	oc := admin(t, e.owner)
+	for _, q := range []string{`UPDATE holdout_releases SET cause = 'fenced'`, `DELETE FROM holdout_releases`, `TRUNCATE holdout_releases`} {
+		if _, err := oc.Exec(t.Context(), q); err == nil {
+			t.Errorf("%s was accepted for the owner", q)
 		}
 	}
 }

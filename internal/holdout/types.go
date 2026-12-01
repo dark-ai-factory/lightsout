@@ -183,6 +183,31 @@ type Grant struct {
 	ExpiresAt time.Time
 }
 
+// ReleaseCause says why an attempt ended early without recording an outcome (PIP-15, P6). It is a closed, public
+// vocabulary: it never names a private byte.
+type ReleaseCause string
+
+// Release causes.
+const (
+	// ReleaseFenced: a halt, a fence or a shutdown cut the run short, or the store refused the record on a halt or
+	// on a halt state it could not read.
+	ReleaseFenced ReleaseCause = "fenced"
+	// ReleaseUnavailable: the runner or its driver could not produce a report, or an Open may have committed
+	// without the runner getting a Reader.
+	ReleaseUnavailable ReleaseCause = "unavailable"
+	// ReleasePins: set only by [Store.OpenPinned], when the job was not the grant. The attempt is never opened.
+	ReleasePins ReleaseCause = "pins"
+)
+
+// Valid reports whether c is a defined cause.
+func (c ReleaseCause) Valid() bool {
+	switch c {
+	case ReleaseFenced, ReleaseUnavailable, ReleasePins:
+		return true
+	}
+	return false
+}
+
 // Symptom is the sanitized, public reason one scenario failed (PIP-15). It is a closed set: the runner picks one,
 // the code never sees more than this word, and nothing private can travel in it.
 type Symptom string

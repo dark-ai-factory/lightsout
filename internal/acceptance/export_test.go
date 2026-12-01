@@ -24,3 +24,6 @@ func MarkerLine(scope, event string) string { return markerLine(scope, event) }
 func (s *Service) PostReceipt(ctx context.Context, repo forge.RepoID, issue int, scope, event, content string) error {
 	return s.postReceipt(ctx, repo, issue, scope, event, content)
 }
+
+// ChargedAttempts exposes chargedAttempts to the external tests.
+var ChargedAttempts = chargedAttempts

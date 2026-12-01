@@ -165,6 +165,15 @@ column holdout_redemptions.report_by type=timestamp with time zone notnull=f def
 constraint holdout_redemptions.holdout_redemptions_pkey type=p validated=t def=PRIMARY KEY (run_id, number)
 constraint holdout_redemptions.holdout_redemptions_run_id_number_fkey type=f validated=t def=FOREIGN KEY (run_id, number) REFERENCES holdout_attempts(run_id, number)
 index holdout_redemptions.holdout_redemptions_pkey valid=t def=CREATE UNIQUE INDEX holdout_redemptions_pkey ON holdout_redemptions USING btree (run_id, number)
+table holdout_releases relkind=r persistence=p am=heap
+column holdout_releases.run_id type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_releases.number type=integer notnull=t default= generated= identity= collation=
+column holdout_releases.cause type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_releases.released_at type=timestamp with time zone notnull=t default= generated= identity= collation=
+constraint holdout_releases.holdout_releases_cause_check type=c validated=t def=CHECK ((cause ~ '^[a-z][a-z-]{0,39}$'::text))
+constraint holdout_releases.holdout_releases_pkey type=p validated=t def=PRIMARY KEY (run_id, number)
+constraint holdout_releases.holdout_releases_run_id_number_fkey type=f validated=t def=FOREIGN KEY (run_id, number) REFERENCES holdout_attempts(run_id, number)
+index holdout_releases.holdout_releases_pkey valid=t def=CREATE UNIQUE INDEX holdout_releases_pkey ON holdout_releases USING btree (run_id, number)
 table holdout_reviews relkind=r persistence=p am=heap
 column holdout_reviews.repo type=text notnull=t default= generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 column holdout_reviews.issue type=integer notnull=t default= generated= identity= collation=

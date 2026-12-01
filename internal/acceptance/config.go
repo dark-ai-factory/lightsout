@@ -20,6 +20,10 @@ const (
 	DefaultMaxAttempts = 3
 	DefaultPollEvery   = time.Minute
 	DefaultHaltRecheck = 30 * time.Second
+	// DefaultMaxFencedAttempts is how many halt-, fence- or shutdown-ended attempts of one run are not charged.
+	DefaultMaxFencedAttempts = 10
+	// DefaultRetryBackoff is the wait before the next attempt after the first charged early release.
+	DefaultRetryBackoff = time.Minute
 )
 
 // Config configures a [Service].
@@ -33,12 +37,18 @@ type Config struct {
 	// Repairs is how many repairs a feature gets before it is blocked: install timers.acceptanceRepairs (PIP-15). It
 	// must be at least 1.
 	Repairs int
-	// MaxAttempts is how many attempts one run gets when its runner dies. Default 3.
+	// MaxAttempts is how many charged attempts one run gets when its runner dies. Default 3.
 	MaxAttempts int
 	// PollEvery is how often the poll task looks at the open set, and how long a waiting feature waits. Default 1m.
 	PollEvery time.Duration
 	// HaltRecheck is how long a re-read deferred by a halt waits. Default 30s.
 	HaltRecheck time.Duration
+	// MaxFencedAttempts is how many attempts of one run may end in a halt, a fence or a shutdown without counting
+	// toward MaxAttempts; past it they count. Zero means the default 10; the allowance cannot be switched off.
+	MaxFencedAttempts int
+	// RetryBackoff is the wait before the next attempt after a charged early release, doubled for each charged
+	// attempt, at most an hour. Default 1m.
+	RetryBackoff time.Duration
 }
 
 // Deps are the scheduler's collaborators. All are required.
@@ -55,7 +65,7 @@ type Deps struct {
 	Admission   Admission
 	Repairs     Repairs
 	Pager       Pager
-	Halt        Halt
+	Halt        HaltState
 	Repos       RepoSource
 	// PassObservers are told, in the pass transaction, of each feature that passed for good. They are optional.
 	PassObservers []PassObserver
@@ -113,7 +123,7 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: a forge, a factory actor ID and a build version are required")
 	case cfg.Repairs < 1:
 		return nil, errors.New("acceptance: repairs must be at least 1")
-	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0:
+	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0:
 		return nil, errors.New("acceptance: negative configuration")
 	}
 	if cfg.MaxAttempts == 0 {
@@ -125,18 +135,25 @@ func New(d Deps, cfg Config) (*Service, error) {
 	if cfg.HaltRecheck == 0 {
 		cfg.HaltRecheck = DefaultHaltRecheck
 	}
+	if cfg.MaxFencedAttempts == 0 {
+		cfg.MaxFencedAttempts = DefaultMaxFencedAttempts
+	}
+	if cfg.RetryBackoff == 0 {
+		cfg.RetryBackoff = DefaultRetryBackoff
+	}
 	return &Service{d: d, cfg: cfg}, nil
 }
 
 // guard is the halt rule (SEC-6): called before every external write. While the installation is halted, or the state
 // cannot be read, it returns a deferral that does not count as an attempt, and the caller makes no further effect.
-func (s *Service) guard(ctx context.Context) error {
-	halted, err := s.d.Halt.HaltedNow(ctx)
+// Otherwise it returns the halt revision it read, which changes on every halt or resume transition.
+func (s *Service) guard(ctx context.Context) (revision string, err error) {
+	halted, rev, err := s.d.Halt.StateNow(ctx)
 	if err != nil {
-		return &loop.RetryError{After: s.cfg.HaltRecheck, Deferred: true, Err: errors.Join(loop.ErrHalted, fmt.Errorf("read halt state: %w", err))}
+		return "", &loop.RetryError{After: s.cfg.HaltRecheck, Deferred: true, Err: errors.Join(loop.ErrHalted, fmt.Errorf("read halt state: %w", err))}
 	}
 	if halted {
-		return &loop.RetryError{After: s.cfg.HaltRecheck, Deferred: true, Err: loop.ErrHalted}
+		return "", &loop.RetryError{After: s.cfg.HaltRecheck, Deferred: true, Err: loop.ErrHalted}
 	}
-	return nil
+	return rev, nil
 }

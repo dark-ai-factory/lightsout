@@ -89,13 +89,7 @@ func TestOpenPinned_MismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-
 			if n := e.backend.files.Load(); n != filesBefore {
 				t.Errorf("a pins refusal read private files %d times", n-filesBefore)
 			}
-			// The grant is still redeemable by the same credential: nothing was spent or bound.
-			if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); err != nil {
-				t.Fatalf("OpenPinned with the right pins after a refusal: %v", err)
-			}
-			if e.backend.files.Load() == filesBefore {
-				t.Error("the good open read no files, so the file counter shows nothing")
-			}
+			wantPinsReleased(t, e, rr, filesBefore)
 		})
 	}
 }
@@ -135,6 +129,9 @@ func TestOpenPinned_OtherRefusalsTakePrecedenceOverPins(t *testing.T) { // SEC-1
 		}
 		if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"expired"}) {
 			t.Errorf("denied reasons = %v, want [expired]", got)
+		}
+		if at := e.result(t).Attempts[0]; at.Released != "" {
+			t.Errorf("an expired attempt with bad pins was released %q", at.Released)
 		}
 	})
 	t.Run("unusable", func(t *testing.T) {
@@ -207,12 +204,13 @@ func TestOpenPinned_PinsCheckedBeforeIntentCheck(t *testing.T) { // PIP-15, SEC-
 			if name != "moved on" {
 				return
 			}
-			// The refusal must not have marked the revision stale: with the intent back, a faithful job opens.
+			// The refusal must not have marked the revision stale. The attempt is released, so even with the intent
+			// back a faithful job is refused as released, not stale.
 			e.intents.set(approved(intentV1))
-			if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); err != nil {
-				t.Fatalf("OpenPinned with the right pins after a pins refusal: %v", err)
+			if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); !errors.Is(err, holdout.ErrDenied) {
+				t.Fatalf("OpenPinned with the right pins after a pins release = %v, want ErrDenied", err)
 			}
-			if got := reasonsOf(e.entries(), "holdout.open", "denied"); slices.Contains(got, "stale") {
+			if got := reasonsOf(e.entries(), "holdout.open", "denied"); slices.Contains(got, "stale") || !slices.Contains(got, "released") {
 				t.Errorf("denied reasons = %v, want no stale", got)
 			}
 		})
@@ -274,5 +272,30 @@ func TestOpenPinned_DeniedBeforeRead(t *testing.T) { // SEC-10, SEC-11
 		if n := e.backend.calls.Load() - before; n != 0 {
 			t.Errorf("%q: a denied caller caused %d backend calls", cred, n)
 		}
+	}
+}
+
+// wantPinsReleased checks the state after a pins refusal: the attempt is released with cause pins and never opened, the
+// release is audited, and a faithful job can no longer open it (PIP-15, SEC-10, P6).
+func wantPinsReleased(t *testing.T, e *env, rr holdout.RunRecord, filesBefore int64) {
+	t.Helper()
+	at := e.result(t).Attempts[0]
+	// The mismatch ended the attempt early: released with cause pins, still unopened, and never openable.
+	if at.Released != holdout.ReleasePins || !at.ReleasedAt.Equal(*e.now) {
+		t.Errorf("attempt = %+v, want released pins at the store clock", at)
+	}
+	if !slices.ContainsFunc(e.entries(), func(en audit.Entry) bool {
+		return en.Target == "holdout.released" && en.Attrs["cause"] == "pins"
+	}) {
+		t.Error("no released audit entry with cause pins")
+	}
+	if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); err != holdout.ErrDenied { //nolint:errorlint // identity is the point: the bare sentinel
+		t.Fatalf("OpenPinned with the right pins after a release = %v, want the bare ErrDenied", err)
+	}
+	if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"pins", "released"}) {
+		t.Errorf("denied reasons = %v, want [pins released]", got)
+	}
+	if n := e.backend.files.Load(); n != filesBefore {
+		t.Errorf("a released attempt read private files %d times", n-filesBefore)
 	}
 }

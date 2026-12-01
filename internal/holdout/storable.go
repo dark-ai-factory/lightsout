@@ -16,7 +16,8 @@ import (
 //
 // It refuses: an invalid suite; nil records; a record whose Revision differs from its map key; file bytes inside a
 // revision record; a Status or Verdict outside the defined constants; false values in a Disclosed set; attempt
-// numbers that are not positive and strictly increasing; a Session, ReportBy, abandonment or outcome on an attempt
+// numbers that are not positive and strictly increasing; a release that is not a defined cause, lacks its time, comes
+// with an outcome or an abandonment, or sits on an unopened attempt for any cause but pins; a Session, ReportBy, abandonment or outcome on an attempt
 // that was never opened; any string with invalid UTF-8 or a NUL byte, which PostgreSQL text cannot hold (File.Bytes
 // are exempt); any time outside years 1..9999 or with sub-microsecond precision; and an issue number or attempt number above
 // math.MaxInt32, which the integer columns cannot hold.
@@ -188,6 +189,8 @@ func (c *storableCheck) run(run *RunState) {
 		c.text(a.Session)
 		c.time(a.ExpiresAt)
 		c.time(a.ReportBy)
+		c.time(a.ReleasedAt)
+		c.release(a)
 		if !a.Opened && (a.Session != "" || !a.ReportBy.IsZero() || a.Abandoned || a.Outcome != nil) {
 			c.fail("attempt state without an opening")
 		}
@@ -195,6 +198,29 @@ func (c *storableCheck) run(run *RunState) {
 			c.texts(a.Outcome.FailedScenarios)
 			c.symptoms(a.Outcome)
 		}
+	}
+}
+
+// release checks an attempt's early release (PIP-15, P6): a defined cause set together with its time, never with an
+// outcome or an abandonment, and on an unopened attempt only for cause pins.
+func (c *storableCheck) release(a *AttemptState) {
+	if a.Released == "" {
+		if !a.ReleasedAt.IsZero() {
+			c.fail("attempt release time without a cause")
+		}
+		return
+	}
+	switch {
+	case !a.Released.Valid():
+		c.fail("attempt release cause")
+	case a.ReleasedAt.IsZero():
+		c.fail("attempt release without a time")
+	case a.Outcome != nil || a.Abandoned:
+		c.fail("attempt released and settled")
+	case !a.Opened && a.Released != ReleasePins:
+		c.fail("attempt released without an opening")
+	case a.Opened && a.Released == ReleasePins:
+		c.fail("pins release on an opened attempt")
 	}
 }
 

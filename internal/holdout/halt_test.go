@@ -118,22 +118,6 @@ func TestRecordOutcome_HaltedRecordsNothing(t *testing.T) { // SEC-6
 	}
 }
 
-func TestRecordOutcome_HaltRefusalLeavesAttemptRecordable(t *testing.T) { // SEC-6
-	t.Parallel()
-	e, _ := openedEnv(t)
-	e.halt.set(true, nil)
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{Passed: true}); !errors.Is(err, holdout.ErrHalted) {
-		t.Fatalf("halted RecordOutcome = %v", err)
-	}
-	e.halt.set(false, nil)
-	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", 1, holdout.Outcome{Passed: true}); err != nil {
-		t.Fatalf("RecordOutcome after the halt cleared = %v", err)
-	}
-	if a := e.result(t).Attempts[0]; !a.Recorded || !a.Passed {
-		t.Errorf("attempt = %+v, want a recorded pass", a)
-	}
-}
-
 func TestRecordOutcome_HaltReadFailsClosed(t *testing.T) { // SEC-6
 	t.Parallel()
 	for name, herr := range map[string]error{

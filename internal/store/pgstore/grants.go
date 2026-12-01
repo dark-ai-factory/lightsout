@@ -304,13 +304,13 @@ FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace ORDER BY 1`
 	return nil
 }
 
-// holdoutInsertOnlyTables are the holdout tables that carry the append-only triggers (migrations 0006 and 0012). The blob
+// holdoutInsertOnlyTables are the holdout tables that carry the append-only triggers (migrations 0006, 0012 and 0015). The blob
 // tables are not among them.
 func holdoutInsertOnlyTables() []string {
 	return []string{
 		"holdout_revisions", "holdout_reviews", "holdout_attestations", "holdout_disclosures", "holdout_runs",
 		"holdout_attempts", "holdout_redemptions", "holdout_abandonments", "holdout_outcomes",
-		"holdout_outcome_symptoms",
+		"holdout_outcome_symptoms", "holdout_releases",
 	}
 }
 

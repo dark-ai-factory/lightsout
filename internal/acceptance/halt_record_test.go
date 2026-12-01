@@ -44,28 +44,41 @@ func TestRunner_HaltOnEntryToRecordOutcomeRecordsNothing(t *testing.T) { // SEC-
 			if errors.Is(err, acceptance.ErrDriver) || errors.Is(err, acceptance.ErrOutcomeUncertain) {
 				t.Errorf("error = %v, want neither ErrDriver nor ErrOutcomeUncertain", err)
 			}
-			res, rerr := r.ho.RunResult(t.Context(), "scheduler", job.RunID)
-			if rerr != nil {
-				t.Fatal(rerr)
-			}
-			if a := res.Attempts[0]; !a.Opened || a.Recorded || res.Final {
-				t.Errorf("attempt = %+v, final = %v; want opened, nothing recorded", a, res.Final)
-			}
-			rec, rerr := r.ho.Read(t.Context(), "qe", r.suite, r.rev)
-			if rerr != nil {
-				t.Fatal(rerr)
-			}
-			if rec.Status == holdout.StatusFrozen {
-				t.Error("revision frozen by a record that should have been refused")
-			}
-			if n := w.wakes.Load(); n != 0 {
-				t.Errorf("%d wakes, want 0", n)
-			}
-			r.mustReread()
-			r.wantState("running")
-			if len(r.repairs.reqs) != 0 || len(r.pager.all()) != 0 {
-				t.Errorf("repairs = %d, pages = %d, want none", len(r.repairs.reqs), len(r.pager.all()))
-			}
+			wantHaltRefusalReleased(t, r, job, w)
 		})
+	}
+}
+
+// wantHaltRefusalReleased checks the state after the store refused a record on a halt: the attempt is opened, nothing
+// is recorded, the store released it fenced, the runner woke the scheduler, and after the resume the next attempt
+// starts at once with no repair and no page (SEC-6, P6).
+func wantHaltRefusalReleased(t *testing.T, r *rig, job acceptance.Job, w *countingWaker) {
+	t.Helper()
+	res, rerr := r.ho.RunResult(t.Context(), "scheduler", job.RunID)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if a := res.Attempts[0]; !a.Opened || a.Recorded || res.Final || a.Released != holdout.ReleaseFenced {
+		t.Errorf("attempt = %+v, final = %v; want opened, nothing recorded, released fenced", a, res.Final)
+	}
+	rec, rerr := r.ho.Read(t.Context(), "qe", r.suite, r.rev)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if rec.Status == holdout.StatusFrozen {
+		t.Error("revision frozen by a record that should have been refused")
+	}
+	if n := w.wakes.Load(); n != 1 {
+		t.Errorf("%d wakes, want 1 (the release wakes)", n)
+	}
+	// After the resume the fenced attempt is not charged: attempt 2 starts at once, no repair, no page.
+	r.halt.halted.Store(false)
+	r.mustReread()
+	v := r.wantState("retrying")
+	if v.Current == nil || v.Current.Attempt != 2 {
+		t.Errorf("current = %+v, want attempt 2", v.Current)
+	}
+	if len(r.repairs.reqs) != 0 || len(r.pager.all()) != 0 {
+		t.Errorf("repairs = %d, pages = %d, want none", len(r.repairs.reqs), len(r.pager.all()))
 	}
 }

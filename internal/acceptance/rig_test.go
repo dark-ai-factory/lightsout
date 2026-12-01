@@ -303,13 +303,53 @@ func (a *fakeAdmission) Admit(context.Context) (func(), error) {
 	return func() { once.Do(func() { a.releases.Add(1) }) }, nil
 }
 
-type fakeHalt struct{ halted, unreadable atomic.Bool }
+type fakeHalt struct {
+	halted     haltFlag
+	unreadable atomic.Bool
+}
+
+// haltFlag is the halted bit with a revision that moves on every halt or resume transition, as *halt.Gate's does.
+type haltFlag struct {
+	mu  sync.Mutex
+	v   bool
+	rev int
+}
+
+func (f *haltFlag) Store(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.v != v {
+		f.rev++
+	}
+	f.v = v
+}
+
+func (f *haltFlag) Load() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.v
+}
+
+func (f *haltFlag) state() (bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.v, "rev-" + strconv.Itoa(f.rev)
+}
 
 func (h *fakeHalt) HaltedNow(context.Context) (bool, error) {
 	if h.unreadable.Load() {
 		return false, errors.New("the halt row cannot be read")
 	}
 	return h.halted.Load(), nil
+}
+
+// StateNow implements acceptance.HaltState.
+func (h *fakeHalt) StateNow(context.Context) (bool, string, error) {
+	if h.unreadable.Load() {
+		return false, "", errors.New("the halt row cannot be read")
+	}
+	halted, rev := h.halted.state()
+	return halted, rev, nil
 }
 
 func (h *fakeHalt) HaltedShared(ctx context.Context, _ store.SharedReader) (bool, error) {
@@ -545,6 +585,12 @@ func newRig(t *testing.T) *rig {
 // newRigWith is newRig with the scheduler's dependencies edited before it is built.
 func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 	t.Helper()
+	return newRigCfg(t, mut, nil)
+}
+
+// newRigCfg is newRigWith with the scheduler's configuration edited too.
+func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance.Config)) *rig {
+	t.Helper()
 	r := &rig{t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}}
 	var err error
 	if r.st, err = memstore.New(r.clock.Now); err != nil {
@@ -597,6 +643,9 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 	r.cfg = acceptance.Config{
 		Forge: forgeName, FactoryActorID: r.fg.FactoryActor().ID, BuildVersion: "test-build", Repairs: installRepairs(t),
 		MaxAttempts: 3, PollEvery: time.Minute, HaltRecheck: 30 * time.Second,
+	}
+	if cfgMut != nil {
+		cfgMut(&r.cfg)
 	}
 	deps := acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: r.plans, Intents: r.intents, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
@@ -823,6 +872,8 @@ type rowView struct {
 		Attempt    int      `json:"attempt"`
 		Charged    bool     `json:"charged"`
 		Dispatched bool     `json:"dispatched"`
+		GrantHalt  string   `json:"grant_halt"`
+		HaltFenced []int    `json:"halt_fenced"`
 		Contains   []string `json:"contains"`
 		Record     struct {
 			SuiteRevision      string `json:"suite_revision"`

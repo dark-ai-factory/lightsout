@@ -43,7 +43,9 @@ type Credentials interface {
 	SchedulerCredential(ctx context.Context, repo forge.RepoID) (holdout.Credential, error)
 }
 
-// RunnerCredentials issues the credential of one runner assignment.
+// RunnerCredentials issues the credential of one runner assignment. Each credential's Session must be unique to its
+// assignment: the holdout store refuses a session that opened an earlier attempt of the run, so a session shared
+// across attempts would stop a retry from opening (WI-24b).
 type RunnerCredentials interface {
 	RunnerCredential(ctx context.Context, repo forge.RepoID, assignment string) (holdout.Credential, error)
 }
@@ -95,8 +97,9 @@ type Candidates interface {
 	Candidate(ctx context.Context, req CandidateRequest) (Candidate, error)
 }
 
-// Dispatcher starts a runner for a job. It must be idempotent by (RunID, Attempt): the scheduler may dispatch an
-// attempt again after a crash. The production dispatcher is a halt.Fencer (WI-24c).
+// Dispatcher starts a runner for a job. It must be idempotent by (RunID, Attempt): the scheduler dispatches an
+// unopened current attempt again on every pass, because a queue does not survive a fence, the end of the pool's run
+// or a restart (PIP-15, P6). The production dispatcher is a halt.Fencer (WI-24c).
 type Dispatcher interface {
 	Dispatch(ctx context.Context, job Job) error
 }
@@ -126,6 +129,13 @@ type Halt interface {
 	HaltedNow(ctx context.Context) (bool, error)
 }
 
+// HaltState reads the halt state with a revision. *halt.Gate is one. The revision changes on every halt or resume
+// transition, so a pass that read one revision when it granted an attempt and another later knows a halt overlapped
+// the attempt, even a halt that was lifted again (PIP-15, SEC-6).
+type HaltState interface {
+	StateNow(ctx context.Context) (halted bool, revision string, err error)
+}
+
 // Forge is what the scheduler reads from and writes to the forge: the feature issue, its receipts and its label.
 type Forge interface {
 	GetIssue(ctx context.Context, repo forge.RepoID, number int) (forge.Issue, error)
@@ -143,12 +153,14 @@ type RepoSource interface {
 }
 
 // RunnerStore is the part of the holdout store the runner calls. *holdout.Store is one. The runner opens through
-// OpenPinned so the store refuses a job that is not the grant before the attempt is opened. RecordOutcome may
-// return [holdout.ErrHalted]: the store saw a halt (or could not read the halt state) in the write's transaction and
-// recorded nothing (SEC-6).
+// OpenPinned so the store refuses a job that is not the grant, and ends the attempt early, before it is opened.
+// RecordOutcome may return [holdout.ErrHalted]: the store saw a halt (or could not read the halt state) in the write's
+// transaction and recorded nothing (SEC-6). An attempt the runner will record nothing for is ended with
+// ReleaseAttempt, so it stops holding the run, the successor's approval and the time to page (PIP-15, P6).
 type RunnerStore interface {
 	OpenPinned(ctx context.Context, cred holdout.Credential, runID string, attempt int, want holdout.JobPins) (*holdout.Reader, error)
 	RecordOutcome(ctx context.Context, cred holdout.Credential, runID string, attempt int, out holdout.Outcome) error
+	ReleaseAttempt(ctx context.Context, cred holdout.Credential, runID string, attempt int, cause holdout.ReleaseCause) error
 }
 
 // Driver runs the private tests for one attempt against the candidate and reports a verdict per scenario. It runs
@@ -161,7 +173,8 @@ type RunnerStore interface {
 //
 // The error contract: a report's per-scenario symptoms are the candidate's failures. [ErrDriverUnavailable],
 // [ErrJobMismatch], [ErrBadReport] (a report the driver itself found malformed, such as a scenario outside its
-// layer), a panic, a deadline overrun, a halt and a cancellation all record nothing. Any other error
+// layer), a panic, a deadline overrun, a halt and a cancellation all record nothing, and the runner releases the
+// attempt so the scheduler need not wait for its deadline. Any other error
 // records every scenario as "unexpected-error"; that path exists for drivers that cannot classify a failure, and the
 // production driver always classifies.
 type Driver interface {

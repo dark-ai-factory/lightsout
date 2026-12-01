@@ -405,3 +405,48 @@ WI-24ck fences `RecordOutcome` on the installation's halt state inside the write
 6. **Rejected alternatives.** A halt epoch stamped at check time and compared at commit leaves a gap between the compare
    and the commit; the share lock closes it. A backend-owned `Fence` port would push halt knowledge into every backend;
    the `RowsTx` seam keeps it to one read-only row.
+
+## Revisions for WI-24ca (2026-11-30)
+WI-24ca ends an acceptance attempt early when it will record nothing, so a fenced, dropped or failed attempt stops holding
+the run, the successor's INT-9 approval and the time to page (PIP-15, P6, SEC-6). The items below replace the conflicting
+parts above, including two earlier statements: WI-24cd's "a pins refusal does not spend the attempt" (item 2) and
+WI-24ck's "a refused record leaves the outcome slot open until `ReportBy`" (item 3).
+
+1. **`Store.ReleaseAttempt(ctx, cred, runID, attempt, cause)`** ends an opened attempt. Only an acceptance runner (the
+   assignment's credential, in the session that opened the attempt) may call it, with `ReleaseFenced` or
+   `ReleaseUnavailable`. Any other cause, including `pins`, is `ErrInvalid` before any backend write, with a `refused`
+   audit entry. Causes: `fenced` (a halt, a fence or a shutdown cut the run short, or the store refused the record on a
+   halt) and `unavailable` (the runner or its driver could not produce a report, or an Open may have committed without
+   the runner getting a Reader). The check order inside the write is: not opened (`not-opened`), another session
+   (`session`), an outcome exists (`recorded`), the same cause (a repeat: success, no state change, an `ok` entry with
+   `repeat=true`), another cause (`released`), then abandoned or at or past `ReportBy` (`late`). Every refusal is the bare
+   `ErrDenied` with that audit reason. A success writes an `ok` `release-attempt` entry with the cause and sets
+   `Released` and `ReleasedAt` (the store clock). It does not read the halt state: it records no outcome, grants nothing,
+   cannot make a run pass and only removes the attempt's ability to record, so it is allowed while halted, like `SettleRun`.
+2. **`OpenPinned` releases a mismatched job.** A job whose pins differ from the grant is still refused as `pins`
+   (after the unknown-run, fence, assignment, reuse, released, expiry, usability and session checks), but the attempt is
+   now released with cause `pins` in the same transaction, with a `released` audit entry. It stays unopened: no session,
+   no `ReportBy`, no file read and no intent check. This **replaces WI-24cd's "does not spend the attempt"**: the
+   scheduler moves on and pages within its backoff, not after `GrantTTL`. It still never blocks a successor approval. An
+   expired, fenced or reused attempt with bad pins keeps its own reason and is not released.
+3. **`RecordOutcome` releases a halted refusal.** When the halt state reads as halted, the refusal still records no
+   outcome and is `ErrHalted`, but the attempt is released `fenced` in the same transaction with a `released` entry. This
+   **replaces WI-24ck's "leaves the outcome slot open until `ReportBy`"**. A halt-unknown refusal still leaves the attempt
+   opened and rolls back; the runner releases it with `ReleaseAttempt`. `ErrHalted` still proves nothing was recorded.
+4. **The `released` refusals.** `Open` and `OpenPinned` refuse a released attempt as `released` (before the expiry
+   check), and `RecordOutcome` refuses one as `released` (after `recorded`, before `late` and before the halt read).
+5. **Finality, `SettleRun` and INT-9.** A released attempt is never unsettled: it does not block `Final`, is never
+   `Settleable`, and `SettleRun` does not abandon it. `abandonedOrBlocked` skips it, so a released attempt does not block
+   the approval of a successor revision.
+6. **Append-only and storable rules.** `CheckAppendOnly` refuses a release that changes or clears (cause or time), a new
+   attempt born released, and an attempt released in the same write that gains an outcome or an abandonment.
+   `CheckStorable` refuses a cause that is not defined, a cause without its time or a time without its cause, a release
+   together with an outcome or an abandonment, a release on an unopened attempt for any cause but `pins`, and a time with
+   sub-microsecond precision or outside years 1 to 9999. The backendtest conformance suite covers each.
+7. **Migration 0015** creates the insert-only `holdout_releases` (run, attempt, cause, released at), with the
+   append-only triggers (`ENABLE ALWAYS`) and `SELECT`/`INSERT` grants of 0006. There is no `CHECK` on the cause's values
+   (the vocabulary is Go's); the shape check only keeps free text out of the column. There is no cross-table trigger for
+   exclusivity with outcomes and abandonments: `CheckStorable` and `CheckAppendOnly` refuse it on every write, whatever
+   code produced the state. There is no backfill: an attempt stored before the migration was never released.
+8. **Rollback fails closed.** An older binary refuses to start against the newer schema (`checkApplied` refuses a
+   schema newer than the binary knows), so it cannot ignore `holdout_releases` and treat a released attempt as open.

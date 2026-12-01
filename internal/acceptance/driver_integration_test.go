@@ -160,8 +160,8 @@ func TestRunnerDriver_ReportOutsideLayerChargesNobody(t *testing.T) { // PIP-15,
 	if err := rn.Run(t.Context(), jobs[len(jobs)-1]); !errors.Is(err, acceptance.ErrBadReport) {
 		t.Fatalf("error = %v, want ErrBadReport", err)
 	}
-	if n := w.wakes.Load(); n != 0 {
-		t.Errorf("%d wakes after a bad report", n)
+	if n := w.wakes.Load(); n != 1 {
+		t.Errorf("%d wakes after a bad report, want 1 (the release wakes)", n)
 	}
 	r.wantOpenedNotRecorded(jobs[0])
 	r.mustReread()
@@ -186,15 +186,16 @@ func TestRunner_SwappedSwitchKeyRefusedByProductionDriver(t *testing.T) { // PIP
 			jobs := r.disp.all()
 			job := jobs[len(jobs)-1]
 			job.SwitchKey = key
-			// The store does not pin the switch key, so the attempt is opened and burned until ReportBy (WI-24cj).
+			// The store does not pin the switch key, so the attempt is opened; the runner releases it as unavailable, so
+			// the scheduler pages after its backoff instead of at ReportBy (WI-24cj, WI-24ca).
 			if err := rn.Run(t.Context(), job); !errors.Is(err, acceptance.ErrJobMismatch) {
 				t.Fatalf("error = %v, want ErrJobMismatch", err)
 			}
 			if n := execs.Load(); n != 0 {
 				t.Errorf("%d executor runs for a swapped switch key", n)
 			}
-			if n := w.wakes.Load(); n != 0 {
-				t.Errorf("%d wakes", n)
+			if n := w.wakes.Load(); n != 1 {
+				t.Errorf("%d wakes, want 1 (the release wakes)", n)
 			}
 			r.wantOpenedNotRecorded(jobs[0])
 			r.mustReread()

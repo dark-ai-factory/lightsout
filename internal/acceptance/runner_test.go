@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,6 +132,41 @@ type recordingStore struct {
 	opens, records atomic.Int64
 	failFirst      int64
 	failWith       error
+	relMu          sync.Mutex
+	rels           []releaseCall
+}
+
+// releaseCall is one ReleaseAttempt the runner made.
+type releaseCall struct {
+	RunID   string
+	Attempt int
+	Cause   holdout.ReleaseCause
+}
+
+func (s *recordingStore) ReleaseAttempt(ctx context.Context, c holdout.Credential, id string, n int, cause holdout.ReleaseCause) error {
+	s.relMu.Lock()
+	s.rels = append(s.rels, releaseCall{id, n, cause})
+	s.relMu.Unlock()
+	return s.RunnerStore.ReleaseAttempt(ctx, c, id, n, cause)
+}
+
+// releases returns the ReleaseAttempt calls so far.
+func (s *recordingStore) releases() []releaseCall {
+	s.relMu.Lock()
+	defer s.relMu.Unlock()
+	return slices.Clone(s.rels)
+}
+
+// wantReleases checks the causes of the ReleaseAttempt calls, all for the job's attempt.
+func (s *recordingStore) wantReleases(t *testing.T, job acceptance.Job, causes ...holdout.ReleaseCause) {
+	t.Helper()
+	var want []releaseCall
+	for _, c := range causes {
+		want = append(want, releaseCall{job.RunID, job.Attempt, c})
+	}
+	if diff := cmp.Diff(want, s.releases()); diff != "" {
+		t.Errorf("releases (-want +got):\n%s", diff)
+	}
 }
 
 func (s *recordingStore) OpenPinned(ctx context.Context, c holdout.Credential, id string, n int, want holdout.JobPins) (*holdout.Reader, error) {
@@ -574,18 +610,27 @@ func testSwappedJobRefused(t *testing.T, swap func(j *acceptance.Job)) {
 	if q, qerr := r.svc.Qualification(t.Context(), r.repo, r.issue.Number); qerr != nil || q.Passed {
 		t.Errorf("qualification = %+v, %v; want not passed", q, qerr)
 	}
-	// Production does not re-send a job for the same attempt (the Pool dedupes and the scheduler waits for
-	// ExpiresAt, WI-24ca). This shows only that the grant stays redeemable.
-	r.driver.script(allPass())
+	// The refusal ended the attempt: the store released it (pins), so the granted job can no longer open it, and the
+	// scheduler moves on to attempt 2 after its backoff instead of waiting for the grant to expire (PIP-15, P6).
 	good := r.disp.all()[0]
-	if err := rn.Run(t.Context(), good); err != nil {
-		t.Fatalf("the granted job after a refused one: %v", err)
+	if err := rn.Run(t.Context(), good); !errors.Is(err, holdout.ErrDenied) {
+		t.Fatalf("the granted job after a pins release: %v, want a denial", err)
 	}
-	if res, rerr := r.testResult(good); rerr != nil || !res.Attempts[0].Opened || !res.Attempts[0].Recorded {
-		t.Errorf("result = %+v, %v; want the attempt opened and recorded", res, rerr)
+	if res, rerr := r.testResult(good); rerr != nil || res.Attempts[0].Released != holdout.ReleasePins || res.Attempts[0].Opened {
+		t.Errorf("result = %+v, %v; want the attempt released pins and never opened", res, rerr)
 	}
-	if w.wakes.Load() != 1 {
-		t.Errorf("%d wakes after the granted job, want 1", w.wakes.Load())
+	if w.wakes.Load() != 0 {
+		t.Errorf("%d wakes after open denials, want 0", w.wakes.Load())
+	}
+	r.clock.Advance(acceptance.DefaultRetryBackoff + time.Second)
+	r.mustReread()
+	next := r.disp.unique()
+	if len(next) != 2 || next[1].Attempt != 2 {
+		t.Fatalf("dispatched %+v, want attempts 1 and 2", next)
+	}
+	r.driver.script(allPass())
+	if err := rn.Run(t.Context(), next[1]); err != nil {
+		t.Fatalf("attempt 2: %v", err)
 	}
 	r.mustReread()
 	if q, qerr := r.svc.Qualification(t.Context(), r.repo, r.issue.Number); qerr != nil || !q.Passed {
@@ -635,6 +680,10 @@ type otherRunStore struct {
 	runID string
 }
 
+func (s otherRunStore) ReleaseAttempt(ctx context.Context, _ holdout.Credential, _ string, attempt int, cause holdout.ReleaseCause) error {
+	return s.RunnerStore.ReleaseAttempt(ctx, s.cred, s.runID, attempt, cause)
+}
+
 func (s otherRunStore) OpenPinned(ctx context.Context, _ holdout.Credential, _ string, attempt int, want holdout.JobPins) (*holdout.Reader, error) {
 	return s.RunnerStore.OpenPinned(ctx, s.cred, s.runID, attempt, want)
 }
@@ -665,8 +714,12 @@ func TestRunner_SwappedRunIDRefused(t *testing.T) { // PIP-3, SEC-10
 	if !errors.Is(err, acceptance.ErrJobMismatch) {
 		t.Fatalf("error = %v, want ErrJobMismatch", err)
 	}
-	if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 0 {
-		t.Errorf("%d driver calls, %d records, %d wakes after a swapped run ID", r.driver.calls, rs.records.Load(), w.wakes.Load())
+	if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 1 {
+		t.Errorf("%d driver calls, %d records, %d wakes after a swapped run ID, want 0, 0 and 1", r.driver.calls, rs.records.Load(), w.wakes.Load())
+	}
+	// What was opened is released, named by the store's own values, never the job's.
+	if diff := cmp.Diff([]releaseCall{{otherRun, g.Attempt, holdout.ReleaseUnavailable}}, rs.releases()); diff != "" {
+		t.Errorf("releases (-want +got):\n%s", diff)
 	}
 	mustContain(t, "the log", r.logs.String(), "acceptance_job_mismatch")
 	mustLogNoJobAttrs(t, r.logs.String(), job)
@@ -735,11 +788,12 @@ func TestRunner_PostOpenJobBindingRefusesEachField(t *testing.T) { // PIP-3, SEC
 			if !errors.Is(err, acceptance.ErrJobMismatch) {
 				t.Fatalf("error = %v, want ErrJobMismatch", err)
 			}
-			if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 0 {
-				t.Errorf("%d driver calls, %d records, %d wakes after a swapped %s", r.driver.calls, rs.records.Load(), w.wakes.Load(), name)
+			if r.driver.calls != 0 || rs.records.Load() != 0 || w.wakes.Load() != 1 {
+				t.Errorf("%d driver calls, %d records, %d wakes after a swapped %s, want 0, 0 and 1", r.driver.calls, rs.records.Load(), w.wakes.Load(), name)
 			}
 			mustLogNoJobAttrs(t, r.logs.String(), job)
 			r.wantOpenedNotRecorded(job)
+			wantAttemptReleased(t, r, r.disp.all()[0], holdout.ReleaseUnavailable)
 		})
 	}
 }
@@ -796,9 +850,10 @@ func TestRunner_DriverPanicRecordsNothing(t *testing.T) { // SEC-11, PIP-15
 	if !errors.Is(err, acceptance.ErrDriverUnavailable) || strings.Contains(err.Error(), canary) {
 		t.Fatalf("error = %v, want ErrDriverUnavailable without the panic value", err)
 	}
-	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
-		t.Errorf("%d records and %d wakes after a panic", rs.records.Load(), w.wakes.Load())
+	if rs.records.Load() != 0 || w.wakes.Load() != 1 {
+		t.Errorf("%d records and %d wakes after a panic, want 0 and 1", rs.records.Load(), w.wakes.Load())
 	}
+	rs.wantReleases(t, job, holdout.ReleaseUnavailable)
 	r.wantOpenedNotRecorded(job)
 	r.mustReread()
 	if v := r.wantState("running"); v.Repairs != 0 {
@@ -823,9 +878,10 @@ func TestRunner_HaltDuringDriverRecordsNothing(t *testing.T) { // SEC-6
 	if !errors.Is(err, acceptance.ErrHalted) {
 		t.Fatalf("error = %v, want ErrHalted", err)
 	}
-	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
-		t.Errorf("%d records and %d wakes after a halt", rs.records.Load(), w.wakes.Load())
+	if rs.records.Load() != 0 || w.wakes.Load() != 1 {
+		t.Errorf("%d records and %d wakes after a halt, want 0 and 1", rs.records.Load(), w.wakes.Load())
 	}
+	rs.wantReleases(t, job, holdout.ReleaseFenced)
 	r.wantOpenedNotRecorded(job)
 }
 
@@ -846,9 +902,10 @@ func TestRunner_CanceledDuringDriverRecordsNothing(t *testing.T) { // SEC-6
 	if !errors.Is(err, acceptance.ErrHalted) {
 		t.Fatalf("error = %v, want ErrHalted", err)
 	}
-	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
-		t.Errorf("%d records and %d wakes after a cancellation", rs.records.Load(), w.wakes.Load())
+	if rs.records.Load() != 0 || w.wakes.Load() != 1 {
+		t.Errorf("%d records and %d wakes after a cancellation, want 0 and 1", rs.records.Load(), w.wakes.Load())
 	}
+	rs.wantReleases(t, job, holdout.ReleaseFenced)
 	r.wantOpenedNotRecorded(job)
 }
 
@@ -867,9 +924,10 @@ func TestRunner_HaltReadErrorAfterDriverRecordsNothing(t *testing.T) { // SEC-6
 	if !errors.Is(err, acceptance.ErrHalted) {
 		t.Fatalf("error = %v, want ErrHalted", err)
 	}
-	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
-		t.Errorf("%d records and %d wakes after an unreadable halt state", rs.records.Load(), w.wakes.Load())
+	if rs.records.Load() != 0 || w.wakes.Load() != 1 {
+		t.Errorf("%d records and %d wakes after an unreadable halt state, want 0 and 1", rs.records.Load(), w.wakes.Load())
 	}
+	rs.wantReleases(t, job, holdout.ReleaseFenced)
 	r.wantOpenedNotRecorded(job)
 }
 
@@ -893,9 +951,10 @@ func TestRunner_DriverUnavailableRecordsNothing(t *testing.T) { // PIP-15, P6
 			if !errors.Is(err, errors.Unwrap(derr)) || strings.Contains(err.Error(), canary) {
 				t.Fatalf("error = %v", err)
 			}
-			if rs.records.Load() != 0 || w.wakes.Load() != 0 {
-				t.Errorf("%d records and %d wakes", rs.records.Load(), w.wakes.Load())
+			if rs.records.Load() != 0 || w.wakes.Load() != 1 {
+				t.Errorf("%d records and %d wakes, want 0 and 1", rs.records.Load(), w.wakes.Load())
 			}
+			rs.wantReleases(t, job, holdout.ReleaseUnavailable)
 			r.wantOpenedNotRecorded(job)
 			r.mustReread()
 			if v := r.wantState("running"); v.Repairs != 0 {
@@ -924,9 +983,10 @@ func TestRunner_DriverBadReportRecordsNothing(t *testing.T) { // PIP-15, P6, SEC
 	if !errors.Is(err, acceptance.ErrBadReport) || strings.Contains(err.Error(), canary) {
 		t.Fatalf("error = %v, want ErrBadReport", err)
 	}
-	if rs.records.Load() != 0 || w.wakes.Load() != 0 {
-		t.Errorf("%d records and %d wakes", rs.records.Load(), w.wakes.Load())
+	if rs.records.Load() != 0 || w.wakes.Load() != 1 {
+		t.Errorf("%d records and %d wakes, want 0 and 1", rs.records.Load(), w.wakes.Load())
 	}
+	rs.wantReleases(t, job, holdout.ReleaseUnavailable)
 	r.wantOpenedNotRecorded(job)
 	r.mustReread()
 	if v := r.wantState("running"); v.Repairs != 0 || len(r.repairs.all()) != 0 {
@@ -954,6 +1014,7 @@ func TestRunner_DeadlineBoundsHungDriver(t *testing.T) { // P6
 	if rs.records.Load() != 0 {
 		t.Errorf("%d records after a deadline", rs.records.Load())
 	}
+	rs.wantReleases(t, job, holdout.ReleaseUnavailable)
 	r.wantOpenedNotRecorded(job)
 }
 
@@ -970,7 +1031,22 @@ func TestRunner_NoTimeLeftSkipsDriver(t *testing.T) { // P6
 	if r.driver.calls != 0 || rs.records.Load() != 0 {
 		t.Errorf("%d driver calls and %d records with no time left", r.driver.calls, rs.records.Load())
 	}
+	rs.wantReleases(t, job, holdout.ReleaseUnavailable)
 	mustContain(t, "the log", r.logs.String(), "acceptance_driver_unavailable")
+}
+
+// wantAttemptReleased checks the holdout store's view: the job's attempt is opened, recorded nothing and released with
+// the cause.
+func wantAttemptReleased(t *testing.T, r *rig, job acceptance.Job, cause holdout.ReleaseCause) {
+	t.Helper()
+	res, err := r.ho.RunResult(t.Context(), "scheduler", job.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := res.Attempts[job.Attempt-1]
+	if !a.Opened || a.Recorded || a.Released != cause {
+		t.Errorf("attempt = %+v, want opened, not recorded, released %q", a, cause)
+	}
 }
 
 // scriptedStore returns the scripted errors from RecordOutcome, one per call, then the last one.
@@ -985,7 +1061,7 @@ func (s *scriptedStore) RecordOutcome(context.Context, holdout.Credential, strin
 	return s.errs[min(i, len(s.errs)-1)]
 }
 
-func TestRunner_StoreHaltRefusalNoRetryNoWake(t *testing.T) { // SEC-6
+func TestRunner_StoreHaltRefusalNoRetryReleases(t *testing.T) { // SEC-6, PIP-15
 	t.Parallel()
 	r := newRig(t)
 	r.startedRun()
@@ -996,9 +1072,10 @@ func TestRunner_StoreHaltRefusalNoRetryNoWake(t *testing.T) { // SEC-6
 	if !errors.Is(err, acceptance.ErrHalted) || !errors.Is(err, holdout.ErrHalted) {
 		t.Fatalf("error = %v, want ErrHalted and holdout.ErrHalted", err)
 	}
-	if rs.records.Load() != 1 || w.wakes.Load() != 0 {
-		t.Errorf("%d record calls and %d wakes, want 1 and 0", rs.records.Load(), w.wakes.Load())
+	if rs.records.Load() != 1 || w.wakes.Load() != 1 {
+		t.Errorf("%d record calls and %d wakes, want 1 and 1 (the release wakes)", rs.records.Load(), w.wakes.Load())
 	}
+	wantAttemptReleased(t, r, r.disp.all()[0], holdout.ReleaseFenced)
 }
 
 func TestRunner_StoreHaltAfterTransientIsCleanHalt(t *testing.T) { // SEC-6, P6
@@ -1012,9 +1089,10 @@ func TestRunner_StoreHaltAfterTransientIsCleanHalt(t *testing.T) { // SEC-6, P6
 	if !errors.Is(err, acceptance.ErrHalted) || errors.Is(err, acceptance.ErrOutcomeUncertain) {
 		t.Fatalf("error = %v, want ErrHalted and not ErrOutcomeUncertain", err)
 	}
-	if rs.records.Load() != 2 || w.wakes.Load() != 0 {
-		t.Errorf("%d record calls and %d wakes, want 2 and 0", rs.records.Load(), w.wakes.Load())
+	if rs.records.Load() != 2 || w.wakes.Load() != 1 {
+		t.Errorf("%d record calls and %d wakes, want 2 and 1 (the release wakes)", rs.records.Load(), w.wakes.Load())
 	}
+	wantAttemptReleased(t, r, r.disp.all()[0], holdout.ReleaseFenced)
 }
 
 func TestRunner_DeniedAfterTransientIsUncertain(t *testing.T) { // P6
@@ -1030,5 +1108,380 @@ func TestRunner_DeniedAfterTransientIsUncertain(t *testing.T) { // P6
 	}
 	if rs.records.Load() != 2 || w.wakes.Load() != 1 {
 		t.Errorf("%d record calls and %d wakes, want 2 and 1", rs.records.Load(), w.wakes.Load())
+	}
+}
+
+// relStore is a runner store with hooks for the release tests. It records every call, and forwards a release to the
+// real store only when forward is set.
+type relStore struct {
+	acceptance.RunnerStore
+	openErr    error
+	recordErrs []error // the first calls to RecordOutcome fail with these; later ones go to the real store
+	releaseErr error
+	forward    bool
+	afterOpen  func() // when set, OpenPinned calls the real store, then runs this and fails with context.Canceled
+
+	opens, records atomic.Int64
+	mu             sync.Mutex
+	rels           []releaseCall
+	releaseCtxErr  error // ctx.Err() as ReleaseAttempt saw it
+}
+
+func (s *relStore) OpenPinned(ctx context.Context, c holdout.Credential, id string, n int, want holdout.JobPins) (*holdout.Reader, error) {
+	s.opens.Add(1)
+	if s.openErr != nil {
+		return nil, s.openErr
+	}
+	rd, err := s.RunnerStore.OpenPinned(ctx, c, id, n, want)
+	if err == nil && s.afterOpen != nil {
+		s.afterOpen()
+		return nil, context.Canceled
+	}
+	return rd, err
+}
+
+func (s *relStore) RecordOutcome(ctx context.Context, c holdout.Credential, id string, n int, out holdout.Outcome) error {
+	if i := int(s.records.Add(1)) - 1; i < len(s.recordErrs) {
+		return s.recordErrs[i]
+	}
+	return s.RunnerStore.RecordOutcome(ctx, c, id, n, out)
+}
+
+func (s *relStore) ReleaseAttempt(ctx context.Context, c holdout.Credential, id string, n int, cause holdout.ReleaseCause) error {
+	s.mu.Lock()
+	s.rels = append(s.rels, releaseCall{id, n, cause})
+	s.releaseCtxErr = ctx.Err()
+	s.mu.Unlock()
+	if s.releaseErr != nil {
+		return s.releaseErr
+	}
+	if s.forward {
+		return s.RunnerStore.ReleaseAttempt(ctx, c, id, n, cause)
+	}
+	return nil
+}
+
+func (s *relStore) releases() []releaseCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.rels)
+}
+
+func TestRunner_ReleasesWhenRecordingNothing(t *testing.T) { // PIP-15, P6, SEC-6
+	t.Parallel()
+	unavailable := func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		return acceptance.Report{}, acceptance.ErrDriverUnavailable
+	}
+	cases := []struct {
+		name      string
+		store     *relStore
+		driver    func(r *rig, cancel context.CancelFunc) funcDriver
+		useHalt   bool // the runner reads the rig's halt state
+		margin    time.Duration
+		wantErr   error
+		wantCause holdout.ReleaseCause
+		records   int64
+		noWake    bool // the release was refused as not opened: nothing changed, so nothing is woken
+	}{
+		{
+			name: "the open failed without a denial", store: &relStore{openErr: errors.New("connection reset"), forward: true},
+			driver:  func(*rig, context.CancelFunc) funcDriver { return unavailable },
+			wantErr: nil, wantCause: holdout.ReleaseUnavailable, noWake: true,
+		},
+		{
+			name: "no time left for the driver", store: &relStore{forward: true}, margin: 31 * time.Minute,
+			driver:  func(*rig, context.CancelFunc) funcDriver { return unavailable },
+			wantErr: acceptance.ErrDriverUnavailable, wantCause: holdout.ReleaseUnavailable,
+		},
+		{
+			name: "the driver is unavailable", store: &relStore{forward: true},
+			driver:  func(*rig, context.CancelFunc) funcDriver { return unavailable },
+			wantErr: acceptance.ErrDriverUnavailable, wantCause: holdout.ReleaseUnavailable,
+		},
+		{
+			name: "the driver panics", store: &relStore{forward: true},
+			driver: func(*rig, context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					panic("boom")
+				}
+			},
+			wantErr: acceptance.ErrDriverUnavailable, wantCause: holdout.ReleaseUnavailable,
+		},
+		{
+			name: "the driver finds a job mismatch", store: &relStore{forward: true},
+			driver: func(*rig, context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					return acceptance.Report{}, acceptance.ErrJobMismatch
+				}
+			},
+			wantErr: acceptance.ErrJobMismatch, wantCause: holdout.ReleaseUnavailable,
+		},
+		{
+			name: "the driver reports a malformed report", store: &relStore{forward: true},
+			driver: func(*rig, context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					return acceptance.Report{}, acceptance.ErrBadReport
+				}
+			},
+			wantErr: acceptance.ErrBadReport, wantCause: holdout.ReleaseUnavailable,
+		},
+		{
+			name: "the runner rejects the report", store: &relStore{forward: true},
+			driver: func(*rig, context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					return acceptance.Report{Scenarios: []acceptance.ScenarioReport{{ScenarioID: "ghost", Passed: true}}}, nil
+				}
+			},
+			wantErr: acceptance.ErrBadReport, wantCause: holdout.ReleaseUnavailable,
+		},
+		{
+			name: "the job was cancelled", store: &relStore{forward: true},
+			driver: func(_ *rig, cancel context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					cancel()
+					return allPass().report, nil
+				}
+			},
+			wantErr: acceptance.ErrHalted, wantCause: holdout.ReleaseFenced,
+		},
+		{
+			name: "a halt landed during the driver", store: &relStore{forward: true}, useHalt: true,
+			driver: func(r *rig, _ context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					r.halt.halted.Store(true)
+					return allPass().report, nil
+				}
+			},
+			wantErr: acceptance.ErrHalted, wantCause: holdout.ReleaseFenced,
+		},
+		{
+			name: "the halt state became unreadable", store: &relStore{forward: true}, useHalt: true,
+			driver: func(r *rig, _ context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					r.halt.unreadable.Store(true)
+					return allPass().report, nil
+				}
+			},
+			wantErr: acceptance.ErrHalted, wantCause: holdout.ReleaseFenced,
+		},
+		{
+			name: "the store refused the record on a halt", store: &relStore{forward: true, recordErrs: []error{holdout.ErrHalted}},
+			driver: func(*rig, context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					return allPass().report, nil
+				}
+			},
+			wantErr: holdout.ErrHalted, wantCause: holdout.ReleaseFenced, records: 1,
+		},
+		{
+			name: "the store refused the failAll record on a halt", store: &relStore{forward: true, recordErrs: []error{holdout.ErrHalted}},
+			driver: func(*rig, context.CancelFunc) funcDriver {
+				return func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+					return acceptance.Report{}, errors.New("the driver crashed")
+				}
+			},
+			wantErr: holdout.ErrHalted, wantCause: holdout.ReleaseFenced, records: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.startedRun()
+			job := r.disp.all()[0]
+			tc.store.RunnerStore = r.ho
+			w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+			var halt acceptance.Halt = running{}
+			if tc.useHalt {
+				halt = r.halt
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := r.runnerFor(tc.driver(r, cancel), tc.store, w, halt, tc.margin).Run(ctx, job)
+			if tc.wantErr == nil {
+				if err == nil || !strings.Contains(err.Error(), "connection reset") {
+					t.Errorf("error = %v, want the open error unchanged", err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error = %v, want %v", err, tc.wantErr)
+			}
+			if diff := cmp.Diff([]releaseCall{{job.RunID, job.Attempt, tc.wantCause}}, tc.store.releases()); diff != "" {
+				t.Errorf("releases (-want +got):\n%s", diff)
+			}
+			wantWakes := int64(1)
+			if tc.noWake {
+				wantWakes = 0
+				mustNotContain(t, "the log", r.logs.String(), "acceptance_release_failed")
+			}
+			if n := w.wakes.Load(); n != wantWakes {
+				t.Errorf("%d wakes, want %d after the release", n, wantWakes)
+			}
+			if n := tc.store.records.Load(); n != tc.records {
+				t.Errorf("%d records, want %d", n, tc.records)
+			}
+		})
+	}
+}
+
+type failingCreds struct{}
+
+func (failingCreds) RunnerCredential(context.Context, forge.RepoID, string) (holdout.Credential, error) {
+	return "", errors.New("no credential")
+}
+
+func TestRunner_DoesNotReleaseBeforeOpenOrWhenUncertain(t *testing.T) { // P6
+	t.Parallel()
+	cases := []struct {
+		name   string
+		store  *relStore
+		driver driverStep
+		prep   func(r *rig)
+		creds  acceptance.RunnerCredentials
+		want   func(err error) bool
+		wakes  int64
+	}{
+		{name: "halted at entry", store: &relStore{}, prep: func(r *rig) { r.halt.halted.Store(true) }, want: func(err error) bool { return errors.Is(err, acceptance.ErrHalted) }},
+		{name: "a credential error", store: &relStore{}, creds: failingCreds{}, want: func(err error) bool { return err != nil }},
+		{name: "an open denial", store: &relStore{openErr: holdout.ErrDenied}, want: func(err error) bool { return errors.Is(err, holdout.ErrDenied) }},
+		{
+			name: "an uncertain outcome", store: &relStore{recordErrs: []error{errors.New("connection reset"), holdout.ErrDenied}}, driver: allPass(),
+			want: func(err error) bool { return errors.Is(err, acceptance.ErrOutcomeUncertain) }, wakes: 1,
+		},
+		{
+			name: "the failAll path that recorded", store: &relStore{}, driver: driverStep{err: errors.New("the driver crashed")},
+			want: func(err error) bool { return errors.Is(err, acceptance.ErrDriver) }, wakes: 1,
+		},
+		{
+			name: "another record error", store: &relStore{recordErrs: []error{holdout.ErrInvalid}}, driver: allPass(),
+			want: func(err error) bool { return errors.Is(err, holdout.ErrInvalid) }, wakes: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.startedRun()
+			job := r.disp.all()[0]
+			tc.store.RunnerStore = r.ho
+			tc.store.forward = true
+			if tc.prep != nil {
+				tc.prep(r)
+			}
+			r.driver.script(tc.driver)
+			w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+			creds := tc.creds
+			if creds == nil {
+				creds = r.creds
+			}
+			rn, err := acceptance.NewRunner(acceptance.RunnerDeps{
+				Store: tc.store, Driver: r.driver, Waker: w, Credentials: creds, Halt: r.halt, Clock: r.now,
+				Logger: slog.New(slog.NewJSONHandler(r.logs, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = rn.Run(t.Context(), job); !tc.want(err) {
+				t.Errorf("error = %v", err)
+			}
+			if rels := tc.store.releases(); len(rels) != 0 {
+				t.Errorf("releases = %+v, want none", rels)
+			}
+			if n := w.wakes.Load(); n != tc.wakes {
+				t.Errorf("%d wakes, want %d", n, tc.wakes)
+			}
+		})
+	}
+}
+
+func TestRunner_ReleaseRunsAfterCancel(t *testing.T) { // SEC-6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &relStore{RunnerStore: r.ho, forward: true}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := funcDriver(func(ctx context.Context, _ acceptance.DriverInput, _ *holdout.Reader) (acceptance.Report, error) {
+		cancel()
+		<-ctx.Done()
+		return acceptance.Report{}, ctx.Err()
+	})
+	if err := r.runnerFor(d, rs, w, running{}, 0).Run(ctx, job); !errors.Is(err, acceptance.ErrHalted) {
+		t.Fatalf("error = %v, want ErrHalted", err)
+	}
+	rs.mu.Lock()
+	seen := rs.releaseCtxErr
+	rs.mu.Unlock()
+	if len(rs.releases()) != 1 || seen != nil {
+		t.Errorf("%d releases, context error at the release = %v; want one release on a live context", len(rs.releases()), seen)
+	}
+	wantAttemptReleased(t, r, job, holdout.ReleaseFenced)
+	if w.wakes.Load() != 1 {
+		t.Errorf("%d wakes, want 1", w.wakes.Load())
+	}
+}
+
+func TestRunner_OpenCommittedThenCancelledReleasesFenced(t *testing.T) { // PIP-15, SEC-6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rs := &relStore{RunnerStore: r.ho, forward: true, afterOpen: cancel}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		return allPass().report, nil
+	})
+	err := r.runnerFor(d, rs, w, running{}, 0).Run(ctx, job)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the open error unchanged", err)
+	}
+	if diff := cmp.Diff([]releaseCall{{job.RunID, job.Attempt, holdout.ReleaseFenced}}, rs.releases()); diff != "" {
+		t.Errorf("releases (-want +got):\n%s", diff)
+	}
+	wantAttemptReleased(t, r, job, holdout.ReleaseFenced)
+	if n := w.wakes.Load(); n != 1 {
+		t.Errorf("%d wakes, want 1", n)
+	}
+}
+
+func TestRunner_HaltRefusalWakesWhenRepeatReleaseFails(t *testing.T) { // SEC-6, P6
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &relStore{RunnerStore: r.ho, recordErrs: []error{holdout.ErrHalted}, releaseErr: errors.New("connection reset")}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		return allPass().report, nil
+	})
+	if err := r.runnerFor(d, rs, w, running{}, 0).Run(t.Context(), job); !errors.Is(err, acceptance.ErrHalted) {
+		t.Fatalf("error = %v, want ErrHalted", err)
+	}
+	if n := w.wakes.Load(); n != 1 {
+		t.Errorf("%d wakes, want 1: the store released the attempt when it refused the record", n)
+	}
+}
+
+func TestRunner_ReleaseFailureLoggedStatically(t *testing.T) { // SEC-11
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	job := r.disp.all()[0]
+	rs := &relStore{RunnerStore: r.ho, releaseErr: errors.New("the store said " + canary)}
+	w := &countingWaker{Waker: acceptance.StoreWaker{Store: r.st, Forge: forgeName}}
+	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
+		return acceptance.Report{}, acceptance.ErrDriverUnavailable
+	})
+	err := r.runnerFor(d, rs, w, running{}, 0).Run(t.Context(), job)
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) || strings.Contains(err.Error(), canary) {
+		t.Fatalf("error = %v, want the original class without the canary", err)
+	}
+	mustContain(t, "the log", r.logs.String(), "acceptance_release_failed")
+	mustNotContain(t, "the log", r.logs.String(), canary)
+	if n := w.wakes.Load(); n != 0 {
+		t.Errorf("%d wakes after a failed release, want none", n)
 	}
 }

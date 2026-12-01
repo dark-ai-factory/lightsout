@@ -106,6 +106,30 @@ func appendOnlyRecords(t *testing.T, b holdout.Backend, reopen func() holdout.Ba
 				Number: 3, Assignment: "asg-3", Opened: true, Session: "s-r3", ReportBy: attempt(st, 1).ReportBy, Abandoned: true,
 			})
 		}},
+		{"release cause changed", func(st *holdout.State) { st.Runs["run-released"].Attempts[1].Released = holdout.ReleaseUnavailable }},
+		{"release cleared", func(st *holdout.State) {
+			a := &st.Runs["run-released"].Attempts[1]
+			a.Released, a.ReleasedAt = "", time.Time{}
+		}},
+		{"release pins cleared", func(st *holdout.State) {
+			a := &st.Runs["run-released"].Attempts[0]
+			a.Released, a.ReleasedAt = "", time.Time{}
+		}},
+		{"release time changed", func(st *holdout.State) {
+			a := &st.Runs["run-released"].Attempts[2]
+			a.ReleasedAt = a.ReleasedAt.Add(time.Second)
+		}},
+		{"new attempt born released", func(st *holdout.State) {
+			run := st.Runs["run-released"]
+			run.Attempts = append(run.Attempts, holdout.AttemptState{
+				Number: 5, Assignment: "asg-r5", Released: holdout.ReleasePins, ReleasedAt: run.Attempts[0].ReleasedAt,
+			})
+		}},
+		{"opened and released fenced in one write", func(st *holdout.State) {
+			a := &st.Runs["run-released"].Attempts[3]
+			a.Opened, a.Session, a.ReportBy = true, "s-r4", a.ExpiresAt
+			a.Released, a.ReleasedAt = holdout.ReleaseFenced, a.ExpiresAt.Add(-time.Minute)
+		}},
 		{"outcome symptom changed", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms[sc1] = holdout.SymptomTimeout }},
 		{"outcome symptom cleared", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms = nil }},
 		{"legacy outcome gains a symptom", func(st *holdout.State) {
@@ -217,6 +241,27 @@ func unstorableState(t *testing.T, b holdout.Backend, reopen func() holdout.Back
 		{"outcome while unopened", func(st *holdout.State) {
 			a := attempt(st, 1)
 			a.Opened, a.Session, a.ReportBy = false, "", time.Time{}
+		}},
+		{"release with an unknown cause", func(st *holdout.State) { st.Runs["run-released"].Attempts[1].Released = "other" }},
+		{"release without a time", func(st *holdout.State) {
+			st.Runs["run-released"].Attempts[0].ReleasedAt = time.Time{}
+		}},
+		{"release time without a cause", func(st *holdout.State) {
+			st.Runs["run-released"].Attempts[1].Released = ""
+		}},
+		{"release with an outcome", func(st *holdout.State) {
+			st.Runs["run-released"].Attempts[1].Outcome = &holdout.Outcome{Passed: true}
+		}},
+		{"release with an abandonment", func(st *holdout.State) { st.Runs["run-released"].Attempts[1].Abandoned = true }},
+		{"pins release on an opened attempt", func(st *holdout.State) {
+			st.Runs["run-released"].Attempts[1].Released = holdout.ReleasePins
+		}},
+		{"release fenced while unopened", func(st *holdout.State) {
+			a := &st.Runs["run-released"].Attempts[0]
+			a.Released = holdout.ReleaseFenced
+		}},
+		{"nanosecond release time", func(st *holdout.State) {
+			st.Runs["run-released"].Attempts[2].ReleasedAt = time.Date(2026, 1, 1, 0, 0, 0, 1, time.UTC)
 		}},
 		{"symptoms on a pass", func(st *holdout.State) {
 			st.Runs["run-pass"].Attempts[0].Outcome.Symptoms = map[string]holdout.Symptom{sc1: holdout.SymptomError}

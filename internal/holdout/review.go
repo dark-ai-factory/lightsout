@@ -167,7 +167,7 @@ func freezeGate(st *State, parent *RevisionRecord, b Bundle) error {
 
 // abandonedOrBlocked applies the report deadline to the parent's opened attempts. An opened attempt with no outcome
 // whose deadline has not passed could still record a failure, so it blocks the approval of a successor (blocked).
-// One past its deadline is abandoned: it no longer blocks, and the first call that observes it appends an
+// A released attempt can no longer record, so it never blocks (INT-9, P6). One past its deadline is abandoned: it no longer blocks, and the first call that observes it appends an
 // "abandoned" audit entry and marks it, so the abandonment is on record. Fencing is not an unblock mechanism, since
 // a fenced attempt may still report a failure until its own deadline.
 func (s *Store) abandonedOrBlocked(w Workload, buf *auditBuf, st *State, parent *RevisionRecord) (blocked bool) {
@@ -179,7 +179,7 @@ func (s *Store) abandonedOrBlocked(w Workload, buf *auditBuf, st *State, parent 
 		}
 		for i := range run.Attempts {
 			at := &run.Attempts[i]
-			if !at.Opened || at.Outcome != nil || at.Abandoned {
+			if !at.Opened || at.Outcome != nil || at.Abandoned || at.Released != "" {
 				continue
 			}
 			if now.Before(at.ReportBy) {

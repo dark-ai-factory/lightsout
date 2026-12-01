@@ -334,12 +334,14 @@ func loadAttempts(ctx context.Context, q queryer, st *holdout.State, repo string
 SELECT a.run_id, a.number, a.assignment, a.expires_at,
        d.run_id IS NOT NULL, d.session, d.report_by,
        b.run_id IS NOT NULL,
-       o.run_id IS NOT NULL, o.passed, o.failed_scenarios
+       o.run_id IS NOT NULL, o.passed, o.failed_scenarios,
+       l.cause, l.released_at
 FROM holdout_attempts a
 JOIN holdout_runs r ON r.run_id = a.run_id
 LEFT JOIN holdout_redemptions d ON d.run_id = a.run_id AND d.number = a.number
 LEFT JOIN holdout_abandonments b ON b.run_id = a.run_id AND b.number = a.number
 LEFT JOIN holdout_outcomes o ON o.run_id = a.run_id AND o.number = a.number
+LEFT JOIN holdout_releases l ON l.run_id = a.run_id AND l.number = a.number
 WHERE r.repo = $1 AND r.issue = $2
 ORDER BY a.run_id, a.number`, repo, issue)
 	if err != nil {
@@ -354,8 +356,10 @@ ORDER BY a.run_id, a.number`, repo, issue)
 		var hasOutcome bool
 		var passed *bool
 		var failed []string
+		var cause *string
+		var releasedAt *time.Time
 		if err = rows.Scan(&runID, &at.Number, &at.Assignment, &at.ExpiresAt, &at.Opened, &session, &reportBy,
-			&at.Abandoned, &hasOutcome, &passed, &failed); err != nil {
+			&at.Abandoned, &hasOutcome, &passed, &failed, &cause, &releasedAt); err != nil {
 			return holdoutErr("holdout scan attempt", err)
 		}
 		run := st.Runs[runID]
@@ -365,6 +369,9 @@ ORDER BY a.run_id, a.number`, repo, issue)
 		at.ExpiresAt, at.ReportBy = at.ExpiresAt.UTC(), readTime(reportBy)
 		if session != nil {
 			at.Session = *session
+		}
+		if cause != nil {
+			at.Released, at.ReleasedAt = holdout.ReleaseCause(*cause), readTime(releasedAt)
 		}
 		if hasOutcome {
 			at.Outcome = &holdout.Outcome{Passed: passed != nil && *passed, FailedScenarios: failed}
@@ -520,7 +527,7 @@ SELECT $1, $2, $3, COALESCE(MAX(seq), 0) + 1, $4::text, $5::text, $6::text[], $7
 	}
 }
 
-// runs writes new runs, then their new attempts, then the redemptions, abandonments and outcomes that appeared, so
+// runs writes new runs, then their new attempts, then the redemptions, abandonments, outcomes and releases that appeared, so
 // each table's foreign key finds its parent.
 func (w *diffWriter) runs(ctx context.Context, before, st *holdout.State) {
 	ids := slices.Sorted(maps.Keys(st.Runs))
@@ -573,6 +580,15 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 			},
 			func(id string, a *holdout.AttemptState) []any {
 				return []any{id, a.Number, a.Outcome.Passed, nonNil(slices.Clone(a.Outcome.FailedScenarios))}
+			},
+		},
+		{
+			`INSERT INTO holdout_releases (run_id, number, cause, released_at) VALUES ($1, $2, $3, $4)`,
+			func(cur, old *holdout.AttemptState) bool {
+				return cur.Released != "" && (old == nil || old.Released == "")
+			},
+			func(id string, a *holdout.AttemptState) []any {
+				return []any{id, a.Number, string(a.Released), a.ReleasedAt.UTC()}
 			},
 		},
 	}

@@ -166,6 +166,9 @@ type running struct{}
 
 func (running) HaltedNow(context.Context) (bool, error) { return false, nil }
 
+// StateNow implements acceptance.HaltState: never halted, and the revision never moves.
+func (running) StateNow(context.Context) (bool, string, error) { return false, "rev-0", nil }
+
 func (running) HaltedShared(context.Context, store.SharedReader) (bool, error) { return false, nil }
 
 type staticRepos []string
@@ -514,11 +517,16 @@ func (r *leakRig) wantBadReportRecordsNothing(report acceptance.Report) {
 	if (errBefore == nil) != (errAfter == nil) || (errBefore != nil && errBefore.Error() != errAfter.Error()) {
 		t.Errorf("run result error was %v, is now %v", errBefore, errAfter)
 	}
-	// Opening the attempt is not an outcome: it marks the attempt opened and sets its report deadline.
+	// Opening the attempt and releasing it as unavailable are not outcomes: they mark the attempt opened, set its report
+	// deadline and end it early (WI-24ca), with a public cause.
+	if a := resAfter.Attempts; len(a) != 1 || a[0].Released != holdout.ReleaseUnavailable {
+		t.Errorf("attempts after a bad report = %+v, want one released unavailable", a)
+	}
 	for _, res := range []*holdout.RunResult{&resBefore, &resAfter} {
 		res.Attempts = slices.Clone(res.Attempts)
 		for i := range res.Attempts {
 			res.Attempts[i].Opened, res.Attempts[i].ReportBy = false, time.Time{}
+			res.Attempts[i].Released, res.Attempts[i].ReleasedAt = "", time.Time{}
 		}
 	}
 	if d := cmp.Diff(resBefore, resAfter); d != "" {

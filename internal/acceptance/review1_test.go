@@ -24,6 +24,18 @@ import (
 // attemptJobs are the jobs dispatched for one attempt.
 func (r *rig) attemptJobs(attempt int) int {
 	n := 0
+	jobs := r.disp.unique() // an unopened attempt is sent again on every pass: count distinct (run, attempt) pairs
+	for i := range jobs {
+		if jobs[i].Attempt == attempt {
+			n++
+		}
+	}
+	return n
+}
+
+// attemptCalls is how many times the dispatcher was called for the attempt, repeats included.
+func (r *rig) attemptCalls(attempt int) int {
+	n := 0
 	jobs := r.disp.all()
 	for i := range jobs {
 		if jobs[i].Attempt == attempt {
@@ -76,14 +88,14 @@ func TestAcceptance_RetryDispatchFailureResumes(t *testing.T) { // PIP-15, P6
 	if v := r.row(); v.Current.Attempt != 1 {
 		t.Fatalf("the failed pass recorded attempt %d", v.Current.Attempt)
 	}
-	failed := r.attemptJobs(2)
+	failed := r.attemptCalls(2)
 	r.disp.err = nil
 	r.mustReread()
 	v := r.wantState("retrying")
 	if v.Current.Attempt != 2 || !v.Current.Dispatched {
 		t.Fatalf("run = %+v", v.Current)
 	}
-	if got := r.attemptJobs(2); got <= failed {
+	if got := r.attemptCalls(2); got <= failed {
 		t.Errorf("no attempt-2 job was dispatched after the failure (%d before, %d now)", failed, got)
 	}
 	if n := r.auditBasis("runner-retry"); n != 1 {
@@ -489,7 +501,7 @@ func (r *rig) snap() snap {
 	r.t.Helper()
 	s := snap{
 		comments: r.fg.comments.Load(), adds: r.fg.adds.Load(), removes: r.fg.removes.Load(), grants: r.hc.grants.Load(),
-		settles: r.hc.settles.Load(), jobs: int64(len(r.disp.all())), pages: int64(len(r.pager.all())), repairs: int64(len(r.repairs.all())),
+		settles: r.hc.settles.Load(), jobs: int64(len(r.disp.unique())), pages: int64(len(r.pager.all())), repairs: int64(len(r.repairs.all())),
 	}
 	if raw, ok := r.rowRaw("f:" + r.issue.NodeID); ok {
 		s.row = string(raw.Payload)
@@ -594,10 +606,15 @@ func haltPageCases() []haltCase {
 				r.clock.Advance(61 * time.Minute)
 				r.mustReread()
 				job := r.disp.all()[len(r.disp.all())-1]
-				if _, err := r.ho.Open(r.t.Context(), holdout.Credential("runner:"+job.Assignment), job.RunID, job.Attempt); err != nil {
+				cred := holdout.Credential("runner:" + job.Assignment)
+				if _, err := r.ho.Open(r.t.Context(), cred, job.RunID, job.Attempt); err != nil {
 					r.t.Fatal(err)
 				}
-				r.clock.Advance(31 * time.Minute)
+				// The runner could not report: it releases the third attempt. (An attempt that merely timed out during
+				// the halt would be credited to it and not charged, so it would not page.)
+				if err := r.ho.ReleaseAttempt(r.t.Context(), cred, job.RunID, job.Attempt, holdout.ReleaseUnavailable); err != nil {
+					r.t.Fatal(err)
+				}
 			},
 			want: func(t *testing.T, r *rig, _ snap) {
 				t.Helper()

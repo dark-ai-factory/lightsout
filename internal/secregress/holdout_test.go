@@ -231,7 +231,7 @@ func wantDenialEntry(t *testing.T, st store.Store, before int, op string, role h
 	}
 }
 
-// wantDenied checks that the credential is refused the suite's private read, its status and the run's grant, that each
+// wantDenied checks that the credential is refused the suite's private read, its status, the run's grant and the release of an attempt, that each
 // refusal is a bare ErrDenied with no private text, and that each leaves one entry in the denial chain: the denied
 // decision of the right operation by the credential's own principal, with the right reason.
 func wantDenied(t *testing.T, hs *holdout.Store, st store.Store, cred holdout.Credential, suite holdout.SuiteID, rev holdout.Revision) {
@@ -249,6 +249,9 @@ func wantDenied(t *testing.T, hs *holdout.Store, st store.Store, cred holdout.Cr
 		{"status", shape.status, func() error { _, err := hs.Status(t.Context(), cred, suite); return err }},
 		{"open", shape.open, func() error { _, err := hs.Open(t.Context(), cred, "run-1", 1); return err }},
 		{"open-pinned", shape.open, func() error { _, err := hs.OpenPinned(t.Context(), cred, "run-1", 1, holdout.JobPins{}); return err }},
+		{"release-attempt", shape.open, func() error {
+			return hs.ReleaseAttempt(t.Context(), cred, "run-1", 1, holdout.ReleaseFenced) // PIP-15, SEC-10
+		}},
 	}
 	for _, c := range calls {
 		before := denialCount(t, st)

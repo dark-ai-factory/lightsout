@@ -92,6 +92,7 @@ const (
 	attrRole     = "role"
 	attrSession  = "session"
 	attrRevision = "revision"
+	attrCause    = "cause"
 	attrRunID    = "run_id"
 	attrAttempt  = "attempt"
 )

@@ -65,17 +65,20 @@ func TestScheduler_NotAdmittedBeforeNextAttempt(t *testing.T) { // P6
 
 func TestScheduler_DriverUnavailablePagesWithoutCharging(t *testing.T) { // PIP-15, P6
 	t.Parallel()
-	// This pins current behavior: an infrastructure failure holds the attempt until its report deadline and counts
-	// toward MaxAttempts, and the owner is paged as runner-unavailable with no repair charged. WI-24ca and WI-24eba
-	// are the planned exits (a release that does not wait for ReportBy, and a cause-aware block).
+	// An infrastructure failure releases the attempt as `unavailable` and wakes the scheduler. It counts toward
+	// MaxAttempts, but the next attempt waits an exponential backoff from the release, and the owner is paged as
+	// runner-unavailable with no repair charged, long before the first report deadline. WI-24ca is done here; WI-24eba is
+	// still the exit (a cause-aware block).
 	r := newRig(t)
 	r.startedRun()
+	start := r.now()
 	d := funcDriver(func(context.Context, acceptance.DriverInput, *holdout.Reader) (acceptance.Report, error) {
 		return acceptance.Report{}, acceptance.ErrDriverUnavailable
 	})
 	rn := r.runnerFor(d, r.ho, acceptance.StoreWaker{Store: r.st, Forge: forgeName}, running{}, 0)
+	backoff := acceptance.DefaultRetryBackoff
 	for attempt := 1; attempt <= 3; attempt++ {
-		jobs := r.disp.all()
+		jobs := r.disp.unique()
 		job := jobs[len(jobs)-1]
 		if job.Attempt != attempt {
 			t.Fatalf("latest job is attempt %d, want %d", job.Attempt, attempt)
@@ -83,8 +86,28 @@ func TestScheduler_DriverUnavailablePagesWithoutCharging(t *testing.T) { // PIP-
 		if err := rn.Run(t.Context(), job); !errors.Is(err, acceptance.ErrDriverUnavailable) {
 			t.Fatalf("attempt %d: %v", attempt, err)
 		}
-		r.clock.Advance(31 * time.Minute)
+		if a := r.attempts(); a[attempt-1].Released != holdout.ReleaseUnavailable {
+			t.Fatalf("attempt %d = %+v, want released unavailable", attempt, a[attempt-1])
+		}
+		r.mustReread() // the wake
+		if attempt == 3 {
+			break
+		}
+		// The next attempt waits ReleasedAt + backoff, doubled for each charged attempt.
+		until := r.now().Add(backoff << (attempt - 1))
+		if after, ok := r.openAfter(r.issue.Number); !ok || !after.Equal(until) {
+			t.Fatalf("attempt %d: next look %v (%v), want %v", attempt, after, ok, until)
+		}
+		r.clock.Advance(until.Sub(r.now()) - time.Second)
 		r.mustReread()
+		if n := r.hc.grants.Load(); n != int64(attempt) {
+			t.Fatalf("a grant was issued %v before the backoff ended: %d grants", time.Second, n)
+		}
+		r.clock.Advance(time.Second)
+		r.mustReread()
+		if n := r.hc.grants.Load(); n != int64(attempt)+1 {
+			t.Fatalf("%d grants after the backoff, want %d", n, attempt+1)
+		}
 	}
 	v := r.wantState("blocked")
 	if v.WaitReason != "runner-unavailable" || v.Repairs != 0 {
@@ -95,5 +118,9 @@ func TestScheduler_DriverUnavailablePagesWithoutCharging(t *testing.T) { // PIP-
 	}
 	if len(r.repairs.all()) != 0 {
 		t.Errorf("%d repairs requested", len(r.repairs.all()))
+	}
+	bound := backoff*(1<<(r.cfg.MaxAttempts-1)-1) + time.Duration(r.cfg.MaxAttempts)*r.cfg.PollEvery
+	if d := r.now().Sub(start); d > bound || d >= 30*time.Minute {
+		t.Errorf("the page came %v after the start, want at most %v and below the first report deadline", d, bound)
 	}
 }

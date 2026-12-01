@@ -155,7 +155,8 @@ func (b *Backend) indexes(suite holdout.SuiteID, st *holdout.State) (map[string]
 			return nil, nil, fmt.Errorf("run %q belongs to another suite: %w", id, holdout.ErrConflict)
 		}
 		runs[id] = true
-		for _, at := range run.Attempts {
+		for i := range run.Attempts {
+			at := &run.Attempts[i]
 			k := attemptKey{id, at.Number}
 			if owner, ok := b.assignments[at.Assignment]; ok && owner != k {
 				return nil, nil, fmt.Errorf("assignment is already bound: %w", holdout.ErrConflict)

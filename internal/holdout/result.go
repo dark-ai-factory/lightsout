@@ -20,12 +20,12 @@ type RunResult struct {
 	Scenarios []string // bound public IDs, sorted
 	Attempts  []AttemptResult
 	// Final says the run is decided, from persisted state only: an attempt recorded a failure, or the current attempt
-	// recorded a pass and every other opened attempt has an outcome or is abandoned. A fenced attempt that never
-	// opened never blocks, because Open takes only the current attempt.
+	// recorded a pass and every other opened attempt has an outcome, is abandoned or was released. A fenced attempt
+	// that never opened never blocks, because Open takes only the current attempt.
 	Final bool
 	// Passed is Final with no recorded failure.
 	Passed bool
-	// Settleable says an opened attempt with no outcome that is not abandoned is at or past its ReportBy by the store
+	// Settleable says an opened attempt with no outcome that is not abandoned or released is at or past its ReportBy by the store
 	// clock, so [Store.SettleRun] can make a pass final.
 	Settleable      bool
 	FailedScenarios []string           // sorted union over every recorded failure
@@ -42,6 +42,11 @@ type AttemptResult struct {
 	Abandoned  bool
 	Recorded   bool
 	Passed     bool
+	// Released is why the attempt ended early without an outcome, or "" (PIP-15, P6). A released attempt blocks
+	// nothing: it is never unsettled.
+	Released ReleaseCause
+	// ReleasedAt is the store clock when it was released.
+	ReleasedAt time.Time
 }
 
 // resultOf computes a run's public result from its persisted state and the store clock.
@@ -57,7 +62,7 @@ func (s *Store) resultOf(st *State, run *RunState) RunResult {
 		a := &run.Attempts[i]
 		ar := AttemptResult{
 			Number: a.Number, Assignment: a.Assignment, ExpiresAt: a.ExpiresAt, Opened: a.Opened, ReportBy: a.ReportBy,
-			Abandoned: a.Abandoned, Recorded: a.Outcome != nil,
+			Abandoned: a.Abandoned, Recorded: a.Outcome != nil, Released: a.Released, ReleasedAt: a.ReleasedAt,
 		}
 		switch {
 		case a.Outcome != nil:
@@ -66,7 +71,7 @@ func (s *Store) resultOf(st *State, run *RunState) RunResult {
 				anyFailure = true
 				res.addFailure(a.Outcome, failed)
 			}
-		case a.Opened && !a.Abandoned:
+		case a.Opened && !a.Abandoned && a.Released == "":
 			unsettled = true
 			res.Settleable = res.Settleable || !now.Before(a.ReportBy)
 		}
@@ -133,8 +138,8 @@ func (s *Store) RunResult(ctx context.Context, cred Credential, runID string) (R
 	return out, nil
 }
 
-// SettleRun marks every opened attempt of the run that has no outcome and is at or past its report deadline as
-// abandoned, so a pass can become final (PIP-3). After it, that attempt's RecordOutcome is refused whatever the
+// SettleRun marks every opened attempt of the run that has no outcome, was not released and is at or past its report
+// deadline as abandoned, so a pass can become final (PIP-3). After it, that attempt's RecordOutcome is refused whatever the
 // caller's clock says. It returns the result computed after the change.
 func (s *Store) SettleRun(ctx context.Context, cred Credential, runID string) (RunResult, error) { // PIP-3
 	const op = "settle-run"
@@ -152,7 +157,7 @@ func (s *Store) SettleRun(ctx context.Context, cred Credential, runID string) (R
 		settled := 0
 		for i := range run.Attempts {
 			at := &run.Attempts[i]
-			if !at.Opened || at.Outcome != nil || at.Abandoned || now.Before(at.ReportBy) {
+			if !at.Opened || at.Outcome != nil || at.Abandoned || at.Released != "" || now.Before(at.ReportBy) {
 				continue
 			}
 			attrs := map[string]string{
