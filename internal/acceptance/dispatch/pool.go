@@ -83,9 +83,10 @@ const (
 )
 
 var (
-	_ acceptance.Dispatcher = (*Pool)(nil)
-	_ acceptance.Admission  = (*Pool)(nil)
-	_ halt.Fencer           = (*Pool)(nil)
+	_ acceptance.Dispatcher   = (*Pool)(nil)
+	_ acceptance.Admission    = (*Pool)(nil)
+	_ halt.Fencer             = (*Pool)(nil)
+	_ acceptance.RunnerHealth = (*Pool)(nil)
 )
 
 type jobKey struct {
@@ -108,6 +109,9 @@ type Pool struct {
 	inflight map[jobKey]context.CancelFunc
 	notify   chan struct{}
 	ready    chan struct{}
+	// lastStart is the latest start time (on the pool's clock) of a job whose runner returned nil: it recorded an
+	// outcome (see [Pool.RecordedSince]).
+	lastStart time.Time
 }
 
 // New returns a pool. It does nothing until [Pool.Run].
@@ -237,6 +241,17 @@ func (p *Pool) Dispatch(ctx context.Context, job acceptance.Job) error {
 	return nil
 }
 
+// RecordedSince implements [acceptance.RunnerHealth]: it reports whether a job that started after since ran to a
+// recorded outcome (its runner returned nil). A job that started before since is not evidence, even if it finished
+// later: the runner may have been healthy only for a job already in flight when the outage began. A job that failed,
+// was released unavailable or recorded nothing is not evidence either. The pool's clock must be the clock the holdout
+// store stamps since from (P6).
+func (p *Pool) RecordedSince(_ context.Context, since time.Time) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.lastStart.IsZero() && p.lastStart.After(since), nil
+}
+
 // Fence implements [halt.Fencer]: it cancels every job in flight and drops the queue. It is idempotent and calls
 // nothing outside the pool. A cancelled job records nothing (the runner checks its context after the driver) and
 // releases its attempt as fenced; a job that was only queued is dropped, and the scheduler sends its unopened attempt
@@ -323,8 +338,14 @@ func (p *Pool) runJob(ctx context.Context, job acceptance.Job) {
 		p.d.Logger.WarnContext(ctx, "acceptance_job_dropped", attrs...)
 		return
 	}
+	started := p.d.Clock()
 	err := p.d.Runner.Run(ctx, job)
 	if err == nil {
+		p.mu.Lock()
+		if started.After(p.lastStart) {
+			p.lastStart = started
+		}
+		p.mu.Unlock()
 		return
 	}
 	// Never the error text, and never a retry: the runner released the attempt if it recorded nothing (SEC-11, P6).

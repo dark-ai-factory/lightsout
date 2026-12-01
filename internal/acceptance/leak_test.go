@@ -233,6 +233,19 @@ func TestLeak_OtherPathsPublishNothingPrivate(t *testing.T) { // SEC-11, PIP-15,
 			wantPage(t, r, acceptance.ReasonRunnerUnavailable)
 			wantReceipt(t, r, "No runner reported")
 		}},
+		{"runner unavailable then a healthy lift", 3, 2, func(t *testing.T, r *rig) {
+			t.Helper()
+			r.startedRun()
+			r.killRun()
+			r.wantState("blocked")
+			wantPage(t, r, acceptance.ReasonRunnerUnavailable)
+			r.healthy()
+			r.mustReread() // the lift commits alone
+			r.mustReread() // the note settles
+			r.mustReread() // the lifted receipt and the new run
+			r.wantState("running")
+			wantReceipt(t, r, "The runner block is lifted: a runner recorded a result again")
+		}},
 		{"merged without pass", 3, 1, func(t *testing.T, r *rig) {
 			t.Helper()
 			r.startedRun()

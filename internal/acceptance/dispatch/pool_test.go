@@ -757,3 +757,94 @@ func TestPool_UnreservedDispatchIsStillQueued(t *testing.T) { // P6
 		t.Fatal("the job did not run")
 	}
 }
+
+// setClock is a settable clock.
+type setClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *setClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *setClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+// funcRunner runs fn for every job.
+type funcRunner func(ctx context.Context, j acceptance.Job) error
+
+func (f funcRunner) Run(ctx context.Context, j acceptance.Job) error { return f(ctx, j) }
+
+func TestPool_RecordedSince(t *testing.T) { // P6
+	t.Parallel()
+	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	since := t0.Add(time.Hour)
+	tests := map[string]struct {
+		run  func(c *setClock, entered, release chan struct{}) error
+		want bool
+	}{
+		"a nil runner started after since": {run: func(*setClock, chan struct{}, chan struct{}) error { return nil }, want: true},
+		"a job that started before since": {run: func(c *setClock, entered, release chan struct{}) error {
+			close(entered)
+			<-release
+			c.set(since.Add(time.Minute))
+			return nil
+		}, want: false},
+		"a driver failure":       {run: func(*setClock, chan struct{}, chan struct{}) error { return acceptance.ErrDriver }, want: false},
+		"a released unavailable": {run: func(*setClock, chan struct{}, chan struct{}) error { return acceptance.ErrDriverUnavailable }, want: false},
+		"a joined record error": {run: func(*setClock, chan struct{}, chan struct{}) error {
+			return errors.Join(acceptance.ErrDriverUnavailable, errors.New("record failed"))
+		}, want: false},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			clock := &setClock{t: t0}
+			if tc.want {
+				clock.set(since.Add(time.Minute))
+			}
+			entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			runner := funcRunner(func(_ context.Context, _ acceptance.Job) error {
+				defer close(finished)
+				return tc.run(clock, entered, release)
+			})
+			p, err := dispatch.New(dispatch.Deps{Runner: runner, Halt: &haltFake{}, Logger: slog.New(slog.NewJSONHandler(&syncBuf{}, nil)), Clock: clock.now}, dispatch.Config{Workers: 1, Queue: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- p.Run(ctx) }()
+			<-p.Ready()
+			if got, rerr := p.RecordedSince(ctx, since); rerr != nil || got {
+				t.Fatalf("before any job: RecordedSince = %v, %v; want false", got, rerr)
+			}
+			if derr := p.Dispatch(ctx, job("run-1", 1)); derr != nil {
+				t.Fatal(derr)
+			}
+			if name == "a job that started before since" {
+				<-entered
+				close(release)
+			}
+			<-finished
+			// Run returns after every worker has finished its job, so the start is recorded by then.
+			cancel()
+			if runErr := <-done; runErr != nil {
+				t.Errorf("Run = %v", runErr)
+			}
+			got, err := p.RecordedSince(t.Context(), since)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("RecordedSince = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

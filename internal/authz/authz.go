@@ -74,6 +74,7 @@ const (
 	OpActivateInstall       Operation = "activate-install"       // RUN-1: activates an install config revision
 	OpHalt                  Operation = "halt"                   // SEC-6
 	OpResume                Operation = "resume"                 // SEC-6
+	OpClearRunnerBlock      Operation = "clear-runner-block"     // PIP-15, P6: an installation admin clears a runner-unavailable block
 )
 
 // Role is a role a principal must hold, now, to take part in an operation.
@@ -207,6 +208,7 @@ func operations() map[Operation]opPolicy {
 		OpActivateInstall:       {Role: RolePolicyApprover, ScopeKind: ScopeInstall, Subjects: install},
 		OpHalt:                  {Role: RoleAdmin, ScopeKind: ScopeInstall, Subjects: install},
 		OpResume:                {Role: RoleAdmin, ScopeKind: ScopeInstall, Subjects: install},
+		OpClearRunnerBlock:      {Role: RoleAdmin, ScopeKind: ScopeRepo, Subjects: issue},
 	}
 }
 

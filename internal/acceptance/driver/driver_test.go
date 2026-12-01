@@ -1963,3 +1963,80 @@ func mustContainAll(t *testing.T, logs string, lines ...string) {
 		}
 	}
 }
+
+func TestLayered_PlatformDownIsUnavailable(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	unavailable := func(t *testing.T, r *rig, rep acceptance.Report, err error) {
+		t.Helper()
+		if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+			t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+		}
+		logs := r.logs.String()
+		if !strings.Contains(logs, "acceptance_driver_platform_down") || strings.Contains(logs, "acceptance_driver_deadline_overrun") {
+			t.Errorf("logs = %s, want the platform-down log and no overrun", logs)
+		}
+	}
+	timedOut := []acceptance.ScenarioReport{
+		{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Passed: true}, {ScenarioID: "s2", Symptom: holdout.SymptomTimeout},
+	}
+	lateKept := func(t *testing.T, r *rig, rep acceptance.Report, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("error = %v, want nil", err)
+		}
+		if diff := cmp.Diff(timedOut, rep.Scenarios); diff != "" {
+			t.Errorf("report (-want +got):\n%s", diff)
+		}
+		if logs := r.logs.String(); strings.Contains(logs, "acceptance_driver_platform_down") || !strings.Contains(logs, "acceptance_driver_deadline_overrun") {
+			t.Errorf("logs = %s, want today's late handling", logs)
+		}
+	}
+	tests := []struct {
+		name  string
+		late  bool
+		rerr  error
+		check func(t *testing.T, r *rig, rep acceptance.Report, err error)
+	}{
+		{"before the deadline", false, driver.ErrPlatformDown, unavailable},
+		{"after the deadline", true, driver.ErrPlatformDown, unavailable},
+		{"after the deadline, wrapped", true, fmt.Errorf("probe: %w", driver.ErrPlatformDown), unavailable},
+		{"after the deadline wrapping context.Canceled", true, errors.Join(driver.ErrPlatformDown, context.Canceled), lateKept},
+		{"after the deadline wrapping the report deadline", true, errors.Join(driver.ErrPlatformDown, acceptance.ErrReportDeadline), lateKept},
+		{"before the deadline wrapping a foreign deadline", false, errors.Join(driver.ErrPlatformDown, context.DeadlineExceeded), func(t *testing.T, r *rig, rep acceptance.Report, err error) {
+			t.Helper()
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 || strings.Contains(r.logs.String(), "acceptance_driver_platform_down") {
+				t.Errorf("report = %+v, error = %v, logs = %s; want today's executor-failed handling", rep, err, r.logs.String())
+			}
+		}},
+		{"before the deadline wrapping ErrCandidateDown", false, errors.Join(driver.ErrPlatformDown, driver.ErrCandidateDown), func(t *testing.T, _ *rig, rep acceptance.Report, err error) {
+			t.Helper()
+			want := []acceptance.ScenarioReport{
+				{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Passed: true}, {ScenarioID: "s2", Symptom: holdout.SymptomUnavailable},
+			}
+			if err != nil {
+				t.Fatalf("error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+				t.Errorf("report (-want +got):\n%s", diff)
+			}
+		}},
+		{"after the deadline, a plain ErrCandidateDown", true, driver.ErrCandidateDown, lateKept},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var r *rig
+			var rep acceptance.Report
+			var err error
+			if tc.late {
+				r, rep, err = deadlineInLastLayer(t, true, nil, tc.rerr, false)
+			} else {
+				r = newRig(t)
+				exs := allPass()
+				exs[layerB] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) { return nil, tc.rerr }
+				rep, err = r.runCtx(t.Context(), r.driver(exs))
+			}
+			tc.check(t, r, rep, err)
+		})
+	}
+}

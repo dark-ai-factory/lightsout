@@ -42,6 +42,11 @@ import (
 // return it.
 var ErrCandidateDown = errors.New("driver: the candidate is not serving")
 
+// ErrPlatformDown says the executor's own platform (not the candidate) stopped answering. An [Executor] returns it,
+// wrapped or joined, so the driver releases the attempt unavailable instead of charging the candidate with a timeout
+// (PIP-15, P6). It never overrides [ErrCandidateDown], a cancelled context or the report deadline.
+var ErrPlatformDown = errors.New("driver: the test platform is down")
+
 // Spec is what an environment is provisioned from. It is public only, and nothing private may ever be added to it
 // (AGT-2): the environment runs the candidate, which the coder's code controls.
 type Spec struct {
@@ -98,7 +103,12 @@ type ExecInput struct {
 
 // Executor runs the bindings of one layer. It runs outside the environment. It bounds each scenario itself and reports
 // "timeout" or "candidate-unavailable" as per-scenario symptoms. It returns [ErrCandidateDown] when the candidate stops
-// serving altogether, and any other error only for its own infrastructure. It must honor ctx, which the runner bounds
+// serving altogether, and any other error only for its own infrastructure. It returns [ErrPlatformDown] only when its
+// own platform stopped answering and a liveness check found positive evidence of that about the platform outside the
+// candidate's environment. The check runs on a context detached from the run ctx (context.WithoutCancel, with its own
+// bound inside [Budget.ExecutorGrace]), so the run's deadline cannot cut it short. A probe timeout or a transport error
+// is not evidence: an executor that cannot tell returns its plain error, or reports the scenarios as "timeout". The
+// driver releases the attempt unavailable on it, before or after the report deadline (PIP-15, P6). It must honor ctx, which the runner bounds
 // by the report deadline. It must enforce in.Bound, the layer's [Deps.Bounds] entry: at most Parallelism scenarios at
 // once (zero means 1), each within ScenarioTimeout. The driver sizes the suite fit from those bounds, so an executor
 // that exceeds them moves the verdict. Once ctx ends it must return within [Budget.ExecutorGrace], and it may return the reports in hand together with ctx.Err(): the halt read and
@@ -367,6 +377,10 @@ func (l *Layered) runLayers(ctx context.Context, in acceptance.DriverInput, rd *
 			tainted = deadlineMayHaveCut(reports, rerr)
 		}
 		switch {
+		case platformDown(rerr):
+			// Nothing is recorded: the platform failed, not the candidate, so no timeout is charged to the coder.
+			l.d.Logger.ErrorContext(ctx, "acceptance_driver_platform_down")
+			return acceptance.Report{}, fmt.Errorf("the test platform is down: %w", acceptance.ErrDriverUnavailable)
 		case rerr != nil && late:
 			// The partial reports in hand stay, whatever the error (a "down" after the deadline proves nothing about
 			// the candidate); the layer check below still applies to them.
@@ -409,6 +423,14 @@ func (l *Layered) runLayers(ctx context.Context, in acceptance.DriverInput, rd *
 		}
 	}
 	return out, nil
+}
+
+// platformDown says an executor's error is positive evidence that its platform is down, with nothing that outranks it:
+// the candidate being down, a fence or shutdown (context.Canceled), a foreign deadline or the report deadline each keep
+// today's handling (PIP-15, P6).
+func platformDown(err error) bool {
+	return errors.Is(err, ErrPlatformDown) && !errors.Is(err, ErrCandidateDown) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, acceptance.ErrReportDeadline)
 }
 
 // worstCase is the longest the present layers can take under their bounds: per layer, ceil(scenarios/parallelism)

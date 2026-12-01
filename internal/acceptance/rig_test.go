@@ -286,6 +286,36 @@ func (f *fakePager) all() []acceptance.Page {
 	return slices.Clone(f.pages)
 }
 
+// fakeHealth is the scheduler's runner-health evidence: the start time of the last job that recorded, set by a test.
+type fakeHealth struct {
+	mu   sync.Mutex
+	last time.Time
+	err  error
+}
+
+// set says a runner recorded a result for a job that started at t.
+func (h *fakeHealth) set(t time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.last = t
+}
+
+// fail makes every read return err (nil restores it).
+func (h *fakeHealth) fail(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.err = err
+}
+
+func (h *fakeHealth) RecordedSince(_ context.Context, since time.Time) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.err != nil {
+		return false, h.err
+	}
+	return h.last.After(since), nil
+}
+
 // fakeAdmission admits until a test makes it refuse.
 type fakeAdmission struct {
 	refuse   atomic.Bool
@@ -589,6 +619,7 @@ type rig struct {
 	pager   *fakePager
 	halt    *fakeHalt
 	admit   *fakeAdmission
+	health  *fakeHealth
 	driver  *fakeDriver
 	svc     *acceptance.Service
 	runner  *acceptance.Runner
@@ -665,6 +696,7 @@ func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance
 	r.repairs = &fakeRepairs{}
 	r.pager = &fakePager{}
 	r.admit = &fakeAdmission{}
+	r.health = &fakeHealth{}
 	r.driver = &fakeDriver{}
 	log := slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
@@ -677,7 +709,7 @@ func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance
 	}
 	deps := acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: r.plans, Intents: r.intents, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
-		Dispatcher: r.disp, Admission: r.admit, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(r.repo)}, Clock: now, Logger: log,
+		Dispatcher: r.disp, Admission: r.admit, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, RunnerHealth: r.health, Repos: staticRepos{string(r.repo)}, Clock: now, Logger: log,
 	}
 	if mut != nil {
 		mut(&deps)
@@ -918,6 +950,21 @@ type rowView struct {
 		} `json:"results"`
 	} `json:"current"`
 	History []json.RawMessage `json:"history"`
+	// RunnerBlock, RunnerLifts and Lifted are the runner-block fields (PIP-15, P6).
+	RunnerBlock *struct {
+		RunID   string `json:"run_id"`
+		Attempt int    `json:"attempt"`
+		At      string `json:"at"`
+		Repairs int    `json:"repairs"`
+	} `json:"runner_block"`
+	RunnerLifts int `json:"runner_lifts"`
+	Lifted      *struct {
+		Kind      string `json:"kind"`
+		BlockRun  string `json:"block_run"`
+		Attempted int    `json:"attempted"`
+		Repairs   int    `json:"repairs"`
+		Limit     int    `json:"limit"`
+	} `json:"lifted"`
 }
 
 func (r *rig) rowRaw(id string) (store.Row, bool) {

@@ -116,6 +116,11 @@ const (
 	ReasonAdmissionWedged   = "acceptance-admission-wedged"
 )
 
+// PageDetailAllTimeouts is the [Page.Detail] of a repair-cap page whose every failed scenario, in every run that
+// counted toward the cap, was a timeout: a stalled test platform looks like that from the candidate's side, so the
+// owner should look at the runners before approving the feature again (PIP-15, P6).
+const PageDetailAllTimeouts = "every-failure-a-timeout"
+
 // Page asks the owner's attention (WI-20b). It holds public data only.
 type Page struct {
 	Key     string
@@ -124,6 +129,8 @@ type Page struct {
 	Feature string
 	Reason  string
 	RunRef  string
+	// Detail is a fixed public code that refines Reason, or "". It is never text from a run.
+	Detail string
 }
 
 // Qualification is whether a feature may be enabled, from what Acceptance recorded (PIP-3).

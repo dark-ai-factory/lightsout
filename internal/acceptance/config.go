@@ -26,6 +26,10 @@ const (
 	DefaultRetryBackoff = time.Minute
 	// DefaultAdmissionWait is how long a dead run's next attempt may wait for admission before the owner is paged.
 	DefaultAdmissionWait = 2 * time.Hour
+	// DefaultRunnerRecheck is how often a runner-unavailable block with automatic lifts left looks for evidence.
+	DefaultRunnerRecheck = 5 * time.Minute
+	// DefaultMaxRunnerLifts is how many times a runner-unavailable block lifts by itself per incident.
+	DefaultMaxRunnerLifts = 2
 )
 
 // Config configures a [Service].
@@ -57,6 +61,13 @@ type Config struct {
 	// must exceed MaxRunDuration + TeardownTimeout + RecordMargin, with headroom for queue depth (WI-24b sets it).
 	// Zero means the default 2h.
 	AdmissionWait time.Duration
+	// RunnerRecheck is how often a runner-unavailable block with automatic lifts left looks for evidence that a runner
+	// records a result again. Default 5m.
+	RunnerRecheck time.Duration
+	// MaxRunnerLifts is how many times a runner-unavailable block lifts by itself before only an operator (or a
+	// transfer) gets the feature out. The count resets on an operator clear, a finalized run of the feature or a
+	// transfer. Zero means the default 2; a negative value is an error.
+	MaxRunnerLifts int
 }
 
 // Deps are the scheduler's collaborators. All are required.
@@ -74,7 +85,9 @@ type Deps struct {
 	Repairs     Repairs
 	Pager       Pager
 	Halt        HaltState
-	Repos       RepoSource
+	// RunnerHealth says whether a runner recorded a result since a time. A *dispatch.Pool is one.
+	RunnerHealth RunnerHealth
+	Repos        RepoSource
 	// PassObservers are told, in the pass transaction, of each feature that passed for good. They are optional.
 	PassObservers []PassObserver
 	Clock         func() time.Time
@@ -121,6 +134,8 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: nil pager")
 	case d.Halt == nil:
 		return nil, errors.New("acceptance: nil halt")
+	case d.RunnerHealth == nil:
+		return nil, errors.New("acceptance: nil runner health")
 	case d.Repos == nil:
 		return nil, errors.New("acceptance: nil repo source")
 	case d.Clock == nil:
@@ -131,7 +146,7 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: a forge, a factory actor ID and a build version are required")
 	case cfg.Repairs < 1:
 		return nil, errors.New("acceptance: repairs must be at least 1")
-	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0 || cfg.AdmissionWait < 0:
+	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0 || cfg.AdmissionWait < 0 || cfg.RunnerRecheck < 0 || cfg.MaxRunnerLifts < 0:
 		return nil, errors.New("acceptance: negative configuration")
 	}
 	if cfg.MaxAttempts == 0 {
@@ -151,6 +166,12 @@ func New(d Deps, cfg Config) (*Service, error) {
 	}
 	if cfg.AdmissionWait == 0 {
 		cfg.AdmissionWait = DefaultAdmissionWait
+	}
+	if cfg.RunnerRecheck == 0 {
+		cfg.RunnerRecheck = DefaultRunnerRecheck
+	}
+	if cfg.MaxRunnerLifts == 0 {
+		cfg.MaxRunnerLifts = DefaultMaxRunnerLifts
 	}
 	return &Service{d: d, cfg: cfg}, nil
 }

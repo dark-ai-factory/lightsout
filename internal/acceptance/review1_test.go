@@ -422,7 +422,7 @@ func TestAcceptance_PollContinuesPastFailingRepository(t *testing.T) { // PIP-3
 	}
 	svc, err := acceptance.New(acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: r.plans, Intents: r.intents, Merges: r.merges, Holdouts: r.hc, Credentials: r.creds, Candidates: r.cands,
-		Dispatcher: r.disp, Admission: r.admit, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, Repos: staticRepos{string(bad), string(r.repo)},
+		Dispatcher: r.disp, Admission: r.admit, Repairs: r.repairs, Pager: r.pager, Halt: r.halt, RunnerHealth: r.health, Repos: staticRepos{string(bad), string(r.repo)},
 		Clock: r.now, Logger: slog.New(slog.DiscardHandler),
 	}, r.cfg)
 	if err != nil {

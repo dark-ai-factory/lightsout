@@ -6,6 +6,7 @@ package acceptance
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
@@ -150,6 +151,15 @@ type Forge interface {
 	CreateComment(ctx context.Context, repo forge.RepoID, issue int, body string) (forge.Comment, error)
 	AddLabels(ctx context.Context, repo forge.RepoID, number int, labels ...string) error
 	RemoveLabel(ctx context.Context, repo forge.RepoID, number int, label string) error
+}
+
+// RunnerHealth is the scheduler's evidence that the runner works again after a runner-unavailable block (PIP-15, P6).
+// RecordedSince says whether a job that started after since ran to a recorded outcome: a job that started before since
+// is not evidence, even if it finished later. A *dispatch.Pool is one. Its clock must be the same source as the holdout
+// store's, because since is a holdout ReleasedAt, ReportBy or ExpiresAt. An error is returned by the scheduler and
+// nothing is written.
+type RunnerHealth interface {
+	RecordedSince(ctx context.Context, since time.Time) (bool, error)
 }
 
 // RepoSource lists the repositories the installation manages. A *loop.StaticScope is one.

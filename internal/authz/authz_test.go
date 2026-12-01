@@ -299,6 +299,7 @@ func TestOperations_Table(t *testing.T) { // SEC-10, SEC-6, INT-3, INT-4, INT-11
 		"activate-install":       {Role: "policy-approver", ScopeKind: "install", Subjects: install},
 		"halt":                   {Role: "admin", ScopeKind: "install", Subjects: install},
 		"resume":                 {Role: "admin", ScopeKind: "install", Subjects: install},
+		"clear-runner-block":     {Role: "admin", ScopeKind: "repo", Subjects: issue},
 	}
 	ops := operations()
 	if diff := cmp.Diff(want, ops); diff != "" {
@@ -395,6 +396,7 @@ func TestAuthorize_GrantRecords(t *testing.T) { // SEC-6, SEC-10, CON-2, CON-7
 	}{
 		"halt":                   {OpHalt, "admin", revA, false, ""},
 		"resume":                 {OpResume, "admin", revB, false, ""},
+		"clear-runner-block":     {OpClearRunnerBlock, "admin", revA, false, ""},
 		"approve-path-exception": {OpApprovePathException, "path-owner", sha1A, true, ""},
 		"activate-contract":      {OpActivateContract, "contract-owner", revA, true, ""},
 		"activate-install":       {OpActivateInstall, "policy-approver", revB, false, ""},
@@ -1479,6 +1481,9 @@ func TestOperations_ListIsComplete(t *testing.T) { // RUN-1
 	}
 	if !slices.Contains(got, OpActivateInstall) {
 		t.Error("Operations() lacks activate-install")
+	}
+	if !slices.Contains(got, OpClearRunnerBlock) {
+		t.Error("Operations() lacks clear-runner-block")
 	}
 }
 

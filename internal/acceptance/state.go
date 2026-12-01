@@ -51,7 +51,18 @@ const (
 	basisFeatureMerge    = "feature-merge"
 	basisSuperseded      = "suite-superseded"
 	basisTransferred     = "transferred"
+	// basisRunnerLifted is the basis of the transition that lifts a runner-unavailable block (PIP-15, P6).
+	basisRunnerLifted = "runner-lifted"
 )
+
+// Kinds of a lift of a runner-unavailable block.
+const (
+	liftRunnerHealthy = "runner-healthy"
+	liftOperatorClear = "operator-clear"
+)
+
+// eventLifted is the event of the receipt a lift posts.
+const eventLifted = "lifted"
 
 // eventTransferred is the event of the receipt a transfer posts at the new place.
 const eventTransferred = "transferred"
@@ -116,6 +127,38 @@ type featureRow struct {
 	// and the next pass posts the receipt from it alone and clears it in the commit that follows, so a retry renders the
 	// same bytes. Rows without it decode as before.
 	Transferred *transferNote `json:"transferred,omitempty"`
+	// RunnerBlock is the snapshot taken when the runner-unavailable block was set: the run, the attempt, when the last
+	// attempt died and the repairs charged then. The automatic lift looks for evidence after At, and the operator's
+	// clear is bound to a digest of it. Rows without it decode as before; a blocked row without it never lifts by
+	// itself (fail closed).
+	RunnerBlock *runnerBlock `json:"runner_block,omitempty"`
+	// RunnerLifts is how many times the block lifted by itself in this incident. A clear, a finalized run of the
+	// feature or a transfer resets it; an intent reset does not.
+	RunnerLifts int `json:"runner_lifts,omitempty"`
+	// Lifted is the frozen note of a lift the lifted receipt has not been posted for yet (see Transferred).
+	Lifted *liftNote `json:"lifted,omitempty"`
+}
+
+// runnerBlock is what the feature row remembers of a runner-unavailable block (PIP-15, P6).
+type runnerBlock struct {
+	RunID   string `json:"run_id"`
+	Attempt int    `json:"attempt"`
+	At      string `json:"at"` // RFC3339Nano: when the last attempt died
+	Repairs int    `json:"repairs"`
+}
+
+// liftNote is what the lifted receipt says (PIP-15). It holds fixed codes and counts only. Kind, BlockRun and Attempted
+// are frozen when the lift commits; Repairs and Limit are filled when the note settles, in the first pass after the
+// intent reset has decided, which commits alone. Limit == 0 means not settled yet (safe: New rejects Config.Repairs < 1).
+// A settled note that no longer matches the row or the configuration settles again before the receipt is posted, so the
+// receipt shows the budget the run starts with; the one exception is a receipt already public (posted by a pass that
+// rolled back), which is never rewritten. The receipt is rendered from the settled note alone.
+type liftNote struct {
+	Kind      string `json:"kind"`
+	BlockRun  string `json:"block_run"`
+	Attempted int    `json:"attempted"` // the repairs charged before the block
+	Repairs   int    `json:"repairs"`   // the repairs charged now (the budget the new run starts with); set on settling
+	Limit     int    `json:"limit"`     // the configured budget; set on settling, 0 until then
 }
 
 // transferNote is what the transferred receipt says, frozen when the reset commits (PIP-15).

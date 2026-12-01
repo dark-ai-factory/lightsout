@@ -54,13 +54,15 @@ A re-read, in order:
    the pinned suite revision start again, the current run goes to the history and the feature waits (audit basis
    `intent-changed`). A reset lifts a repair-cap block, because a fresh approval is the decision the cap exists to
    obtain. A runner-unavailable block keeps its state, reason and label while its budget, pinned revision and current
-   run are reset: re-approving does not fix an infrastructure cause (owner decision, #270). A view that runs ahead of the
-   live intent leaves the block, its reason, its budget and its label as they were, and a held block stays on the
-   poll until the live intent confirms (INT-9, SEC-10). Merged-without-pass and merge-ledger-full are checked first and stay
+   run are reset: re-approving does not fix an infrastructure cause (owner decision, #270). The block lifts by the two
+   exits in step 4 (a healthy runner, or an installation admin), never by the reset; the fresh budget is what the run
+   after the lift starts with. A view that runs ahead of the live intent leaves the block, its reason, its budget and its
+   label as they were, and a held block stays on the poll (at `RunnerRecheck` for a runner-unavailable one) until the live
+   intent confirms (INT-9, SEC-10). Merged-without-pass and merge-ledger-full are checked first and stay
    (`TestRepair_CapLiftedByNewIntent`, `TestRepair_IntentResetRunnerUnavailableHeld`).
 4. **Cases.** No run, or a pass at an older plan revision or under a switch key other than the plan's current key, and ready: start (`initial` or `plan-change`). Running or
-   retrying: poll. Repairing and ready: start on either trigger below. Blocked: a runner-unavailable block never starts here, even with no current run and even on a suite correction
-   (`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`); other blocks start only on a suite correction.
+   retrying: poll. Repairing and ready: start on either trigger below. Blocked: a runner-unavailable block never starts a run here, even with no current run and even on a suite correction
+   (`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`): the pass ends in the runner-unavailable exits below, which either hold it or lift it (the lift commits alone and the next pass starts the run); other blocks start only on a suite correction.
    Passed at the current plan revision: a pass is **observed only when it stands, once per run** (below); otherwise
    it stays open on the poll.
 
@@ -101,10 +103,62 @@ is **fixed** in the row when a final result is first read and never revised from
 A **dead attempt** (never opened and past its grant's expiry, or opened with no report past its deadline) gets a new
 attempt (same pins, next assignment) up to `MaxAttempts` (default 3), then the feature is blocked and the owner paged
 (`acceptance-runner-unavailable`).
-The block holds across a renewed intent approval and is lifted only when the runner is healthy again or an operator
-clears it. v1 has neither exit yet (follow-up WI-24eba), so a transfer or a new issue is the way out for now.
-A dead run whose retry cannot be admitted is not blocked; the owner is paged once after `AdmissionWait` (see
-Admission).
+The block holds across a renewed intent approval (owner decision, #270) and has two exits, both built on a snapshot the
+row takes when it blocks (`runner_block`: the run, the attempt, `at` = when the last attempt died, and the repairs
+charged then). A dead run whose retry cannot be admitted is not blocked; the owner is paged once after `AdmissionWait`
+(see Admission).
+
+#### Exits from a runner-unavailable block (PIP-15, P6, SEC-10, NFR-5)
+
+**The runner is healthy again.** `Deps.RunnerHealth` (a `*dispatch.Pool` is one) answers `RecordedSince(at)`: a job that
+**started after** the block and ran to a recorded outcome. A job that started before `at` is not evidence even if it
+finished later, and a job that failed, was released or recorded nothing is not evidence. Every `Config.RunnerRecheck`
+(default 5m) a blocked feature with lifts left looks for it, so the block stays in the open set (it holds a slot) and
+the poll costs one in-memory read. Because the evidence is the pool's, not the feature's, one clear or any new run lets every
+blocked feature lift at its own next recheck: a correlated outage clears as a cascade, with no operator action for the
+rest. The lift also needs the plan ready and the **live intent re-read at exit**: it must not be pending and must equal the
+view's intent (`liveConfirms`), so a view that runs ahead of the live intent holds the block (INT-9, SEC-10). An older
+`intent_revision` in the row does not block it: the intent reset (step 3) runs first in the same pass and resets the budget,
+and the lift then adopts the live revision. A halt defers the pass before anything is written. A health or intent read error
+fails the pass and writes nothing.
+
+**Bounded.** At most `Config.MaxRunnerLifts` (default 2) automatic lifts per incident. The count resets on an operator clear,
+on any finalized run of the feature (`passed` or `failed`: its own run recorded an outcome) and on a transfer; an intent
+reset does not reset it. With none left, the block leaves the open set and an operator's clear or a transfer gets the
+feature out. A row with no `runner_block` snapshot (an older row; fail closed) also leaves the open set, but it has no block
+revision to clear, so only a transfer (or a new issue) gets it out. A row whose snapshot `at` does not parse leaves the open
+set too, and an admin can still clear it.
+
+**The lift commits alone.** It abandons and archives the undecided run, sets state `waiting`, clears the snapshot, and
+freezes a note (`lifted`: kind, the block's run, the repairs charged before the block and the repairs now; the receipt adds
+the configured limit when it is posted). One audit record (basis `runner-lifted`, `lift` `runner-healthy` or `operator-clear`,
+`blocked_run`, `repairs_attempted`, `runner_lifts`; the clear also carries `plan_revision`, `intent_revision`, `repairs`,
+`decision_id` and `grant_seq`) is written, and the pass ends. The next pass that is not held by a pending intent settles the note (the repairs charged
+now and the configured limit) and commits alone, posting nothing and starting no run: the budget shown is the one the run
+starts with, because the intent reset has already decided. If a reset or a changed limit makes the settled note stale
+before the receipt is posted, the next pass settles it again. The pass after posts the **lifted receipt** from the settled
+note alone (fixed text by kind, counts, never a login) and then starts the run (`initial`, sequence number + 1), exactly as
+the `transferred` receipt works. While the view runs ahead of a pending live intent the note stays unsettled and waits. A retry
+posts nothing twice, even after a reset or a configuration change: the receipt shows the budget the run starts with, and the one
+exception is a receipt already made public by a pass that later rolled back, which is never rewritten (the note stays as it is, so the retry renders the same bytes and skips). A refused
+admission after the lift defers the pass with the receipt already posted. The lift sits after the ledger-full, offenders and
+intent-reset checks by position, so a merge without a pass still stays blocked. A lift without a reset keeps the repairs
+charged (`TestRunnerBlock_LiftWithoutResetKeepsRepairs`, `TestRunnerBlock_HealthyLiftAfterResetStartsFreshBudget`).
+
+**An installation admin clears it** (`Clearer`, `/lightsout clear-runner-block <block revision>`, authz operation
+`clear-runner-block`, role admin, scope repo, subject issue). The blocked receipt prints the command with the **block
+revision**: a SHA-256 over the feature node, repository, issue number, run ID and attempt of the snapshot, so a clear
+for an earlier block is stale. Who may use it is decided at execution: the install config is read again (it must be this
+installation's), the principal must be a user whose (forge, ID) is in `admins` (never a login) and the repository one the
+installation manages. The handler reads the issue, the plan and the live intent, and the transaction reads the feature row and
+the ledger again. The clear **stands** only for a feature at this place, blocked as runner-unavailable with a snapshot, with
+no offender, carried offender or ledger overflow, on an open issue whose plan view is a feature here and whose live intent
+confirms the view. When it does not stand, authz is aimed at a revision no block has, so the command is **denied as stale
+and audited**, for an admin and a non-admin alike. The row's own intent revision is not compared: an older one is left for
+the next pass's reset (`TestClear_BeforeResetPass`). A grant writes the lift as a compare-and-swap on the row's version in the
+same transaction as the consume and the audit record, wakes the feature, and has no external effect: the woken pass posts the
+receipt and starts the run. The clear restores the lift allowance (`TestClear_AdminClearsRunnerBlock`, `TestClear_Denials`,
+`TestClear_RacesPassCommitsOnce`, `TestClear_ThroughRouter`). It is not a control verb, so a halted installation fences it.
 
 ### The repair loop, the cap and the INT-9 refund
 
@@ -127,8 +181,15 @@ A repairing feature reruns on one of two triggers, both from rows that Verify wr
   run and revision. The correction's reason is private and is never read. A head change under another intent revision
   is an intent reset instead.
 
-A runner-unavailable block never reruns, even with no current run and even on a suite correction
-(`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`); any other blocked feature reruns only on a suite correction.
+A runner-unavailable block never reruns by itself, even with no current run and even on a suite correction
+(`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`): only its exits (step 4) lift it, and the run after a lift is a new `initial` run, not a rerun; any other blocked feature reruns only on a suite correction.
+
+When the cap is hit and **every failed scenario of every run that counted toward it was a `timeout`**, the page carries
+`Page.Detail` = `every-failure-a-timeout` (`PageDetailAllTimeouts`) and the blocked receipt adds one fixed sentence: every
+failure was a scenario that did not finish in time, so if the test platform stalled, check the runners before the feature is
+approved again. A stalled platform looks exactly like that from the candidate's side. The rule is computed from the failed,
+charged, unrefunded runs of the same intent in the history, whose number must equal the repairs charged (the history is bounded, so a
+short one answers no) plus the run that hit the cap (`TestRepair_CapPageDetailOnlyWhenAllTimeouts`).
 
 ### The intent reset
 
@@ -183,8 +244,18 @@ layer is `ErrBadReport` even after the deadline. A suite whose worst case exceed
 `candidate-unavailable` or `unexpected-error` symptom is returned whatever the budget; an executor's partial reports returned with an error after
 the deadline are kept and checked against their layer; `ErrCandidateDown` after the deadline is treated the same way:
 its reports are kept and checked, and the layer is interrupted; any other too-soon deadline is unavailable. A stalled candidate is thus a repair charged to the coder, bounded by the
-repair cap, and not a page, when the bound suite fits that window; otherwise the attempt is unavailable and logs `acceptance_suite_budget_short`. WI-24eba's stalled-candidate rule is met for the production driver by
+repair cap, and not a page, when the bound suite fits that window; otherwise the attempt is unavailable and logs `acceptance_suite_budget_short`. The stalled-candidate rule is met for the production driver by
 `TestRunnerDriver_StalledCandidate*`.
+
+**A platform that is down (WI-24eba, `platform-stall-charged-as-timeout`).** A platform stall looks like a candidate stall, so
+an executor that has **positive evidence** that its own platform (outside the candidate's environment) stopped answering
+returns `driver.ErrPlatformDown`. The driver then records nothing, logs `acceptance_driver_platform_down` and returns
+`ErrDriverUnavailable`, so the attempt is released unavailable and no timeout is charged, **before or after the report
+deadline**. The check cannot be overridden by the candidate or the deadline: an error that also wraps `ErrCandidateDown`,
+`context.Canceled`, `context.DeadlineExceeded` or `ErrReportDeadline` keeps today's handling. The executor's liveness check
+must run on a context detached from the run's (`context.WithoutCancel`, with its own bound inside `Budget.ExecutorGrace`);
+a probe timeout or a transport error is not evidence (the adapters, WI-24cb, implement this;
+`TestLayered_PlatformDownIsUnavailable`, `TestRunnerDriver_PlatformDownReleasedUnavailable`).
 
 **Run budget (WI-24ci, PIP-15, P6).** `driver.Budget` (`MaxRunDuration` M, `RecordMargin` R, `AdmissionWait` A,
 `ExecutorGrace` G; P is `Deps.ProvisionTimeout`, required and positive; zero R, A and G take `DefaultRecordMargin`, `DefaultAdmissionWait` and
@@ -241,8 +312,8 @@ release (`unavailable` or `pins`) it is the end of the backoff. Once admission h
 `due`, the pass pages the owner once per waited-on attempt (`next` = last attempt + 1; key
 `acceptance-page:admission-wedged:<run>:<next>`, reason `ReasonAdmissionWedged`, `acceptance-admission-wedged`), posts
 one `awaiting-runner` receipt (event `awaiting-runner-<next>`), writes one audit record with basis `admission-wedged`
-and sets the row's wait reason to `awaiting-runner`. It is a page without a block: no attempt was charged, a
-runner-unavailable block has no v1 exit (WI-24eba, #270), and the retry goes ahead as soon as admission succeeds (the
+and sets the row's wait reason to `awaiting-runner`. It is a page without a block: no attempt was charged, the
+runner-unavailable block and its exits (step 4) are not involved (that block follows a dead run's last charged attempt), and the retry goes ahead as soon as admission succeeds (the
 attempt then clears the wait reason). Before the bound the refusal is the plain deferral. A refusal caused by a halt
 never pages, and the halt rule runs before the page; the page is idempotent through the Pager key and the persisted
 `wedge_paged` guard (the attempt already paged), which a close and reopen of the issue does not reset, unlike the wait
@@ -532,7 +603,23 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
 - **The scheduler does not re-prove containment.** It validates the candidate's shape and trusts the `Candidates`
   contract; the Picker proves containment at pick time.
 - **Acceptance check runs** remain with WI-37e.
-- **WI-24b must not wire acceptance into serve until WI-24cb and WI-24eba have landed** (WI-24ca has).
+- **WI-24b must not wire acceptance into serve until WI-24cb has landed** (WI-24ca and WI-24eba have).
+- **WI-24eba (done):** the exits from a runner-unavailable block (#277). Obligations: **WI-24b** (#158) registers
+  `Clearer.IssueVerbs()` with the router, passes the dispatch `Pool` as `Deps.RunnerHealth`, and puts the pool and the holdout
+  store on one clock source (`since` is a holdout `ReleasedAt`, `ReportBy` or `ExpiresAt`); **WI-24cb** (#281) gives the
+  executors a liveness check that runs on a context detached from the run's (`context.WithoutCancel`, with its own bound inside
+  `Budget.ExecutorGrace`) and returns `driver.ErrPlatformDown` only on positive evidence that the platform outside the
+  candidate's environment stopped answering (a probe timeout or a transport error is not evidence), with an adapter test that a
+  stalling candidate does not produce it. **WI-24cb** (#281) also runs the candidate isolated from the runner process, so a candidate crash or hang is reported as
+  failed scenarios (`timeout` or `candidate-unavailable`) and never as a dead attempt, with an adapter test; **WI-20b**'s `Pager` renders `Page.Detail` (the fixed text for every failure a timeout), with a test. Residuals: (1) with no lifts left,
+  only an operator (or a transfer) gets the feature out; a row with no `runner_block` snapshot leaves the open set and only a
+  transfer (or a new issue) gets it out, because it has no block revision to clear (a snapshot whose `at` does not parse can
+  still be cleared by an admin); (2) a blocked feature with lifts left holds an open-set slot (at most 256 per repository) and
+  costs one pool read per `RunnerRecheck`; (3) an attempt that opens and never reports, such as a candidate that crashed or
+  hung the runner, is treated as runner-unavailable, not as a failed run, so it gets at most `MaxAttempts` x
+  (`MaxRunnerLifts`+1) uncharged attempts before only an admin can act; (4) the health evidence is another feature's run, held
+  in process memory (`Pool.lastStart`), so a lone blocked feature, or one blocked across a restart with no later run, lifts
+  only by an admin's clear.
 - **Re-dispatch and the next look (WI-24ca).** Every pass re-sends an unopened current attempt to the dispatcher only
   (never a receipt, an audit record or `Dispatched`), because the pool's queue does not survive a fence, the end of
   `Pool.Run` or a restart. A halted installation, a closed pool or a full queue is a skip, not a failure. An unopened

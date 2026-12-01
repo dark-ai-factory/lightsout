@@ -74,11 +74,11 @@ func TestRender_ReceiptsFitLimit(t *testing.T) { // PIP-15, SEC-1
 		item    string // text that starts each kept item
 	}{
 		{"failed", row.RunID, "failed", renderFailed(row, bigFeedback(), 1, 2), table, 2000, "| `"},
-		{"blocked", row.RunID, "blocked", renderBlocked(row, bigFeedback(), 2), table, 2000, "| `"},
+		{"blocked", row.RunID, "blocked", renderBlocked(row, bigFeedback(), 2, false), table, 2000, "| `"},
 		{"failed worst-case pins", worst.RunID, "failed", renderFailed(worst, bigFeedback(), 1<<62, 1<<62), table, 2000, "| `"},
-		{"blocked worst-case pins", worst.RunID, "blocked", renderBlocked(worst, bigFeedback(), 1<<62), table, 2000, "| `"},
+		{"blocked worst-case pins", worst.RunID, "blocked", renderBlocked(worst, bigFeedback(), 1<<62, true), table, 2000, "| `"},
 		{"failed tight rows worst pins", worst.RunID, "failed", renderFailed(worst, tight, 1<<62, 1<<62), table, 4000, "| `"},
-		{"blocked tight rows worst pins", worst.RunID, "blocked", renderBlocked(worst, tight, 1<<62), table, 4000, "| `"},
+		{"blocked tight rows worst pins", worst.RunID, "blocked", renderBlocked(worst, tight, 1<<62, true), table, 4000, "| `"},
 		{"passed", row.RunID, "passed", renderPassed(&passed), list, 20000, "`s-"},
 		{"passed worst pins", worst.RunID, "passed", renderPassed(&passedWorst), list, 20000, "`s-"},
 		{"wait", "node-1", "wait", renderWait(waitSuiteNotElig, ids, "node-1", "wait-"+waitSuiteNotElig), list, 20000, "`s-"},
@@ -86,7 +86,11 @@ func TestRender_ReceiptsFitLimit(t *testing.T) { // PIP-15, SEC-1
 		{"merged without pass", "node-1", "merged", renderMergedWithoutPass(prs, "node-1", "merged"), list, 9000, "#"},
 		{"merged without pass worst scope", worstScope, strings.Repeat("e", maxEventBytes), renderMergedWithoutPass(prs, worstScope, strings.Repeat("e", maxEventBytes)), list, 9000, "#"},
 		{"running", row.RunID, "running", renderRunning(row, false, "", ""), whole, 0, ""},
-		{"runner gone", row.RunID, "runner-gone", renderRunnerGone(row, 3), whole, 0, ""},
+		{"runner gone", row.RunID, "runner-gone", renderRunnerGone(row, 3, strings.Repeat("a", 64), 2), whole, 0, ""},
+		{"runner gone worst pins", worst.RunID, "runner-gone", renderRunnerGone(worst, 1<<62, strings.Repeat("a", 64), 1<<62), whole, 0, ""},
+		{"runner gone no lifts left", worst.RunID, "runner-gone", renderRunnerGone(worst, 3, strings.Repeat("a", 64), 0), whole, 0, ""},
+		{"lifted by the runner", row.RunID, eventLifted, renderRunnerLifted(liftNote{Kind: liftRunnerHealthy, BlockRun: row.RunID, Attempted: 1 << 62, Repairs: 1 << 62, Limit: 1 << 62}), whole, 0, ""},
+		{"lifted by an operator", row.RunID, eventLifted, renderRunnerLifted(liftNote{Kind: liftOperatorClear, BlockRun: row.RunID, Attempted: 2, Repairs: 0, Limit: 3}), whole, 0, ""},
 		{"awaiting runner", row.RunID, "awaiting-runner", renderAwaitingRunner(row), whole, 0, ""}, // SEC-11
 	}
 	for _, tc := range cases {
@@ -341,6 +345,49 @@ func TestRenderTransferred_HostileOldName(t *testing.T) { // SEC-1, SEC-11, PIP-
 			}
 			if want := prefix + markdown.Code(src, 200); len(place) > len(want) {
 				t.Errorf("place is %d bytes, want at most %d", len(place), len(want))
+			}
+		})
+	}
+}
+
+func TestRender_RunnerBlockAndLift(t *testing.T) { // PIP-15, P6, SEC-11
+	t.Parallel()
+	row := testRunRow()
+	rev := strings.Repeat("a", 64)
+	command := "```\n/lightsout clear-runner-block " + rev + "\n```\n"
+	one, none := renderRunnerGone(row, 3, rev, 1), renderRunnerGone(row, 3, rev, 0)
+	for name, tc := range map[string]struct {
+		got  string
+		want []string
+		not  []string
+	}{
+		"one retry left": {one, []string{"(1 automatic retry left)", "An installation admin can clear the block with:\n\n" + command}, []string{"No automatic retry is left."}},
+		"several left":   {renderRunnerGone(row, 3, rev, 2), []string{"(2 automatic retries left)", command}, nil},
+		"none left":      {none, []string{"No automatic retry is left.", command}, []string{"by itself"}},
+		"healthy lift": {
+			renderRunnerLifted(liftNote{Kind: liftRunnerHealthy, Attempted: 2, Repairs: 0, Limit: 3}),
+			[]string{"a runner recorded a result again", "2 repairs were charged before the block", "the repair budget is 0 of 3 used"},
+			[]string{"admin"},
+		},
+		"operator clear": {
+			renderRunnerLifted(liftNote{Kind: liftOperatorClear, Attempted: 1, Repairs: 1, Limit: 3}),
+			[]string{"an installation admin cleared the block", "1 repair was charged before the block", "the repair budget is 1 of 3 used"},
+			[]string{"recorded a result"},
+		},
+		"timeouts":     {renderBlocked(row, nil, 2, true), []string{"Every failure was a scenario that did not finish in time.", "check the runners"}, nil},
+		"not timeouts": {renderBlocked(row, nil, 2, false), nil, []string{"check the runners"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, w := range tc.want {
+				if !strings.Contains(tc.got, w) {
+					t.Errorf("receipt lacks %q:\n%s", w, tc.got)
+				}
+			}
+			for _, n := range tc.not {
+				if strings.Contains(tc.got, n) {
+					t.Errorf("receipt contains %q:\n%s", n, tc.got)
+				}
 			}
 		})
 	}

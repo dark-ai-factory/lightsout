@@ -508,7 +508,13 @@ func TestRepair_IntentResetViewAheadLeavesRepairing(t *testing.T) { // PIP-15, I
 // withRepair a failure and a repair merge come first, so the budget is spent and the suite revision is pinned.
 func runnerGoneRig(t *testing.T, withRepair bool) *rig {
 	t.Helper()
-	r := newRig(t)
+	return runnerGoneRigWith(t, withRepair, nil)
+}
+
+// runnerGoneRigWith is runnerGoneRig with the scheduler's dependencies edited before it is built.
+func runnerGoneRigWith(t *testing.T, withRepair bool, mut func(*acceptance.Deps)) *rig {
+	t.Helper()
+	r := newRigWith(t, mut)
 	r.startedRun()
 	if withRepair {
 		r.failAndRepair()
@@ -516,21 +522,28 @@ func runnerGoneRig(t *testing.T, withRepair bool) *rig {
 		r.mustReread()
 		r.wantState("running")
 	}
+	r.killRun()
+	if v := r.wantState("blocked"); v.WaitReason != "runner-unavailable" {
+		t.Fatalf("wait reason = %q", v.WaitReason)
+	}
+	return r
+}
+
+// killRun lets every attempt of the running run die with no runner reporting, until the run is blocked as
+// runner-unavailable: two retries, then the last attempt is opened and its report deadline passes.
+func (r *rig) killRun() {
+	r.t.Helper()
 	for range 2 {
 		r.clock.Advance(61 * time.Minute)
 		r.mustReread()
 	}
 	jobs := r.disp.all()
 	last := jobs[len(jobs)-1]
-	if _, err := r.ho.Open(t.Context(), holdout.Credential("runner:"+last.Assignment), last.RunID, 3); err != nil {
-		t.Fatal(err)
+	if _, err := r.ho.Open(r.t.Context(), holdout.Credential("runner:"+last.Assignment), last.RunID, 3); err != nil {
+		r.t.Fatal(err)
 	}
 	r.clock.Advance(31 * time.Minute)
 	r.mustReread()
-	if v := r.wantState("blocked"); v.WaitReason != "runner-unavailable" {
-		t.Fatalf("wait reason = %q", v.WaitReason)
-	}
-	return r
 }
 
 // runnerGoneCorrection is the correction a renewed approval carries when a failure pinned the suite.
@@ -607,8 +620,19 @@ func (r *rig) wantRunnerGoneReset(before runnerGoneSnapshot) {
 	if !found {
 		r.t.Errorf("no intent-changed record from blocked with wait_reason runner-unavailable: %+v", es)
 	}
-	if slices.Contains(r.openSet(), r.issue.Number) {
-		r.t.Errorf("open set = %v, want #%d off the poll", r.openSet(), r.issue.Number)
+	r.wantRunnerGoneOnPoll(r.t)
+}
+
+// wantRunnerGoneOnPoll asserts a runner-unavailable block with automatic lifts left stays in the open set, looked at
+// again after RunnerRecheck (WI-24eba): it holds a slot while it waits for evidence that a runner works again.
+func (r *rig) wantRunnerGoneOnPoll(t *testing.T) {
+	t.Helper()
+	if !slices.Contains(r.openSet(), r.issue.Number) {
+		t.Errorf("open set = %v, want #%d kept on the poll", r.openSet(), r.issue.Number)
+	}
+	after, ok := r.openAfter(r.issue.Number)
+	if want := r.now().Add(acceptance.DefaultRunnerRecheck); !ok || !after.Equal(want) {
+		t.Errorf("open after = %v (ok %v), want %v", after, ok, want)
 	}
 }
 
@@ -652,7 +676,7 @@ func TestRepair_IntentResetRunnerUnavailableHeld(t *testing.T) { // PIP-15, INT-
 				if n := r.auditBasis("intent-changed"); n != 0 {
 					t.Errorf("live %+v: %d intent-changed records, want none", tc.live, n)
 				}
-				r.wantOnPoll(t)
+				r.wantRunnerGoneOnPoll(t)
 				r.intents.set(holdout.IntentState{Approved: "intent-2", ScenarioIDs: []string{"persist", "toggle"}})
 				r.mustReread()
 				r.wantRunnerGoneReset(before)
@@ -872,6 +896,10 @@ func TestRepair_RunnerUnavailableResetThenTransferStarts(t *testing.T) { // PIP-
 	r.mustReread()
 	r.wantRunnerGoneReset(before)
 	node, oldRepo, n := r.issue.NodeID, r.repo, r.issue.Number
+	if v := r.row(); v.RunnerBlock == nil {
+		t.Fatalf("row = %+v, want the block snapshot before the transfer", v)
+	}
+	r.editRow("f:"+node, func(m map[string]any) { m["runner_lifts"] = 1 })
 	jobs := len(r.disp.all())
 	b := r.otherRepo()
 	moved := r.transfer(oldRepo, n, b)
@@ -886,6 +914,8 @@ func TestRepair_RunnerUnavailableResetThenTransferStarts(t *testing.T) { // PIP-
 	}
 	if v := r.row(); v.State == "blocked" || v.WaitReason == "runner-unavailable" {
 		t.Fatalf("row at the new place = %+v, want the block gone", v)
+	} else if v.RunnerBlock != nil || v.RunnerLifts != 0 || v.Lifted != nil {
+		t.Errorf("row at the new place = %+v, want the block snapshot, the lift count and the lift note reset by the transfer", v)
 	}
 	// The new place has its own suite and its own approved intent.
 	r.intents.set(holdout.IntentState{Approved: intentV1, ScenarioIDs: []string{"persist", "toggle"}})
@@ -1114,5 +1144,81 @@ func wantNoText(t *testing.T, r *rig, text string) {
 		if slices.ContainsFunc(f.Expected, func(e string) bool { return strings.Contains(e, text) }) {
 			t.Errorf("the repair request carries the unconfirmed text: %v", f.Expected)
 		}
+	}
+}
+
+// timingOut is a driver step where the named scenarios time out and the rest pass.
+func timingOut(ids ...string) driverStep {
+	var rep acceptance.Report
+	for _, id := range []string{"persist", "toggle"} {
+		if slices.Contains(ids, id) {
+			rep.Scenarios = append(rep.Scenarios, acceptance.ScenarioReport{ScenarioID: id, Symptom: holdout.SymptomTimeout})
+		} else {
+			rep.Scenarios = append(rep.Scenarios, acceptance.ScenarioReport{ScenarioID: id, Passed: true})
+		}
+	}
+	return driverStep{report: rep}
+}
+
+// cappedBy is a feature blocked at the repair cap by three runs that end as the given steps.
+func cappedBy(t *testing.T, steps [3]driverStep, beforeLast func(r *rig)) *rig {
+	t.Helper()
+	r := newRig(t)
+	r.startedRun()
+	r.finishRun(steps[0])
+	r.wantState("repairing")
+	r.repairMerge(103, sha4)
+	r.mustReread()
+	r.wantState("running")
+	r.finishRun(steps[1])
+	r.wantState("repairing")
+	r.repairMerge(104, strings.Repeat("9", 40))
+	r.mustReread()
+	if beforeLast != nil {
+		beforeLast(r)
+	}
+	r.finishRun(steps[2])
+	if v := r.wantState("blocked"); v.WaitReason != "repair-cap" {
+		t.Fatalf("row = %+v", v)
+	}
+	return r
+}
+
+func TestRepair_CapPageDetailOnlyWhenAllTimeouts(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	tests := []struct {
+		name       string
+		steps      [3]driverStep
+		beforeLast func(r *rig)
+		want       string
+	}{
+		{"every failure a timeout", [3]driverStep{timingOut("toggle"), timingOut("toggle", "persist"), timingOut("persist")}, nil, acceptance.PageDetailAllTimeouts},
+		{"a mismatch in the first run", [3]driverStep{failing("toggle"), timingOut("toggle"), timingOut("toggle")}, nil, ""},
+		{"a mismatch in the last run", [3]driverStep{timingOut("toggle"), timingOut("toggle"), failing("toggle")}, nil, ""},
+		{"a mixed run", [3]driverStep{timingOut("toggle"), timingOut("toggle"), {report: acceptance.Report{Scenarios: []acceptance.ScenarioReport{
+			{ScenarioID: "persist", Symptom: holdout.SymptomTimeout}, {ScenarioID: "toggle", Symptom: holdout.SymptomMismatch},
+		}}}}, nil, ""},
+		{"a short history", [3]driverStep{timingOut("toggle"), timingOut("toggle"), timingOut("toggle")}, func(r *rig) {
+			r.editRow("f:"+r.issue.NodeID, func(m map[string]any) { m["history"] = []any{} }) // the bounded history lost a run
+		}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := cappedBy(t, tc.steps, tc.beforeLast)
+			pages := r.pager.all()
+			if len(pages) != 1 || pages[0].Reason != acceptance.ReasonRepairCap || pages[0].Detail != tc.want {
+				t.Fatalf("pages = %+v, want one repair-cap page with detail %q", pages, tc.want)
+			}
+			var blocked string
+			for _, c := range r.comments() {
+				if strings.Contains(c.Body, ":blocked -->") {
+					blocked = c.Body
+				}
+			}
+			if got := strings.Contains(blocked, "check the runners"); got != (tc.want != "") {
+				t.Errorf("timeout sentence in the blocked receipt = %v, want %v:\n%s", got, tc.want != "", blocked)
+			}
+		})
 	}
 }

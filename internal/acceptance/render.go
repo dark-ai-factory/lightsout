@@ -146,6 +146,27 @@ func markerLine(scope, event string) string {
 	return "<!-- lightsout:acceptance:" + scope + ":" + event + " -->"
 }
 
+// isMarked reports whether c is a comment of the factory that starts with the marker line.
+func (s *Service) isMarked(c *forge.Comment, marker string) bool {
+	return c.Author.ID == s.cfg.FactoryActorID && strings.HasPrefix(c.Body, marker)
+}
+
+// receiptMarked reports whether a comment of the factory that starts with the marker line of (scope, event) is public,
+// whatever its body: a receipt that was posted is never rewritten, even by a pass that later rolled back.
+func (s *Service) receiptMarked(ctx context.Context, repo forge.RepoID, issue int, scope, event string) (bool, error) {
+	comments, err := s.d.Forge.ListComments(ctx, repo, issue)
+	if err != nil {
+		return false, fmt.Errorf("list comments: %w", err)
+	}
+	marker := markerLine(scope, event)
+	for i := range comments {
+		if s.isMarked(&comments[i], marker) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // postReceipt posts a receipt unless a comment of the factory that starts with the marker line and equals the body
 // is there already (the copy of intake's postReceipts). A marked comment that differs (edited by someone else) is
 // posted again. The post is an external write, so the halt rule applies.
@@ -162,7 +183,7 @@ func (s *Service) postReceipt(ctx context.Context, repo forge.RepoID, issue int,
 	marked := false
 	for i := range comments {
 		c := &comments[i]
-		if c.Author.ID != s.cfg.FactoryActorID || !strings.HasPrefix(c.Body, marker) {
+		if !s.isMarked(c, marker) {
 			continue
 		}
 		marked = true
@@ -282,9 +303,16 @@ func renderFailed(r *runRow, fbs []Feedback, repairs, limit int) string {
 	return prefix + feedbackTable(fbs, bodyBudget(r.RunID, "failed", prefix))
 }
 
-func renderBlocked(r *runRow, fbs []Feedback, limit int) string {
-	prefix := fmt.Sprintf("Acceptance failed and the repair limit (%d) is used up. The feature is blocked and the owner was paged. It stays dark.\n\n", limit) +
-		pinsLines(r)
+// allTimeoutsSentence is added to the blocked receipt when every failure that counted toward the cap was a scenario
+// that did not finish in time (PIP-15, P6). It is fixed text.
+const allTimeoutsSentence = "Every failure was a scenario that did not finish in time. If the test platform stalled, check the runners before the feature is approved again.\n\n"
+
+func renderBlocked(r *runRow, fbs []Feedback, limit int, allTimeouts bool) string {
+	head := fmt.Sprintf("Acceptance failed and the repair limit (%d) is used up. The feature is blocked and the owner was paged. It stays dark.\n\n", limit)
+	if allTimeouts {
+		head += allTimeoutsSentence
+	}
+	prefix := head + pinsLines(r)
 	if len(fbs) == 0 {
 		return prefix
 	}
@@ -292,8 +320,41 @@ func renderBlocked(r *runRow, fbs []Feedback, limit int) string {
 	return prefix + feedbackTable(fbs, bodyBudget(r.RunID, "blocked", prefix))
 }
 
-func renderRunnerGone(r *runRow, attempts int) string {
-	return fmt.Sprintf("No runner reported after %d attempts. The feature is blocked and the owner was paged. It stays dark.\n\n", attempts) + pinsLines(r)
+// renderRunnerGone is the receipt of a runner-unavailable block. rev is the block revision an installation admin names
+// to clear it, and liftsLeft is how many automatic retries remain (PIP-15, P6).
+func renderRunnerGone(r *runRow, attempts int, rev string, liftsLeft int) string {
+	b := fmt.Sprintf("No runner reported after %d attempts. The feature is blocked and the owner was paged. It stays dark.\n\n", attempts) + pinsLines(r) + "\n"
+	if liftsLeft > 0 {
+		b += fmt.Sprintf("Acceptance starts a new run by itself once another acceptance run in this installation records a result (%d automatic %s left); if none does, an installation admin must clear the block.", liftsLeft, plural(liftsLeft, "retry", "retries"))
+	} else {
+		b += "No automatic retry is left."
+	}
+	return b + "\n\nAn installation admin can clear the block with:\n\n" + fenceCommand("/lightsout "+VerbClearRunnerBlock+" "+rev)
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// fenceCommand renders a command in a code fence, as intake does.
+func fenceCommand(command string) string { return "```\n" + command + "\n```\n" }
+
+// renderRunnerLifted is the receipt of a lifted runner-unavailable block, from the frozen note alone: fixed texts by
+// kind and counts. It never renders a login or any other row text, so a retry renders the same bytes (PIP-15, P6).
+func renderRunnerLifted(n liftNote) string {
+	why := "a runner recorded a result again"
+	if n.Kind == liftOperatorClear {
+		why = "an installation admin cleared the block"
+	}
+	was := "were"
+	if n.Attempted == 1 {
+		was = "was"
+	}
+	return fmt.Sprintf("The runner block is lifted: %s. Acceptance starts a new run. %s %s charged before the block; the repair budget is %d of %d used. The feature stays dark.\n",
+		why, repairsText(n.Attempted), was, n.Repairs, n.Limit)
 }
 
 // renderAwaitingRunner is the receipt for a dead run whose retry has waited too long for a runner. It takes no input

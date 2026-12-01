@@ -252,9 +252,128 @@ func (p *pass) run(ctx context.Context) error {
 	if held && p.row.State == stateBlocked {
 		// A block held for want of the live intent stays on the poll: no correction can start while the view runs ahead
 		// of the run's intent, so dispatch would only drop it from the open set.
+		p.pollRunnerBlock()
 		return p.syncLabel(ctx)
 	}
+	if p.row.Lifted != nil && !held {
+		if done, err := p.settleOrPostLifted(ctx); done || err != nil {
+			return err
+		}
+	} else if p.row.Lifted == nil && p.row.State == stateBlocked && p.row.WaitReason == waitRunnerGone {
+		return p.liftOnRunnerHealthy(ctx) // always ends the pass: the lift commits alone
+	}
 	return p.dispatch(ctx)
+}
+
+// pollRunnerBlock keeps a runner-unavailable block with lifts left on the poll at RunnerRecheck.
+func (p *pass) pollRunnerBlock() {
+	if r := &p.row; r.WaitReason == waitRunnerGone && r.RunnerBlock != nil && r.RunnerLifts < p.s.cfg.MaxRunnerLifts {
+		p.after = p.now().Add(p.s.cfg.RunnerRecheck)
+	}
+}
+
+// settleOrPostLifted settles the lift note, or posts its receipt when it needs no settling. It reports true when the
+// pass ends (the settle commits alone).
+func (p *pass) settleOrPostLifted(ctx context.Context) (bool, error) {
+	settled, err := p.settleLifted(ctx)
+	if settled || err != nil {
+		return settled, err
+	}
+	return false, p.postLifted(ctx)
+}
+
+// settleLifted settles the lift note (or settles it again when it is stale) and ends the pass: the pass commits alone,
+// posts nothing and starts no run. It reports false when the note needs nothing: it is settled and current, or stale
+// with its receipt already public, which is never rewritten (the posting pass renders the same bytes and skips).
+func (p *pass) settleLifted(ctx context.Context) (bool, error) {
+	n := p.row.Lifted
+	if n.Limit != 0 && n.Repairs == p.row.Repairs && n.Limit == p.s.cfg.Repairs {
+		return false, nil
+	}
+	if n.Limit != 0 {
+		public, err := p.s.receiptMarked(ctx, p.repo, p.number, n.BlockRun, eventLifted)
+		if err != nil || public {
+			return false, err
+		}
+	}
+	n.Repairs = p.row.Repairs
+	n.Limit = p.s.cfg.Repairs
+	p.after = p.now()
+	return true, p.syncLabel(ctx)
+}
+
+// postLifted posts the lifted receipt of a lift that committed and clears the note.
+//
+// The note settles (the repairs charged now and the configured limit) only after the intent reset has decided (not
+// held), in a pass that commits alone and posts nothing, so the receipt shows the budget the run starts with. A note
+// that went stale since (a reset or a changed limit before the posting pass) settles again first. The one exception is
+// a receipt already made public by a pass that later rolled back: it is never rewritten, so the note is left as it is
+// and this retry renders the same bytes and skips the post (see Transferred above).
+func (p *pass) postLifted(ctx context.Context) error {
+	note := p.row.Lifted
+	if err := p.s.postReceipt(ctx, p.repo, p.number, note.BlockRun, eventLifted, renderRunnerLifted(*note)); err != nil {
+		return err
+	}
+	p.row.Lifted = nil
+	return nil
+}
+
+// liftOnRunnerHealthy is the automatic exit of a runner-unavailable block (PIP-15, P6): when a job that started after
+// the block recorded an outcome, the runner works again, and the live intent still is the one the view names, the block
+// lifts. The lift commits alone: the next pass that is not held settles the note and commits alone, and the pass after posts the receipt and starts the run. The receipt shows the budget the run starts with (a stale settled note settles again; a receipt already public is never rewritten). It always ends the pass.
+//
+// The block holds, and is looked at again after RunnerRecheck, for want of evidence. It leaves the open set when no
+// automatic lift is left, or when the row holds no snapshot of the block (fail closed) or one whose time does not
+// parse. A row with no snapshot has no block revision, so an operator cannot clear it: only a transfer (or a new issue)
+// gets it out. The others can still be cleared by an admin. A read error is returned and nothing is written. An intent reset in this pass has
+// already run (the position of this call), so a renewed approval resets the budget first; it never lifts by itself.
+func (p *pass) liftOnRunnerHealthy(ctx context.Context) error {
+	r := &p.row
+	cfg := p.s.cfg
+	if r.RunnerBlock == nil || r.RunnerLifts >= cfg.MaxRunnerLifts {
+		p.remove = true
+		return p.syncLabel(ctx)
+	}
+	at, perr := time.Parse(time.RFC3339Nano, r.RunnerBlock.At)
+	if perr != nil {
+		p.remove = true // a snapshot that does not parse is no evidence to compare with
+		return p.syncLabel(ctx)
+	}
+	hold := func() error {
+		p.after = p.now().Add(cfg.RunnerRecheck)
+		return p.syncLabel(ctx)
+	}
+	if !p.ready || p.view.Intent == nil {
+		return hold()
+	}
+	healthy, err := p.s.d.RunnerHealth.RecordedSince(ctx, at)
+	if err != nil {
+		return fmt.Errorf("read runner health: %w", err)
+	}
+	if !healthy {
+		return hold()
+	}
+	live, err := p.liveIntent(ctx)
+	if err != nil {
+		return err
+	}
+	if !liveConfirms(live, p.view) {
+		return hold()
+	}
+	if _, gerr := p.s.guard(ctx); gerr != nil {
+		return gerr
+	}
+	from := r.liftRunnerBlock(liftRunnerHealthy)
+	if r.IntentRevision == "" {
+		r.IntentRevision = live.Approved
+	}
+	note := *r.Lifted
+	p.record(from, basisRunnerLifted, nil, map[string]string{
+		"lift": note.Kind, "blocked_run": note.BlockRun, "repairs_attempted": strconv.Itoa(note.Attempted),
+		"runner_lifts": strconv.Itoa(r.RunnerLifts),
+	})
+	p.after = p.now()
+	return p.syncLabel(ctx)
 }
 
 // transfer is the start of a pass over a feature row that names another place. Intake is the authority on place:
@@ -504,9 +623,10 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 //
 // A renewed approval is the decision the repair cap exists to obtain, so it lifts a repair-cap block. A
 // runner-unavailable block is an infrastructure cause that re-approving does not fix: lifting it would only retry into
-// the same failure and hide the page. That block is meant to lift when the runner is healthy again or an operator
-// clears it. v1 has neither exit yet (WI-24eba), so a transfer or a new issue is the way out for now; the budget still
-// resets, and it is used once an exit exists (PIP-15, owner decision, #270).
+// the same failure and hide the page. That block lifts when the runner is healthy again ([pass.liftOnRunnerHealthy]) or
+// an installation admin clears it ([Clearer]); the budget still resets here, and the fresh budget is what the run that
+// follows the lift starts with (PIP-15, owner decision, #270). The held branch below never lifts anything: a view that
+// runs ahead of the live intent changes nothing.
 func (p *pass) resetOnIntentChange(ctx context.Context) (held bool, err error) {
 	r := &p.row
 	if p.view.Intent == nil || r.IntentRevision == "" || r.IntentRevision == p.view.Intent.Revision {
@@ -536,10 +656,10 @@ func (p *pass) resetOnIntentChange(ctx context.Context) (held bool, err error) {
 func (p *pass) dispatch(ctx context.Context) error {
 	r := &p.row
 	switch {
-	case r.State == stateBlocked && (r.WaitReason == waitRunnerGone || r.Current != nil && r.Current.Verdict == verdictRunning):
-		// A runner-unavailable block holds whatever the run (it is meant to lift when the runner is healthy again or an
-		// operator clears it; v1 has neither exit, WI-24eba, #270). Any block with an undecided run is held as a
-		// fail-closed backstop: nothing more to do until the owner acts.
+	case r.State == stateBlocked && r.Current != nil && r.Current.Verdict == verdictRunning:
+		// Any block with an undecided run is held as a fail-closed backstop: nothing more to do until the owner acts.
+		// A runner-unavailable block never gets here: run() ends the pass in [pass.liftOnRunnerHealthy], which holds
+		// it or lifts it (PIP-15, #270).
 		p.remove = true
 		return p.syncLabel(ctx)
 	case r.Current == nil || r.Current.Verdict == verdictPassed && (r.PassedPlanRevision != p.view.Revision || r.Current.Record.SwitchKey != p.view.Key):
@@ -1182,11 +1302,20 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 		return fmt.Errorf("page the owner: %w", err)
 	}
 	r.State, r.WaitReason = stateBlocked, waitRunnerGone
-	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderRunnerGone(run, charged)); err != nil {
+	// The snapshot is deterministic (the attempt's own time), so a retried pass renders the same receipt (PIP-15, P6).
+	r.RunnerBlock = &runnerBlock{RunID: run.RunID, Attempt: last, At: dueAt(cur).UTC().Format(time.RFC3339Nano), Repairs: r.Repairs}
+	liftsLeft := max(p.s.cfg.MaxRunnerLifts-r.RunnerLifts, 0)
+	rev := blockRevision(p.node, p.repo, p.number, *r.RunnerBlock)
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderRunnerGone(run, charged, rev, liftsLeft)); err != nil {
 		return err
 	}
 	p.record(from, "runner-unavailable", run, extra)
-	p.remove = true
+	if liftsLeft > 0 {
+		// Stays in the open set: the poll looks for evidence that a runner records again.
+		p.after = p.now().Add(p.s.cfg.RunnerRecheck)
+	} else {
+		p.remove = true
+	}
 	return p.syncLabel(ctx)
 }
 
@@ -1302,6 +1431,7 @@ func (p *pass) passed(ctx context.Context, res holdout.RunResult) error {
 	run := r.Current
 	from := r.State
 	run.Verdict = verdictPassed
+	r.RunnerLifts = 0 // the feature's own run recorded an outcome: the lift allowance is per incident
 	run.Results = run.Results[:0:0]
 	for _, id := range res.Scenarios {
 		run.Results = append(run.Results, ScenarioResult{ScenarioID: id, Passed: true})
@@ -1338,6 +1468,7 @@ func (p *pass) failed(ctx context.Context, res holdout.RunResult) error {
 		failed = res.Scenarios // a legacy failure names none: every scenario counts as failed
 	}
 	run.Verdict = verdictFailed
+	r.RunnerLifts = 0 // the feature's own run recorded an outcome: the lift allowance is per incident
 	run.Results = run.Results[:0:0]
 	for _, id := range res.Scenarios {
 		x := ScenarioResult{ScenarioID: id, Passed: !slices.Contains(failed, id)}
@@ -1384,17 +1515,53 @@ func (p *pass) failed(ctx context.Context, res holdout.RunResult) error {
 		return err
 	}
 	pg := Page{Key: "acceptance-page:" + run.RunID, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonRepairCap, RunRef: run.RunID}
+	allTimeouts := p.allTimeouts(run)
+	if allTimeouts {
+		pg.Detail = PageDetailAllTimeouts
+	}
 	if err := p.s.d.Pager.Page(ctx, pg); err != nil {
 		return fmt.Errorf("page the owner: %w", err)
 	}
 	r.State, r.WaitReason = stateBlocked, waitRepairCap
-	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderBlocked(run, fbs, p.s.cfg.Repairs)); err != nil {
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "blocked", renderBlocked(run, fbs, p.s.cfg.Repairs, allTimeouts)); err != nil {
 		return err
 	}
 	attrs["repairs"] = strconv.Itoa(r.Repairs)
 	p.record(from, "blocked", run, attrs)
 	p.remove = true
 	return p.syncLabel(ctx)
+}
+
+// allTimeouts says every failure that led to the repair cap was a scenario that did not finish in time, which is what a
+// stalled test platform looks like from the candidate's side (PIP-15, P6). The prior runs are the failed, charged,
+// unrefunded runs of the same intent; their number must equal the repairs charged, or the history is incomplete (it is
+// bounded) and the answer is false. Every failed scenario of the prior runs and of run must have the timeout symptom,
+// and there must be at least one.
+func (p *pass) allTimeouts(run *runRow) bool {
+	r := &p.row
+	var prior []runRow
+	for i := range r.History {
+		if h := &r.History[i]; h.Verdict == verdictFailed && h.Charged && !slices.Contains(r.Refunded, h.RunID) && h.Record.IntentRevision == run.Record.IntentRevision {
+			prior = append(prior, *h)
+		}
+	}
+	if len(prior) != r.Repairs {
+		return false
+	}
+	failedAny := false
+	prior = append(prior, *run)
+	for i := range prior {
+		for _, x := range prior[i].Results {
+			if x.Passed {
+				continue
+			}
+			if x.Symptom != holdout.SymptomTimeout {
+				return false
+			}
+			failedAny = true
+		}
+	}
+	return failedAny
 }
 
 // record buffers a state-transition audit record for the feature (AGT-6). It holds public data only.

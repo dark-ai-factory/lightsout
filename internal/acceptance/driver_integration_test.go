@@ -436,6 +436,45 @@ func TestRunnerDriver_StalledCandidateEveryRoundHitsRepairCap(t *testing.T) { //
 	if len(pages) != 1 || pages[0].Reason != acceptance.ReasonRepairCap {
 		t.Fatalf("pages = %+v, want one repair-cap page", pages)
 	}
+	// Every failure was a timeout, which is what a stalled test platform looks like: the page and the receipt say so,
+	// and no runner-unavailable page is sent.
+	if pages[0].Detail != acceptance.PageDetailAllTimeouts {
+		t.Errorf("page detail = %q, want %q", pages[0].Detail, acceptance.PageDetailAllTimeouts)
+	}
+	var blocked string
+	for _, c := range r.comments() {
+		if strings.Contains(c.Body, ":blocked -->") {
+			blocked = c.Body
+		}
+	}
+	if !strings.Contains(blocked, "Every failure was a scenario that did not finish in time.") || !strings.Contains(blocked, "check the runners") {
+		t.Errorf("blocked receipt lacks the timeout sentence:\n%s", blocked)
+	}
+}
+
+func TestRunnerDriver_PlatformDownReleasedUnavailable(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	ex := funcExecutor(func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		return nil, errors.Join(driver.ErrPlatformDown, errors.New("probe: the cluster does not answer"))
+	})
+	w := &countingWaker{}
+	r, rn := layeredRigWith(t, stubEnvironments{}, ex, w)
+	r.startedRun()
+	job := r.disp.all()[0]
+	if err := rn.Run(t.Context(), job); !errors.Is(err, acceptance.ErrDriverUnavailable) {
+		t.Fatalf("Run = %v, want ErrDriverUnavailable", err)
+	}
+	wantAttemptReleased(t, r, job, holdout.ReleaseUnavailable)
+	if res, err := r.testResult(job); err != nil || res.Final || len(res.Symptoms) != 0 {
+		t.Errorf("result = %+v, %v; want nothing recorded", res, err)
+	}
+	r.mustReread()
+	if v := r.wantState("running"); v.Repairs != 0 || len(r.repairs.all()) != 0 {
+		t.Errorf("repairs = %d, requests = %d, want none", v.Repairs, len(r.repairs.all()))
+	}
+	if strings.Contains(r.logs.String(), "does not answer") {
+		t.Error("the executor's error text reached the log")
+	}
 }
 
 func TestRunnerDriver_OversizedSuiteIsReleasedUnavailable(t *testing.T) { // PIP-15, P6

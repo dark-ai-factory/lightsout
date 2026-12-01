@@ -27,3 +27,11 @@ func (s *Service) PostReceipt(ctx context.Context, repo forge.RepoID, issue int,
 
 // ChargedAttempts exposes chargedAttempts to the external tests.
 var ChargedAttempts = chargedAttempts
+
+// BlockRevision exposes the revision of a runner-unavailable block to the external tests.
+func BlockRevision(node string, repo forge.RepoID, issue int, runID string, attempt int) string {
+	return blockRevision(node, repo, issue, runnerBlock{RunID: runID, Attempt: attempt})
+}
+
+// DifferentBlockRevision exposes differentBlockRevision to the external tests.
+var DifferentBlockRevision = differentBlockRevision

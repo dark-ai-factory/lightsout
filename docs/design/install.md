@@ -39,7 +39,7 @@ deploymentManifest: "sha256:…"            # WI-29 manifest digest that pins te
 policyApprovers:                          # Enterprise IT. Activating a new install revision needs `quorum` distinct current approvers.
   quorum: 2                               # default 2, minimum 1, must be satisfiable by the listed members
   members: [{ forge: github, id: "111" }, { forge: github, id: "222" }]
-admins:                                   # SEC-6 halt/resume only; a single current admin suffices
+admins:                                   # SEC-6 halt/resume, and PIP-15 clear-runner-block in a managed repo; a single current admin suffices
   - { forge: github, id: "12345" }
 timers:                                   # PRD defaults where the PRD gives one; every value >= 1
   reviewRounds: 3                         # AGT-5

@@ -317,7 +317,7 @@ func newLeakRigWith(t *testing.T, mk storeMaker, wire func(r *leakRig, deps *acc
 	creds := credentials{}
 	deps := acceptance.Deps{
 		Store: r.st, Forge: r.fg, Plans: plans{view}, Intents: liveIntents, Merges: r.merges, Holdouts: r.ho, Credentials: creds, Candidates: r.cands,
-		Dispatcher: r.disp, Admission: admitting{}, Repairs: r.repairs, Pager: r.pager, Halt: running{}, Repos: staticRepos{string(r.repo)}, Clock: r.now, Logger: log,
+		Dispatcher: r.disp, Admission: admitting{}, Repairs: r.repairs, Pager: r.pager, Halt: running{}, RunnerHealth: noHealth{}, Repos: staticRepos{string(r.repo)}, Clock: r.now, Logger: log,
 	}
 	if wire != nil {
 		wire(r, &deps)
@@ -722,3 +722,8 @@ func (r *leakRig) surfaces(results map[string]holdout.RunResult) map[string]stri
 	}
 	return out
 }
+
+// noHealth is runner-health evidence that never shows a recorded result.
+type noHealth struct{}
+
+func (noHealth) RecordedSince(context.Context, time.Time) (bool, error) { return false, nil }

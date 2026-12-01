@@ -221,6 +221,11 @@ func TestParse_DecisionsAndTeams(t *testing.T) { // SEC-10
 	wantProblem(t, dupTeam, install.CodeDuplicate, "/quotas/teams/1/teamId")
 	foreign := replaceOnce(t, validYAML(t), `teamId: "github:team:9876"`, `teamId: "gitlab:team:9876"`)
 	wantProblem(t, foreign, install.CodeInvalid, "/quotas/teams/0/teamId")
+	// PIP-15, P6: the runner-block clear takes an expiry like every other operation.
+	withClear := mustParse(t, replaceOnce(t, validYAML(t), "expiry: { halt: 3600 }", "expiry: { clear-runner-block: 60 }"))
+	if got := withClear.AuthzConfig().Expiry[authz.OpClearRunnerBlock]; got != time.Minute {
+		t.Errorf("clear-runner-block expiry = %v, want 1m", got)
+	}
 	// Authz accepts every expiry the install can produce.
 	for _, op := range authz.Operations() {
 		doc := replaceOnce(t, validYAML(t), "expiry: { halt: 3600 }", fmt.Sprintf("expiry: { %s: 60 }", op))
