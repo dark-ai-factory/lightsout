@@ -100,6 +100,8 @@ attempt (same pins, next assignment) up to `MaxAttempts` (default 3), then the f
 (`acceptance-runner-unavailable`).
 The block holds across a renewed intent approval and is lifted only when the runner is healthy again or an operator
 clears it. v1 has neither exit yet (follow-up WI-24eba), so a transfer or a new issue is the way out for now.
+A dead run whose retry cannot be admitted is not blocked; the owner is paged once after `AdmissionWait` (see
+Admission).
 
 ### The repair loop, the cap and the INT-9 refund
 
@@ -195,6 +197,28 @@ open set are unchanged, nothing is posted, and no attempt is counted. A nil answ
 runner and expires unopened (P6). The dispatcher is not asked again for the dispatch call: a deferred `RetryError` from
 `Dispatch` passes through, and the next pass re-dispatches an unopened adopted attempt. `Admission` is required in
 `Deps` (`TestScheduler_NotAdmittedIssuesNoGrant`, `TestScheduler_NotAdmittedBeforeNextAttempt`).
+
+**The wedge bound (WI-24ce, PIP-15, P6).** A pool that never admits (for example, workers held by adapters that ignore
+ctx), or a healthy but full pool under sustained load (admission is not FIFO, so one retry can starve), would hold a
+dead run's retry for ever without a word. `Config.AdmissionWait` (default `DefaultAdmissionWait`, 2h) bounds it: the
+page means the retry has been refused for `AdmissionWait`. It must exceed `MaxRunDuration` + `TeardownTimeout` +
+`RecordMargin`, with headroom for queue depth. The retry's `due` time is when the attempt died: `ReleasedAt` for a
+released attempt, `ReportBy` for an opened one that never reported, else the grant's `ExpiresAt`; after a backoff
+release (`unavailable` or `pins`) it is the end of the backoff. Once admission has refused for `AdmissionWait` past
+`due`, the pass pages the owner once per waited-on attempt (`next` = last attempt + 1; key
+`acceptance-page:admission-wedged:<run>:<next>`, reason `ReasonAdmissionWedged`, `acceptance-admission-wedged`), posts
+one `awaiting-runner` receipt (event `awaiting-runner-<next>`), writes one audit record with basis `admission-wedged`
+and sets the row's wait reason to `awaiting-runner`. It is a page without a block: no attempt was charged, a
+runner-unavailable block has no v1 exit (WI-24eba, #270), and the retry goes ahead as soon as admission succeeds (the
+attempt then clears the wait reason). Before the bound the refusal is the plain deferral. A refusal caused by a halt
+never pages, and the halt rule runs before the page; the page is idempotent through the Pager key and the persisted
+`wedge_paged` guard (the attempt already paged), which a close and reopen of the issue does not reset, unlike the wait
+reason; a second wedge on the same run (a later attempt) pages again (`TestScheduler_AdmissionWedgePagesOwner`,
+`TestScheduler_AdmissionWedgePagesOnce`, `TestScheduler_AdmissionWedgePagesEachEpisode`,
+`TestScheduler_AdmissionWedgeReopenDoesNotRepage`, `TestScheduler_AdmissionRefusedWithinWaitDefers`,
+`TestScheduler_AdmissionWaitCountsFromDue`, `TestScheduler_AdmissionWedgeRecoversWhenAdmitted`,
+`TestScheduler_HaltedAdmissionNeverPagesWedge`, `TestScheduler_HungRunnerWedgesPoolPagesOwner`,
+`TestNew_AdmissionWaitConfig`, `TestScheduler_AdmissionWedgePagerErrorRetries`).
 
 ## Production ports (WI-24c)
 
@@ -423,7 +447,14 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   declares. The negative test WI-24cb must add: a candidate echoes the request bodies it receives to stdout and attempts
   egress, and no leak surface (`internal/secregress`) contains them.
 - **WI-24cc:** the `candidate-unavailable` wait has no escalation, and ancestry answers are not cached.
-- **WI-24ce:** `admission-wedge-no-page`: a pool that never admits holds a feature without paging the owner.
+- **WI-24ce (done):** `admission-wedge-no-page` (`Config.AdmissionWait`, `ReasonAdmissionWedged`). Residuals: (1) a
+  feature with no run waits on admission without a page (low; listed once on #284, untracked); (2) the bound counts
+  halted time, factory downtime and closed-issue time, so the first refused pass after a long halt, outage or reopen can
+  page at once (low; listed once on #284, untracked); (3) on the WI-24b #158 checklist: refuse `AdmissionWait` <=
+  `MaxRunDuration` + `TeardownTimeout` + `RecordMargin`, size it for queue depth, and start `Pool.Run` before the
+  scheduler's first pass, because a pre-Run `Admit` returns `ErrBusy`/`ErrClosed`, which counts as a non-halt refusal;
+  (4) a hung adapter keeps its worker until restart, and the pool's shutdown waits on it (the runner does not abandon
+  drivers, by design).
 - **WI-24cf:** `teardown-voids-report`: a failing `Teardown` can void an otherwise good report.
 - **WI-24cg:** `picker-scheduler-integration`: the Picker is not tested through the scheduler.
 - **WI-24ch:** `driver-error-logged-thrice`: a driver error is logged at three layers.

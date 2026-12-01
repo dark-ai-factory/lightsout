@@ -24,6 +24,8 @@ const (
 	DefaultMaxFencedAttempts = 10
 	// DefaultRetryBackoff is the wait before the next attempt after the first charged early release.
 	DefaultRetryBackoff = time.Minute
+	// DefaultAdmissionWait is how long a dead run's next attempt may wait for admission before the owner is paged.
+	DefaultAdmissionWait = 2 * time.Hour
 )
 
 // Config configures a [Service].
@@ -49,6 +51,12 @@ type Config struct {
 	// RetryBackoff is the wait before the next attempt after a charged early release, doubled for each charged
 	// attempt, at most an hour. Default 1m.
 	RetryBackoff time.Duration
+	// AdmissionWait is how long a dead run's next attempt may be refused admission, counted from when it was due,
+	// before the owner is paged. The page means the retry has been refused for AdmissionWait, because the pool is
+	// wedged or starved under sustained load (admission is not FIFO). The run keeps waiting and is not blocked. It
+	// must exceed MaxRunDuration + TeardownTimeout + RecordMargin, with headroom for queue depth (WI-24b sets it).
+	// Zero means the default 2h.
+	AdmissionWait time.Duration
 }
 
 // Deps are the scheduler's collaborators. All are required.
@@ -123,7 +131,7 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: a forge, a factory actor ID and a build version are required")
 	case cfg.Repairs < 1:
 		return nil, errors.New("acceptance: repairs must be at least 1")
-	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0:
+	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0 || cfg.AdmissionWait < 0:
 		return nil, errors.New("acceptance: negative configuration")
 	}
 	if cfg.MaxAttempts == 0 {
@@ -140,6 +148,9 @@ func New(d Deps, cfg Config) (*Service, error) {
 	}
 	if cfg.RetryBackoff == 0 {
 		cfg.RetryBackoff = DefaultRetryBackoff
+	}
+	if cfg.AdmissionWait == 0 {
+		cfg.AdmissionWait = DefaultAdmissionWait
 	}
 	return &Service{d: d, cfg: cfg}, nil
 }

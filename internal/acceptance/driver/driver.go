@@ -52,7 +52,9 @@ type Spec struct {
 type Environment interface {
 	// Endpoint is where the candidate serves, as the executors address it.
 	Endpoint() string
-	// Teardown stops the candidate and frees what it held.
+	// Teardown stops the candidate and frees what it held. It must honor ctx: a call that ignores ctx holds a pool
+	// worker until restart, and the scheduler pages the owner once a dead run has waited AdmissionWait for admission
+	// (WI-24ce).
 	Teardown(ctx context.Context) error
 }
 
@@ -60,6 +62,8 @@ type Environment interface {
 // environment, and receives private case inputs from the executors at Endpoint, so the [Environment] invariants bind
 // every adapter. The production adapter is follow-up WI-24cb.
 type Environments interface {
+	// Provision must honor ctx: a call that ignores ctx holds a pool worker until restart, and the scheduler pages
+	// the owner once a dead run has waited AdmissionWait for admission (WI-24ce).
 	Provision(ctx context.Context, s Spec) (Environment, error)
 }
 

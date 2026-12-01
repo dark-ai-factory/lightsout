@@ -78,6 +78,8 @@ const (
 	waitRepairCap      = "repair-cap"
 	waitRunnerGone     = "runner-unavailable"
 	waitAwaitingRepair = "awaiting-repair"
+	// waitAwaitingRunner: a dead run's retry has waited past AdmissionWait for a runner; the owner was paged and the
+	// retry starts when one is free.
 	waitAwaitingRunner = "awaiting-runner"
 )
 
@@ -157,6 +159,9 @@ type runRow struct {
 	Assignment   string           `json:"assignment"`
 	ExpiresAt    string           `json:"expires_at"`
 	Dispatched   bool             `json:"dispatched"`
+	// WedgePaged is the attempt number whose admission wedge the owner was paged for. It survives a close and reopen,
+	// which reset the wait reason, so the page, the receipt and the audit record happen once per attempt (PIP-15, P6).
+	WedgePaged int `json:"wedge_paged,omitempty"`
 	// GrantHalt is the halt revision read just before the current attempt was granted. A later read that differs
 	// means a halt overlapped the attempt (PIP-15, SEC-6). A row without it fails closed: nothing is credited.
 	GrantHalt string `json:"grant_halt,omitempty"`

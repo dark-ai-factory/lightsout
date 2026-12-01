@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -1127,15 +1128,18 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 	charged := chargedAttempts(res, run.HaltFenced, p.s.cfg.MaxFencedAttempts)
 	extra := retryExtra(charged, cur.Released, haltCredited)
 	if charged < p.s.cfg.MaxAttempts {
+		due := dueAt(cur)
 		if cur.Released == holdout.ReleaseUnavailable || cur.Released == holdout.ReleasePins {
-			if until := cur.ReleasedAt.Add(backoffAfter(p.s.cfg.RetryBackoff, charged)); p.now().Before(until) {
+			until := cur.ReleasedAt.Add(backoffAfter(p.s.cfg.RetryBackoff, charged))
+			if p.now().Before(until) {
 				p.after = until
 				return p.syncLabel(ctx)
 			}
+			due = until
 		}
 		next := last + 1
 		if err := p.admit(ctx); err != nil {
-			return err
+			return p.notAdmitted(ctx, run, next, due, extra, err)
 		}
 		cred, err := p.credential(ctx)
 		if err != nil {
@@ -1176,6 +1180,58 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 	}
 	p.record(from, "runner-unavailable", run, extra)
 	p.remove = true
+	return p.syncLabel(ctx)
+}
+
+// dueAt is the time a dead attempt died, from which the next attempt is due.
+func dueAt(cur holdout.AttemptResult) time.Time {
+	switch {
+	case cur.Released != "" && !cur.ReleasedAt.IsZero():
+		return cur.ReleasedAt
+	case cur.Opened && !cur.ReportBy.IsZero():
+		return cur.ReportBy
+	}
+	return cur.ExpiresAt
+}
+
+// notAdmitted handles a refused admission of a dead run's next attempt. Within AdmissionWait of the time the attempt
+// was due, or while halted, it is the plain deferral. Past it, the retry has been refused for AdmissionWait because the
+// pool is wedged (for example by workers held by adapters that ignore ctx) or starved under sustained load (admission is
+// not FIFO), so the owner is paged once per waited-on attempt, one receipt is posted and the row is marked
+// awaiting-runner. The run is not blocked and no attempt is charged: the retry goes ahead as soon as admission
+// succeeds (PIP-15, P6). A halt-caused refusal never pages. The page is idempotent by its key (run and attempt) and by the persisted
+// WedgePaged guard.
+func (p *pass) notAdmitted(ctx context.Context, run *runRow, next int, due time.Time, extra map[string]string, err error) error {
+	if errors.Is(err, loop.ErrHalted) || p.now().Before(due.Add(p.s.cfg.AdmissionWait)) {
+		return err
+	}
+	if run.WedgePaged == next {
+		// Already paged for this attempt. Closing and reopening the issue resets the wait reason, not this guard.
+		p.row.WaitReason = waitAwaitingRunner
+		p.after = p.now().Add(p.s.cfg.PollEvery)
+		return p.syncLabel(ctx)
+	}
+	if _, gerr := p.s.guard(ctx); gerr != nil {
+		return gerr
+	}
+	pg := Page{Key: "acceptance-page:admission-wedged:" + run.RunID + ":" + strconv.Itoa(next), Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonAdmissionWedged, RunRef: run.RunID}
+	if perr := p.s.d.Pager.Page(ctx, pg); perr != nil {
+		return fmt.Errorf("page the owner: %w", perr)
+	}
+	if rerr := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "awaiting-runner-"+strconv.Itoa(next), renderAwaitingRunner(run)); rerr != nil {
+		return rerr
+	}
+	from := p.row.State
+	run.WedgePaged = next
+	p.row.WaitReason = waitAwaitingRunner
+	attrs := maps.Clone(extra)
+	if attrs == nil {
+		attrs = map[string]string{}
+	}
+	attrs["wait_reason"] = waitAwaitingRunner
+	p.record(from, "admission-wedged", run, attrs)
+	p.s.d.Logger.WarnContext(ctx, "acceptance_admission_wedged", "run_id", run.RunID)
+	p.after = p.now().Add(p.s.cfg.PollEvery)
 	return p.syncLabel(ctx)
 }
 

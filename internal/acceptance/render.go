@@ -296,6 +296,12 @@ func renderRunnerGone(r *runRow, attempts int) string {
 	return fmt.Sprintf("No runner reported after %d attempts. The feature is blocked and the owner was paged. It stays dark.\n\n", attempts) + pinsLines(r)
 }
 
+// renderAwaitingRunner is the receipt for a dead run whose retry has waited too long for a runner. It takes no input
+// beyond the pins and never carries error text.
+func renderAwaitingRunner(r *runRow) string {
+	return "Acceptance is waiting: no runner has been free to retry this run, so the owner was paged. The retry starts when a runner is free. The feature stays dark.\n\n" + pinsLines(r)
+}
+
 // renderMergedWithoutPass is the receipt for the marker line of scope and event.
 func renderMergedWithoutPass(prs []int, scope, event string) string {
 	parts := make([]string, len(prs))

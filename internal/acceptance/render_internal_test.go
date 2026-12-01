@@ -87,6 +87,7 @@ func TestRender_ReceiptsFitLimit(t *testing.T) { // PIP-15, SEC-1
 		{"merged without pass worst scope", worstScope, strings.Repeat("e", maxEventBytes), renderMergedWithoutPass(prs, worstScope, strings.Repeat("e", maxEventBytes)), list, 9000, "#"},
 		{"running", row.RunID, "running", renderRunning(row, false, "", ""), whole, 0, ""},
 		{"runner gone", row.RunID, "runner-gone", renderRunnerGone(row, 3), whole, 0, ""},
+		{"awaiting runner", row.RunID, "awaiting-runner", renderAwaitingRunner(row), whole, 0, ""}, // SEC-11
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

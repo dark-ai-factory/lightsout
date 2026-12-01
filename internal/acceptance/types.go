@@ -103,6 +103,7 @@ const (
 	ReasonRunnerUnavailable = "acceptance-runner-unavailable"
 	ReasonMergedWithoutPass = "acceptance-merged-without-pass"
 	ReasonLedgerFull        = "acceptance-ledger-full"
+	ReasonAdmissionWedged   = "acceptance-admission-wedged"
 )
 
 // Page asks the owner's attention (WI-20b). It holds public data only.

@@ -265,9 +265,14 @@ func (f *fakeRepairs) all() []acceptance.RepairRequest {
 type fakePager struct {
 	mu    sync.Mutex
 	pages []acceptance.Page
+	// fail makes Page return an error and record nothing.
+	fail atomic.Bool
 }
 
 func (f *fakePager) Page(_ context.Context, p acceptance.Page) error {
+	if f.fail.Load() {
+		return errors.New("pager down")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pages = append(f.pages, p)
@@ -286,6 +291,10 @@ type fakeAdmission struct {
 	calls    atomic.Int64
 	releases atomic.Int64
 	refused  atomic.Int64
+	// cause, when set, is what a refusal returns instead of errNoRunner.
+	cause atomic.Pointer[error]
+	// onRefuse, when set, runs on every refusal.
+	onRefuse func()
 }
 
 // live is the number of reservations admitted and not yet released.
@@ -297,6 +306,12 @@ func (a *fakeAdmission) Admit(context.Context) (func(), error) {
 	a.calls.Add(1)
 	if a.refuse.Load() {
 		a.refused.Add(1)
+		if a.onRefuse != nil {
+			a.onRefuse()
+		}
+		if c := a.cause.Load(); c != nil {
+			return nil, *c
+		}
 		return nil, errNoRunner
 	}
 	var once sync.Once
@@ -567,6 +582,7 @@ type rig struct {
 	runner  *acceptance.Runner
 	logs    *bytes.Buffer
 	cfg     acceptance.Config
+	deps    acceptance.Deps
 	rev     holdout.Revision
 	audit   *audit.Log
 
@@ -654,6 +670,7 @@ func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance
 	if mut != nil {
 		mut(&deps)
 	}
+	r.deps = deps
 	r.svc, err = acceptance.New(deps, r.cfg)
 	if err != nil {
 		t.Fatal(err)

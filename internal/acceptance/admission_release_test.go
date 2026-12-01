@@ -40,16 +40,22 @@ func (c *countingAdmission) Admit(ctx context.Context) (func(), error) {
 // the rig's fake dispatcher takes the jobs, so only reservations count against the workers.
 func newPoolRig(t *testing.T, workers int) (*rig, *dispatch.Pool, *countingAdmission) {
 	t.Helper()
+	return newPoolRigRunner(t, workers, nopRunner{}, nil)
+}
+
+// newPoolRigRunner is newPoolRig with the pool's runner and the rig's configuration chosen.
+func newPoolRigRunner(t *testing.T, workers int, runner dispatch.Runner, cfgMut func(*acceptance.Config)) (*rig, *dispatch.Pool, *countingAdmission) {
+	t.Helper()
 	var r *rig
 	pool, err := dispatch.New(dispatch.Deps{
-		Runner: nopRunner{}, Halt: notHalted{}, Logger: slog.New(slog.DiscardHandler),
+		Runner: runner, Halt: notHalted{}, Logger: slog.New(slog.DiscardHandler),
 		Clock: func() time.Time { return r.now() },
 	}, dispatch.Config{Workers: workers})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ca := &countingAdmission{Admission: pool}
-	r = newRigWith(t, func(d *acceptance.Deps) { d.Admission = ca })
+	r = newRigCfg(t, func(d *acceptance.Deps) { d.Admission = ca }, cfgMut)
 	runCtx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
