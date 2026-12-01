@@ -1069,3 +1069,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **An open owner question is a decision, not a nit (P7, AGT-5).** When a reviewer or planner says an interpretation needs the owner's confirmation, the factory raises it as a decision request with a testbed on the item's issue, the same way it raised #270, rather than recording it in a nit list that nobody reads.
 - **Note 79's parent key applies across a receipt's rounds.** A finding on the same receipt or state field that a previous fix touched carries the parent's key, so three rounds on one receipt trigger the design-ruling stop.
+
+## 84. A round-1 wiring note left the run in a triage summary
+
+**What happened.** WI-24cc (ac77fdc) pages the owner on a bounded candidate wait and caches ancestry answers (PIP-15, P6). It closed after 4 review rounds with no follow-up issues, no wiring items and two nits on #282.
+- **A wiring note was decided and then dropped.** Round 1 ruled that `ancestry-cache-unwired-scheduler-test` was "a wiring note for the WI-24b (#158) checklist: build one Picker per process". The final record reached the recording step with zero wiring items, so the note existed only in the round-1 triage text. The recording step found it there and added it to WI-24b's backlog bullets by hand; nothing was posted on #158. Without that, the cache could ship wired one Picker per pass and never hit.
+- **Round-1 nits survived only because the design doc listed them.** `picker-error-outside-bound` and `candidate-wait-counts-halt-downtime` were to be "listed once on the item's issue", but only the last round's nits reached the recording step. They are not lost only because the design doc already records them as residuals (2) and (1).
+- **A full round went on one missing test.** Round 3 changed only comments and docs, and its one finding (a missing test for the same-set replan) took round 4. The orchestrator chose fix over nit because the test protects a P6 bound.
+- **Decided alone again.** Reviewers agreed on every material point, and Codex was out (notes 45–83), so no outside opinion was taken on a diff that changes the halt-guarded owner page and how containment proofs are cached.
+
+**Product implication.**
+- **Every triage decision is carried forward as data, not prose (AGT-5, notes 81, 82).** When a round classifies a finding as wiring for another item or as an untracked nit, the factory adds it to the item's running record of wiring items and nits at that moment, so the recording step receives every round's decisions, not only the last round's.
