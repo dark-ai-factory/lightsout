@@ -450,6 +450,51 @@ func (t *FS) ReadLink(name string) (string, error) {
 	return string(data), nil
 }
 
+// Links returns the paths of every symlink and gitlink (submodule) entry, sorted. It never reads content.
+func (t *FS) Links() []string {
+	var out []string
+	for p, n := range t.nodes {
+		if n.mode == ModeSymlink || n.mode == ModeGitlink {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// GitlinkCommit returns the submodule commit SHA recorded at name. It is read-only and never reads content. The name
+// is validated and resolved as [FS.Lstat] does, so an invalid name is an error wrapping [fs.ErrInvalid] and a path
+// below a symlink or gitlink is the error Lstat gives for it. Anything that is not a gitlink (a file, a directory or
+// a symlink) is an error wrapping [fs.ErrInvalid], and a missing path one wrapping [fs.ErrNotExist]. A recorded SHA
+// that is not a full lowercase hex SHA is an error wrapping [forge.ErrIncomplete], so a caller never compares an
+// empty or partial commit.
+func (t *FS) GitlinkCommit(name string) (string, error) {
+	n, err := t.resolve("gitlinkcommit", name, false)
+	if err != nil {
+		return "", err
+	}
+	if n.mode != ModeGitlink {
+		return "", &fs.PathError{Op: "gitlinkcommit", Path: name, Err: fmt.Errorf("not a gitlink: %w", fs.ErrInvalid)}
+	}
+	if !fullHexSHA(n.sha) {
+		return "", &fs.PathError{Op: "gitlinkcommit", Path: name, Err: fmt.Errorf("the recorded commit is not a full SHA: %w", forge.ErrIncomplete)}
+	}
+	return n.sha, nil
+}
+
+// fullHexSHA reports whether s is a 40- or 64-character lowercase hex string.
+func fullHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 type info struct{ n *node }
 
 func infoOf(n *node) fs.FileInfo { return info{n} }

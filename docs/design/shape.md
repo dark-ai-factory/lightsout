@@ -79,6 +79,30 @@ change on it (nothing is covered, CON-1). This package is never called without a
      `protected-location-indirect`, even when nothing changed: with `.github/workflows` symlinked to `ci/wf`, editing
      `ci/wf/ci.yml` is editing a workflow. WI-18's install check should refuse such a repository up front, since every
      change in it fails until it is repaired.
+   - Besides the literal locations, every symlink and gitlink entry at the baseline and at the candidate is checked with
+     `Policy.ProtectedLinks`. It covers patterns that start with a wildcard (`**/Makefile`, `**/.claude/**`,
+     `**/vendor/**`): a link at a path such a pattern matches, or one that a pattern can reach below, is indirect. A
+     leading `**` run does not count as reaching below, because it would make every directory indirect. The
+     exemption is sound only for a symlink whose target resolves inside the tree without passing through, landing on or
+     containing another link. A changed symlink that fails that test is a protected change, and an unchanged one is
+     pinned by the baseline. The probe reads the target of each symlink the change adds, retargets or changes the kind
+     of (never an unchanged one, and each read is charged to the read budget, so an overrun is `too-complex`) and
+     resolves it one component at a time from the link's parent, on folded keys. The link is a protected change when
+     the target is empty, absolute, longer than 4096 bytes (PATH_MAX; it is not read at all when the link's size is
+     over that), not valid UTF-8, or holds NUL, a backslash or a control character; when a segment of the target or of
+     the link's own directory folds to nothing (`.. `, an invisible name); when a `..` follows a normal segment of the
+     target (only a leading run of `..` that pops the link's own parent directories is allowed, so an accepted,
+     unchanged link stays pinned: a later link insertion on its path is itself a checked change); when a `..` climbs
+     above the root; when any prefix of the walk equals a symlink or gitlink of either tree (checked before a later `..`, so
+     `a/b/../foo` with `a/b` a link is caught); or when a link of either tree lies strictly below the final path.
+     A gitlink's content is in another repository, so gitlinks follow a separate changed-gitlink rule: any gitlink that
+     differs between the baseline and candidate trees (added, removed, replaced by another kind, or re-pointed at
+     another commit) is a protected change that blocks `protected-path`, wherever it sits. Every changed gitlink blocks
+     because every compiled policy protects `**/.factory.yaml` and `**/.factory.yml` (`contract.compileProtected`), so a
+     protected pattern can always match below a gitlink through its leading `**`, and a changed gitlink changes content
+     the gate cannot see. That is CON-6 read literally. An unchanged gitlink is allowed, since its content is pinned. A link it
+     reports is `protected-location-indirect`. Over budget, the gate is `too-complex`. WI-18's install check should use
+     `ProtectedLinks` too, not only the literal locations.
 5. **Folded ancestor guard.** `Policy.ProtectedAncestor(path)` is true when a changed path equals a protected location
    (the baseline's literal locations and every CODEOWNERS location with its ancestors, whatever the patterns say) in any
    of the forms the deny lists use (case folds, NFC/NFD, ignorable characters, trailing dots and spaces). So `.GitHub`
@@ -107,7 +131,7 @@ reason `invalid-input`. `RequiredApprovals` is set only when the whole decision 
 
 | Gate | Requirement | Rule |
 | --- | --- | --- |
-| `factory/protected-path` | CON-6 | Any `Protected` path (either side of a rename), tree-probe change or `ProtectedAncestor` hit blocks (`protected-path`), and so does an indirect protected location (`protected-location-indirect`). A PR that touches only protected paths still fails: only a separately identified owner-led proposal goes to `internal/activation`, and WI-18 routes by PR identity, never by content. |
+| `factory/protected-path` | CON-6 | Any `Protected` path (either side of a rename), tree-probe change or `ProtectedAncestor` hit blocks (`protected-path`), and so does an indirect protected location or link (`protected-location-indirect`). A changed gitlink (added, removed, replaced or re-pointed) blocks (`protected-path`). A protected-link check over budget blocks (`too-complex`). A PR that touches only protected paths still fails: only a separately identified owner-led proposal goes to `internal/activation`, and WI-18 routes by PR identity, never by content. |
 | `factory/path-access` | CON-7 | Unresolvable paths block (`invalid-path`, `too-complex`, `empty-change`). Then uncovered (`uncovered`), forbidden (`forbidden`) and unwritable (`not-writable`) block. All writable passes. Writable mixed with read-only blocks (`mixed-access`). A read-only path whose verdict came only through a folded form blocks (`ambiguous-path`, below). All read-only needs authorization, one target per CODEOWNERS rule group, unless a read-only path has no owner (`no-path-owner`) or CODEOWNERS is unavailable (`codeowners-unavailable`). Protected paths are the previous gate's, and left out here. |
 | `factory/codeowners` | CON-7 | `Trusted.OwnersErr` blocks (`codeowners-invalid`). |
 | `factory/shape-owner-area` | INT-18 | More than one area blocks (`multiple-owner-areas`), unless the plan's `CrossContracts` lists every touched leaf contract. |

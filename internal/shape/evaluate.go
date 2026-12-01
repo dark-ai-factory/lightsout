@@ -230,6 +230,8 @@ func (s *Snapshot) protectedPath() Result {
 		// A protected location is a symlink or a submodule, or lies below one: a change can edit what it points at
 		// through another path, whatever it touches here. The repository must be repaired first.
 		return block(GateProtectedPath, ReasonProtectedIndirect, s.indirect)
+	case s.linksTooComplex:
+		return block(GateProtectedPath, ReasonTooComplex, nil)
 	case s.eff == nil:
 		return s.unresolved(GateProtectedPath)
 	}

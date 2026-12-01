@@ -265,6 +265,16 @@ func (b *workBudget) match(p pathglob.Pattern, path string, pathRunes int) bool 
 	return p.Match(path)
 }
 
+// reachesBelow is p.ReachesBelow(path) charged to the budget like match. Once the
+// budget is over, it stops and reports false: the caller must check over().
+func (b *workBudget) reachesBelow(p pathglob.Pattern, path string, pathRunes int) bool {
+	b.spent += matchWork(p.Runes(), pathRunes)
+	if b.over() {
+		return false
+	}
+	return p.ReachesBelow(path)
+}
+
 // matchExact reports whether the pattern matches the path as written. It is
 // for writable and generated lists, which have no descendant rule.
 func (p *pat) matchExact(path string, f pathForms, b *workBudget) bool {

@@ -65,6 +65,11 @@ func (t *tree) gitlink(p string) {
 	t.m[p] = gittree.Entry{Path: p, Mode: gittree.ModeGitlink, SHA: strings.Repeat("1", 40)}
 }
 
+// gitlinkAt sets a gitlink at p recording the given commit SHA.
+func (t *tree) gitlinkAt(p, sha string) {
+	t.m[p] = gittree.Entry{Path: p, Mode: gittree.ModeGitlink, SHA: sha}
+}
+
 // rm removes p and everything below it.
 func (t *tree) rm(p string) {
 	for k := range t.m {

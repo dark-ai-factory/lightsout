@@ -78,6 +78,7 @@ type Snapshot struct {
 	protectedChanges []string // locations that changed without a protected file path showing it, sorted
 	collided         []string // read-only paths that have a case or Unicode sibling, sorted
 	indirect         []string // protected locations that are, or lie below, a symlink or a submodule, sorted
+	linksTooComplex  bool     // the protected-link check ran out of budget: fail closed
 	work             int      // diff and attribute-matching steps spent, for tests
 
 	areas       []ownerArea

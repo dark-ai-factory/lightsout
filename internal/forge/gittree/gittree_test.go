@@ -317,3 +317,105 @@ func BenchmarkNew(b *testing.B) {
 		}
 	}
 }
+
+func TestFS_Links(t *testing.T) { // CON-6
+	t.Parallel()
+	sha := strings.Repeat("a", 40)
+	tree, err := gittree.New([]gittree.Entry{
+		blob("z.txt", "z"),
+		{Path: "bin/run", Mode: gittree.ModeExecutable, Data: []byte("#!/bin/sh")},
+		{Path: "a/l", Mode: gittree.ModeSymlink, Data: []byte("../z.txt")},
+		{Path: "a/b/c.txt", Mode: gittree.ModeBlob, Data: []byte("c")},
+		{Path: "Makefile", Mode: gittree.ModeSymlink, Data: []byte("z.txt")},
+		{Path: "vendor", Mode: gittree.ModeGitlink, SHA: sha},
+	}, gittree.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"Makefile", "a/l", "vendor"}, tree.Links()); diff != "" {
+		t.Errorf("Links (-want +got):\n%s", diff)
+	}
+	empty, err := gittree.New(nil, gittree.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := empty.Links(); len(got) != 0 {
+		t.Errorf("Links of an empty tree = %v, want none", got)
+	}
+}
+
+func TestFS_LinksLazyNeverLoads(t *testing.T) { // CON-6
+	t.Parallel()
+	loads := 0
+	tree, err := gittree.NewLazy([]gittree.Entry{
+		{Path: "link", Mode: gittree.ModeSymlink, SHA: "bb", Size: 6},
+		{Path: "f", Mode: gittree.ModeBlob, SHA: "aa", Size: 5},
+	}, gittree.Limits{}, func(string, int) ([]byte, error) {
+		loads++
+		return nil, errors.New("must not load")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"link"}, tree.Links()); diff != "" {
+		t.Errorf("Links (-want +got):\n%s", diff)
+	}
+	if loads != 0 {
+		t.Errorf("Links loaded content %d times", loads)
+	}
+}
+
+func TestFS_GitlinkCommit(t *testing.T) { // CON-6, SEC-1
+	t.Parallel()
+	sha := strings.Repeat("a", 40)
+	tree, err := gittree.New([]gittree.Entry{
+		blob("f.txt", "f"),
+		{Path: "l", Mode: gittree.ModeSymlink, Data: []byte("f.txt")},
+		{Path: "svc/sub", Mode: gittree.ModeGitlink, SHA: sha},
+	}, gittree.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tree.GitlinkCommit("svc/sub"); err != nil || got != sha {
+		t.Errorf("GitlinkCommit(svc/sub) = %q, %v, want %q", got, err, sha)
+	}
+	for _, name := range []string{"f.txt", "l", "svc"} {
+		if _, err := tree.GitlinkCommit(name); !errors.Is(err, fs.ErrInvalid) {
+			t.Errorf("GitlinkCommit(%q) error = %v, want ErrInvalid", name, err)
+		}
+	}
+	if _, err := tree.GitlinkCommit("nope"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("GitlinkCommit(nope) error = %v, want ErrNotExist", err)
+	}
+	for _, name := range []string{"", "/sub", "../sub"} {
+		if _, err := tree.GitlinkCommit(name); !errors.Is(err, fs.ErrInvalid) {
+			t.Errorf("GitlinkCommit(%q) error = %v, want ErrInvalid", name, err)
+		}
+	}
+	_, lstatErr := tree.Lstat("l/x")
+	if _, err := tree.GitlinkCommit("l/x"); !errors.Is(err, forge.ErrSymlink) || !errors.Is(lstatErr, forge.ErrSymlink) {
+		t.Errorf("GitlinkCommit(l/x) error = %v, want the ErrSymlink Lstat gives (%v)", err, lstatErr)
+	}
+}
+
+// A recorded commit that is not a full lowercase hex SHA is never handed to a caller.
+func TestFS_GitlinkCommitRejectsPartialSHA(t *testing.T) { // CON-6, SEC-1
+	t.Parallel()
+	for _, bad := range []string{"", "abc", strings.Repeat("A", 40), strings.Repeat("a", 41)} {
+		bt, err := gittree.New([]gittree.Entry{{Path: "sub", Mode: gittree.ModeGitlink, SHA: bad}}, gittree.Limits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bt.GitlinkCommit("sub"); !errors.Is(err, forge.ErrIncomplete) {
+			t.Errorf("GitlinkCommit with SHA %q error = %v, want ErrIncomplete", bad, err)
+		}
+	}
+	long := strings.Repeat("b", 64)
+	lt, err := gittree.New([]gittree.Entry{{Path: "sub", Mode: gittree.ModeGitlink, SHA: long}}, gittree.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := lt.GitlinkCommit("sub"); err != nil || got != long {
+		t.Errorf("GitlinkCommit(64 hex) = %q, %v", got, err)
+	}
+}

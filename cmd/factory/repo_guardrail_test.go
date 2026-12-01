@@ -242,7 +242,10 @@ type guardrailRig struct {
 	trusted shape.Trusted
 }
 
-func newGuardrailRig(t *testing.T) *guardrailRig {
+func newGuardrailRig(t *testing.T) *guardrailRig { t.Helper(); return newGuardrailRigWith(t, nil) }
+
+// newGuardrailRigWith is newGuardrailRig with mod applied to the base tree before the baseline commit.
+func newGuardrailRigWith(t *testing.T, mod func(map[string]gittree.Entry)) *guardrailRig {
 	t.Helper()
 	ctx := t.Context()
 	files := map[string]gittree.Entry{}
@@ -256,6 +259,9 @@ func newGuardrailRig(t *testing.T) *guardrailRig {
 		if !row.virtual {
 			put(row.path)
 		}
+	}
+	if mod != nil {
+		mod(files)
 	}
 	cfg := dogfoodInstall(t)
 	base, err := cfg.Baseline()
@@ -472,6 +478,67 @@ func TestRepoVerify_ProductChangeToGuardrailPathFails(t *testing.T) { // CON-6, 
 				m[p] = e
 			})
 			r.wantWritableAllowed(t, m, p)
+		})
+	}
+}
+
+// A symlink in the baseline at a path that a wildcard-led protected pattern covers is indirect even when the change
+// touches only the link's target: the pattern matches the link's path, never the target's.
+func TestRepoVerify_BaseSymlinkAtGuardrailIsIndirect(t *testing.T) { // CON-6, SEC-1
+	t.Parallel()
+	blob := func(m map[string]gittree.Entry, p string) {
+		m[p] = gittree.Entry{Path: p, Mode: gittree.ModeBlob, Data: []byte("target\n")}
+	}
+	symlink := func(m map[string]gittree.Entry, p, target string) {
+		m[p] = gittree.Entry{Path: p, Mode: gittree.ModeSymlink, Data: []byte(target)}
+	}
+	tests := []struct {
+		name string
+		base func(map[string]gittree.Entry)
+		edit string
+		link string
+	}{
+		{"Makefile", func(m map[string]gittree.Entry) { symlink(m, "Makefile", "docs/notes.md"); blob(m, "docs/notes.md") }, "docs/notes.md", "Makefile"},
+		{".claude", func(m map[string]gittree.Entry) {
+			for k := range m {
+				if strings.HasPrefix(k, ".claude/") {
+					delete(m, k)
+				}
+			}
+			symlink(m, ".claude", "docs/tooling")
+			blob(m, "docs/tooling/skills/x/SKILL.md")
+		}, "docs/tooling/skills/x/SKILL.md", ".claude"},
+		{"sub/CLAUDE.md", func(m map[string]gittree.Entry) { symlink(m, "sub/CLAUDE.md", "../docs/a.md"); blob(m, "docs/a.md") }, "docs/a.md", "sub/CLAUDE.md"},
+		{"workflows control", func(m map[string]gittree.Entry) {
+			for k := range m {
+				if strings.HasPrefix(k, ".github/workflows/") {
+					delete(m, k)
+				}
+			}
+			symlink(m, ".github/workflows", "../docs/wf")
+			blob(m, "docs/wf/ci.md")
+		}, "docs/wf/ci.md", ".github/workflows"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := newGuardrailRigWith(t, tt.base)
+			m := r.tree(func(m map[string]gittree.Entry) {
+				e := m[tt.edit]
+				e.Data = append(slices.Clone(e.Data), []byte("changed by a product PR\n")...)
+				m[tt.edit] = e
+			})
+			res, d := r.evaluate(t, m, [2]string{})
+			if res.Disposition != shape.Blocked || res.Reason != shape.ReasonProtectedIndirect {
+				t.Errorf("%s = %s/%q, want %s/%q (paths %q)", shape.GateProtectedPath, res.Disposition, res.Reason,
+					shape.Blocked, shape.ReasonProtectedIndirect, res.Paths)
+			}
+			if !slices.Contains(res.Paths, tt.link) {
+				t.Errorf("paths = %q, want %q among them", res.Paths, tt.link)
+			}
+			if d.Disposition != shape.Blocked {
+				t.Errorf("decision = %s, want %s", d.Disposition, shape.Blocked)
+			}
 		})
 	}
 }

@@ -294,7 +294,18 @@ func (s *spyForge) Tree(ctx context.Context, repo forge.RepoID, sha string) (fs.
 	if err != nil {
 		return nil, err
 	}
-	return spyFS{FS: t, s: s}, nil
+	l, ok := t.(linkedFS)
+	if !ok {
+		return nil, fmt.Errorf("spyForge: the wrapped tree cannot list links: %w", forge.ErrUnsupported)
+	}
+	return spyFS{linkedFS: l, s: s}, nil
+}
+
+// linkedFS is a tree that lists its links and reports gitlink commits, as the shape collector requires.
+type linkedFS interface {
+	fs.FS
+	Links() []string
+	GitlinkCommit(name string) (string, error)
 }
 
 func (s *spyForge) note(name string) {
@@ -313,23 +324,22 @@ func (s *spyForge) readPaths() []string {
 }
 
 type spyFS struct {
-	fs.FS
+	linkedFS
 	s *spyForge
 }
 
-func (f spyFS) Open(name string) (fs.File, error) { f.s.note(name); return f.FS.Open(name) }
+func (f spyFS) Open(name string) (fs.File, error) { f.s.note(name); return f.linkedFS.Open(name) }
 func (f spyFS) ReadFile(name string) ([]byte, error) {
 	f.s.note(name)
-	return fs.ReadFile(f.FS, name)
+	return fs.ReadFile(f.linkedFS, name)
 }
 
 func (f spyFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	f.s.note("dir:" + name)
-	return fs.ReadDir(f.FS, name)
+	return fs.ReadDir(f.linkedFS, name)
 }
-func (f spyFS) Lstat(name string) (fs.FileInfo, error) { return fs.Lstat(f.FS, name) }
-func (f spyFS) ReadLink(name string) (string, error)   { return fs.ReadLink(f.FS, name) }
-
+func (f spyFS) Lstat(name string) (fs.FileInfo, error) { return fs.Lstat(f.linkedFS, name) }
+func (f spyFS) ReadLink(name string) (string, error)   { return fs.ReadLink(f.linkedFS, name) }
 func manyFiles(r *rig, n int) *tree {
 	return r.edit(func(t *tree) {
 		for i := range n {

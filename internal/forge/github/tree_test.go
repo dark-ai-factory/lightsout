@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/github"
 	"github.com/elliott-davis/lightsout/internal/forge/gittree"
@@ -380,4 +382,32 @@ func TestTreeListingFaults(t *testing.T) { // SEC-1
 			t.Fatalf("Tree = %v, %v, want ErrIncomplete", tree, err)
 		}
 	})
+}
+
+// The shape probe needs the tree to list its links and report gitlink commits (CON-6).
+func TestTreeListsLinksAndGitlinkCommits(t *testing.T) { // CON-6, SEC-1
+	t.Parallel()
+	f := newFixtureServer(t)
+	f.commit(sha1a, "1111111111111111111111111111111111111111")
+	f.json(repoAPI+"/git/trees/1111111111111111111111111111111111111111", "tree_recursive.json")
+	tree, err := f.client().Tree(t.Context(), repoID, sha1a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, ok := tree.(interface{ Links() []string })
+	if !ok {
+		t.Fatalf("%T does not implement Links() []string", tree)
+	}
+	g, ok := tree.(interface {
+		GitlinkCommit(name string) (string, error)
+	})
+	if !ok {
+		t.Fatalf("%T does not implement GitlinkCommit", tree)
+	}
+	if got, err := g.GitlinkCommit("vendor"); err != nil || got != strings.Repeat("7", 40) {
+		t.Errorf("GitlinkCommit(vendor) = %q, %v, want %q", got, err, strings.Repeat("7", 40))
+	}
+	if diff := cmp.Diff([]string{"link", "vendor"}, l.Links()); diff != "" {
+		t.Errorf("Links() mismatch (-want +got):\n%s", diff)
+	}
 }

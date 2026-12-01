@@ -133,11 +133,11 @@ func fill(ctx context.Context, f Forge, in Input, tr Trusted, lim limits, s *Sna
 
 	paths := changedPaths(files)
 	s.touched = paths
-	changed, indirect, err := c.probe(ctx, pol)
+	changed, indirect, linksTooComplex, err := c.probe(ctx, pol, paths)
 	if err != nil {
 		return err
 	}
-	s.protectedChanges, s.indirect = changed, indirect
+	s.protectedChanges, s.indirect, s.linksTooComplex = changed, indirect, linksTooComplex
 
 	eff, failure, err := resolve(pol, paths)
 	if err != nil {
@@ -448,8 +448,22 @@ func (c *collector) tree(ctx context.Context, sha string) (fs.FS, error) {
 	if _, ok := t.(fs.ReadLinkFS); !ok {
 		return nil, fmt.Errorf("read tree %s: the tree cannot report symlinks (no Lstat): %w", sha, forge.ErrUnsupported)
 	}
+	if _, ok := t.(linkLister); !ok {
+		return nil, fmt.Errorf("read tree %s: the tree cannot list its links: %w", sha, forge.ErrUnsupported)
+	}
+	if _, ok := t.(gitlinkReader); !ok {
+		return nil, fmt.Errorf("read tree %s: the tree cannot report submodule commits: %w", sha, forge.ErrUnsupported)
+	}
 	c.trees[sha] = t
 	return t, nil
+}
+
+// linkLister is a tree that lists its symlink and gitlink entries without reading content.
+type linkLister interface{ Links() []string }
+
+// gitlinkReader is a tree that reports the commit a gitlink (submodule) entry records.
+type gitlinkReader interface {
+	GitlinkCommit(name string) (string, error)
 }
 
 // entry is what is at a protected location in one tree.
@@ -490,23 +504,35 @@ func (c *collector) entry(ctx context.Context, sha, loc string) (entry, error) {
 // patterns and by the leaf probes), and only a change involving something that is not a directory is one.
 //
 // A location that is a symlink or a submodule, or below one, at either revision is indirect even when nothing changed:
-// a symlinked ".github/workflows" lets a change edit the real workflows through another path.
-func (c *collector) probe(ctx context.Context, pol *contract.Policy) (changed, indirect []string, err error) {
+// a symlinked ".github/workflows" lets a change edit the real workflows through another path. So is a symlink or a
+// submodule at a path that a wildcard-led protected pattern covers ("Makefile" for "**/Makefile"): every link of
+// either tree goes through [contract.Policy.ProtectedLinks]. When that runs out of budget, tooComplex is set and the
+// gate fails closed.
+//
+// That check skips a leading "**" run, which is sound only for a symlink whose target resolves inside the tree
+// without passing through, landing on or containing another link. A changed symlink that fails that test is a
+// protected change, and an unchanged one is pinned by the baseline. That includes a target with a ".." after a normal
+// segment, a segment that folds to nothing and a target that is not valid UTF-8 or longer than PATH_MAX, so an
+// accepted, unchanged link stays pinned: a later link insertion on its path is itself a checked change. Every changed gitlink blocks: every compiled
+// policy protects "**/.factory.yaml" and "**/.factory.yml" (contract.compileProtected), so a protected pattern can
+// always match below a gitlink through its leading "**", and a changed gitlink changes content the gate cannot see.
+// That is CON-6 read literally. Any gitlink that differs between the trees (added, removed, replaced, or re-pointed
+// at another commit) is a protected change wherever it sits. An unchanged gitlink is pinned.
+func (c *collector) probe(ctx context.Context, pol *contract.Policy, paths []string) (changed, indirect []string, tooComplex bool, err error) {
 	leaves := map[string]bool{}
 	for _, l := range pol.ProtectedLeafLocations() {
 		leaves[l] = true
 	}
 	for _, loc := range pol.ProtectedLocations() {
 		if err = ctx.Err(); err != nil {
-			return nil, nil, fmt.Errorf("probe protected locations: %w", err)
+			return nil, nil, false, fmt.Errorf("probe protected locations: %w", err)
 		}
-		before, err := c.entry(ctx, c.baseline, loc)
-		if err != nil {
-			return nil, nil, err
+		var before, after entry
+		if before, err = c.entry(ctx, c.baseline, loc); err != nil {
+			return nil, nil, false, err
 		}
-		after, err := c.entry(ctx, c.candidate, loc)
-		if err != nil {
-			return nil, nil, err
+		if after, err = c.entry(ctx, c.candidate, loc); err != nil {
+			return nil, nil, false, err
 		}
 		if before.indirect || after.indirect {
 			indirect = append(indirect, loc)
@@ -517,7 +543,100 @@ func (c *collector) probe(ctx context.Context, pol *contract.Policy) (changed, i
 			changed = append(changed, loc)
 		}
 	}
-	return changed, sortedUnique(indirect), nil
+	links, gitlinks, err := c.collectLinks(ctx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	// A gitlink's content lives in another repository, so a change to one is a change to unseen content wherever it
+	// sits: added, removed, replaced or re-pointed at another commit (CON-6, SEC-1). The trees are compared directly.
+	// A side where the path is not a gitlink has the zero state, so any other kind there differs.
+	for p, pair := range gitlinks {
+		if pair[0] != pair[1] {
+			changed = append(changed, p)
+		}
+	}
+	// A changed symlink's target is read, because the leading-"**" exemption below does not hold for one that points
+	// out of the tree or through another link. An unchanged symlink is pinned by the baseline and is never read.
+	escaping, overBudget, err := c.escapingSymlinks(ctx, paths, links)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	changed = append(changed, escaping...)
+	tooComplex = overBudget
+	if len(links) > 0 {
+		found, err := pol.ProtectedLinks(sortedUnique(links))
+		switch {
+		case errors.Is(err, contract.ErrTooComplex):
+			tooComplex = true
+		case err != nil:
+			return nil, nil, false, fmt.Errorf("probe protected links: %w", err)
+		default:
+			indirect = append(indirect, found...)
+		}
+	}
+	return sortedUnique(changed), sortedUnique(indirect), tooComplex, nil
+}
+
+// collectLinks lists every symlink and gitlink path of the baseline and candidate trees, and the gitlinks'
+// states there (index 0 the baseline, 1 the candidate).
+func (c *collector) collectLinks(ctx context.Context) (links []string, gitlinks map[string][2]gitlinkState, err error) {
+	gitlinks = map[string][2]gitlinkState{}
+	for i, sha := range []string{c.baseline, c.candidate} {
+		t, err := c.tree(ctx, sha)
+		if err != nil {
+			return nil, nil, err
+		}
+		l, ok := t.(linkLister)
+		if !ok { // tree() already refused such a tree
+			return nil, nil, fmt.Errorf("probe protected links at %s: the tree cannot list its links: %w", sha, forge.ErrUnsupported)
+		}
+		for _, p := range l.Links() {
+			links = append(links, p)
+			st, err := gitlinkAt(t, p)
+			if err != nil {
+				return nil, nil, fmt.Errorf("probe gitlink %q at %s: %w", p, sha, err)
+			}
+			if st.present {
+				pair := gitlinks[p]
+				pair[i] = st
+				gitlinks[p] = pair
+			}
+		}
+	}
+	return links, gitlinks, nil
+}
+
+// gitlinkState is whether a path is a gitlink in a tree and the commit it records.
+type gitlinkState struct {
+	present bool
+	commit  string
+}
+
+// gitlinkAt reports the gitlink at p, or a zero state when p is another kind of entry or absent. A path that is
+// absent or another kind compares unequal to a gitlink.
+func gitlinkAt(t fs.FS, p string) (gitlinkState, error) {
+	info, err := fs.Lstat(t, p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return gitlinkState{}, nil
+		}
+		return gitlinkState{}, err
+	}
+	if info.Mode()&fs.ModeIrregular == 0 {
+		return gitlinkState{}, nil
+	}
+	g, ok := t.(gitlinkReader)
+	if !ok {
+		return gitlinkState{}, forge.ErrUnsupported
+	}
+	commit, err := g.GitlinkCommit(p)
+	if err != nil {
+		return gitlinkState{}, err
+	}
+	if commit == "" { // never fail open on a tree that reports no commit
+		return gitlinkState{}, fmt.Errorf("gitlink %q records no commit: %w", p, forge.ErrIncomplete)
+	}
+	return gitlinkState{present: true, commit: commit}, nil
 }
 
 // blob is one side of a changed file.

@@ -4,6 +4,7 @@
 package contract
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -77,7 +78,9 @@ func compileLocations(protected []string) []protectedLocation {
 // ProtectedLocations returns the literal locations of the baseline's protected patterns and of every CODEOWNERS
 // location, and every ancestor of them, sorted: ".github/workflows" and ".github" for ".github/workflows/**", and
 // "CODEOWNERS" for "CODEOWNERS". A comparison lists files, never directories, so a consumer that wants to see a
-// directory appear, vanish or turn into a symlink reads these entries from the trees itself.
+// directory appear, vanish or turn into a symlink reads these entries from the trees itself. It holds only literal
+// locations, so links at paths that wildcard patterns cover come from [Policy.ProtectedLinks], which the shape probe
+// also runs.
 func (p *Policy) ProtectedLocations() []string {
 	out := make([]string, len(p.locations))
 	for i, l := range p.locations {
@@ -119,4 +122,63 @@ func (p *Policy) ProtectedAncestor(path string) bool {
 		}
 	}
 	return false
+}
+
+// ProtectedLinks returns, sorted and deduplicated, the paths at which a symlink or submodule would let a change reach
+// a protected path through another path. That is the case when, in any of the folded forms, a protected pattern
+// matches the path or one of its ancestors, a protected pattern can match a path below it other than through a leading
+// `**` run ([pathglob.Pattern.ReachesBelow]), or it is one of [Policy.ProtectedLocations]. A path whose forms cannot be
+// computed is included (fail closed). Skipping a leading `**` run is sound only for a symlink whose target resolves
+// inside the tree without passing through, landing on or containing another link. A changed symlink that fails that
+// test is a protected change, and an unchanged one is pinned by the baseline, so the caller must handle both. A
+// submodule's content is in another repository, so the caller must handle a changed gitlink itself too. More than
+// MaxResolvePaths paths, or more work than the resolve budget, is [ErrTooComplex].
+func (p *Policy) ProtectedLinks(paths []string) ([]string, error) {
+	if len(paths) > MaxResolvePaths {
+		return nil, fmt.Errorf("protected links: %d paths, the limit is %d: %w", len(paths), MaxResolvePaths, ErrTooComplex)
+	}
+	b := &workBudget{limit: p.resolveBudget}
+	var out []string
+	for _, path := range paths {
+		hit, err := p.protectedLink(path, b)
+		if err != nil {
+			return nil, err
+		}
+		if hit {
+			out = append(out, path)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// linkForms returns the forms of path, and false when it is invalid or a form is not a valid path.
+func linkForms(path string) (pathForms, bool) {
+	if pathglob.ValidatePath(path) != nil {
+		return pathForms{}, false
+	}
+	f, err := newPathForms(path)
+	return f, err == nil
+}
+
+func (p *Policy) protectedLink(path string, b *workBudget) (bool, error) {
+	forms, ok := linkForms(path)
+	if !ok {
+		return true, nil // fail closed: a path that cannot be checked in every form is treated as a link location
+	}
+	for i := range p.protected {
+		pat := &p.protected[i]
+		for k := range nForms {
+			if !pat.hasForm[k] {
+				continue
+			}
+			if pat.denies(k, forms, b) || b.reachesBelow(pat.form[k], forms.s[k], forms.runes[k]) {
+				return true, nil
+			}
+			if b.over() {
+				return false, fmt.Errorf("protected links: %w", ErrTooComplex)
+			}
+		}
+	}
+	return p.ProtectedAncestor(path), nil
 }

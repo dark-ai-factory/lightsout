@@ -204,6 +204,50 @@ func (p Pattern) Match(path string) bool {
 	return rec(0, 0)
 }
 
+// ReachesBelow reports whether p matches some path strictly below dir in a way that depends on where dir is: dir's
+// last segment is consumed by a pattern segment other than the pattern's leading run of `**` segments. A leading `**`
+// run matches any directory, so a pattern that reaches below dir only through it matches the same tail below any
+// other directory too. That exclusion is sound only for a symlink whose target resolves inside the tree without passing
+// through, landing on or containing another link. A caller must treat a changed symlink that fails that test as a
+// protected change (an unchanged one is pinned by the baseline), and a gitlink, whose content is in another
+// repository, separately. It returns false for an invalid dir and for the zero Pattern.
+func (p Pattern) ReachesBelow(dir string) bool {
+	if ValidatePath(dir) != nil {
+		return false
+	}
+	parts := strings.Split(dir, "/")
+	segs := p.segments
+	lead := 0
+	for lead < len(segs) && segs[lead].kind == kindDoubleStar {
+		lead++
+	}
+	last := len(parts) - 1
+	memo := newMemo(len(segs), len(parts))
+	var rec func(i, j int) bool
+	rec = func(i, j int) bool {
+		if i >= len(segs) || j > last {
+			return false
+		}
+		return memo.do(i, j, func() bool {
+			s := segs[i]
+			if s.kind == kindDoubleStar {
+				if j == last && i >= lead {
+					return true // the pattern stays at i, so it can match below
+				}
+				return rec(i+1, j) || rec(i, j+1)
+			}
+			if !segMatch(s, parts[j]) {
+				return false
+			}
+			if j == last {
+				return i >= lead && i+1 < len(segs)
+			}
+			return rec(i+1, j+1)
+		})
+	}
+	return rec(0, 0)
+}
+
 // Runes returns the total number of runes in the pattern's segments. Matching
 // costs at most (Runes()+1) times (path runes+1) steps, so consumers use it to
 // bound the work they allow.

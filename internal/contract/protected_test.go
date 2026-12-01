@@ -4,6 +4,9 @@
 package contract
 
 import (
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -155,4 +158,81 @@ func TestSegmentKey(t *testing.T) { // CON-7, SEC-10
 			t.Errorf("SegmentKey(%q) equals billing", s)
 		}
 	}
+}
+
+func linksPolicy(t *testing.T) *Policy {
+	t.Helper()
+	return protectedPolicy(t, ".github/workflows/**", "CODEOWNERS", "**/Makefile", "**/.claude/**", "**/CLAUDE.md", "**/vendor/**", "docs/**/.*")
+}
+
+func TestProtectedLinks(t *testing.T) { // CON-6, SEC-1
+	t.Parallel()
+	p := linksPolicy(t)
+	included := []string{"Makefile", "MAKEFILE", ".claude", "sub/.claude", "sub/CLAUDE.md", "vendor", ".github", ".GitHub", "docs/x", ".factory.yaml"}
+	excluded := []string{"sub", "notes/link", "README.md", ".githubx", "src/x.md"}
+	for _, path := range included {
+		t.Run("included "+path, func(t *testing.T) {
+			t.Parallel()
+			got, err := p.ProtectedLinks([]string{path})
+			if err != nil || len(got) != 1 {
+				t.Errorf("ProtectedLinks(%q) = %v, %v, want the path", path, got, err)
+			}
+		})
+	}
+	for _, path := range excluded {
+		t.Run("excluded "+path, func(t *testing.T) {
+			t.Parallel()
+			got, err := p.ProtectedLinks([]string{path})
+			if err != nil || len(got) != 0 {
+				t.Errorf("ProtectedLinks(%q) = %v, %v, want none", path, got, err)
+			}
+		})
+	}
+	t.Run("sorted and deduplicated", func(t *testing.T) {
+		t.Parallel()
+		got, err := p.ProtectedLinks([]string{"vendor", "src/x.md", "Makefile", "vendor", ".claude", "Makefile"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff([]string{".claude", "Makefile", "vendor"}, got); diff != "" {
+			t.Errorf("ProtectedLinks (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestProtectedLinks_FailsClosed(t *testing.T) { // CON-6, SEC-1
+	t.Parallel()
+	t.Run("too many paths", func(t *testing.T) {
+		t.Parallel()
+		paths := make([]string, MaxResolvePaths+1)
+		for i := range paths {
+			paths[i] = "src/x.md"
+		}
+		if _, err := linksPolicy(t).ProtectedLinks(paths); !errors.Is(err, ErrTooComplex) {
+			t.Errorf("err = %v, want ErrTooComplex", err)
+		}
+	})
+	t.Run("over budget", func(t *testing.T) {
+		t.Parallel()
+		p := linksPolicy(t)
+		p.resolveBudget = 1
+		if _, err := p.ProtectedLinks([]string{"src/x.md", "src/y.md"}); !errors.Is(err, ErrTooComplex) {
+			t.Errorf("err = %v, want ErrTooComplex", err)
+		}
+	})
+	t.Run("uncomputable forms are included", func(t *testing.T) {
+		t.Parallel()
+		// U+023A grows when lower-cased: valid as written, too long in the folded forms (see fold_test.go).
+		long := "a/" + strings.Repeat("\u023a", 100)
+		paths := []string{long, "a/\u200b/x", "a/.../x"}
+		got, err := linksPolicy(t).ProtectedLinks(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := slices.Clone(paths)
+		slices.Sort(want)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("ProtectedLinks (-want +got):\n%s", diff)
+		}
+	})
 }

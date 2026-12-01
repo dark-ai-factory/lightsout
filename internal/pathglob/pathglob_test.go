@@ -557,3 +557,41 @@ func TestMatchSegment(t *testing.T) { // PIP-10
 		}
 	}
 }
+
+func TestPattern_ReachesBelow(t *testing.T) { // CON-6
+	t.Parallel()
+	tests := []struct {
+		pattern, dir string
+		want         bool
+	}{
+		{".github/workflows/**", ".github", true},
+		{"**/.claude/settings.json", ".claude", true},
+		{"**/.claude/settings.json", "sub/.claude", true},
+		{".github/**/x", ".github/a", true},
+		{"docs/**/.*", "docs/x", true},
+		{"**/vendor/**", "vendor", true},
+		{"*/foo", "x", true},
+		{"**/.claude/settings.json", "sub", false},
+		{"**/Makefile", "sub", false},
+		{"**/Makefile", "Makefile", false},
+		{"**/vendor/**", "x", false},
+		{"**", "x", false},
+		{"**/*.go", "sub/x", false},
+		{"docs/**/.*", "src", false},
+		{".github/workflows/**", ".githubx", false},
+		{"a/b", "a/b", false},
+		{"a/b", "a//b", false},
+		{"a/b", "../x", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.pattern+" "+tt.dir, func(t *testing.T) {
+			t.Parallel()
+			if got := mustCompile(t, tt.pattern).ReachesBelow(tt.dir); got != tt.want {
+				t.Errorf("ReachesBelow(%q, %q) = %v, want %v", tt.pattern, tt.dir, got, tt.want)
+			}
+		})
+	}
+	if (Pattern{}).ReachesBelow("a") {
+		t.Error("the zero Pattern reaches below a directory")
+	}
+}
