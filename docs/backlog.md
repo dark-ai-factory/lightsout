@@ -483,6 +483,7 @@ any whose dependencies aren't done.
 | WI-21i | Holdout Status hides intent-source failures as not-eligible ([#93](https://github.com/elliott-davis/lightsout/issues/93)) | INT-9, INT-5 | WI-21a, WI-20 | todo |
 | WI-21j | holdouts.md: a stale revision does not revive on re-approval (docs) ([#95](https://github.com/elliott-davis/lightsout/issues/95)) | INT-9 | WI-21a | todo |
 | WI-21k | Cap holdout revisions per suite and bundle metadata bytes, and refuse a suite whose worst case cannot fit the run budget ([#155](https://github.com/elliott-davis/lightsout/issues/155)) | INT-6, SEC-1 | WI-21d | todo |
+| WI-21l | TestSuiteGate (pgstore) load flake: iteration-bounded waitFor and the outer t used in subtests ([#299](https://github.com/dark-ai-factory/lightsout/issues/299)) | INT-6 | WI-21a | todo |
 | WI-21b | Holdout store: scheduler starvation, pass finality, public-path rules ([#19](https://github.com/elliott-davis/lightsout/issues/19)) | PIP-15, INT-7, INT-9 | WI-21 | todo |
 | WI-22 | Unflagged Fix authorization | INT-17, INT-10 | WI-03, WI-20 | done (fe76d5b) |
 | WI-22a | Enforce INT-10 at merge and model the Fix Acceptance skip ([#78](https://github.com/elliott-davis/lightsout/issues/78)) | INT-10, INT-17 | WI-22, WI-18, WI-12i | todo |
