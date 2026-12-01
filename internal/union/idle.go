@@ -717,12 +717,29 @@ func rejectionsOf(mre *candidate.MatrixRejectError) []rejection {
 			if len(out) >= maxRejections {
 				return out
 			}
-			out = append(out, rejection{Leg: string(l), Code: string(rs.Code), Key: clipText(rs.Key, 128)})
+			out = append(out, rejection{Leg: string(l), Code: string(rs.Code), Key: clipText(rs.Key, maxRejectionText), Detail: unsatDetail(rs)})
 		}
 	}
 	return nonNilOf(out)
 }
 
+// unsatDetail keeps only the static closure codes of an unsatisfiable extreme, so no repository text reaches a row or
+// a receipt. Other reasons have no detail.
+func unsatDetail(rs candidate.Reason) string {
+	if rs.Code != candidate.CodeUnsatisfiableExtreme {
+		return ""
+	}
+	var kept []string
+	for _, p := range strings.Split(rs.Detail, ",") {
+		switch p {
+		case candidate.UnsatConflictsAccepted, candidate.UnsatConflictsPrerequisite, candidate.UnsatUnacceptedPrerequisite:
+			kept = append(kept, p)
+		}
+	}
+	return clipText(strings.Join(kept, ","), maxRejectionText)
+}
+
+//nolint:unparam // n is each caller's own row limit; maxRejectionText and maxCheckText are equal today but validated separately
 func clipText(s string, n int) string {
 	if len(s) <= n {
 		return s

@@ -162,7 +162,7 @@ The schedule row also holds `Recovery` (the recovery in progress), `Stop` (the l
 qualified, never a probe) and `Epoch` (32 lowercase hex digits drawn when the schedule was created); the train row holds `Kind` (`""`,
 `probe` or `replacement`), `Recovery`, `Ejects`, `RecoveryStarted` and `Epoch`. All are omitted when empty, so a row written before WI-27
 decodes as it was. The **train row** holds the features, the left-out features, the pinned candidate and policy, the legs, the manifests with their envelope
-digests, the rejections, the proposal, every job attempt and the failing configurations. A train that could outgrow its payload does not
+digests, the rejections (each holds its leg, code and key, and for an unsatisfiable extreme a `detail` that keeps only the static closure codes `conflicts-with-accepted-switch`, `conflicts-with-prerequisite` and `unaccepted-prerequisite`, never repository text, SEC-1), the proposal, every job attempt and the failing configurations. A train that could outgrow its payload does not
 start (`too-many-jobs`: manifests times mandatory gates times attempts is at most 1024, and its worst case, with the failing list, leaves 64
 KiB free). The **manifest row** is the `candidate.Envelope`, immutable and put only if absent.
 
@@ -280,7 +280,7 @@ refuses a nil required dependency.
 16. **Receipts** are idempotent by the marker `<!-- lightsout:union:<train>:<event> -->` (`<train>@<epoch>` for a train drafted under an epoch): skipped when a comment of the factory's own
     account starts with the marker and equals the body (anyone may write a marker, so the author counts). They show the train, the verdict and
     reason, the candidate and artifact, both policy revisions, the proposal (or "factory default: accepted switches on"), each leg's
-    manifest and verdict or "unsatisfiable" with codes, each feature with its release-default variant and Acceptance run (FLG-3), the failing configurations with their gates, every attempt, the rejection codes and
+    manifest and verdict or "unsatisfiable" with codes, each feature with its release-default variant and Acceptance run (FLG-3), the failing configurations with their gates, every attempt, the rejection codes (for an `unsatisfiable-extreme` rejection, its closure codes in parentheses, for example `all-on: unsatisfiable-extreme (unaccepted-prerequisite)`) and
     the per-train cost. Every repository-derived string goes through `markdown.Escape`, and the receipt is fitted to the comment limit.
 17. **Cost (COST-5).** The CI jobs behind each result are recorded with `Attribution{Repo, Train}` when the result is first read, which is the
     only time it is read, unless the execution is of another gate, source, artifact or configuration, or has a job that ran on another commit than the manifest's source or in another repository (not this train's work), which is never
@@ -346,14 +346,19 @@ subject of each repository whose `After` has passed or that has no schedule row 
 - **WI-26a**: PIP-10 plan-time and per-diff wiring of `internal/overlap`, and plan dependencies (the dependencies a proposal carries are
   supplied by the caller today). **The dependency exemption is gone until then** (WI-26d): a dependency, which the caller supplies, never
   lets an unaccepted switch be turned on (candidate.md), so a proposal whose dependencies need such a switch is rejected
-  (`unaccepted-switch`) and its all-on and all-off extremes are unsatisfiable (`unaccepted-prerequisite`). WI-26a re-adds an exemption only for
-  dependencies that come from the plan.
+  (`unaccepted-switch`). A proposal whose dependencies make its all-on or all-off extreme unsatisfiable (`unsatisfiable-extreme`, WI-26dc) is
+  rejected and consumed like any rejected proposal, and the train runs without it: every dependency is caller-supplied, so a proposer could
+  otherwise drop an extreme on purpose (PIP-5, SEC-11). If it was the only new work, the train aborts and the proposal stays at the head of the
+  queue (WI-26f, #174). A replacement train refused this way stops the line (`replacement-failed`). WI-26a re-adds an exemption, and may make an
+  unsatisfiable extreme informational again, only for dependencies that come from the plan.
 - **A `plan-not-ready` or `run-not-final` entry has a standing pass, and eviction loses it.** Acceptance reports the pass once, so the
   evicted feature rejoins only when a new Acceptance run passes (the page, reason `union-feature-evicted-needs-run`, says so). That is why
   such an entry is evicted only as a last resort: when nothing else in a full queue can join a train.
 - **Rollback to a build from before WI-26d.** Its strict decoders reject `last_abort.at` and the recovery row's `bystanders`; it would retry a
   job noted `supersession`, which this build treats as final, and it treats a result noted `evidence-redacted` as an ordinary result. Roll
   back only with no running train and no recovery, or expect the schedule to read as damaged.
+- **Rollback to a build from before WI-26dc.** Its strict decoders reject `rejections[].detail`, so a train row that recorded an
+  unsatisfiable-extreme rejection reads as damaged. Roll back only when no stored train row carries one, or expect that train to read as damaged.
 - **WI-26b**: the production adapters (`Candidates`, `Results`, `Dispatcher`, `Policies` through activation plus `UnionEffective`, `Cadence`
   through `Policy.TrainCadence`) and the serve wiring (the loop's `Union` and `Task`, `PassObservers`, `RequireDurable`). Two port
   contracts bind the adapters: the cadence comes from the active trusted revision's policy, the same revision as `Policies`, never from the

@@ -46,6 +46,12 @@ const CodeNotSwitchable Code = "not-switchable"
 // and no dependency exempts one (PIP-5, SEC-11).
 const CodeUnacceptedSwitch Code = "unaccepted-switch"
 
+// CodeUnsatisfiableExtreme marks an all-on or all-off leg that a dependency makes unsatisfiable. Every dependency is
+// caller-supplied in v1, so the leg is rejected rather than left without a manifest, or a proposal could drop a leg
+// PIP-5 requires (PIP-5, SEC-11). WI-26a may make it informational again for dependencies from the plan. The detail
+// is the closure codes (UnsatConflictsAccepted, UnsatConflictsPrerequisite, UnsatUnacceptedPrerequisite).
+const CodeUnsatisfiableExtreme Code = "unsatisfiable-extreme"
+
 // Unsatisfiable codes, which are static: the repository's switch names are never in them.
 const (
 	// UnsatConflictsAccepted says a dependency requires an accepted switch to have the value the leg does not give it.
@@ -75,7 +81,8 @@ type MatrixInput struct {
 }
 
 // MatrixRejectError is returned by [BuildMatrix] when a leg that must be built was rejected: release-defaults,
-// exact, or all-on or all-off for a reason other than being unsatisfiable. Legs holds the [RejectError] of each.
+// exact, all-on or all-off. An all-on or all-off leg whose dependencies are unsatisfiable is rejected with
+// [CodeUnsatisfiableExtreme]. Legs holds the [RejectError] of each.
 type MatrixRejectError struct {
 	Legs map[Leg]*RejectError
 }
@@ -101,7 +108,8 @@ func (e *MatrixRejectError) Has(c Code) bool {
 }
 
 // Matrix is the manifests of the four legs. Legs with identical configurations share one manifest, so the gates run
-// once for them. An unsatisfiable all-on or all-off leg has no manifest.
+// once for them. An unsatisfiable all-on or all-off leg has no manifest: [BuildMatrix] rejects such a leg, so one
+// only comes from [MatrixOf] (stored rows), and [QualifyMatrix] blocks it.
 type Matrix struct {
 	legs  map[Leg]Manifest
 	unsat map[Leg][]string
@@ -291,11 +299,13 @@ func SwitchOnOff(sw switches.Switch) (on, off string, ok bool) { return onOff(sw
 // not boolean with one true and one false variant is not switchable and rejects the legs that set it. The
 // prerequisite closure then adds what the dependencies require: when a dependency's trigger has the value it names
 // in the leg, the switch it requires is set to the required variant, repeatedly, each key at most once. A leg whose
-// closure needs an accepted switch at the other value, or one switch at two values, is unsatisfiable: it gets no
-// manifest, and the matrix is still built. Release-defaults and exact are built as they are: a dependency their
-// values break is a rejection, as in [Build].
+// closure needs an accepted switch at the other value, or one switch at two values, or would turn on a switch no
+// accepted feature owns, is unsatisfiable. Every dependency is caller-supplied in v1, so an unsatisfiable extreme is
+// a rejection of that leg with [CodeUnsatisfiableExtreme] and the closure codes in its detail, not a leg left without
+// a manifest (PIP-5, SEC-11). Release-defaults and exact are built as they are: a dependency their values break is
+// a rejection, as in [Build].
 //
-// A leg that must be built and is rejected makes the result a [*MatrixRejectError]. A malformed input wraps
+// A leg that is rejected makes the result a [*MatrixRejectError]. A malformed input wraps
 // [ErrInvalidInput]. Infrastructure errors are returned wrapped.
 func BuildMatrix(ctx context.Context, trees TreeReader, verifier ArtifactVerifier, in MatrixInput) (Matrix, error) {
 	if err := checkMatrixInput(trees, verifier, in); err != nil {
@@ -305,18 +315,18 @@ func BuildMatrix(ctx context.Context, trees TreeReader, verifier ArtifactVerifie
 	if err != nil {
 		return Matrix{}, err
 	}
-	lb := &legBuilder{b: b, rejected: map[Leg]*RejectError{}, built: map[Leg]Manifest{}, unsat: map[Leg][]string{}}
+	lb := &legBuilder{b: b, rejected: map[Leg]*RejectError{}, built: map[Leg]Manifest{}}
 	if berr := lb.build(LegReleaseDefaults, nil); berr != nil {
 		return Matrix{}, berr
 	}
 	if berr := lb.setAcceptedLegs(in); berr != nil {
 		return Matrix{}, berr
 	}
-	// Release-defaults and exact, and the extremes for any reason but being unsatisfiable, must be built.
+	// Every leg must be built: an unsatisfiable extreme is a rejection too.
 	if len(lb.rejected) > 0 {
 		return Matrix{}, &MatrixRejectError{Legs: lb.rejected}
 	}
-	mx, err := MatrixOf(lb.built, lb.unsat)
+	mx, err := MatrixOf(lb.built, nil)
 	if err != nil {
 		return Matrix{}, err
 	}
@@ -329,7 +339,6 @@ type legBuilder struct {
 	b        *builder
 	rejected map[Leg]*RejectError
 	built    map[Leg]Manifest
-	unsat    map[Leg][]string
 	variants map[string]OnOff
 }
 
@@ -413,7 +422,13 @@ func (lb *legBuilder) setAcceptedLegs(in MatrixInput) error {
 	}{{LegAllOn, on}, {LegAllOff, off}} {
 		values, codes := lb.b.closure(in.Accepted, side.values)
 		if len(codes) > 0 {
-			lb.unsat[side.leg] = codes
+			var rs reasons
+			rs.add(CodeUnsatisfiableExtreme, "", strings.Join(codes, ","))
+			var re *RejectError
+			if !errors.As(rs.err(), &re) {
+				return errors.New("candidate: no rejection for an unsatisfiable extreme")
+			}
+			lb.rejected[side.leg] = re
 			continue
 		}
 		if side.leg == LegAllOn {
@@ -471,7 +486,7 @@ func (b *builder) exemptUnaccepted(sw switches.Switch, defaults resolved, key, v
 }
 
 // closure applies the prerequisite closure to the leg's values. It returns the closed values, or the codes why the
-// leg is unsatisfiable. The leg's values are not changed. A key the closure adds that no accepted feature owns and
+// leg is unsatisfiable (the caller rejects the leg with [CodeUnsatisfiableExtreme]). The leg's values are not changed. A key the closure adds that no accepted feature owns and
 // that is not exempt (exemptUnaccepted) makes the leg unsatisfiable with UnsatUnacceptedPrerequisite, so no leg turns
 // on a switch no feature earned.
 func (b *builder) closure(accepted []string, values map[string]string) (map[string]string, []string) {
@@ -589,8 +604,8 @@ type MatrixQualification struct {
 	Reasons []string
 }
 
-// LegQualification is one leg's result. An unsatisfiable leg has no manifest and a zero Q: it is neither green nor
-// pending.
+// LegQualification is one leg's result. An unsatisfiable leg (from [MatrixOf]) has no manifest and a zero Q: it is
+// neither green nor pending, and it blocks.
 type LegQualification struct {
 	Leg           Leg
 	Manifest      string
@@ -611,14 +626,16 @@ const (
 	// ReasonMixedProposalFailed says the exact proposal fails although all-on and all-off are both built and green:
 	// the proposed mix is what breaks.
 	ReasonMixedProposalFailed = "mixed-proposal-failed"
-	// ReasonUnsatisfiableExtreme is informational: an extreme has no manifest and does not block.
+	// ReasonUnsatisfiableExtreme says an extreme has no manifest because its dependencies are unsatisfiable. It blocks:
+	// every dependency is caller-supplied in v1, so a dropped leg must not qualify (PIP-5, SEC-11). [BuildMatrix]
+	// rejects such a matrix, so this only arises from a matrix rebuilt by [MatrixOf].
 	ReasonUnsatisfiableExtreme = "unsatisfiable-extreme"
 )
 
 // QualifyMatrix qualifies every distinct manifest of the matrix once, against the same results, and combines the
 // legs. Legs that share a manifest share its evidence. The verdict is an error if any leg is an error, else blocked
-// if any leg is blocked, else pending if any leg is pending, else qualified. Unsatisfiable legs are neither green
-// nor pending.
+// if any leg is blocked or unsatisfiable, else pending if any leg is pending, else qualified. An unsatisfiable leg is
+// never green and never pending: it blocks even when every built leg is green or pending.
 func QualifyMatrix(mx Matrix, eff *contract.Effective, results []Result) MatrixQualification {
 	mq := MatrixQualification{Exact: mx.Exact().id}
 	// A matrix always has its release-defaults and exact manifests: one without them (a zero Matrix) is nothing to
@@ -652,9 +669,6 @@ func QualifyMatrix(mx Matrix, eff *contract.Effective, results []Result) MatrixQ
 		}
 		mq.Legs = append(mq.Legs, lq)
 	}
-	// An unsatisfiable extreme is informational: put its reason last.
-	informational := slices.Contains(reasons, ReasonUnsatisfiableExtreme)
-	reasons = slices.DeleteFunc(reasons, func(r string) bool { return r == ReasonUnsatisfiableExtreme })
 	for i := range manifests {
 		m := &manifests[i]
 		q := byID[m.id]
@@ -678,21 +692,20 @@ func QualifyMatrix(mx Matrix, eff *contract.Effective, results []Result) MatrixQ
 	if exact := byID[mq.Exact]; len(exact.Failing) > 0 && extremeGreen(mx, byID, LegAllOn) && extremeGreen(mx, byID, LegAllOff) {
 		addReason(ReasonMixedProposalFailed)
 	}
-	if informational {
-		addReason(ReasonUnsatisfiableExtreme)
-	}
 	mq.Verdict = combine(mq.Legs)
 	mq.Reasons = reasons
 	return mq
 }
 
 // combine is the verdict of the legs: an error if any is, else blocked, else pending, else qualified. A leg with no
-// manifest has no verdict.
+// manifest has no verdict of its own, but an unsatisfiable one blocks.
 func combine(legs []LegQualification) Verdict {
 	has := map[Verdict]bool{}
 	for i := range legs {
 		if legs[i].Manifest != "" {
 			has[legs[i].Q.Verdict] = true
+		} else if len(legs[i].Unsatisfiable) > 0 {
+			has[VerdictBlocked] = true
 		}
 	}
 	for _, v := range []Verdict{VerdictError, VerdictBlocked, VerdictPending} {

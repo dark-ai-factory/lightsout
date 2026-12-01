@@ -111,25 +111,27 @@ accepted features' switches; `Exact` is the proposed configuration (`*Proposal{V
   a matrix rebuilt by `MatrixOf` has none.
 - **Prerequisite closure.** For the all-on and all-off legs, for each dependency whose trigger has the value it names in the leg
   (the leg's value, else the release default when known), the switch it requires is set, repeatedly, each key at most once. A leg
-  that needs an accepted key at its other value, or one key at two values, is **unsatisfiable**: it gets no manifest, the matrix is
-  still built, and the codes `conflicts-with-accepted-switch` or `conflicts-with-prerequisite` say why. The closure may not turn on a switch
-  no accepted feature owns either: a key it adds that is not in the leg's values, not accepted and not exempt (as above) makes the leg
-  unsatisfiable with `unaccepted-prerequisite`, so the all-on and all-off legs never turn on a switch no feature earned. That is
-  informational, like the other codes: no recovery target can hold such a key.
-- **Rejection.** The legs share the dependencies and `checkDependencies` stays the authority. If release-defaults or exact is
-  rejected, or all-on or all-off is rejected for any reason but being unsatisfiable, the result is a `*MatrixRejectError{Legs}`
-  (`errors.As`). A default `Exact` whose all-on leg is unsatisfiable is built from the raw all-on values, so the broken dependency
-  rejects it. Infrastructure errors are returned wrapped.
+  that needs an accepted key at its other value, or one key at two values, is **unsatisfiable**, and the codes
+  `conflicts-with-accepted-switch` or `conflicts-with-prerequisite` say why. The closure may not turn on a switch no accepted feature owns
+  either: a key it adds that is not in the leg's values, not accepted and not exempt (as above) makes the leg unsatisfiable with
+  `unaccepted-prerequisite`, so the all-on and all-off legs never turn on a switch no feature earned. No recovery target can hold such a key.
+  Every dependency is caller-supplied in v1, so an unsatisfiable extreme is a **rejection** of that leg (below), not a leg left without a
+  manifest: otherwise a proposer could drop an extreme PIP-5 requires on purpose (PIP-5, SEC-11). WI-26a may make it informational again,
+  only for dependencies that come from the plan.
+- **Rejection.** The legs share the dependencies and `checkDependencies` stays the authority. If any leg is rejected, the result is a
+  `*MatrixRejectError{Legs}` (`errors.As`). An unsatisfiable all-on or all-off leg is rejected with `unsatisfiable-extreme` (an empty key,
+  the closure codes joined by commas in `Detail`). A default `Exact` whose all-on leg is unsatisfiable is built from the raw all-on values,
+  so the broken dependency rejects it too. Infrastructure errors are returned wrapped.
 - **Shared IDs.** Legs with the same resolved values have the same manifest ID: the gates run once for them. `Matrix.Manifests()`
   is distinct and sorted by ID, `LegsOf(id)` names the legs of one. `MatrixOf` rebuilds a matrix from storage and checks what
   `BuildMatrix` guarantees (both required legs, each extreme built xor unsatisfiable, one forge, repo, source, artifact, policy,
-  flag set, release defaults and dependencies, and release-defaults' values equal to its release defaults).
+  flag set, release defaults and dependencies, and release-defaults' values equal to its release defaults). An unsatisfiable extreme only comes from stored rows: `BuildMatrix` rejects one.
 
 `QualifyMatrix(matrix, effective, results)` qualifies each distinct manifest once against the same results. The verdict is an error
-if any leg is an error, else blocked if any leg is blocked, else pending if any is pending, else qualified. An unsatisfiable leg is
-neither green nor pending. `Failing` lists each failing configuration with the legs that share it. Reasons: `failing-exact-configuration`
+if any leg is an error, else blocked if any leg is blocked or unsatisfiable, else pending if any is pending, else qualified. An unsatisfiable leg
+(only from `MatrixOf`, on stored rows) is neither green nor pending: it blocks, even when every built leg is green or pending. `Failing` lists each failing configuration with the legs that share it. Reasons: `failing-exact-configuration`
 (the exact manifest failed), `failing-configuration` (another did), `mixed-proposal-failed` (exact failed while all-on and all-off
-are both built and qualified: the proposed mix is what breaks), `unsatisfiable-extreme` (informational), `no-union-gates`. A matrix with no release-defaults or no exact manifest (a zero `Matrix`) is a `VerdictError` with `invalid-manifest`, never qualified (PIP-5).
+are both built and qualified: the proposed mix is what breaks), `unsatisfiable-extreme` (blocks), `no-union-gates`. A matrix with no release-defaults or no exact manifest (a zero `Matrix`) is a `VerdictError` with `invalid-manifest`, never qualified (PIP-5).
 
 ## Envelope (FLG-3)
 `Manifest.Envelope()` is `{format "lightsout.candidate.envelope/v1", id, canonical (std base64), provenance{forge, repo, source,

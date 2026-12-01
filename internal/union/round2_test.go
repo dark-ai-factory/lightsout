@@ -16,7 +16,6 @@ import (
 	"github.com/elliott-davis/lightsout/internal/candidate"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/store"
-	"github.com/elliott-davis/lightsout/internal/switches"
 	"github.com/elliott-davis/lightsout/internal/union"
 )
 
@@ -282,7 +281,7 @@ func TestTrain_AbortRestoresPreviousVerdictLabel(t *testing.T) { // FLG-3
 	}
 }
 
-func TestTrain_BothExtremesUnsatisfiableOffSettingNotQualified(t *testing.T) { // PIP-5, FLG-3
+func TestTrain_BothExtremesUnsatisfiableOffSettingRejected(t *testing.T) { // PIP-5, SEC-11, FLG-3
 	t.Parallel()
 	r := newRig(t)
 	ctx := t.Context()
@@ -291,26 +290,33 @@ func TestTrain_BothExtremesUnsatisfiableOffSettingNotQualified(t *testing.T) { /
 	b := r.newFeature("b", "featB")
 	r.pass(a, "run-a")
 	r.pass(b, "run-b")
+	deps := []candidate.Dependency{
+		{Switch: "featA", When: "on", Requires: "featB", Is: "off"},
+		{Switch: "featA", When: "off", Requires: "featB", Is: "on"},
+	}
+	values := map[string]string{"featA": "off", "featB": "on"}
 	if err := r.svc.Propose(ctx, r.repo, union.ProposalRequest{
-		Ref: "off", Members: []union.FeatureRef{{Node: a.issue.NodeID, Number: a.issue.Number}}, Values: map[string]string{"featA": "off", "featB": "on"},
-		Dependencies: []candidate.Dependency{
-			{Switch: "featA", When: "on", Requires: "featB", Is: "off"},
-			{Switch: "featA", When: "off", Requires: "featB", Is: "on"},
-		},
+		Ref: "off", Members: []union.FeatureRef{{Node: a.issue.NodeID, Number: a.issue.Number}}, Values: values, Dependencies: deps,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	v := r.startTrain()
-	if len(v.Unsatisfiable) != 2 {
-		t.Fatalf("legs = %v, unsatisfiable = %v: both extremes should be unsatisfiable", v.Legs, v.Unsatisfiable)
+	wantExtremeRejected(t, r, v)
+	legs := map[string]bool{}
+	for _, rj := range v.Rejections {
+		if rj.Code == string(candidate.CodeUnsatisfiableExtreme) {
+			legs[rj.Leg] = true
+		}
+	}
+	if !legs["all-on"] || !legs["all-off"] {
+		t.Errorf("rejections = %+v, want both extremes", v.Rejections)
 	}
 	r.ci(allSuccess)
 	if done := r.finishTrain(); done.State != "qualified" {
 		t.Fatalf("train = %s", done.State)
 	}
-	if q, err := r.svc.SwitchQualification(ctx, r.repo, a.issue.NodeID); err != nil || q != (switches.Qualification{}) {
-		t.Errorf("A = %+v, %v: the exact leg fixes it off, and no leg set it on", q, err)
-	}
+	// The exact configuration the proposal fixed (A off, B on, with its dependencies) never qualified.
+	wantProposalNotQualified(t, r, deps, values)
 }
 
 func TestTrain_ReceiptShowsDefaultOffForInvertedVariantNames(t *testing.T) { // FLG-3

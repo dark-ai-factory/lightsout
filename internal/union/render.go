@@ -197,6 +197,9 @@ func (w *receipt) rejections(t *trainRow) {
 		if r.Key != "" {
 			text += " " + code(r.Key, keyLimit)
 		}
+		if r.Detail != "" {
+			text += " (" + markdown.Escape(strings.ReplaceAll(r.Detail, ",", ", "), keyLimit) + ")"
+		}
 		w.linef("%s", text)
 	}
 }

@@ -376,6 +376,8 @@ type rejection struct {
 	Leg  string `json:"leg"`
 	Code string `json:"code"`
 	Key  string `json:"key"`
+	// Detail is set only for an unsatisfiable extreme: the static closure codes, never repository text.
+	Detail string `json:"detail,omitempty"`
 }
 
 // trainJob is one attempt of one gate for one manifest. Recorded is nil until a result is.

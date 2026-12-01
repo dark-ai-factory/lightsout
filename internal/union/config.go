@@ -64,6 +64,8 @@ const (
 	maxID = 64
 	// maxRejections is the most rejection reasons a train row keeps.
 	maxRejections = 32
+	// maxRejectionText is the longest rejection key or detail, or audit ID, a row or record clips to.
+	maxRejectionText = 128
 )
 
 // Config configures a [Service].

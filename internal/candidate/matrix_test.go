@@ -189,6 +189,13 @@ func prereqFlags() map[string]string {
 	return flags
 }
 
+// prereqFlagsOff is baseFlags with a prerequisite that is off by default.
+func prereqFlagsOff() map[string]string {
+	flags := baseFlags()
+	flags["prereq"] = offBool
+	return flags
+}
+
 func TestBuildMatrix_PrerequisiteClosure(t *testing.T) { // PIP-5
 	t.Parallel()
 	f := matrixFixture(t, prereqFlags())
@@ -253,27 +260,38 @@ func TestBuildMatrix_ClosureIndependentOfOrder(t *testing.T) { // PIP-5
 	}
 }
 
-func TestBuildMatrix_MutualExclusionUnsatisfiableExtreme(t *testing.T) { // PIP-5
+// extremeRejection asserts that err rejects the leg as an unsatisfiable extreme with the closure code as detail, and
+// returns the rejection.
+func extremeRejection(t *testing.T, err error, leg Leg, detail string) *MatrixRejectError {
+	t.Helper()
+	var mre *MatrixRejectError
+	if !errors.As(err, &mre) {
+		t.Fatalf("err = %v, want a *MatrixRejectError", err)
+	}
+	re := mre.Legs[leg]
+	if re == nil || !re.Has(CodeUnsatisfiableExtreme) {
+		t.Fatalf("%s: err = %v, want %s", leg, err, CodeUnsatisfiableExtreme)
+	}
+	if diff := cmp.Diff([]Reason{{Code: CodeUnsatisfiableExtreme, Detail: detail}}, re.Reasons); diff != "" {
+		t.Errorf("%s reasons (-want +got):\n%s", leg, diff)
+	}
+	return mre
+}
+
+func TestBuildMatrix_MutualExclusionUnsatisfiableExtreme(t *testing.T) { // PIP-5, SEC-11
 	t.Parallel()
 	f := matrixFixture(t, baseFlags())
 	f.in.Dependencies = []Dependency{{Switch: "featA", When: "on", Requires: "featB", Is: "off"}}
-	mx := f.mustMatrix(t, []string{"featA", "featB"}, &Proposal{Values: map[string]string{"featA": "on"}})
-	if _, ok := mx.Leg(LegAllOn); ok {
-		t.Fatal("all-on was built for mutually exclusive switches")
+	// The extreme that cannot be built is a rejection, not a leg without a manifest; all-off and exact are fine.
+	_, err := f.matrix(t, []string{"featA", "featB"}, &Proposal{Values: map[string]string{"featA": "on"}})
+	mre := extremeRejection(t, err, LegAllOn, UnsatConflictsAccepted)
+	if len(mre.Legs) != 1 {
+		t.Errorf("rejected legs = %v, want only all-on", mre.Legs)
 	}
-	if diff := cmp.Diff([]string{UnsatConflictsAccepted}, mx.Unsatisfiable(LegAllOn)); diff != "" {
-		t.Errorf("Unsatisfiable (-want +got):\n%s", diff)
-	}
-	if _, ok := mx.Leg(LegAllOff); !ok || mx.Unsatisfiable(LegAllOff) != nil {
-		t.Error("all-off should be built")
-	}
-	if len(mx.LegsOf(mx.Exact().ID())) != 1 {
-		t.Errorf("exact legs = %v", mx.LegsOf(mx.Exact().ID()))
-	}
-	// The default exact proposal is all-on, which cannot be built: the matrix is rejected, with the dependency named.
-	_, err := f.matrix(t, []string{"featA", "featB"}, nil)
-	var me *MatrixRejectError
-	if !errors.As(err, &me) || me.Legs[LegExact] == nil || !me.Legs[LegExact].Has(CodeUnsatisfiedDep) {
+	// The default exact proposal is all-on, which cannot be built: exact is rejected too, with the dependency named.
+	_, err = f.matrix(t, []string{"featA", "featB"}, nil)
+	mre = extremeRejection(t, err, LegAllOn, UnsatConflictsAccepted)
+	if mre.Legs[LegExact] == nil || !mre.Legs[LegExact].Has(CodeUnsatisfiedDep) {
 		t.Errorf("default exact over mutually exclusive switches: err = %v", err)
 	}
 	// Two prerequisites that disagree.
@@ -282,9 +300,67 @@ func TestBuildMatrix_MutualExclusionUnsatisfiableExtreme(t *testing.T) { // PIP-
 		{Switch: "featA", When: "on", Requires: "prereq", Is: "on"},
 		{Switch: "featB", When: "on", Requires: "prereq", Is: "off"},
 	}
-	m2 := g.mustMatrix(t, []string{"featA", "featB"}, &Proposal{Values: map[string]string{}})
-	if diff := cmp.Diff([]string{UnsatConflictsPrerequisite}, m2.Unsatisfiable(LegAllOn)); diff != "" {
-		t.Errorf("prerequisite conflict (-want +got):\n%s", diff)
+	_, err = g.matrix(t, []string{"featA", "featB"}, &Proposal{Values: map[string]string{}})
+	_ = extremeRejection(t, err, LegAllOn, UnsatConflictsPrerequisite)
+}
+
+func TestBuildMatrix_DependencyMakingExtremeUnsatisfiableIsRejected(t *testing.T) { // PIP-5, SEC-11
+	t.Parallel()
+	on := func(sw, req string) Dependency { return Dependency{Switch: sw, When: "on", Requires: req, Is: "on"} }
+	for _, tc := range []struct {
+		name     string
+		flags    map[string]string
+		accepted []string
+		deps     []Dependency
+		want     map[Leg]string // rejected leg -> detail
+	}{
+		{"unaccepted prerequisite", prereqFlagsOff(), []string{"featA", "prereq"}, []Dependency{on("prereq", "featB")}, map[Leg]string{LegAllOn: UnsatUnacceptedPrerequisite}},
+		{
+			"conflict with an accepted switch", baseFlags(),
+			[]string{"featA", "featB"},
+			[]Dependency{{Switch: "featA", When: "on", Requires: "featB", Is: "off"}},
+			map[Leg]string{LegAllOn: UnsatConflictsAccepted},
+		},
+		{
+			"conflict between prerequisites", prereqFlags(),
+			[]string{"featA", "featB"},
+			[]Dependency{on("featA", "prereq"), {Switch: "featB", When: "on", Requires: "prereq", Is: "off"}},
+			map[Leg]string{LegAllOn: UnsatConflictsPrerequisite},
+		},
+		{
+			"both extremes", baseFlags(),
+			[]string{"featA", "featB"},
+			[]Dependency{
+				{Switch: "featA", When: "on", Requires: "featB", Is: "off"},
+				{Switch: "featA", When: "off", Requires: "featB", Is: "on"},
+			},
+			map[Leg]string{LegAllOn: UnsatConflictsAccepted, LegAllOff: UnsatConflictsAccepted},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := matrixFixture(t, tc.flags)
+			f.in.Dependencies = tc.deps
+			_, err := f.matrix(t, tc.accepted, &Proposal{Values: map[string]string{}})
+			var mre *MatrixRejectError
+			for leg, detail := range tc.want {
+				mre = extremeRejection(t, err, leg, detail)
+			}
+			for _, leg := range []Leg{LegAllOn, LegAllOff} {
+				if _, rejected := tc.want[leg]; !rejected && mre.Legs[leg] != nil {
+					t.Errorf("%s was rejected: %v", leg, mre.Legs[leg])
+				}
+			}
+		})
+	}
+	// Positive control: a satisfiable dependency still builds all four legs.
+	f := matrixFixture(t, prereqFlags())
+	f.in.Dependencies = []Dependency{on("featA", "prereq")}
+	mx := f.mustMatrix(t, []string{"featA"}, nil)
+	for _, l := range Legs() {
+		if _, ok := mx.Leg(l); !ok {
+			t.Errorf("%s was not built", l)
+		}
 	}
 }
 
@@ -329,8 +405,9 @@ func TestBuildMatrix_DependencyRejectsExactLeg(t *testing.T) { // PIP-5
 	if !errors.As(err, &me) || me.Legs[LegExact] == nil || !me.Legs[LegExact].Has(CodeUnsatisfiedDep) {
 		t.Fatalf("err = %v, want the exact leg rejected for an unsatisfied dependency", err)
 	}
-	if len(me.Legs) != 1 {
-		t.Errorf("rejected legs = %d, want only exact", len(me.Legs))
+	// All-on needs the unaccepted prerequisite on, so it is rejected as an unsatisfiable extreme.
+	if me.Legs[LegAllOn] == nil || !me.Legs[LegAllOn].Has(CodeUnsatisfiableExtreme) || len(me.Legs) != 2 {
+		t.Errorf("rejected legs = %v, want exact and all-on", me.Legs)
 	}
 	// An invalid dependency rejects every built leg.
 	f.in.Dependencies = []Dependency{{Switch: "nope", When: "on", Requires: "prereq", Is: "on"}}
@@ -464,20 +541,33 @@ func TestQualifyMatrix_SharedEvidence(t *testing.T) { // PIP-5
 	}
 }
 
-// An unsatisfiable extreme is informational for the matrix verdict only; whether a feature counts as union-qualified is
-// decided per feature by the union package (a feature qualifies only if some built, qualified leg sets its switch to
-// its on variant and its Acceptance still passes at completion): see TestTrain_UnsatisfiableExtremesDoNotQualifyFeature.
-func TestQualifyMatrix_UnsatisfiableExtremeIsInformational(t *testing.T) { // PIP-5
+// BuildMatrix rejects an unsatisfiable extreme, so such a matrix only comes from stored rows through MatrixOf. It
+// must block, or a dropped leg would qualify.
+func TestQualifyMatrix_UnsatisfiableExtremeBlocks(t *testing.T) { // PIP-5, SEC-11
 	t.Parallel()
-	f := matrixFixture(t, baseFlags())
-	f.in.Dependencies = []Dependency{{Switch: "featA", When: "on", Requires: "featB", Is: "off"}}
-	mx := f.mustMatrix(t, []string{"featA", "featB"}, &Proposal{Values: map[string]string{"featA": "on"}})
+	f := matrixFixture(t, prereqFlags())
+	f.in.Dependencies = []Dependency{{Switch: "featA", When: "on", Requires: "prereq", Is: "on"}}
+	built := f.mustMatrix(t, []string{"featA"}, nil)
+	legOf := func(l Leg) Manifest {
+		t.Helper()
+		m, ok := built.Leg(l)
+		if !ok {
+			t.Fatalf("%s is not built", l)
+		}
+		return m
+	}
+	mx, err := MatrixOf(map[Leg]Manifest{
+		LegReleaseDefaults: legOf(LegReleaseDefaults), LegAllOff: legOf(LegAllOff), LegExact: legOf(LegExact),
+	}, map[Leg][]string{LegAllOn: {UnsatConflictsAccepted}})
+	if err != nil {
+		t.Fatalf("MatrixOf: %v", err)
+	}
 	var results []Result
 	for _, m := range mx.Manifests() {
 		results = append(results, gateResults(m, ConclusionSuccess, "unit", "e2e")...)
 	}
 	q := QualifyMatrix(mx, baseEff(), results)
-	if q.Verdict != VerdictQualified || !slices.Contains(q.Reasons, ReasonUnsatisfiableExtreme) {
+	if q.Verdict != VerdictBlocked || !slices.Contains(q.Reasons, ReasonUnsatisfiableExtreme) {
 		t.Errorf("verdict = %s, reasons = %v", q.Verdict, q.Reasons)
 	}
 	for _, l := range q.Legs {
@@ -485,9 +575,13 @@ func TestQualifyMatrix_UnsatisfiableExtremeIsInformational(t *testing.T) { // PI
 			t.Errorf("all-on = %+v", l)
 		}
 	}
-	// Without results the unsatisfiable leg is not pending: only the built ones are.
-	if got := QualifyMatrix(mx, baseEff(), nil); got.Verdict != VerdictPending {
-		t.Errorf("verdict = %s", got.Verdict)
+	// Without results the verdict is still blocked, not pending.
+	if got := QualifyMatrix(mx, baseEff(), nil); got.Verdict != VerdictBlocked {
+		t.Errorf("no results: verdict = %s, want blocked", got.Verdict)
+	}
+	// An error still wins over the block.
+	if got := QualifyMatrix(mx, nil, nil); got.Verdict != VerdictError || !slices.Contains(got.Reasons, ReasonPolicyMismatch) {
+		t.Errorf("policy mismatch: %s %v", got.Verdict, got.Reasons)
 	}
 }
 
@@ -654,15 +748,10 @@ func TestBuildMatrix_ClosureNeverTurnsOnUnacceptedSwitch(t *testing.T) { // PIP-
 	flags["bee"] = offBool
 	f := matrixFixture(t, flags)
 	f.in.Dependencies = []Dependency{{Switch: "featC", When: "on", Requires: "bee", Is: "on"}}
-	mx := f.mustMatrix(t, []string{"featC"}, &Proposal{Values: map[string]string{}})
-	if _, ok := mx.Leg(LegAllOn); ok {
-		t.Fatal("all-on was built, turning on a switch no feature owns")
-	}
-	if diff := cmp.Diff([]string{UnsatUnacceptedPrerequisite}, mx.Unsatisfiable(LegAllOn)); diff != "" {
-		t.Errorf("Unsatisfiable (-want +got):\n%s", diff)
-	}
-	if _, ok := mx.Leg(LegAllOff); !ok {
-		t.Error("all-off should be built")
+	_, err := f.matrix(t, []string{"featC"}, &Proposal{Values: map[string]string{}})
+	mre := extremeRejection(t, err, LegAllOn, UnsatUnacceptedPrerequisite)
+	if len(mre.Legs) != 1 {
+		t.Errorf("rejected legs = %v, want only all-on", mre.Legs)
 	}
 	// Positive control: with an untargeted default of on, the closure leaves it as it is and all-on closes.
 	flags["bee"] = onDefaultBool
@@ -672,19 +761,6 @@ func TestBuildMatrix_ClosureNeverTurnsOnUnacceptedSwitch(t *testing.T) { // PIP-
 	if _, ok := m2.Leg(LegAllOn); !ok {
 		t.Errorf("all-on unsatisfiable: %v", m2.Unsatisfiable(LegAllOn))
 	}
-}
-
-// anyManifestSetsOn reports whether some manifest of the matrix sets the switch to its on variant.
-func anyManifestSetsOn(mx Matrix, key string) bool {
-	ms := mx.Manifests()
-	for i := range ms {
-		for _, fv := range ms[i].Flags() {
-			if fv.Key == key && fv.Variant == "on" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func TestBuildMatrix_ClosureGuardDenials(t *testing.T) { // PIP-5, SEC-11
@@ -716,20 +792,20 @@ func TestBuildMatrix_ClosureGuardDenials(t *testing.T) { // PIP-5, SEC-11
 			flags["bee"] = tc.bee
 			f := matrixFixture(t, flags)
 			f.in.Dependencies = []Dependency{tc.dep}
-			mx := f.mustMatrix(t, []string{"featC"}, &Proposal{Values: map[string]string{}})
-			_, built := mx.Leg(tc.leg)
-			if built != tc.wantLeg {
-				t.Fatalf("leg %v built = %v (unsatisfiable %v), want %v", tc.leg, built, mx.Unsatisfiable(tc.leg), tc.wantLeg)
-			}
-			if _, ok := mx.Leg(tc.otherLeg); !ok {
-				t.Errorf("the other leg %v is unsatisfiable: %v", tc.otherLeg, mx.Unsatisfiable(tc.otherLeg))
-			}
+			mx, err := f.matrix(t, []string{"featC"}, &Proposal{Values: map[string]string{}})
 			if !tc.wantLeg {
-				if diff := cmp.Diff([]string{UnsatUnacceptedPrerequisite}, mx.Unsatisfiable(tc.leg)); diff != "" {
-					t.Errorf("Unsatisfiable (-want +got):\n%s", diff)
+				mre := extremeRejection(t, err, tc.leg, UnsatUnacceptedPrerequisite)
+				if mre.Legs[tc.otherLeg] != nil || len(mre.Legs) != 1 {
+					t.Errorf("rejected legs = %v, want only %v", mre.Legs, tc.leg)
 				}
-				if tc.bee == offBool && anyManifestSetsOn(mx, "bee") {
-					t.Error("a manifest turns the unaccepted switch on")
+				return
+			}
+			if err != nil {
+				t.Fatalf("BuildMatrix: %v", err)
+			}
+			for _, l := range []Leg{tc.leg, tc.otherLeg} {
+				if _, ok := mx.Leg(l); !ok {
+					t.Errorf("leg %v is not built", l)
 				}
 			}
 		})

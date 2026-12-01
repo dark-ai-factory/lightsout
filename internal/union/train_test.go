@@ -211,7 +211,7 @@ func sortedNodes(fs ...*feature) []string {
 	return out
 }
 
-func TestTrain_PrerequisiteClosureAndUnsatisfiableExtreme(t *testing.T) { // PIP-5
+func TestTrain_PrerequisiteClosureAndExclusiveSwitchesRejected(t *testing.T) { // PIP-5, SEC-11
 	t.Parallel()
 	r := newRig(t)
 	r.flags["prereq"] = onBool // no feature owns it: only its untargeted release default may be on (PIP-5, SEC-11)
@@ -220,33 +220,42 @@ func TestTrain_PrerequisiteClosureAndUnsatisfiableExtreme(t *testing.T) { // PIP
 	b := r.newFeature("b", "featB")
 	r.pass(a, "run-a")
 	r.pass(b, "run-b")
-	// A needs the prerequisite on; A and B exclude each other.
+	members := []union.FeatureRef{{Node: a.issue.NodeID, Number: a.issue.Number}, {Node: b.issue.NodeID, Number: b.issue.Number}}
+	// A needs the prerequisite on, whose release default is on: every leg builds and the train qualifies.
 	if err := r.svc.Propose(t.Context(), r.repo, union.ProposalRequest{
-		Ref: "pilot", Members: []union.FeatureRef{{Node: a.issue.NodeID, Number: a.issue.Number}, {Node: b.issue.NodeID, Number: b.issue.Number}},
-		Values: map[string]string{"featA": "on", "prereq": "on"},
-		Dependencies: []candidate.Dependency{
-			{Switch: "featA", When: "on", Requires: "prereq", Is: "on"},
-			{Switch: "featA", When: "on", Requires: "featB", Is: "off"},
-		},
+		Ref: "pilot", Members: members, Values: map[string]string{"featA": "on", "prereq": "on"},
+		Dependencies: []candidate.Dependency{{Switch: "featA", When: "on", Requires: "prereq", Is: "on"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	v := r.startTrain()
-	if _, ok := v.Legs["all-on"]; ok || len(v.Unsatisfiable["all-on"]) != 1 {
-		t.Fatalf("legs = %v, unsatisfiable = %v: all-on should be the unsatisfiable extreme", v.Legs, v.Unsatisfiable)
+	if v.ProposalRef != "pilot" || len(v.Unsatisfiable) != 0 || len(v.Rejections) != 0 {
+		t.Fatalf("proposal = %q, unsatisfiable = %v, rejections = %+v", v.ProposalRef, v.Unsatisfiable, v.Rejections)
 	}
-	if v.Legs["exact"] == "" || v.Legs["all-off"] == "" || v.Legs["release-defaults"] == "" {
-		t.Fatalf("legs = %v", v.Legs)
+	for _, leg := range []string{"all-on", "all-off", "exact", "release-defaults"} {
+		if v.Legs[leg] == "" {
+			t.Fatalf("legs = %v, want %s built", v.Legs, leg)
+		}
 	}
 	r.ci(allSuccess)
-	done := r.finishTrain()
-	if done.State != "qualified" || !slices.Contains(done.Reasons, candidate.ReasonUnsatisfiableExtreme) {
-		t.Fatalf("state = %s, reasons = %v: an unsatisfiable extreme does not block", done.State, done.Reasons)
+	if done := r.finishTrain(); done.State != "qualified" {
+		t.Fatalf("state = %s, reasons = %v", done.State, done.Reasons)
 	}
-	body := r.comments(a)[len(r.comments(a))-1].Body
-	if !strings.Contains(body, "all-on: unsatisfiable") {
-		t.Errorf("the receipt does not say the extreme is unsatisfiable:\n%s", body)
+	// A and B exclude each other: all-on is unsatisfiable, so the proposal is rejected and consumed, not run with a
+	// missing leg.
+	r2 := newRig(t)
+	a2 := r2.newFeature("a", "featA")
+	b2 := r2.newFeature("b", "featB")
+	r2.pass(a2, "run-a")
+	r2.pass(b2, "run-b")
+	if err := r2.svc.Propose(t.Context(), r2.repo, union.ProposalRequest{
+		Ref: "pilot", Members: []union.FeatureRef{{Node: a2.issue.NodeID, Number: a2.issue.Number}, {Node: b2.issue.NodeID, Number: b2.issue.Number}},
+		Values:       map[string]string{"featA": "on"},
+		Dependencies: []candidate.Dependency{{Switch: "featA", When: "on", Requires: "featB", Is: "off"}},
+	}); err != nil {
+		t.Fatal(err)
 	}
+	wantExtremeRejected(t, r2, r2.startTrain())
 }
 
 func TestTrain_MixedProposalFailingIsBlockedAndRecorded(t *testing.T) { // PIP-5
@@ -540,7 +549,7 @@ func TestTrain_RejectedProposalConsumedLaterFeaturesRun(t *testing.T) { // PIP-5
 	}
 }
 
-func TestTrain_UnsatisfiableExtremesDoNotQualifyFeature(t *testing.T) { // PIP-5
+func TestTrain_UnsatisfiableExtremesRejectProposal(t *testing.T) { // PIP-5, SEC-11
 	t.Parallel()
 	r := newRig(t)
 	ctx := t.Context()
@@ -549,47 +558,27 @@ func TestTrain_UnsatisfiableExtremesDoNotQualifyFeature(t *testing.T) { // PIP-5
 	b := r.newFeature("b", "featB")
 	r.pass(a, "run-a")
 	r.pass(b, "run-b")
+	deps := []candidate.Dependency{
+		{Switch: "featA", When: "on", Requires: "featB", Is: "off"},
+		{Switch: "featB", When: "off", Requires: "featA", Is: "on"},
+	}
 	if err := r.svc.Propose(ctx, r.repo, union.ProposalRequest{
 		Ref: "p", Members: []union.FeatureRef{{Node: a.issue.NodeID, Number: a.issue.Number}}, Values: map[string]string{},
-		Dependencies: []candidate.Dependency{
-			{Switch: "featA", When: "on", Requires: "featB", Is: "off"},
-			{Switch: "featB", When: "off", Requires: "featA", Is: "on"},
-		},
+		Dependencies: deps,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	v := r.startTrain()
-	if len(v.Unsatisfiable) != 2 {
-		t.Fatalf("legs = %v, unsatisfiable = %v: both extremes should be unsatisfiable", v.Legs, v.Unsatisfiable)
-	}
+	wantExtremeRejected(t, r, v)
 	r.ci(allSuccess)
-	done := r.finishTrain()
-	if done.State != "qualified" {
+	if done := r.finishTrain(); done.State != "qualified" {
 		t.Fatalf("train = %s", done.State)
 	}
+	// No gate ran the configuration only the proposal created: the exact proposal over its dependencies is not qualified.
+	wantProposalNotQualified(t, r, deps, map[string]string{})
 	for _, j := range r.disp.unique() {
-		if flagVariant(j, "featA") == "on" {
-			t.Fatalf("a gate ran with featA on: the proposal sets it off")
-		}
-	}
-	if q, err := r.svc.SwitchQualification(ctx, r.repo, a.issue.NodeID); err != nil || q != (switches.Qualification{}) {
-		t.Errorf("A = %+v, %v: no qualified leg ran its switch on", q, err)
-	}
-	if q, err := r.svc.SwitchQualification(ctx, r.repo, b.issue.NodeID); err != nil || q != (switches.Qualification{}) {
-		t.Errorf("B = %+v, %v: no qualified leg set its switch", q, err)
-	}
-	if got := r.labels(a); len(got) != 0 {
-		t.Errorf("labels = %v, want none: A was not qualified", got)
-	}
-	body := r.comments(a)[len(r.comments(a))-1].Body
-	if !strings.Contains(body, "not qualified by this train") {
-		t.Errorf("the receipt does not say A was not qualified:\n%s", body)
-	}
-	// A proposal train counts no feature it did not turn on in a leg that failed: both stay newly accepted, so a default
-	// train of their own still qualifies them (P6, PIP-5).
-	for _, p := range r.sched().Pending {
-		if p.Train != "" || p.Finished != 0 {
-			t.Errorf("pending %+v was carried by a proposal that did not turn it on", p)
+		if flagVariant(j, "featA") == "on" && flagVariant(j, "featB") != "on" {
+			t.Errorf("a %s job ran a configuration only the proposal could create", j.Gate.CheckID)
 		}
 	}
 }

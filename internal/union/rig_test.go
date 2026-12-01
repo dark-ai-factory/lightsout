@@ -1103,9 +1103,10 @@ type trainView struct {
 		EnvelopeDigest string `json:"envelope_digest"`
 	} `json:"manifests"`
 	Rejections []struct {
-		Leg  string `json:"leg"`
-		Code string `json:"code"`
-		Key  string `json:"key"`
+		Leg    string `json:"leg"`
+		Code   string `json:"code"`
+		Key    string `json:"key"`
+		Detail string `json:"detail"`
 	} `json:"rejections"`
 	ProposalRef string `json:"proposal_ref"`
 	Jobs        []struct {

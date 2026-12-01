@@ -5,7 +5,6 @@ package union_test
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -273,7 +272,7 @@ func TestPropose_DependencyCannotTurnOnUnacceptedSwitch(t *testing.T) { // PIP-5
 	}
 }
 
-func TestRecovery_DormantProposalDependencyNeverReachesProbes(t *testing.T) { // PIP-5, REC-1
+func TestRecovery_RejectedProposalDependencyNeverReachesProbes(t *testing.T) { // PIP-5, SEC-11, REC-1
 	t.Parallel()
 	r := newRig(t)
 	a := r.newFeature("a", "featA")
@@ -287,12 +286,9 @@ func TestRecovery_DormantProposalDependencyNeverReachesProbes(t *testing.T) { //
 	}
 	r.ci(failsWhen("featA"))
 	v := r.startTrain()
-	if _, built := v.Legs["all-on"]; built || !slices.Equal(v.Unsatisfiable["all-on"], []string{candidate.UnsatUnacceptedPrerequisite}) {
-		t.Fatalf("legs = %v, unsatisfiable = %v: all-on would turn on featB, which no feature owns", v.Legs, v.Unsatisfiable)
-	}
-	if v.Legs["exact"] == "" {
-		t.Fatalf("legs = %v: the exact leg must be built", v.Legs)
-	}
+	// The proposal's dependency would turn on featB, which no feature owns: all-on is an unsatisfiable extreme, so the
+	// proposal is rejected and the default train runs without it.
+	wantExtremeRejected(t, r, v)
 	r.settled()
 	failed := r.wantState(1, "blocked")
 	if !failed.RecoveryStarted {

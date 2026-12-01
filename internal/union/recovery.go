@@ -659,7 +659,7 @@ func (r *reread) announceOwed(ctx context.Context) error {
 			// Posted already (a re-read that failed after the put): nothing is posted or written again.
 		case errors.Is(err, ErrCorrupt):
 			r.audits = append(r.audits, r.featureRecord("ejection-announcement-lost", r.subjectTrain(""), map[string]string{
-				attrRecovery: clipText(id, 128), attrReason: reasonRecoveryRowDamaged,
+				attrRecovery: clipText(id, maxRejectionText), attrReason: reasonRecoveryRowDamaged,
 			}))
 		case err != nil:
 			return err
