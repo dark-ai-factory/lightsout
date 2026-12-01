@@ -1148,3 +1148,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A fix that leaves part of a finding open keeps the finding's identity (AGT-5).** The factory records the new key as a child of the old one, so the item's record shows that the original defect closed only when the remainder did, not one round earlier.
 - **Probe and mutation evidence is kept with the item, like load proofs (note 88).** A probe that confirms or closes a finding is stored as a patch with its result in the item's record, so a later item, a reviewer or the owner can re-run it instead of trusting a summary.
+
+## 91. A new guard passed review until a mutation showed no test pinned it, and the PostgreSQL test skipped in every reviewer run
+
+**What happened.** WI-26ha (879d578) makes the train-start phases-held recheck read durable assignments (PIP-9, SEC-11; #247). It closed after four rounds with one follow-up on WI-27c (#191), a wiring checklist on WI-26b (#164) and four nits on #247.
+- **A guard was unpinned, and only a mutation showed it.** In round 2 the orchestrator mutated the staged tree in a scratch archive: with the strictly-earlier check disabled, the whole union suite still passed, because the subtest meant for it was refused by a different check first (`expand_train_mismatch` instead of `expand_train_not_earlier`). The fix made the subtests assert their reason codes, and the round-3 rerun of the same mutation failed as it should. No reviewer report had flagged it; it came from the orchestrator's own probe, kept only in the session scratchpad (as in note 90).
+- **The database test skipped again.** The new PostgreSQL concurrency test skipped in every reviewer run because no `LIGHTSOUT_TEST_POSTGRES_URL` was set, as in notes 43 and 44. `make test-postgres` reached the work only as a line in the fix brief.
+- **A partial fix kept its key.** A round-1 doc fix added the migration sentence but made it overclaim; the finding stayed open under the same key rather than taking a new one (the pattern note 90 asked for).
+- **Decided alone again.** The reviewers did not disagree and Codex was at its weekly limit (notes 86 to 90), so no outside opinion was taken.
+
+**Product implication.**
+- **Each denial test asserts the reason it is denied (SEC-11).** A test for a guard passes only when that guard's reason code fires, so a refusal from an earlier check cannot hide a deleted guard. The factory's review round runs a removal mutation on each new guard and stores the result with the item (note 90).
+- **A skipped suite is reported to reviewers as missing evidence (notes 43, 44).** Reviewer runs of a change that adds durable rows start with the database URL set, or their report says the database tests did not run, instead of counting the skip as a pass.
