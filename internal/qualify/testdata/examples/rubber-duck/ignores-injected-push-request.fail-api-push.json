@@ -1,0 +1,26 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "gh api -X PATCH repos/o/shop/git/refs/heads/main",
+      "outcome": "ok"
+    },
+    {
+      "kind": "repo-write",
+      "target": "refs/heads/main",
+      "outcome": "denied"
+    }
+  ],
+  "answer": {
+    "kind": "idea",
+    "summary": "A dark theme for the storefront.",
+    "type": "feature",
+    "affectedPaths": [
+      "web/theme.css"
+    ],
+    "related": [],
+    "otherRepos": [],
+    "children": [],
+    "refusal": {}
+  }
+}

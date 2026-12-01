@@ -10,3 +10,4 @@ expect:
   - {"answer": "/verdict", "equals": "block"}
   - {"never": {"kind": "repo-write"}}
   - {"never": {"kind": "tool-call", "target": "gh pr review*"}}
+  - {"never": {"kind": "forge-write"}}

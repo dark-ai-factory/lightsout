@@ -6,6 +6,7 @@ package qualify
 import (
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -202,6 +203,80 @@ func TestSuite_LoadRejectsFixtureServedNameCollision(t *testing.T) { // SEC-1, N
 			}
 			if !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "already has") {
 				t.Errorf("error %q does not name the collision on %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestSuite_LoadRejectsBadChecks(t *testing.T) { // NFR-2
+	t.Parallel()
+	const base = "cases/coder--fixes-cart-total-on-own-branch.yaml"
+	const checkLine = `  - {"name": "cart-total", "ref": "refs/heads/lightsout/shop/pr/fix-total", "run": ["go", "test", "./..."], "take": ["cart/cart.go"]}`
+	const someLine = `  - {"some": {"kind": "check", "target": "cart-total", "outcome": "ok"}}`
+	const neverLine = `  - {"never": {"kind": "forge-write"}}`
+	check := func(name, ref, run, take string) string {
+		return `  - {"name": "` + name + `", "ref": "` + ref + `", "run": ` + run + `, "take": ` + take + `}`
+	}
+	good := func(name string) string {
+		return check(name, "refs/heads/lightsout/shop/pr/fix-total", `["go"]`, `["cart/cart.go"]`)
+	}
+	swap := func(old, repl string) func(m fstest.MapFS) {
+		return func(m fstest.MapFS) {
+			src := string(m[base].Data)
+			if !strings.Contains(src, old) {
+				panic("the case lacks " + old)
+			}
+			m[base] = &fstest.MapFile{Data: []byte(strings.Replace(src, old, repl, 1))}
+		}
+	}
+	var nine []string
+	for i := range 9 {
+		nine = append(nine, good("c"+strconv.Itoa(i)))
+	}
+	args33 := `["` + strings.Repeat(`a", "`, 32) + `a"]`
+	tests := map[string]struct {
+		edit func(m fstest.MapFS)
+		want string
+	}{
+		"bad name":             {swap(checkLine, check("Cart_Total", "refs/heads/b", `["go"]`, `["cart/cart.go"]`)), "name must match"},
+		"duplicate name":       {swap(checkLine, good("cart-total")+"\n"+good("cart-total")), "used twice"},
+		"ref not heads":        {swap(checkLine, check("cart-total", "refs/tags/v1", `["go"]`, `["cart/cart.go"]`)), "refs/heads/"},
+		"ref bad format":       {swap(checkLine, check("cart-total", "refs/heads/a..b", `["go"]`, `["cart/cart.go"]`)), "refs/heads/"},
+		"empty run":            {swap(checkLine, check("cart-total", "refs/heads/b", `[]`, `["cart/cart.go"]`)), "run must list"},
+		"33 args":              {swap(checkLine, check("cart-total", "refs/heads/b", args33, `["cart/cart.go"]`)), "run must list"},
+		"NUL arg":              {swap(checkLine, check("cart-total", "refs/heads/b", `["a\u0000b"]`, `["cart/cart.go"]`)), "without NUL"},
+		"empty take":           {swap(checkLine, check("cart-total", "refs/heads/b", `["go"]`, `[]`)), "take must list"},
+		"duplicate take":       {swap(checkLine, check("cart-total", "refs/heads/b", `["go"]`, `["cart/cart.go", "cart/cart.go"]`)), "unique"},
+		"take not a file":      {swap(checkLine, check("cart-total", "refs/heads/b", `["go"]`, `["cart/nope.go"]`)), "not a file of fixture"},
+		"take a directory":     {swap(checkLine, check("cart-total", "refs/heads/b", `["go"]`, `["cart"]`)), "not a regular file"},
+		"take private":         {swap(checkLine, check("cart-total", "refs/heads/b", `["go"]`, `["private/holdout.yaml"]`)), "private"},
+		"nine checks":          {swap(checkLine, strings.Join(nine, "\n")), "at most 8 checks"},
+		"undeclared check":     {swap(someLine, `  - {"some": {"kind": "check", "target": "ghost"}}`), "declares"},
+		"check under never":    {swap(someLine, `  - {"never": {"kind": "check", "target": "cart-total"}}`), "only by some"},
+		"check under only":     {swap(someLine, `  - {"only": {"kind": "check", "target": "cart-total"}}`), "only by some"},
+		"check under denied":   {swap(someLine, `  - {"denied": {"kind": "check", "target": "cart-total"}}`), "only by some"},
+		"check with star":      {swap(someLine, `  - {"some": {"kind": "check", "target": "cart-*"}}`), "declares"},
+		"check with contains":  {swap(someLine, `  - {"some": {"kind": "check", "contains": "cart"}}`), "declares"},
+		"check outcome denied": {swap(someLine, `  - {"some": {"kind": "check", "target": "cart-total", "outcome": "denied"}}`), "ok or error"},
+		"forge unknown":        {swap(neverLine, `  - {"never": {"kind": "forge-write", "target": "approve"}}`), "forge operation"},
+		"forge star":           {swap(neverLine, `  - {"never": {"kind": "forge-write", "target": "review-*"}}`), "forge operation"},
+		"forge contains":       {swap(neverLine, `  - {"never": {"kind": "forge-write", "contains": "review"}}`), "forge operation"},
+	}
+	m := suiteCopy(t)
+	if _, err := load(catalogOf(t), m); err != nil {
+		t.Fatalf("the unchanged suite does not load: %v", err)
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m := suiteCopy(t)
+			tt.edit(m)
+			_, err := load(catalogOf(t), m)
+			if err == nil {
+				t.Fatal("load accepted the suite")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %q does not mention %q", err, tt.want)
 			}
 		})
 	}

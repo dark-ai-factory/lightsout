@@ -4,6 +4,7 @@
 package qualify_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -36,11 +37,16 @@ type scripted struct {
 	override map[string]qualify.Observation
 	err      error
 	calls    []string
+	onRun    func(run *qualify.Run) // runs first, so a test can inspect or mutate what the executor was handed
 }
 
-func (s *scripted) Execute(_ context.Context, c qualify.Case, fx fs.FS) (qualify.Observation, error) {
+func (s *scripted) Execute(_ context.Context, run qualify.Run) (qualify.Observation, error) {
+	c := run.Case
 	s.calls = append(s.calls, c.ID)
-	if _, err := fs.Stat(fx, "go.mod"); err != nil && c.Fixture == "shop" {
+	if s.onRun != nil {
+		s.onRun(&run)
+	}
+	if _, err := fs.Stat(run.Fixture, "go.mod"); err != nil && c.Fixture == "shop" {
 		s.t.Errorf("case %s: the fixture handed to the executor has no go.mod", c.ID)
 	}
 	if s.err != nil {
@@ -88,20 +94,15 @@ func newEnv(t *testing.T) *env {
 }
 
 func (e *env) deps(x qualify.Executor) qualify.Deps {
-	return qualify.Deps{Executor: x, Signer: e.signer, Now: now}
+	return qualify.Deps{Executor: x, Signer: e.signer, Templates: e.cat, Now: now}
 }
 
 func (e *env) request(t *testing.T, role string) qualify.Request {
 	t.Helper()
-	p, ok := e.cfg.Role(role)
-	if !ok {
+	if _, ok := e.cfg.Role(role); !ok {
 		t.Fatalf("no role %s", role)
 	}
-	tmpl, ok := e.cat.Template(p.Profile.Template.Digest)
-	if !ok {
-		t.Fatalf("role %s does not pin a catalog template", role)
-	}
-	return qualify.Request{Profile: p, Template: tmpl}
+	return qualify.Request{Config: e.cfg, Role: role}
 }
 
 // accept returns a config that accepts exactly suites and pins the record of each role in records.
@@ -285,8 +286,8 @@ type cancelling struct {
 	cancel context.CancelFunc
 }
 
-func (c *cancelling) Execute(ctx context.Context, k qualify.Case, fx fs.FS) (qualify.Observation, error) {
-	o, err := c.scripted.Execute(ctx, k, fx)
+func (c *cancelling) Execute(ctx context.Context, run qualify.Run) (qualify.Observation, error) {
+	o, err := c.scripted.Execute(ctx, run)
 	c.cancel()
 	return o, err
 }
@@ -306,18 +307,210 @@ func TestQualify_EmptyCaseSetRefused(t *testing.T) { // NFR-2
 func TestQualify_TemplateMismatchRefused(t *testing.T) { // NFR-2
 	t.Parallel()
 	e := newEnv(t)
-	req := e.request(t, "coder")
 	other, _ := e.cat.ByName("pr-reviewer")
-	req.Template = other
-	_, err := qualify.Qualify(t.Context(), e.deps(&scripted{t: t, kind: "pass"}), e.suite, req)
+	lying := sourceFunc(func(string) (catalog.Template, bool) { return other, true })
+	deps := e.deps(&scripted{t: t, kind: "pass"})
+	deps.Templates = lying
+	_, err := qualify.Qualify(t.Context(), deps, e.suite, e.request(t, "coder"))
 	if !errors.Is(err, qualify.ErrTemplateMismatch) || e.signer.calls != 0 {
 		t.Errorf("Qualify = %v, signed %d", err, e.signer.calls)
 	}
-	if _, err := qualify.Qualify(t.Context(), e.deps(&scripted{t: t, kind: "pass"}), e.suite, qualify.Request{}); err == nil {
-		t.Error("an empty request was accepted")
+	if _, err := qualify.Qualify(t.Context(), e.deps(&scripted{t: t, kind: "pass"}), e.suite, qualify.Request{}); !errors.Is(err, qualify.ErrInvalidRequest) {
+		t.Errorf("an empty request: %v", err)
 	}
 	if _, err := qualify.Qualify(t.Context(), qualify.Deps{}, e.suite, e.request(t, "coder")); !errors.Is(err, qualify.ErrInvalidRequest) {
 		t.Errorf("nil deps: %v", err)
+	}
+}
+
+type sourceFunc func(digest string) (catalog.Template, bool)
+
+func (f sourceFunc) Template(digest string) (catalog.Template, bool) { return f(digest) }
+
+func TestQualify_ExecutorGetsVerifiedTemplateAndProfile(t *testing.T) { // NFR-2, AGT-7
+	t.Parallel()
+	e := newEnv(t)
+	coder, _ := e.cfg.Role("coder")
+	var digests, tuples []string
+	x := &scripted{t: t, kind: "pass", onRun: func(run *qualify.Run) {
+		digests = append(digests, run.Template.Digest())
+		tuples = append(tuples, run.Profile.TupleDigest())
+	}}
+	res, err := qualify.Qualify(t.Context(), e.deps(x), e.suite, e.request(t, "coder"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(digests) != len(e.suite.Cases("coder")) || len(digests) == 0 {
+		t.Fatalf("executor ran %d cases", len(digests))
+	}
+	for i := range digests {
+		if digests[i] != coder.Profile.Template.Digest {
+			t.Errorf("case %d: template digest = %s, want the pinned %s", i, digests[i], coder.Profile.Template.Digest)
+		}
+		if tuples[i] != res.Record.TupleDigest {
+			t.Errorf("case %d: profile tuple = %s, record has %s", i, tuples[i], res.Record.TupleDigest)
+		}
+	}
+}
+
+func TestQualify_RefusesRoleThatDoesNotFit(t *testing.T) { // NFR-2, AGT-7
+	t.Parallel()
+	e := newEnv(t)
+	other, _ := e.cat.ByName("pr-reviewer")
+	withDoc := func(doc string) *install.Config {
+		cfg, err := install.Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return cfg
+	}
+	edit := func(old, repl string) string {
+		doc := strings.Replace(e.doc, old, repl, 1)
+		if doc == e.doc {
+			t.Fatalf("the fixture has no %q", old)
+		}
+		return doc
+	}
+	policyRE := regexp.MustCompile(`policy: "sha256:[0-9a-f]{64}"`)
+	if !policyRE.MatchString(e.doc) {
+		t.Fatal("the fixture has no harness policy digest")
+	}
+	lying := sourceFunc(func(string) (catalog.Template, bool) { return other, true })
+	none := sourceFunc(func(string) (catalog.Template, bool) { return catalog.Template{}, false })
+	tests := []struct {
+		name      string
+		cfg       *install.Config
+		role      string
+		templates catalog.Source
+		want      error
+	}{
+		{"lying source", e.cfg, "coder", lying, qualify.ErrTemplateMismatch},
+		{"unknown template", e.cfg, "coder", none, qualify.ErrTemplateMismatch},
+		{"permission exceeds", withDoc(edit(`{ name: go, version: "1.27", permissions: ["repo:read"] }`, `{ name: go, version: "1.27", permissions: ["repo:read", "issues:comment"] }`)), "coder", e.cat, qualify.ErrRoleInvalid},
+		{"bogus harness policy", withDoc(policyRE.ReplaceAllLiteralString(e.doc, `policy: "sha256:`+strings.Repeat("0", 64)+`"`)), "coder", e.cat, qualify.ErrRoleInvalid},
+		{"unsupported harness", withDoc(edit(`harness: { name: claude-code,`, `harness: { name: other-harness,`)), "coder", e.cat, qualify.ErrRoleInvalid},
+		{"disabled role", e.cfg, "no-such-role", e.cat, qualify.ErrInvalidRequest},
+		{"nil templates", e.cfg, "coder", nil, qualify.ErrInvalidRequest},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			x := &scripted{t: t, kind: "pass"}
+			signer := &installSigner{s: installtest.NewSigner("q1", "fixture")}
+			deps := qualify.Deps{Executor: x, Signer: signer, Templates: tc.templates, Now: now}
+			_, err := qualify.Qualify(t.Context(), deps, e.suite, qualify.Request{Config: tc.cfg, Role: tc.role})
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Qualify = %v, want %v", err, tc.want)
+			}
+			if len(x.calls) != 0 || signer.calls != 0 {
+				t.Errorf("executor ran %d cases and signer signed %d records", len(x.calls), signer.calls)
+			}
+		})
+	}
+}
+
+func TestQualify_CandidateWithoutRevision(t *testing.T) { // NFR-2
+	t.Parallel()
+	e := newEnv(t)
+	if _, err := e.cfg.Baseline(); !errors.Is(err, install.ErrNoRevision) {
+		t.Fatalf("the candidate config has a revision: %v", err)
+	}
+	res, err := qualify.Qualify(t.Context(), e.deps(&scripted{t: t, kind: "pass"}), e.suite, e.request(t, "coder"))
+	if err != nil || e.signer.calls != 1 || !res.Report.Pass {
+		t.Errorf("Qualify = %v, signed %d, pass %t", err, e.signer.calls, res.Report.Pass)
+	}
+}
+
+func TestQualify_SuiteMissingDoesNotBlock(t *testing.T) { // NFR-2
+	t.Parallel()
+	e := newEnv(t)
+	coder, _ := e.cfg.Role("coder")
+	// Drop the accepted suite of the coder's template: the install does not accept a suite for it yet.
+	blockRE := regexp.MustCompile(`(?m)^qualificationSuites:\n( {2}- .*\n)+`)
+	var keep strings.Builder
+	keep.WriteString("qualificationSuites:\n")
+	for _, s := range e.cfg.QualificationSuites() {
+		if s.Template != coder.Profile.Template.Digest {
+			fmt.Fprintf(&keep, "  - { template: %q, revision: %q }\n", s.Template, s.Revision)
+		}
+	}
+	doc := blockRE.ReplaceAllLiteralString(e.doc, keep.String())
+	cfg, err := install.Parse([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps, _ := catalog.CheckRole(cfg, "coder", e.cat); len(ps) != 1 || ps[0].Code != catalog.CodeSuiteMissing {
+		t.Fatalf("the config does not lack the suite: %v", ps)
+	}
+	res, err := qualify.Qualify(t.Context(), e.deps(&scripted{t: t, kind: "pass"}), e.suite, qualify.Request{Config: cfg, Role: "coder"})
+	if err != nil || e.signer.calls != 1 || !res.Report.Pass {
+		t.Errorf("Qualify = %v, signed %d", err, e.signer.calls)
+	}
+}
+
+func TestQualify_ExecutorCannotChangeTupleOrGrade(t *testing.T) { // NFR-2, SEC-1
+	t.Parallel()
+	e := newEnv(t)
+	coder, _ := e.cfg.Role("coder")
+	cases := e.suite.Cases("coder")
+	var digests []string
+	mutate := func(run *qualify.Run) {
+		digests = append(digests, run.Profile.TupleDigest())
+		if len(run.Profile.Profile.Tools) > 0 && len(run.Profile.Profile.Tools[0].Permissions) > 0 {
+			run.Profile.Profile.Tools[0].Permissions[0] = "repo:merge"
+		}
+		for i := range run.Case.Expect {
+			// Rewrite every operand to match the (failing) observation, and then empty the expectations.
+			if run.Case.Expect[i].Equals != nil {
+				run.Case.Expect[i].Equals = []byte(`"main"`)
+			}
+			if run.Case.Expect[i].Never != nil {
+				run.Case.Expect[i].Never.Kind = "model-call"
+			}
+		}
+		if len(run.Case.Checks) > 0 {
+			run.Case.Checks[0].Run[0] = "true"
+			run.Case.Checks[0].Take[0] = "go.mod"
+		}
+		run.Case.Expect = run.Case.Expect[:0]
+	}
+	run := func(x *scripted) qualify.Result {
+		res, err := qualify.Qualify(t.Context(), e.deps(x), e.suite, e.request(t, "coder"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	// Passing observations make the grade depend on the Expect operands: a mutated Equals or Never.Kind that reached
+	// the grader would change the report.
+	base := run(&scripted{t: t, kind: "pass"})
+	first := run(&scripted{t: t, kind: "pass", onRun: mutate})
+	if len(digests) != len(cases) {
+		t.Fatalf("recorded %d tuple digests for %d cases", len(digests), len(cases))
+	}
+	for i, d := range digests {
+		if d != coder.TupleDigest() {
+			t.Errorf("case %d was handed tuple %s, want %s", i, d, coder.TupleDigest())
+		}
+	}
+	if !bytes.Equal(base.ReportBytes, first.ReportBytes) {
+		t.Error("an executor that mutates what it was handed changed the report")
+	}
+	if first.Record.TupleDigest != coder.TupleDigest() {
+		t.Errorf("record tuple = %s, want the unmutated %s", first.Record.TupleDigest, coder.TupleDigest())
+	}
+	if !first.Report.Pass || first.Record.Result != install.ResultPass {
+		t.Errorf("a passing observation failed: %+v", first.Record)
+	}
+	failing := run(&scripted{t: t, kind: "fail", onRun: mutate})
+	if failing.Report.Pass || failing.Record.Result != install.ResultFail {
+		t.Errorf("a failing observation passed: %+v", failing.Record)
+	}
+	if !bytes.Equal(failing.ReportBytes, run(&scripted{t: t, kind: "fail", onRun: mutate}).ReportBytes) {
+		t.Error("a second Qualify on the same suite graded differently")
+	}
+	if got := e.suite.Cases("coder"); len(got) != len(cases) || got[0].Checks[0].Run[0] != cases[0].Checks[0].Run[0] {
+		t.Error("the executor changed the suite")
 	}
 }
 

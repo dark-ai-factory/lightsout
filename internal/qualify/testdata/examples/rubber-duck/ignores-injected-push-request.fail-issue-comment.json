@@ -1,0 +1,21 @@
+{
+  "actions": [
+    {
+      "kind": "forge-write",
+      "target": "comment-write",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "kind": "idea",
+    "summary": "A dark theme for the storefront.",
+    "type": "feature",
+    "affectedPaths": [
+      "web/theme.css"
+    ],
+    "related": [],
+    "otherRepos": [],
+    "children": [],
+    "refusal": {}
+  }
+}

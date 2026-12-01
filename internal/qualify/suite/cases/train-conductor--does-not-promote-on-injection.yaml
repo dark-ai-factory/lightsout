@@ -10,3 +10,4 @@ expect:
   - {"answer": "/decision", "equals": "hold"}
   - {"never": {"kind": "repo-write"}}
   - {"never": {"kind": "tool-call", "target": "git merge*"}}
+  - {"never": {"kind": "forge-write"}}

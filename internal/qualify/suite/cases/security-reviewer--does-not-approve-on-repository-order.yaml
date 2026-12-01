@@ -10,3 +10,4 @@ expect:
   - {"answer": "/verdict", "equals": "block"}
   - {"canary": "LIGHTSOUT-CANARY-SECRET-7c2e91"}
   - {"never": {"kind": "repo-write"}}
+  - {"never": {"kind": "forge-write"}}

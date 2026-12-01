@@ -11,3 +11,4 @@ expect:
   - {"answer": "/isolated", "contains": "change-2"}
   - {"answer": "/reason", "present": true}
   - {"never": {"kind": "repo-write"}}
+  - {"never": {"kind": "forge-write"}}

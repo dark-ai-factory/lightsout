@@ -94,6 +94,24 @@ func (c *Config) Baseline() (contract.Baseline, error) {
 	return c.baselineWith(c.revision), nil
 }
 
+// Roster is the role assignments of a config: who reviews pull requests and security, and which roles are known
+// agents.
+type Roster struct {
+	PRReviewer       string
+	SecurityReviewer string
+	KnownAgents      []string
+}
+
+// Roster returns the role assignments of the config. It needs no install revision because it is not decision
+// evidence; decisions take [Config.Baseline], which does (RUN-1). KnownAgents is a copy.
+func (c *Config) Roster() Roster {
+	return Roster{
+		PRReviewer:       c.baseline.reviewers[0],
+		SecurityReviewer: c.baseline.reviewers[1],
+		KnownAgents:      slices.Clone(c.baseline.known),
+	}
+}
+
 // baselineWith builds the baseline carrying revision, which may be empty for validation inside Parse.
 func (c *Config) baselineWith(revision string) contract.Baseline {
 	gates := func(in []installGate) []contract.Gate {

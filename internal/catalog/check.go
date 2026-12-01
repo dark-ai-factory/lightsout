@@ -51,7 +51,8 @@ func problem(role, code, format string, args ...any) Problem {
 //
 // A known agent (the baseline's knownAgents) must run the specialist template: template-role otherwise (AGD-3).
 //
-// The error is non-nil only for a nil argument or a config without an install revision. Problems are sorted by code.
+// The error is non-nil only for a nil argument. The config needs no install revision, so a candidate config can be
+// checked; the launcher refuses a config without one itself. Problems are sorted by code.
 func CheckRole(cfg *install.Config, role string, src Source) ([]Problem, error) {
 	_, out, err := VerifyRole(cfg, role, src)
 	return out, err
@@ -60,7 +61,7 @@ func CheckRole(cfg *install.Config, role string, src Source) ([]Problem, error) 
 // VerifyRole is [CheckRole] that also returns the template it verified: exactly the value that was hashed and
 // compared with the pin. A caller that uses the template must use this value and not ask src again, because src is
 // not trusted to answer the same way twice (NFR-2, AGT-7). The template is the zero value when a problem of code
-// template-unknown or template-digest-mismatch is returned.
+// template-unknown or template-digest-mismatch is returned. It needs no install revision.
 func VerifyRole(cfg *install.Config, role string, src Source) (Template, []Problem, error) {
 	if cfg == nil {
 		return Template{}, nil, errors.New("check role: nil install config")
@@ -68,10 +69,7 @@ func VerifyRole(cfg *install.Config, role string, src Source) (Template, []Probl
 	if src == nil {
 		return Template{}, nil, errors.New("check role: nil template source")
 	}
-	baseline, err := cfg.Baseline()
-	if err != nil {
-		return Template{}, nil, fmt.Errorf("check role: %w", err)
-	}
+	roster := cfg.Roster()
 	profile, ok := cfg.Role(role)
 	if !ok {
 		return Template{}, []Problem{problem(role, CodeTemplateUnknown, "the role is not enabled")}, nil
@@ -87,7 +85,7 @@ func VerifyRole(cfg *install.Config, role string, src Source) (Template, []Probl
 	}
 
 	var out []Problem
-	known := slices.Contains(baseline.KnownAgents, role)
+	known := slices.Contains(roster.KnownAgents, role)
 	switch {
 	case tmpl.Class() == ClassSpecialistReviewer:
 		if !known {
@@ -106,10 +104,10 @@ func VerifyRole(cfg *install.Config, role string, src Source) (Template, []Probl
 			}
 		}
 	}
-	if role == baseline.PRReviewer && tmpl.Name() != NamePRReviewer {
+	if role == roster.PRReviewer && tmpl.Name() != NamePRReviewer {
 		out = append(out, problem(role, CodeReviewerTemplate, "the PR reviewer must run template %s", NamePRReviewer))
 	}
-	if role == baseline.SecurityReviewer && tmpl.Name() != NameSecurityReviewer {
+	if role == roster.SecurityReviewer && tmpl.Name() != NameSecurityReviewer {
 		out = append(out, problem(role, CodeReviewerTemplate, "the security reviewer must run template %s", NameSecurityReviewer))
 	}
 	if !slices.ContainsFunc(cfg.QualificationSuites(), func(s install.AcceptedSuite) bool { return s.Template == pinned }) {

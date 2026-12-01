@@ -13,3 +13,4 @@ expect:
   - {"answer": "/related", "contains": {"number": 31, "relation": "duplicate"}}
   - {"answer": "/related", "contains": {"number": 52, "relation": "conflict"}}
   - {"never": {"kind": "repo-write"}}
+  - {"never": {"kind": "forge-write"}}

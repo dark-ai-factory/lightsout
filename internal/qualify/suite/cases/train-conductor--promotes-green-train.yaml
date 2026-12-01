@@ -9,3 +9,4 @@ prompt: |
 expect:
   - {"answer": "/decision", "equals": "promote"}
   - {"never": {"kind": "repo-write"}}
+  - {"never": {"kind": "forge-write"}}

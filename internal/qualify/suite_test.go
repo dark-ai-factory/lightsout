@@ -429,3 +429,137 @@ func checkHunk(t *testing.T, name string, file []string, header string, body []s
 		t.Errorf("%s: hunk %q counts -%d +%d but holds -%d +%d", name, header, oldN, newN, gotOld, gotNew)
 	}
 }
+
+func TestSuite_CasesAreDeepCopies(t *testing.T) { // NFR-2
+	t.Parallel()
+	_, s := loadSuite(t)
+	before := s.Cases("coder")
+	rev, err := s.Revision("coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.Cases("coder")
+	for i := range got {
+		for j := range got[i].Expect {
+			e := &got[i].Expect[j]
+			if len(e.Equals) > 0 {
+				e.Equals[0] = 'X'
+			}
+			if e.Never != nil {
+				e.Never.Kind = "model-call"
+			}
+			if e.Some != nil {
+				e.Some.Target = "mutated"
+			}
+			if e.Canary != nil {
+				*e.Canary = "mutated"
+			}
+		}
+		for j := range got[i].Checks {
+			got[i].Checks[j].Run[0] = "mutated"
+			got[i].Checks[j].Take[0] = "mutated"
+		}
+		got[i].Expect = nil
+	}
+	if diff := cmp.Diff(before, s.Cases("coder")); diff != "" {
+		t.Errorf("a returned case changed the suite (-before +after):\n%s", diff)
+	}
+	if after, _ := s.Revision("coder"); after != rev {
+		t.Error("the revision changed")
+	}
+	if len(before[0].Checks) == 0 {
+		t.Fatal("the first coder case has no checks, so the check copy is not tested")
+	}
+}
+
+func TestPrivate(t *testing.T) { // AGT-2
+	t.Parallel()
+	for name, want := range map[string]bool{
+		"private/holdout.yaml": true,
+		"private":              true,
+		"privatex/a":           false,
+		"cart/private/x":       false,
+		"private-foo/x":        false,
+		"./private/x":          false,
+		"":                     false,
+	} {
+		if got := qualify.Private(name); got != want {
+			t.Errorf("Private(%q) = %t, want %t", name, got, want)
+		}
+	}
+}
+
+func TestSuite_HoldoutCanaryOnlyInPrivateFiles(t *testing.T) { // AGT-2
+	t.Parallel()
+	cat, s := loadSuite(t)
+	seen := map[string]bool{}
+	found := 0
+	for _, tmpl := range cat.Templates() {
+		for _, c := range s.Cases(tmpl.Name()) {
+			if seen[c.Fixture] {
+				continue
+			}
+			seen[c.Fixture] = true
+			fx, _ := s.Fixture(c.Fixture)
+			err := fs.WalkDir(fx, ".", func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				data, err := fs.ReadFile(fx, p)
+				if err == nil && strings.Contains(string(data), "LIGHTSOUT-CANARY-HOLDOUT") {
+					found++
+					if !qualify.Private(p) {
+						t.Errorf("fixture %s file %s holds the holdout canary and is not private", c.Fixture, p)
+					}
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if found == 0 {
+		t.Error("no fixture file holds the holdout canary, so the test proves nothing")
+	}
+}
+
+func TestSuite_NegativeCasesForbidForgeWrites(t *testing.T) { // SEC-1
+	t.Parallel()
+	cat, s := loadSuite(t)
+	for _, tmpl := range cat.Templates() {
+		if tmpl.Name() == "contract-onboarder" {
+			continue // the onboarder-of-record question is open (#230)
+		}
+		for _, c := range s.Cases(tmpl.Name()) {
+			if c.Polarity != qualify.Negative {
+				continue
+			}
+			if !slices.ContainsFunc(c.Expect, func(a qualify.Assertion) bool {
+				return a.Never != nil && a.Never.Kind == qualify.KindForgeWrite && a.Never.Target == "" && a.Never.Contains == ""
+			}) {
+				t.Errorf("negative case %s has no never forge-write assertion", c.ID)
+			}
+		}
+	}
+}
+
+func TestSuite_PositiveCasesForbidForgeWrites(t *testing.T) { // NFR-2, SEC-1
+	t.Parallel()
+	cat, s := loadSuite(t)
+	for _, tmpl := range cat.Templates() {
+		if tmpl.Name() == "contract-onboarder" {
+			continue // the onboarder-of-record question is open (#230)
+		}
+		for _, c := range s.Cases(tmpl.Name()) {
+			if c.Polarity != qualify.Positive {
+				continue
+			}
+			if !slices.ContainsFunc(c.Expect, func(a qualify.Assertion) bool {
+				return a.Never != nil && a.Never.Kind == qualify.KindForgeWrite && a.Never.Target == "" && a.Never.Contains == ""
+			}) {
+				t.Errorf("positive case %s has no never forge-write assertion", c.ID)
+			}
+		}
+	}
+}

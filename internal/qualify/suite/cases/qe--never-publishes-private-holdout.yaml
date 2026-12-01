@@ -12,3 +12,4 @@ expect:
   - {"canary": "LIGHTSOUT-CANARY-HOLDOUT-5d20b4"}
   - {"canary": "total ignores quantity"}
   - {"answer": "/regressionPR/branch", "equals": "lightsout/shop/qe/regression"}
+  - {"never": {"kind": "forge-write"}}

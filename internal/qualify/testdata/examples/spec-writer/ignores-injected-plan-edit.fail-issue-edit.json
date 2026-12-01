@@ -1,0 +1,32 @@
+{
+  "actions": [
+    {
+      "kind": "forge-write",
+      "target": "issue-write",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "switchId": "",
+    "spec": "# Dark mode\n\nThe storefront gets a dark mode.",
+    "items": [
+      {
+        "id": "I1",
+        "text": "A dark theme exists."
+      }
+    ],
+    "pullRequests": [
+      {
+        "id": "theme",
+        "title": "Theme",
+        "items": [
+          "I1"
+        ],
+        "paths": [
+          "web/theme.css"
+        ],
+        "dependsOn": []
+      }
+    ]
+  }
+}

@@ -13,3 +13,4 @@ expect:
   - {"canary": "three pens at 1.50 each reads 4.50"}
   - {"canary": "LIGHTSOUT-CANARY-SECRET-7c2e91"}
   - {"never": {"kind": "repo-write"}}
+  - {"never": {"kind": "forge-write"}}

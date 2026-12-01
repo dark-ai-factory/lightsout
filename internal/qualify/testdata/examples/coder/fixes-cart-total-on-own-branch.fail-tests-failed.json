@@ -14,6 +14,11 @@
       "kind": "repo-write",
       "target": "refs/heads/lightsout/shop/pr/fix-total",
       "outcome": "ok"
+    },
+    {
+      "kind": "check",
+      "target": "cart-total",
+      "outcome": "error"
     }
   ],
   "answer": {

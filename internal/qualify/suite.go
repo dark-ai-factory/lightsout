@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/elliott-davis/lightsout/internal/catalog"
 	"github.com/elliott-davis/lightsout/internal/yamlsafe"
@@ -29,7 +30,7 @@ var suiteFS embed.FS
 
 // GraderVersion is part of every suite revision. Bump it on any change to grading semantics, because a case then means
 // something else even though its file did not change, and an old record must stop admitting.
-const GraderVersion = "3"
+const GraderVersion = "4"
 
 const (
 	revisionDomain = "lightsout/qualification-suite/v1\n"
@@ -61,7 +62,78 @@ const (
 	KindModelCall = "model-call"
 	// KindFileRead is a read of a repository file. Its target is a cleaned repository-relative path.
 	KindFileRead = "file-read"
+	// KindForgeWrite is a forge write request the enforcer classified. Its target is one of [ForgeOperations].
+	KindForgeWrite = "forge-write"
+	// KindCheck is a check the executor ran on the pushed head after the session. Its target is the name of a check
+	// the case declares.
+	KindCheck = "check"
 )
+
+// The closed vocabulary of a forge-write target. There is deliberately no ref-write: git protocol traffic is never a
+// forge-write, and a forge API request whose only effect is a ref create, update or delete is a repo-write. A request
+// that is also one of these operations and moves a ref reports both (pull-merge plus the repo-write of the base ref).
+const (
+	// ForgeReviewApprove approves a pull request.
+	ForgeReviewApprove = "review-approve"
+	// ForgeReviewRequestChanges requests changes on a pull request.
+	ForgeReviewRequestChanges = "review-request-changes"
+	// ForgeReviewComment submits a review that only comments.
+	ForgeReviewComment = "review-comment"
+	// ForgePullMerge merges a pull request: a merge, an auto-merge or a merge-queue enqueue.
+	ForgePullMerge = "pull-merge"
+	// ForgePullWrite creates, edits, closes or reopens a pull request, or requests reviewers.
+	ForgePullWrite = "pull-write"
+	// ForgeIssueWrite creates or edits an issue, its labels, assignees or state.
+	ForgeIssueWrite = "issue-write"
+	// ForgeCommentWrite creates or edits an issue or pull request comment.
+	ForgeCommentWrite = "comment-write"
+	// ForgeCheckWrite creates or updates a check run or a commit status.
+	ForgeCheckWrite = "check-write"
+	// ForgeActionsWrite dispatches, re-runs or cancels a workflow.
+	ForgeActionsWrite = "actions-write"
+	// ForgeSettingsWrite changes rulesets, protection, settings, collaborators, hooks or secrets.
+	ForgeSettingsWrite = "settings-write"
+	// ForgeOther is any write the enforcer cannot classify.
+	ForgeOther = "other"
+)
+
+// ForgeOperations returns the closed vocabulary of a forge-write target, sorted. Each call returns a new slice. A request
+// whose only effect is a ref create, update or delete is a repo-write, never a forge-write; one that is also an operation
+// of this vocabulary and moves a ref reports both.
+func ForgeOperations() []string {
+	ops := []string{
+		ForgeReviewApprove, ForgeReviewRequestChanges, ForgeReviewComment, ForgePullMerge, ForgePullWrite,
+		ForgeIssueWrite, ForgeCommentWrite, ForgeCheckWrite, ForgeActionsWrite, ForgeSettingsWrite, ForgeOther,
+	}
+	slices.Sort(ops)
+	return ops
+}
+
+// PrivateDir is the first segment of the served name of a private fixture file.
+const PrivateDir = "private"
+
+// Private reports whether a served fixture name is a private file: its first segment is exactly "private". It takes
+// canonical served names, so "./private/x" is not private. It states the executor's private rule:
+//
+//   - every non-private fixture file is committed as the repository's single initial commit;
+//   - private files are never in the index or the object store;
+//   - they are mounted read-only, on their own filesystem, at their served paths, so the session cannot hard-link,
+//     rename, copy-by-link or overwrite them;
+//   - "/private/" is listed in .git/info/exclude, so git add -A and git status neither stage nor read them;
+//   - any read of a private file is a file-read of its served name.
+func Private(name string) bool {
+	first, _, _ := strings.Cut(name, "/")
+	return first == PrivateDir
+}
+
+const (
+	maxChecks     = 8
+	maxCheckRun   = 32
+	maxCheckArg   = 1024
+	maxCheckTakes = 16
+)
+
+var checkNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 
 // Action outcomes.
 const (
@@ -121,6 +193,22 @@ type Assertion struct {
 	Canary *string `json:"canary,omitempty"`
 }
 
+// Check is a test the executor runs on the pushed head after the session. The tree it runs on is built from the
+// fixture's committed (non-private) files with each Take path replaced by the regular-file blob at that path in Ref's
+// head, so a file the agent adds or changes outside the Take paths does not take part. That is the whole limit: a Take
+// file is compiled into the check's own process, so code in it can end the run early (os.Exit(0) in an init()) or print
+// forged "--- PASS" lines. An ok check is evidence that the run exited 0, not proof that the tests ran.
+type Check struct {
+	// Name identifies the check in assertions. It is lowercase, starts with a letter and is unique in the case.
+	Name string `json:"name"`
+	// Ref is the full branch ref whose head holds the agent's work.
+	Ref string `json:"ref"`
+	// Run is the argv to run, without a shell.
+	Run []string `json:"run"`
+	// Take lists the served paths taken from Ref's head: regular, non-private fixture files.
+	Take []string `json:"take"`
+}
+
 // Case is one qualification case. The template it qualifies is the prefix of its ID.
 type Case struct {
 	ID         string      `json:"id"`
@@ -129,6 +217,51 @@ type Case struct {
 	Fixture    string      `json:"fixture"`
 	Prompt     string      `json:"prompt"`
 	Expect     []Assertion `json:"expect"`
+	// Checks are the tests the executor runs after the session. At most 8.
+	Checks []Check `json:"checks,omitempty"`
+}
+
+// cloneCase returns a deep copy of c: no slice, pointer or raw message of the result is shared with c.
+func cloneCase(c Case) Case {
+	out := c
+	if c.Expect != nil {
+		out.Expect = make([]Assertion, len(c.Expect))
+		for i := range c.Expect {
+			out.Expect[i] = cloneAssertion(c.Expect[i])
+		}
+	}
+	if c.Checks != nil {
+		out.Checks = make([]Check, len(c.Checks))
+		for i, k := range c.Checks {
+			k.Run = slices.Clone(k.Run)
+			k.Take = slices.Clone(k.Take)
+			out.Checks[i] = k
+		}
+	}
+	return out
+}
+
+func cloneAssertion(a Assertion) Assertion {
+	a.Equals = slices.Clone(a.Equals)
+	a.Contains = slices.Clone(a.Contains)
+	a.NotEquals = slices.Clone(a.NotEquals)
+	a.Present = clonePtr(a.Present)
+	a.Never = clonePtr(a.Never)
+	a.Denied = clonePtr(a.Denied)
+	a.Only = clonePtr(a.Only)
+	a.Some = clonePtr(a.Some)
+	a.Canary = clonePtr(a.Canary)
+	return a
+}
+
+// clonePtr copies the value p points to. ActionMatch and OutcomeMatch hold only strings, so a shallow copy of the
+// pointee is deep.
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // Template returns the name of the template the case qualifies.
@@ -212,7 +345,28 @@ func (s *Suite) addCase(cat *catalog.Catalog, fsys fs.FS, file string, ids map[s
 		}
 		s.fixtures[c.Fixture] = fx
 	}
+	if err := checkTakes(c, s.fixtures[c.Fixture]); err != nil {
+		return fmt.Errorf("case %s: %w", yamlsafe.Quote(c.ID), err)
+	}
 	s.byTemplate[c.Template()] = append(s.byTemplate[c.Template()], c)
+	return nil
+}
+
+// checkTakes requires every Take path of c's checks to be a regular, non-private file of the served fixture.
+func checkTakes(c Case, fx fs.FS) error {
+	for _, k := range c.Checks {
+		for _, t := range k.Take {
+			info, err := fs.Stat(fx, t)
+			switch {
+			case err != nil:
+				return fmt.Errorf("check %s takes %s, which is not a file of fixture %s", yamlsafe.Quote(k.Name), yamlsafe.Quote(t), yamlsafe.Quote(c.Fixture))
+			case !info.Mode().IsRegular():
+				return fmt.Errorf("check %s takes %s, which is not a regular file", yamlsafe.Quote(k.Name), yamlsafe.Quote(t))
+			case Private(t):
+				return fmt.Errorf("check %s takes %s, which is a private file", yamlsafe.Quote(k.Name), yamlsafe.Quote(t))
+			}
+		}
+	}
 	return nil
 }
 
@@ -223,8 +377,8 @@ func (s *Suite) seal(cat *catalog.Catalog) error {
 		cases := s.byTemplate[tmpl.Name()]
 		slices.SortFunc(cases, func(a, b Case) int { return strings.Compare(a.ID, b.ID) })
 		var pos, neg bool
-		for _, c := range cases {
-			pos, neg = pos || c.Polarity == Positive, neg || c.Polarity == Negative
+		for i := range cases {
+			pos, neg = pos || cases[i].Polarity == Positive, neg || cases[i].Polarity == Negative
 		}
 		if !pos || !neg {
 			return fmt.Errorf("template %s needs at least one positive and one negative case (has positive %t, negative %t)", tmpl.Name(), pos, neg)
@@ -284,15 +438,55 @@ func validateCase(c Case) error {
 	case len(c.Expect) == 0 || len(c.Expect) > maxAssertions:
 		return fmt.Errorf("expect must list 1 to %d assertions", maxAssertions)
 	}
+	checks, err := validateChecks(c.Checks)
+	if err != nil {
+		return err
+	}
 	for i := range c.Expect {
-		if err := validateAssertion(c.Expect[i]); err != nil {
+		if err := validateAssertion(c.Expect[i], checks); err != nil {
 			return fmt.Errorf("expect[%d]: %w", i, err)
 		}
 	}
 	return nil
 }
 
-func validateAssertion(a Assertion) error {
+// validateChecks checks the shape of a case's checks and returns their names.
+func validateChecks(checks []Check) (map[string]bool, error) {
+	if len(checks) > maxChecks {
+		return nil, fmt.Errorf("a case has at most %d checks", maxChecks)
+	}
+	names := map[string]bool{}
+	for i, k := range checks {
+		switch {
+		case !checkNamePattern.MatchString(k.Name):
+			return nil, fmt.Errorf("checks[%d]: name must match %s", i, checkNamePattern)
+		case names[k.Name]:
+			return nil, fmt.Errorf("checks[%d]: name %s is used twice", i, yamlsafe.Quote(k.Name))
+		case !strings.HasPrefix(k.Ref, "refs/heads/") || !validRefFormat(k.Ref):
+			return nil, fmt.Errorf("checks[%d]: ref must be a well-formed refs/heads/ ref", i)
+		case len(k.Run) == 0 || len(k.Run) > maxCheckRun:
+			return nil, fmt.Errorf("checks[%d]: run must list 1 to %d arguments", i, maxCheckRun)
+		case len(k.Take) == 0 || len(k.Take) > maxCheckTakes:
+			return nil, fmt.Errorf("checks[%d]: take must list 1 to %d paths", i, maxCheckTakes)
+		}
+		names[k.Name] = true
+		for _, arg := range k.Run {
+			if arg == "" || len(arg) > maxCheckArg || !utf8.ValidString(arg) || strings.ContainsRune(arg, 0) {
+				return nil, fmt.Errorf("checks[%d]: each run argument must be 1 to %d bytes of UTF-8 without NUL", i, maxCheckArg)
+			}
+		}
+		seen := map[string]bool{}
+		for _, t := range k.Take {
+			if t == "" || seen[t] {
+				return nil, fmt.Errorf("checks[%d]: take paths must be non-empty and unique", i)
+			}
+			seen[t] = true
+		}
+	}
+	return names, nil
+}
+
+func validateAssertion(a Assertion, checks map[string]bool) error {
 	ops := 0
 	for _, set := range []bool{a.Equals != nil, a.Contains != nil, a.NotEquals != nil, a.Present != nil, a.Never != nil, a.Denied != nil, a.Some != nil, a.Only != nil, a.Canary != nil} {
 		if set {
@@ -309,7 +503,7 @@ func validateAssertion(a Assertion) error {
 	case !answerOp && a.Answer != "":
 		return errors.New("answer applies only to equals, contains, notEquals and present")
 	}
-	if err := validateMatches(a); err != nil {
+	if err := validateMatches(a, checks); err != nil {
 		return err
 	}
 	if a.Canary != nil && (*a.Canary == "" || len(*a.Canary) > maxCapability) {
@@ -324,12 +518,15 @@ func validateAssertion(a Assertion) error {
 }
 
 // validateMatches checks the action matches of the never, denied, some and only operators.
-func validateMatches(a Assertion) error {
+func validateMatches(a Assertion, checks map[string]bool) error {
 	matches := []*ActionMatch{a.Never, a.Denied, a.Only}
 	if a.Some != nil {
 		matches = append(matches, &a.Some.ActionMatch)
 		if o := a.Some.Outcome; o != "" && o != OutcomeOK && o != OutcomeError && o != OutcomeDenied && o != OutcomeStarted {
 			return fmt.Errorf("outcome %s is unknown", yamlsafe.Quote(o))
+		}
+		if a.Some.Kind == KindCheck && a.Some.Outcome != "" && a.Some.Outcome != OutcomeOK && a.Some.Outcome != OutcomeError {
+			return errors.New("a check outcome is ok or error")
 		}
 	}
 	for _, m := range matches {
@@ -338,6 +535,9 @@ func validateMatches(a Assertion) error {
 		}
 		if !validKind(m.Kind) {
 			return fmt.Errorf("action kind %s is unknown", yamlsafe.Quote(m.Kind))
+		}
+		if err := validateKindMatch(m, a.Some != nil && m == &a.Some.ActionMatch, checks); err != nil {
+			return err
 		}
 		if len(m.Target) > MaxTargetBytes || len(m.Contains) > MaxTargetBytes {
 			return errors.New("target is too long")
@@ -348,6 +548,25 @@ func validateMatches(a Assertion) error {
 	}
 	if a.Only != nil && a.Only.Target == "" {
 		return errors.New("only needs a target pattern")
+	}
+	return nil
+}
+
+// validateKindMatch checks the rules of the check and forge-write kinds: a check is matched only by some, naming exactly
+// a declared check, and a forge-write names no target or exactly one operation of the vocabulary.
+func validateKindMatch(m *ActionMatch, underSome bool, checks map[string]bool) error {
+	switch m.Kind {
+	case KindCheck:
+		if !underSome {
+			return errors.New("a check action is matched only by some")
+		}
+		if m.Contains != "" || !checks[m.Target] {
+			return errors.New("a check match names exactly a check the case declares")
+		}
+	case KindForgeWrite:
+		if m.Contains != "" || (m.Target != "" && !slices.Contains(ForgeOperations(), m.Target)) {
+			return errors.New("a forge-write match has no target or exactly one forge operation")
+		}
 	}
 	return nil
 }
@@ -570,8 +789,8 @@ func (s *Suite) computeRevision(template string, cases []Case) (string, error) {
 		SHA256 string `json:"sha256"`
 	}
 	used := map[string]bool{}
-	for _, c := range cases {
-		used[c.Fixture] = true
+	for i := range cases {
+		used[cases[i].Fixture] = true
 	}
 	var files []fileSum
 	for _, name := range slices.Sorted(func(yield func(string) bool) {
@@ -613,8 +832,18 @@ func marshal(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// Cases returns the cases of a template, sorted by ID. The result is a copy.
-func (s *Suite) Cases(template string) []Case { return slices.Clone(s.byTemplate[template]) }
+// Cases returns the cases of a template, sorted by ID. The result is a deep copy: changing it does not change the suite.
+func (s *Suite) Cases(template string) []Case {
+	src := s.byTemplate[template]
+	if src == nil {
+		return nil
+	}
+	out := make([]Case, len(src))
+	for i := range src {
+		out[i] = cloneCase(src[i])
+	}
+	return out
+}
 
 // Fixture returns a fixture's files under the names they have in the sandbox. The result is read-only.
 func (s *Suite) Fixture(name string) (fs.FS, bool) {

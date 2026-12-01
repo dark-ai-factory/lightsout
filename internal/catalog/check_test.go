@@ -108,18 +108,12 @@ func TestCheckInstall_ProductionDigests(t *testing.T) { // AGD-1
 func TestCheck_Arguments(t *testing.T) { // AGD-1
 	t.Parallel()
 	cfg := parseDoc(t, fixtureDoc(t))
-	noRev, err := install.Parse([]byte(fixtureDoc(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
 	c := newCatalog(t)
 	for name, f := range map[string]func() error{
-		"nil config role":  func() error { _, err := catalog.CheckRole(nil, "coder", c); return err },
-		"nil source role":  func() error { _, err := catalog.CheckRole(cfg, "coder", nil); return err },
-		"no revision role": func() error { _, err := catalog.CheckRole(noRev, "coder", c); return err },
-		"nil config inst":  func() error { _, err := catalog.CheckInstall(nil, c); return err },
-		"nil source inst":  func() error { _, err := catalog.CheckInstall(cfg, nil); return err },
-		"no revision inst": func() error { _, err := catalog.CheckInstall(noRev, c); return err },
+		"nil config role": func() error { _, err := catalog.CheckRole(nil, "coder", c); return err },
+		"nil source role": func() error { _, err := catalog.CheckRole(cfg, "coder", nil); return err },
+		"nil config inst": func() error { _, err := catalog.CheckInstall(nil, c); return err },
+		"nil source inst": func() error { _, err := catalog.CheckInstall(cfg, nil); return err },
 	} {
 		if f() == nil {
 			t.Errorf("%s: no error", name)
@@ -244,6 +238,30 @@ func TestVerifyRole_ReturnsTheVerifiedTemplate(t *testing.T) { // NFR-2, AGT-7
 	zero := sourceFunc(func(string) (catalog.Template, bool) { return catalog.Template{}, true })
 	if tmpl, _, _ := catalog.VerifyRole(cfg, "coder", zero); tmpl.Digest() != "" {
 		t.Errorf("a template that did not verify was returned: %s", tmpl.Digest())
+	}
+}
+
+func TestVerifyRole_CandidateWithoutRevision(t *testing.T) { // NFR-2, AGT-7
+	t.Parallel()
+	doc := fixtureDoc(t)
+	noRev, err := install.Parse([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withRev := parseDoc(t, doc)
+	c := newCatalog(t)
+	for _, role := range []string{"coder", "pr-reviewer"} {
+		gotT, gotP, err := catalog.VerifyRole(noRev, role, c)
+		if err != nil {
+			t.Fatalf("%s without a revision: %v", role, err)
+		}
+		wantT, wantP, err := catalog.VerifyRole(withRev, role, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotT.Digest() != wantT.Digest() || !slices.Equal(codes(gotP), codes(wantP)) {
+			t.Errorf("%s: candidate = %s %v, with revision = %s %v", role, gotT.Digest(), codes(gotP), wantT.Digest(), codes(wantP))
+		}
 	}
 }
 

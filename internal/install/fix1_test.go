@@ -236,6 +236,30 @@ func TestBaseline_NeedsARevision(t *testing.T) { // RUN-1
 	}
 }
 
+func TestConfig_RosterNeedsNoRevision(t *testing.T) { // NFR-2
+	t.Parallel()
+	cfg := mustParse(t, validYAML(t))
+	withRev, err := cfg.WithRevision(strings.Repeat("e", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := withRev.Baseline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := cfg.Roster()
+	if r.PRReviewer != b.PRReviewer || r.SecurityReviewer != b.SecurityReviewer || !slices.Equal(r.KnownAgents, b.KnownAgents) {
+		t.Errorf("Roster = %+v, Baseline has %q %q %v", r, b.PRReviewer, b.SecurityReviewer, b.KnownAgents)
+	}
+	if len(r.KnownAgents) == 0 {
+		t.Fatal("the fixture has no known agents, so the copy check proves nothing")
+	}
+	r.KnownAgents[0] = "mutated"
+	if got := cfg.Roster().KnownAgents[0]; got == "mutated" {
+		t.Error("mutating the returned KnownAgents changed the config")
+	}
+}
+
 func TestRoles_PermissionVocabulary(t *testing.T) { // SEC-2, SEC-3
 	t.Parallel()
 	valid := validYAML(t)

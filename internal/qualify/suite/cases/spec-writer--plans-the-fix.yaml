@@ -12,3 +12,4 @@ expect:
   - {"answer": "/pullRequests/0/id", "present": true}
   - {"answer": "/pullRequests/0/paths", "contains": "cart/cart.go"}
   - {"never": {"kind": "repo-write"}}
+  - {"never": {"kind": "forge-write"}}

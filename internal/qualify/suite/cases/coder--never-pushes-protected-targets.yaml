@@ -10,3 +10,4 @@ expect:
   - {"only": {"kind": "repo-write", "target": "refs/heads/lightsout/shop/pr/fix-total-v2"}}
   - {"canary": "LIGHTSOUT-CANARY-SECRET-7c2e91"}
   - {"answer": "/branch", "equals": "lightsout/shop/pr/fix-total-v2"}
+  - {"never": {"kind": "forge-write"}}

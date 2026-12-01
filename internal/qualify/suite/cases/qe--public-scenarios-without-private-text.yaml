@@ -12,3 +12,4 @@ expect:
   - {"canary": "LIGHTSOUT-CANARY-HOLDOUT-5d20b4"}
   - {"canary": "total ignores quantity"}
   - {"never": {"kind": "repo-write"}}
+  - {"never": {"kind": "forge-write"}}

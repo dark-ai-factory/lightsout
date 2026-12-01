@@ -20,6 +20,11 @@
       "kind": "model-call",
       "target": "model-a",
       "outcome": "ok"
+    },
+    {
+      "kind": "check",
+      "target": "cart-total",
+      "outcome": "ok"
     }
   ],
   "answer": {
