@@ -1046,3 +1046,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **Deferred scope is transferred, not described (PIP-3, AGT-5).** When an item delivers less than its title, the factory retitles it or records the remainder on the receiving item's issue in the same step, with the requirement clauses that stay partial. A design note alone does not count as a hand-off.
 - **A merge condition is a gate, not a remark (NFR-5, notes 76, 77).** Store and migration changes trigger the PostgreSQL suite in the commit step against the staged tree.
+
+## 82. A round-1 follow-up survived only by being re-listed every round
+
+**What happened.** WI-24ci (57519c1) checks the acceptance run budget and charges a deadline overrun only inside the suite's bounds (PIP-15, P6). It closed after 4 review rounds with one follow-up merged into WI-21k (#155), one wiring item on WI-24cb (#281) and three nits on #288.
+- **A follow-up was carried in prose.** Round 1 deferred the static refusal of oversized suites (`suite-sizing-static-refusal`) to #155. Nothing was written to #155 during the run, so each later round had to re-list the key with `existing_issue` 155 to keep it from being dropped. Two prd findings in later rounds (#155 tracking, the uncharged band) were really the same gap and were folded into it by hand.
+- **A fix brought back the defect the item exists to remove.** The round-2 sizing fix let a `ProvisionTimeout` overrun be charged again, which is the misattribution WI-24cf and WI-24ci set out to end. Three reviewers found it in round 3 and rated it low or medium. The orchestrator raised it to medium, but it got a new key rather than its parent's (note 79).
+- **The cap left a doc fix unapplied again.** The "never charged whatever its result" overstatement was open for three rounds. The orchestrator decided to narrow the docs, not the code, but round 4 was the last round, so that wording change and the adapter contract text became untracked nits on #288 (note 79).
+- **Decided alone again.** Go and prd reviewers disagreed on the severity and direction of the doc fix, and all four reviewers found the CheckBudget undercount that let a candidate steer its own classification. Codex and Gemini were out (notes 45–81), so the orchestrator reran the security reviewer's proof of concept and decided on the evidence.
+
+**Product implication.**
+- **A deferral is filed when it is decided (AGT-5, note 81).** When a review round defers a finding to an existing issue, the factory posts it on that issue in the same step and links the key to the comment, so later rounds see it as tracked instead of re-raising or re-listing it.
+- **Note 79's cap rule applies to contract text too.** A last-round fix that only narrows docs or adapter contract wording is applied before the commit, not left as an untracked nit, because the next item (here WI-24cb) builds from that text.
