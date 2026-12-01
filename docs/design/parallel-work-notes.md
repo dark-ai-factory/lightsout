@@ -978,3 +978,16 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A cited follow-up ID is allocated before it is written down.** When an agent writes a follow-up ID into a design doc or code comment, the factory files the tracked item in the same round, or the reference check (note 73) flags the citation as dangling.
 - **Findings are deduplicated by location and fix, not by key.** Before filing, the record step groups findings that name the same file and the same suggested fix, whichever round or reviewer produced them.
+
+## 76. A fix that two rounds patched was removed in the third
+
+**What happened.** WI-24ca (ad1d515) added early release and re-dispatch of fenced and unopened acceptance attempts (PIP-15, P6, SEC-6) and closed after 4 review rounds.
+- **The same finding came back with the same key in each round.** Round 1 found that a failed scheduler pass loses the halt credit of a fenced attempt (`halt-credit-lost-on-failed-pass`). The round-2 fix covered only live adoption. The round-3 reviewer re-listed the key because the attempt could already be dead, or two passes could fail in a row.
+- **The third round removed the fix.** In round 3 the reviewers split: two rated the cross-pass credit medium, one said it matched the normal path, and one called it pre-existing. The orchestrator probed a scratch copy and found a case where the cross-pass rule credited more than the normal path does. Every rule it traced without a saved halt reading had such a case, so it removed the cross-pass credit under P6. The finding became a fail-closed nit.
+- **The nit's stated bound was wrong.** The doc and the code comment written for that reversal said a failed pass can page "up to one attempt early". In the final round all four reviewers found that k failed passes can cost k+1 credits. That was listed once as a nit because the round cap had been reached.
+- **Decided alone, and the long checks were left out.** Codex and Gemini were out (notes 45–75), so the orchestrator settled the split from evidence alone. It ran none of the tests itself. Reviewers ran the changed PostgreSQL packages, but nobody ran the full `make test-postgres` for a diff that touched store code before the commit.
+
+**Product implication.**
+- **A finding that comes back after a fix needs a design ruling, not another patch (AGT-5).** When a key reappears after its fix round, the factory stops patching it. It asks for an explicit rule (for example, "a credit needs a durable reading taken before the fault") and the tests that enumerate its cases. Then it implements the rule in one step.
+- **A stated bound is a test.** A doc or comment that claims a bound ("at most one attempt early") gets a test that drives the worst case. Otherwise the claim is wording only, and reviewers find it wrong only at the last round.
+- **The commit gate runs the checks the diff needs (NFR-5, note 72).** A diff that touches store code cannot be committed until `test-postgres` has passed on the exact staged tree. A reviewer's partial run does not count.
