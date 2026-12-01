@@ -747,7 +747,7 @@ any whose dependencies aren't done.
 | WI-32d | Qualification suite cases left at the round cap: injection spellings, holdout reads, QE canary, hold versus stop ([#232](https://github.com/dark-ai-factory/lightsout/issues/232)) | NFR-2, AGT-2, SEC-1, INT-2 | WI-32 | todo |
 | WI-32e | Grader robustness: encoded canaries, number spelling and a GraderVersion golden ([#233](https://github.com/dark-ai-factory/lightsout/issues/233)) | NFR-2 | WI-32 | dropped: untracked low (2026-11-30 floor) |
 | WI-32f | Onboarder draft fidelity: .gitattributes truncation and nesting, check-name collisions, advisory owners ([#234](https://github.com/dark-ai-factory/lightsout/issues/234)) | CON-10, SEC-1 | WI-32 | todo |
-| WI-32g | harness.md coder instructions path and the coder quota-scheduler flake ([#235](https://github.com/dark-ai-factory/lightsout/issues/235)) | AGT-1, COST-2 | WI-32 | todo |
+| WI-32g | harness.md coder instructions path and the coder quota-scheduler flake ([#235](https://github.com/dark-ai-factory/lightsout/issues/235)) | AGT-1, COST-2 | WI-32 | done (f681b66) |
 
 - **WI-28** `internal/runtime` interface. Only `internal/runtime/kagent` imports kagent (RUN-8, enforced by depguard).
   Sessions run in Agent Substrate sandboxes, never in plain containers (RUN-2). Workload identity reaches the audit log (RUN-5).
