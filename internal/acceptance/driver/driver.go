@@ -10,9 +10,13 @@
 // which records nothing). It never returns, logs or wraps a port's error text: that text may hold private content
 // (SEC-11).
 //
-// Attribution of the report deadline: a deadline reached once the environment is up, with at least
-// [Deps.MinTestBudget] of test time, is the candidate's "timeout". Earlier, or with any other cause (a fence, a
-// shutdown, a foreign deadline), it is unavailable and records nothing.
+// Attribution of the report deadline: a deadline reached once the environment is up is the candidate's "timeout"
+// only when the sizing window, which runs from the start of Provision to the deadline minus [Deps.ProvisionTimeout],
+// covers both [Deps.MinTestBudget] and the suite's worst case under [Deps.Bounds]. Earlier, or with any other cause
+// (a fence, a shutdown, a foreign deadline), it is unavailable and records nothing. A Provision that overruns
+// [Deps.ProvisionTimeout] is never charged (acceptance_provision_overran): the adapter broke its declared bound.
+// The candidate's readiness inside that bound therefore cannot change the verdict; a suite that cannot fit is the
+// platform's sizing fault, not the coder's (PIP-15, P6, [Layered.CheckBudget]).
 package driver
 
 import (
@@ -21,6 +25,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -64,13 +69,19 @@ type Environment interface {
 
 // Environments provisions an environment for a spec. The spec is public only; the candidate runs sandboxed inside the
 // environment, and receives private case inputs from the executors at Endpoint, so the [Environment] invariants bind
-// every adapter. The production adapter is follow-up WI-24cb.
+// every adapter. The production adapter is follow-up WI-24cb. [Deps.ProvisionTimeout] bounds the whole Provision
+// call, from the call to the return and including the adapter's own overhead, and [Layered.CheckBudget] checks it
+// against the run. A return past the bound, whatever its result, is classed unavailable
+// (acceptance_provision_overran) and never charged to the candidate.
 type Environments interface {
 	// Provision must honor ctx: a call that ignores ctx holds a pool worker until restart, and the scheduler pages
-	// the owner once a dead run has waited AdmissionWait for admission (WI-24ce). It must bound the candidate's
-	// readiness itself and return [ErrCandidateDown] when the candidate does not come up: a Provision that reaches
-	// the deadline is a platform failure. The readiness bound must leave at least [Deps.MinTestBudget] before
-	// [acceptance.DriverInput.Deadline]; if it does not, a slow-to-ready candidate is classed unavailable, not charged. Environment resources must be named uniquely per (RunID, Attempt), because
+	// the owner once a dead run has waited AdmissionWait for admission (WI-24ce). It must return an environment or
+	// [ErrCandidateDown] within [Deps.ProvisionTimeout], so its own readiness timeout must sit below that bound with
+	// explicit headroom: a return past the bound is never charged, so an adapter without headroom lets a candidate
+	// that becomes ready at the edge escape a charge. It returns [ErrCandidateDown] when the candidate does not come
+	// up: a Provision that reaches the deadline is a platform failure. The sizing window ([acceptance.DriverInput.Deadline] less the provision
+	// start and [Deps.ProvisionTimeout]) must cover at least [Deps.MinTestBudget]; if it does not, the run is
+	// classed unavailable, not charged. Environment resources must be named uniquely per (RunID, Attempt), because
 	// one attempt's teardown can overlap the next attempt's provision on another worker.
 	Provision(ctx context.Context, s Spec) (Environment, error)
 }
@@ -81,13 +92,16 @@ type ExecInput struct {
 	Endpoint string
 	Bindings []holdout.Binding
 	Reader   *holdout.Reader
+	// Bound is the layer's [Deps.Bounds] entry, which the executor must enforce.
+	Bound LayerBound
 }
 
 // Executor runs the bindings of one layer. It runs outside the environment. It bounds each scenario itself and reports
 // "timeout" or "candidate-unavailable" as per-scenario symptoms. It returns [ErrCandidateDown] when the candidate stops
 // serving altogether, and any other error only for its own infrastructure. It must honor ctx, which the runner bounds
-// by the report deadline. Once ctx ends it must return within a few seconds, and it may return the reports in hand
-// together with ctx.Err(): the halt read and
+// by the report deadline. It must enforce in.Bound, the layer's [Deps.Bounds] entry: at most Parallelism scenarios at
+// once (zero means 1), each within ScenarioTimeout. The driver sizes the suite fit from those bounds, so an executor
+// that exceeds them moves the verdict. Once ctx ends it must return within [Budget.ExecutorGrace], and it may return the reports in hand together with ctx.Err(): the halt read and
 // the record must also fit inside the runner's RecordMargin (30s by default), or the store refuses the record as late.
 // After the report deadline, the unreported scenarios of the interrupted layer are "timeout", and later layers are
 // "not-run". A scenario cut short because ctx ended must be left unreported, or reported as "timeout" or
@@ -96,20 +110,35 @@ type Executor interface {
 	Run(ctx context.Context, in ExecInput) ([]acceptance.ScenarioReport, error)
 }
 
-// Deps are the driver's collaborators. All are required, and Executors must not be empty.
+// LayerBound is the bound a layer's executor enforces per scenario. Parallelism is how many scenarios run at once;
+// zero means 1.
+type LayerBound struct {
+	ScenarioTimeout time.Duration
+	Parallelism     int
+}
+
+// Deps are the driver's collaborators. All are required, and Executors and Bounds must not be empty.
 type Deps struct {
 	Trees        candidate.TreeReader
 	Environments Environments
 	// Executors maps a binding layer, such as "go-integration", to its executor.
 	Executors map[string]Executor
-	Logger    *slog.Logger
+	// Bounds maps each layer in Executors to the bound its executor enforces. It is required, keyed like Executors.
+	Bounds map[string]LayerBound
+	Logger *slog.Logger
 	// TeardownTimeout bounds an environment's teardown, which runs even when the run was cancelled. It runs through
 	// the [acceptance.Cleanup] after the outcome is recorded. Default 3m.
 	TeardownTimeout time.Duration
 	// Clock reads the time on the runner's clock, to compare with [acceptance.DriverInput.Deadline].
 	Clock func() time.Time
-	// MinTestBudget is the least test time the executors must have had for a report-deadline overrun to be charged
-	// to the candidate. Zero means [DefaultMinTestBudget].
+	// ProvisionTimeout is the Environments adapter's declared bound on the whole Provision call, from the call to the
+	// return and including the adapter's own overhead; its readiness timeout must sit below it with headroom.
+	// Required and positive. The sizing window runs from the start of Provision to the deadline minus this bound, so the
+	// candidate's startup inside it cannot shrink the window. A Provision that overruns it is never charged, because
+	// the adapter broke its declared bound (acceptance_provision_overran; PIP-15, P6).
+	ProvisionTimeout time.Duration
+	// MinTestBudget is the least test time the sizing window must cover (with the suite's worst case) for a
+	// report-deadline overrun to be charged to the candidate. Zero means [DefaultMinTestBudget].
 	MinTestBudget time.Duration
 }
 
@@ -135,12 +164,16 @@ func New(d Deps) (*Layered, error) {
 		return nil, errors.New("driver: nil environments")
 	case len(d.Executors) == 0:
 		return nil, errors.New("driver: no executors")
+	case len(d.Bounds) == 0:
+		return nil, errors.New("driver: no layer bounds")
 	case d.Logger == nil:
 		return nil, errors.New("driver: nil logger")
 	case d.TeardownTimeout < 0:
 		return nil, errors.New("driver: negative teardown timeout")
 	case d.Clock == nil:
 		return nil, errors.New("driver: nil clock")
+	case d.ProvisionTimeout <= 0:
+		return nil, errors.New("driver: non-positive provision timeout")
 	case d.MinTestBudget < 0:
 		return nil, errors.New("driver: negative minimum test budget")
 	}
@@ -155,7 +188,24 @@ func New(d Deps) (*Layered, error) {
 			return nil, errors.New("driver: nil executor")
 		}
 	}
+	for name := range d.Executors {
+		if _, ok := d.Bounds[name]; !ok {
+			return nil, errors.New("driver: an executor has no layer bound")
+		}
+	}
+	for name, b := range d.Bounds {
+		if _, ok := d.Executors[name]; !ok {
+			return nil, errors.New("driver: a layer bound has no executor")
+		}
+		if b.ScenarioTimeout <= 0 {
+			return nil, errors.New("driver: a layer bound needs a positive scenario timeout")
+		}
+		if b.Parallelism < 0 {
+			return nil, errors.New("driver: a layer bound has negative parallelism")
+		}
+	}
 	d.Executors = maps.Clone(d.Executors)
+	d.Bounds = maps.Clone(d.Bounds)
 	return &Layered{d: d}, nil
 }
 
@@ -166,9 +216,13 @@ func New(d Deps) (*Layered, error) {
 //
 // Once an environment is provisioned, every normal return, error or not, hands its teardown to the runner as the
 // [acceptance.Cleanup], which runs after the outcome is recorded or the attempt released. Only a panic tears down
-// inline. A report deadline (cause [acceptance.ErrReportDeadline]) reached after the environment is up with at least
-// [Deps.MinTestBudget] of test time is the candidate's: the interrupted layer's unreported scenarios are "timeout" and
-// later layers are left out, which the runner records as "not-run". Otherwise:
+// inline. A report deadline (cause [acceptance.ErrReportDeadline]) reached after the environment is up is the
+// candidate's: the interrupted layer's unreported scenarios are "timeout" and later layers are left out, which the
+// runner records as "not-run". The overrun is charged only when the window from the start of Provision to the
+// deadline minus [Deps.ProvisionTimeout] covers both [Deps.MinTestBudget] and the suite's worst case under
+// [Deps.Bounds], so the candidate's readiness inside that bound cannot change the verdict; a Provision that overruns
+// [Deps.ProvisionTimeout] is never charged (acceptance_provision_overran). A short sizing window logs
+// acceptance_suite_budget_short when it cannot cover the suite, and the run is unavailable. Otherwise:
 //   - a complete report whose last-returning layer has no error and no timeout, candidate-unavailable or unexpected-error symptom is
 //     returned whatever the budget;
 //   - an executor's partial reports returned with an error after the report deadline are kept and checked against
@@ -214,6 +268,7 @@ func (l *Layered) Run(ctx context.Context, in acceptance.DriverInput, rd *holdou
 	if ctx.Err() != nil {
 		return acceptance.Report{}, nil, fmt.Errorf("the run was cancelled: %w", acceptance.ErrDriverUnavailable)
 	}
+	provisionStart := l.d.Clock()
 	env, err := l.d.Environments.Provision(ctx, Spec{
 		Repo: job.Repo, RunID: job.RunID, Attempt: job.Attempt, CandidateSHA: job.CandidateSHA,
 		ArtifactDigest: job.ArtifactDigest, Switch: cfg,
@@ -222,6 +277,12 @@ func (l *Layered) Run(ctx context.Context, in acceptance.DriverInput, rd *holdou
 		if ctx.Err() != nil {
 			// A provision that ran into the deadline or a fence is a platform failure, whatever it returned (PIP-15, P6).
 			return acceptance.Report{}, nil, fmt.Errorf("the run was cancelled: %w", acceptance.ErrDriverUnavailable)
+		}
+		// A return past the bound is the adapter's breach, whatever it returned, so it is never charged (PIP-15, P6).
+		// The port's error text is dropped (SEC-11).
+		if elapsed := l.d.Clock().Sub(provisionStart); elapsed > l.d.ProvisionTimeout {
+			l.logProvisionOverran(ctx, in, elapsed)
+			return acceptance.Report{}, nil, fmt.Errorf("the provision overran its bound: %w", acceptance.ErrDriverUnavailable)
 		}
 		return downReport(in.Bindings), nil, nil
 	}
@@ -237,9 +298,15 @@ func (l *Layered) Run(ctx context.Context, in acceptance.DriverInput, rd *holdou
 			l.teardown(ctx, env)
 		}
 	}()
-	rep, err := l.runLayers(ctx, in, rd, env, names, layers)
+	rep, err := l.runLayers(ctx, in, rd, env, provisionStart, names, layers)
 	handed = true
 	return rep, func(c context.Context) { l.teardown(c, env) }, err
+}
+
+// logProvisionOverran logs a Provision that returned after [Deps.ProvisionTimeout]. It carries no port text (SEC-11).
+func (l *Layered) logProvisionOverran(ctx context.Context, in acceptance.DriverInput, elapsed time.Duration) {
+	l.d.Logger.WarnContext(ctx, "acceptance_provision_overran", "run_id", in.Job.RunID, "attempt", in.Job.Attempt,
+		"provision_seconds", elapsed.Seconds(), "bound_seconds", l.d.ProvisionTimeout.Seconds())
 }
 
 // teardown stops the environment on a context detached from ctx and bounded by [Deps.TeardownTimeout], so a hung
@@ -253,12 +320,34 @@ func (l *Layered) teardown(ctx context.Context, env Environment) {
 }
 
 // runLayers runs the layers in order in env and attributes a report deadline (see [Layered.Run]).
-func (l *Layered) runLayers(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader, env Environment, names []string, layers map[string][]holdout.Binding) (acceptance.Report, error) {
+func (l *Layered) runLayers(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader, env Environment, provisionStart time.Time, names []string, layers map[string][]holdout.Binding) (acceptance.Report, error) {
 	if ctx.Err() != nil {
 		// The deadline or a fence passed while the platform was provisioning.
 		return acceptance.Report{}, fmt.Errorf("the run was cancelled: %w", acceptance.ErrDriverUnavailable)
 	}
-	chargeable := !in.Deadline.IsZero() && in.Deadline.Sub(l.d.Clock()) >= l.d.MinTestBudget
+	need := worstCase(names, layers, l.d.Bounds)
+	// One clock reading gives both the elapsed provision time and the window. The suite fit and the MinTestBudget
+	// floor are judged on the sizing window, which runs from the provision start to the deadline less the declared
+	// provision bound, so the candidate's readiness inside that bound cannot move either. A Provision that overran
+	// its bound broke the adapter's contract and is never charged. Time.Sub saturates, so a huge span cannot wrap.
+	now := l.d.Clock()
+	elapsed := now.Sub(provisionStart)
+	sizing := in.Deadline.Sub(provisionStart) - l.d.ProvisionTimeout
+	if sizing > in.Deadline.Sub(provisionStart) {
+		sizing = math.MinInt64
+	}
+	overranProvision := !in.Deadline.IsZero() && elapsed > l.d.ProvisionTimeout
+	if overranProvision {
+		l.logProvisionOverran(ctx, in, elapsed)
+	}
+	// The window to the deadline is at least the sizing window whenever elapsed <= ProvisionTimeout, so the sizing
+	// check alone covers MinTestBudget.
+	chargeable := !in.Deadline.IsZero() && elapsed <= l.d.ProvisionTimeout &&
+		sizing >= max(need, l.d.MinTestBudget)
+	if !in.Deadline.IsZero() && sizing < need {
+		l.d.Logger.WarnContext(ctx, "acceptance_suite_budget_short", "run_id", in.Job.RunID, "attempt", in.Job.Attempt,
+			"needed_seconds", need.Seconds(), "window_seconds", sizing.Seconds())
+	}
 	overran := func() bool { return errors.Is(context.Cause(ctx), acceptance.ErrReportDeadline) }
 	var out acceptance.Report
 	var interrupted []holdout.Binding
@@ -272,7 +361,7 @@ func (l *Layered) runLayers(ctx context.Context, in acceptance.DriverInput, rd *
 			return acceptance.Report{}, fmt.Errorf("the run was cancelled: %w", acceptance.ErrDriverUnavailable)
 		}
 		bs := layers[name]
-		reports, rerr := l.d.Executors[name].Run(ctx, ExecInput{Endpoint: env.Endpoint(), Bindings: bs, Reader: rd})
+		reports, rerr := l.d.Executors[name].Run(ctx, ExecInput{Endpoint: env.Endpoint(), Bindings: bs, Reader: rd, Bound: l.d.Bounds[name]})
 		late := overran()
 		if late {
 			tainted = deadlineMayHaveCut(reports, rerr)
@@ -320,6 +409,19 @@ func (l *Layered) runLayers(ctx context.Context, in acceptance.DriverInput, rd *
 		}
 	}
 	return out, nil
+}
+
+// worstCase is the longest the present layers can take under their bounds: per layer, ceil(scenarios/parallelism)
+// rounds of ScenarioTimeout. It saturates at the largest duration.
+func worstCase(names []string, layers map[string][]holdout.Binding, bounds map[string]LayerBound) time.Duration {
+	var total time.Duration
+	for _, name := range names {
+		b := bounds[name]
+		p := max(b.Parallelism, 1)
+		rounds := (len(layers[name]) + p - 1) / p
+		total = satAdd(total, satMul(rounds, b.ScenarioTimeout))
+	}
+	return total
 }
 
 // deadlineMayHaveCut says whether a layer that returned after the report deadline took effect may have been cut short:

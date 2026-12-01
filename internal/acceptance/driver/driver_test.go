@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,6 +137,11 @@ type rig struct {
 	deadline time.Duration
 	// minBudget is Deps.MinTestBudget; zero is the default.
 	minBudget time.Duration
+	// bound is every layer's driver.LayerBound; the default keeps the worst case negligible. bounds overrides it per layer.
+	bound  driver.LayerBound
+	bounds map[string]driver.LayerBound
+	// provision is Deps.ProvisionTimeout; the default keeps it negligible.
+	provision time.Duration
 }
 
 var epoch = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -180,7 +186,7 @@ func newRigWith(t *testing.T, bindings []holdout.Binding) *rig {
 		t.Fatal(err)
 	}
 	tr.calls = 0
-	r := &rig{t: t, trees: tr, envs: &environments{env: &fakeEnv{}}, logs: &bytes.Buffer{}, job: job, cfgText: rd.Pins().SwitchConfig, rd: rd, ho: ho, deadline: time.Hour}
+	r := &rig{t: t, trees: tr, envs: &environments{env: &fakeEnv{}}, logs: &bytes.Buffer{}, job: job, cfgText: rd.Pins().SwitchConfig, rd: rd, ho: ho, deadline: time.Hour, bound: driver.LayerBound{ScenarioTimeout: time.Nanosecond}, provision: time.Nanosecond}
 	r.setClock(epoch)
 	return r
 }
@@ -188,10 +194,15 @@ func newRigWith(t *testing.T, bindings []holdout.Binding) *rig {
 func (r *rig) driver(exs map[string]executor) *driver.Layered {
 	r.t.Helper()
 	m := map[string]driver.Executor{}
+	bounds := map[string]driver.LayerBound{}
 	for k, v := range exs {
 		m[k] = v
+		bounds[k] = r.bound
+		if b, ok := r.bounds[k]; ok {
+			bounds[k] = b
+		}
 	}
-	d, err := driver.New(driver.Deps{Trees: r.trees, Environments: r.envs, Executors: m, Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), Clock: r.clock, MinTestBudget: r.minBudget})
+	d, err := driver.New(driver.Deps{Trees: r.trees, Environments: r.envs, Executors: m, Bounds: bounds, Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), Clock: r.clock, ProvisionTimeout: r.provision, MinTestBudget: r.minBudget})
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -475,6 +486,61 @@ func TestDriver_CandidateDownAtProvisionRecordsUnavailable(t *testing.T) { // PI
 	mustNotContain(t, r.logs.String())
 }
 
+func TestDriver_CandidateDownAfterProvisionOverrunIsNotCharged(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	const prov = 12 * time.Minute
+	for _, tc := range []struct {
+		name    string
+		advance time.Duration
+		charged bool
+	}{
+		{"candidate-down at the bound is charged", prov, true},
+		{"candidate-down past the bound is not charged", prov + time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.provision = prov
+			r.envs.err = fmt.Errorf("%s: %w", canary, driver.ErrCandidateDown)
+			r.envs.hook = func() { r.setClock(r.clock().Add(tc.advance)) }
+			rep, cleanup, err := r.runRaw(r.driver(allPass()))
+			logs := r.logs.String()
+			if tc.charged {
+				mustBeChargedDown(t, rep, err, logs)
+				return
+			}
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 || cleanup != nil {
+				t.Errorf("report = %+v, cleanup nil = %v, error = %v; want ErrDriverUnavailable, no report, nil cleanup", rep, cleanup == nil, err)
+			}
+			mustContainAll(t, logs, "acceptance_provision_overran")
+			mustNotLogPrivateText(t, r)
+			mustNotContain(t, logs)
+			if err != nil {
+				mustNotContain(t, err.Error())
+			}
+		})
+	}
+}
+
+// mustBeChargedDown fails unless the report is every scenario candidate-unavailable, with no error and no overran line.
+func mustBeChargedDown(t *testing.T, rep acceptance.Report, err error, logs string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("error = %v, want nil", err)
+	}
+	if len(rep.Scenarios) == 0 {
+		t.Error("no scenarios reported")
+	}
+	for _, s := range rep.Scenarios {
+		if s.Symptom != holdout.SymptomUnavailable {
+			t.Errorf("%s symptom = %q, want candidate-unavailable", s.ScenarioID, s.Symptom)
+		}
+	}
+	if strings.Contains(logs, "acceptance_provision_overran") {
+		t.Errorf("overran logged at the bound:\n%s", logs)
+	}
+}
+
 func TestDriver_CandidateDownInExecutorMarksLayer(t *testing.T) { // PIP-15
 	t.Parallel()
 	r := newRig(t)
@@ -611,15 +677,31 @@ func TestDriver_MergesLayerReports(t *testing.T) {
 func TestNew_RejectsBadDeps(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
-	good := driver.Deps{Trees: r.trees, Environments: r.envs, Executors: map[string]driver.Executor{"x": executor(nil)}, Logger: slog.New(slog.DiscardHandler), Clock: r.clock}
+	good := driver.Deps{
+		Trees: r.trees, Environments: r.envs, Executors: map[string]driver.Executor{"x": executor(nil)},
+		Bounds: map[string]driver.LayerBound{"x": {ScenarioTimeout: time.Second}}, Logger: slog.New(slog.DiscardHandler), Clock: r.clock,
+		ProvisionTimeout: time.Minute,
+	}
 	if _, err := driver.New(good); err != nil {
 		t.Fatal(err)
 	}
 	for name, mut := range map[string]func(*driver.Deps){
 		"trees": func(d *driver.Deps) { d.Trees = nil }, "environments": func(d *driver.Deps) { d.Environments = nil },
 		"executors": func(d *driver.Deps) { d.Executors = nil }, "logger": func(d *driver.Deps) { d.Logger = nil },
-		"clock": func(d *driver.Deps) { d.Clock = nil }, "a negative test budget": func(d *driver.Deps) { d.MinTestBudget = -time.Second },
+		"clock": func(d *driver.Deps) { d.Clock = nil }, "a zero provision timeout": func(d *driver.Deps) { d.ProvisionTimeout = 0 },
+		"a negative provision timeout": func(d *driver.Deps) { d.ProvisionTimeout = -time.Second }, "a negative test budget": func(d *driver.Deps) { d.MinTestBudget = -time.Second },
 		"a nil executor": func(d *driver.Deps) { d.Executors = map[string]driver.Executor{"x": nil} },
+		"no bounds":      func(d *driver.Deps) { d.Bounds = nil },
+		"an executor without a bound": func(d *driver.Deps) {
+			d.Executors = map[string]driver.Executor{"x": executor(nil), "y": executor(nil)}
+		},
+		"a bound without an executor": func(d *driver.Deps) {
+			d.Bounds = map[string]driver.LayerBound{"x": {ScenarioTimeout: time.Second}, "y": {ScenarioTimeout: time.Second}}
+		},
+		"a zero scenario timeout": func(d *driver.Deps) { d.Bounds = map[string]driver.LayerBound{"x": {}} },
+		"a negative parallelism": func(d *driver.Deps) {
+			d.Bounds = map[string]driver.LayerBound{"x": {ScenarioTimeout: time.Second, Parallelism: -1}}
+		},
 	} {
 		d := good
 		mut(&d)
@@ -658,7 +740,8 @@ func TestDriver_TeardownIsBounded(t *testing.T) { // SEC-6, P6
 		}), layerB: executor(func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
 			return pass("s2"), nil
 		})},
-		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), TeardownTimeout: 5 * time.Millisecond, Clock: r.clock,
+		Bounds: map[string]driver.LayerBound{layerA: {ScenarioTimeout: time.Nanosecond}, layerB: {ScenarioTimeout: time.Nanosecond}},
+		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), TeardownTimeout: 5 * time.Millisecond, Clock: r.clock, ProvisionTimeout: time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -950,9 +1033,11 @@ func TestDriver_DeadlineSoonAfterProvisionIsUnavailable(t *testing.T) { // P6
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t)
+			// The declared bound is what leaves tc.left of sizing window, and Provision takes exactly the bound.
+			r.provision = r.deadline - tc.left
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			r.envs.hook = func() { r.setClock(epoch.Add(r.deadline - tc.left)) }
+			r.envs.hook = func() { r.setClock(epoch.Add(r.provision)) }
 			exs := allPass()
 			exs[layerA] = func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
 				cancel(acceptance.ErrReportDeadline)
@@ -1419,5 +1504,462 @@ func TestDriver_DeadlineAfterExecutorInfraErrorIsUnavailable(t *testing.T) { // 
 	rep, err := r.runCtx(ctx, r.driver(exs))
 	if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
 		t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+	}
+}
+
+// blockUntilEnd is an executor that waits for ctx to end and returns what a cut-short executor does.
+func blockUntilEnd(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// deadlineCtx returns a context the test ends with the report deadline's cause.
+func deadlineCtx(t *testing.T) (context.Context, context.CancelCauseFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	t.Cleanup(func() { cancel(nil) })
+	return ctx, cancel
+}
+
+// tightRig is a rig whose window leaves MinTestBudget (1m) but is 90s long, and whose layer A has two scenarios.
+func tightRig(t *testing.T, bound driver.LayerBound) *rig {
+	t.Helper()
+	r := newRig(t)
+	r.minBudget = time.Minute
+	r.deadline = 90 * time.Second
+	r.bound = bound
+	return r
+}
+
+func TestDriver_SuitePastWindowIsNotCharged(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := tightRig(t, driver.LayerBound{ScenarioTimeout: time.Minute, Parallelism: 1})
+	ctx, cancel := deadlineCtx(t)
+	exs := allPass()
+	exs[layerA] = func(ctx context.Context, in driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return blockUntilEnd(ctx, in)
+	}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) {
+		t.Fatalf("error = %v, want ErrDriverUnavailable", err)
+	}
+	if len(rep.Scenarios) != 0 {
+		t.Errorf("report = %+v, want none", rep)
+	}
+	for _, line := range []string{"acceptance_suite_budget_short", "acceptance_driver_deadline_too_soon"} {
+		if !strings.Contains(r.logs.String(), line) {
+			t.Errorf("no %s in the log:\n%s", line, r.logs.String())
+		}
+	}
+	if strings.Contains(r.logs.String(), "acceptance_driver_deadline_overrun") {
+		t.Errorf("the overrun was charged:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_SuiteWithinWindowStillCharged(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := tightRig(t, driver.LayerBound{ScenarioTimeout: 10 * time.Second, Parallelism: 1})
+	ctx, cancel := deadlineCtx(t)
+	exs := allPass()
+	exs[layerA] = func(ctx context.Context, in driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return blockUntilEnd(ctx, in)
+	}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []acceptance.ScenarioReport{
+		{ScenarioID: "s1", Symptom: holdout.SymptomTimeout}, {ScenarioID: "s3", Symptom: holdout.SymptomTimeout},
+	}
+	if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+		t.Errorf("report (-want +got):\n%s", diff)
+	}
+	if strings.Contains(r.logs.String(), "acceptance_suite_budget_short") {
+		t.Errorf("the log has the short-budget line for a suite that fits:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_ParallelismFitsTheSuite(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := tightRig(t, driver.LayerBound{ScenarioTimeout: time.Minute, Parallelism: 2})
+	ctx, cancel := deadlineCtx(t)
+	exs := allPass()
+	exs[layerA] = func(ctx context.Context, in driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return blockUntilEnd(ctx, in)
+	}
+	// With Parallelism 1 the suite needs 3 minutes (the same bounds are short in the test above); with 2 it needs 2,
+	// which fits the 150s window.
+	r.deadline = 150 * time.Second
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if err != nil {
+		t.Fatalf("error = %v, want the charged report", err)
+	}
+	if len(rep.Scenarios) != 2 || rep.Scenarios[0].Symptom != holdout.SymptomTimeout {
+		t.Errorf("report = %+v, want the interrupted layer's timeouts", rep)
+	}
+	if strings.Contains(r.logs.String(), "acceptance_suite_budget_short") {
+		t.Errorf("the short-budget line was logged:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_SuitePastWindowKeepsCompleteReport(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := tightRig(t, driver.LayerBound{ScenarioTimeout: time.Minute, Parallelism: 1})
+	ctx, cancel := deadlineCtx(t)
+	exs := allPass()
+	exs[layerB] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return pass("s2"), nil
+	}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if err != nil {
+		t.Fatalf("error = %v, want the complete report", err)
+	}
+	if len(rep.Scenarios) != 3 {
+		t.Errorf("report = %+v, want every scenario", rep)
+	}
+	if !strings.Contains(r.logs.String(), "acceptance_suite_budget_short") {
+		t.Errorf("no short-budget line in the log:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_SuiteBudgetLogHasNoPrivateText(t *testing.T) { // SEC-11, PIP-15
+	t.Parallel()
+	r := tightRig(t, driver.LayerBound{ScenarioTimeout: time.Minute, Parallelism: 1})
+	ctx, cancel := deadlineCtx(t)
+	exs := allPass()
+	exs[layerA] = func(ctx context.Context, in driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return blockUntilEnd(ctx, in)
+	}
+	_, _ = r.runCtx(ctx, r.driver(exs))
+	logs := r.logs.String()
+	if !strings.Contains(logs, "acceptance_suite_budget_short") {
+		t.Fatalf("no short-budget line:\n%s", logs)
+	}
+	for _, b := range r.rd.Bindings() {
+		for _, secret := range append([]string{canary, b.ScenarioID, b.Entry}, b.Private...) {
+			if strings.Contains(logs, secret) {
+				t.Errorf("the log holds %q:\n%s", secret, logs)
+			}
+		}
+	}
+}
+
+// stallInLayerA is an executor set whose first layer cancels the run with the report deadline and then blocks until
+// ctx ends, as a stalled candidate does.
+func stallInLayerA(cancel context.CancelCauseFunc) map[string]executor {
+	exs := allPass()
+	exs[layerA] = func(ctx context.Context, in driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return blockUntilEnd(ctx, in)
+	}
+	return exs
+}
+
+// layeredBindings is three scenarios in layer A and one in layer B.
+func layeredBindings() []holdout.Binding {
+	return []holdout.Binding{
+		{ScenarioID: "s1", Layer: layerA, Entry: "e1"},
+		{ScenarioID: "s2", Layer: layerA, Entry: "e2"},
+		{ScenarioID: "s3", Layer: layerA, Entry: "e3"},
+		{ScenarioID: "s4", Layer: layerB, Entry: "e4"},
+	}
+}
+
+func TestDriver_SlowReadinessCannotDodgeTheCharge(t *testing.T) { // PIP-15, P6, SEC-1
+	t.Parallel()
+	const (
+		maxRun = 50 * time.Minute
+		margin = 30 * time.Second
+		prov   = 12 * time.Minute
+	)
+	for _, tc := range []struct {
+		name      string
+		readiness time.Duration
+	}{
+		{"readiness at the provision bound", prov},
+		{"readiness of one minute", time.Minute},
+		{"an instant candidate", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRigWith(t, layeredBindings())
+			r.provision = prov
+			r.deadline = maxRun - margin
+			// Layer A needs 3 rounds and layer B 1, at 8m each: 32m, which fits M - P - R = 37m30s.
+			r.bound = driver.LayerBound{ScenarioTimeout: 8 * time.Minute, Parallelism: 1}
+			r.envs.hook = func() { r.setClock(r.clock().Add(tc.readiness)) }
+			ctx, cancel := deadlineCtx(t)
+			d := r.driver(stallInLayerA(cancel))
+			if err := d.CheckBudget(driver.Budget{MaxRunDuration: maxRun, RecordMargin: margin, AdmissionWait: 24 * time.Hour}); err != nil {
+				t.Fatalf("the budget does not fit: %v", err)
+			}
+			rep, err := r.runCtx(ctx, d)
+			if err != nil {
+				t.Fatalf("error = %v, want the charged report", err)
+			}
+			want := []acceptance.ScenarioReport{
+				{ScenarioID: "s1", Symptom: holdout.SymptomTimeout},
+				{ScenarioID: "s2", Symptom: holdout.SymptomTimeout},
+				{ScenarioID: "s3", Symptom: holdout.SymptomTimeout},
+			}
+			if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+				t.Errorf("report (-want +got):\n%s", diff)
+			}
+			if strings.Contains(r.logs.String(), "acceptance_suite_budget_short") {
+				t.Errorf("the short-budget line was logged:\n%s", r.logs.String())
+			}
+		})
+	}
+}
+
+func TestDriver_SuiteChargeabilityFollowsProvisionBound(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	// Layers A and B each need one 1m round (Parallelism 2 covers layer A's two scenarios), so the worst case is 2m.
+	const need = 2 * time.Minute
+	for _, tc := range []struct {
+		name      string
+		provision time.Duration
+		deadline  time.Duration
+		charged   bool
+	}{
+		{"sizing window equals the worst case", 30 * time.Second, need + 30*time.Second, true},
+		{"sizing window one nanosecond short", 30 * time.Second, need + 30*time.Second - 1, false},
+		{"instant provision but a long declared bound", 40 * time.Second, 150 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := tightRig(t, driver.LayerBound{ScenarioTimeout: time.Minute, Parallelism: 2})
+			r.provision = tc.provision
+			r.deadline = tc.deadline
+			ctx, cancel := deadlineCtx(t)
+			rep, err := r.runCtx(ctx, r.driver(stallInLayerA(cancel)))
+			short := strings.Contains(r.logs.String(), "acceptance_suite_budget_short")
+			if tc.charged {
+				if err != nil || len(rep.Scenarios) != 2 || short {
+					t.Errorf("report = %+v, error = %v, short = %v; want the charged timeouts", rep, err, short)
+				}
+				return
+			}
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 || !short {
+				t.Errorf("report = %+v, error = %v, short = %v; want unavailable with the short-budget line", rep, err, short)
+			}
+			if !strings.Contains(r.logs.String(), "acceptance_driver_deadline_too_soon") {
+				t.Errorf("no too-soon line:\n%s", r.logs.String())
+			}
+		})
+	}
+}
+
+func TestDriver_WorstCaseRoundsUp(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	// Three scenarios at Parallelism 2 take two rounds (ceil), not one (floor). A 90s window is between 1x and 2x of
+	// the 1m scenario timeout.
+	r := newRigWith(t, []holdout.Binding{
+		{ScenarioID: "s1", Layer: layerA, Entry: "e1"}, {ScenarioID: "s2", Layer: layerA, Entry: "e2"}, {ScenarioID: "s3", Layer: layerA, Entry: "e3"},
+	})
+	r.minBudget = time.Minute
+	r.deadline = 90 * time.Second
+	r.bound = driver.LayerBound{ScenarioTimeout: time.Minute, Parallelism: 2}
+	ctx, cancel := deadlineCtx(t)
+	exs := map[string]executor{layerA: stallInLayerA(cancel)[layerA]}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+		t.Errorf("report = %+v, error = %v; want unavailable and no report", rep, err)
+	}
+	if !strings.Contains(r.logs.String(), "acceptance_suite_budget_short") {
+		t.Errorf("no short-budget line:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_WorstCaseSaturates(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := newRigWith(t, []holdout.Binding{
+		{ScenarioID: "s1", Layer: layerA, Entry: "e1"}, {ScenarioID: "s2", Layer: layerA, Entry: "e2"},
+	})
+	r.minBudget = time.Minute
+	r.deadline = time.Hour
+	r.bound = driver.LayerBound{ScenarioTimeout: math.MaxInt64/2 + 1, Parallelism: 1}
+	ctx, cancel := deadlineCtx(t)
+	exs := map[string]executor{layerA: stallInLayerA(cancel)[layerA]}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+		t.Errorf("report = %+v, error = %v; want unavailable and no report", rep, err)
+	}
+	if !strings.Contains(r.logs.String(), "acceptance_suite_budget_short") {
+		t.Errorf("no short-budget line:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_ExecutorsGetTheirLayerBound(t *testing.T) { // PIP-15
+	t.Parallel()
+	r := newRig(t)
+	r.bounds = map[string]driver.LayerBound{
+		layerA: {ScenarioTimeout: time.Minute, Parallelism: 3},
+		layerB: {ScenarioTimeout: 30 * time.Second},
+	}
+	var mu sync.Mutex
+	got := map[string]driver.LayerBound{}
+	record := func(layer string, ids ...string) executor {
+		return func(_ context.Context, in driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			got[layer] = in.Bound
+			return pass(ids...), nil
+		}
+	}
+	if _, err := r.run(r.driver(map[string]executor{layerA: record(layerA, "s1", "s3"), layerB: record(layerB, "s2")})); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(r.bounds, got); diff != "" {
+		t.Errorf("bounds handed to the executors (-want +got):\n%s", diff)
+	}
+}
+
+func TestDriver_ProvisionOverrunIsNotCharged(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	const (
+		prov     = 12 * time.Minute
+		deadline = 49*time.Minute + 30*time.Second
+	)
+	for _, tc := range []struct {
+		name      string
+		readiness time.Duration
+		charged   bool
+	}{
+		{"provision at the bound is charged", prov, true},
+		{"provision over the bound is not charged", 20 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRigWith(t, layeredBindings())
+			r.provision = prov
+			r.deadline = deadline
+			// Need is 32m (layer A 3 rounds, layer B 1, at 8m), which fits the 37m30s sizing window.
+			r.bound = driver.LayerBound{ScenarioTimeout: 8 * time.Minute, Parallelism: 1}
+			r.envs.hook = func() { r.setClock(r.clock().Add(tc.readiness)) }
+			ctx, cancel := deadlineCtx(t)
+			rep, err := r.runCtx(ctx, r.driver(stallInLayerA(cancel)))
+			logs := r.logs.String()
+			if tc.charged {
+				want := []acceptance.ScenarioReport{
+					{ScenarioID: "s1", Symptom: holdout.SymptomTimeout},
+					{ScenarioID: "s2", Symptom: holdout.SymptomTimeout},
+					{ScenarioID: "s3", Symptom: holdout.SymptomTimeout},
+				}
+				if err != nil {
+					t.Fatalf("error = %v, want the charged report", err)
+				}
+				if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+					t.Errorf("report (-want +got):\n%s", diff)
+				}
+				if strings.Contains(logs, "acceptance_provision_overran") {
+					t.Errorf("overran logged for an in-bound provision:\n%s", logs)
+				}
+				return
+			}
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+			}
+			mustContainAll(t, logs, "acceptance_provision_overran", "acceptance_driver_deadline_too_soon")
+			if strings.Contains(logs, "acceptance_driver_deadline_overrun") {
+				t.Errorf("an overrun was charged:\n%s", logs)
+			}
+			// SEC-11: the overran line carries no scenario, entry, private text or canary.
+			mustNotLogPrivateText(t, r)
+		})
+	}
+}
+
+// mustNotLogPrivateText fails if the rig's log holds the canary or any binding's scenario ID, entry or private text.
+func mustNotLogPrivateText(t *testing.T, r *rig) {
+	t.Helper()
+	logs := r.logs.String()
+	for _, b := range r.rd.Bindings() {
+		for _, secret := range append([]string{canary, b.ScenarioID, b.Entry}, b.Private...) {
+			if strings.Contains(logs, secret) {
+				t.Errorf("the log holds %q:\n%s", secret, logs)
+			}
+		}
+	}
+}
+
+func TestDriver_MinTestBudgetJudgedOnSizingWindow(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	const prov = 10 * time.Minute
+	for _, tc := range []struct {
+		name      string
+		readiness time.Duration
+	}{
+		{"instant candidate", 0},
+		{"readiness at the provision bound", prov},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			r.provision = prov
+			r.minBudget = 2 * time.Minute
+			// Sizing is 1m30s, below the 2m floor, however fast the candidate came up. Before the floor was judged
+			// on the sizing window, readiness 0 left 11m30s and was charged.
+			r.deadline = prov + 90*time.Second
+			r.envs.hook = func() { r.setClock(r.clock().Add(tc.readiness)) }
+			ctx, cancel := deadlineCtx(t)
+			rep, err := r.runCtx(ctx, r.driver(stallInLayerA(cancel)))
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+			}
+			if !strings.Contains(r.logs.String(), "acceptance_driver_deadline_too_soon") {
+				t.Errorf("no too-soon line:\n%s", r.logs.String())
+			}
+		})
+	}
+}
+
+func TestDriver_SlowReadinessCannotDodgeTheChargeNeedAboveSizing(t *testing.T) { // PIP-15, P6, SEC-1
+	t.Parallel()
+	const (
+		maxRun = 50 * time.Minute
+		margin = 30 * time.Second
+		prov   = 12 * time.Minute
+	)
+	for _, readiness := range []time.Duration{0, prov} {
+		t.Run(readiness.String(), func(t *testing.T) {
+			t.Parallel()
+			r := newRigWith(t, layeredBindings())
+			r.provision = prov
+			r.deadline = maxRun - margin
+			// Need is 40m (layer A 3 rounds, layer B 1, at 10m): above the 37m30s sizing window (D - P) but below D.
+			// Under a window >= need rule an instant candidate left 49m30s and was charged for a suite that cannot fit.
+			r.bound = driver.LayerBound{ScenarioTimeout: 10 * time.Minute, Parallelism: 1}
+			r.envs.hook = func() { r.setClock(r.clock().Add(readiness)) }
+			ctx, cancel := deadlineCtx(t)
+			d := r.driver(stallInLayerA(cancel))
+			if err := d.CheckBudget(driver.Budget{MaxRunDuration: maxRun, RecordMargin: margin, AdmissionWait: 24 * time.Hour}); err != nil {
+				t.Fatalf("the budget does not fit: %v", err)
+			}
+			rep, err := r.runCtx(ctx, d)
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+			}
+			for _, line := range []string{"acceptance_suite_budget_short", "acceptance_driver_deadline_too_soon"} {
+				if !strings.Contains(r.logs.String(), line) {
+					t.Errorf("no %s line:\n%s", line, r.logs.String())
+				}
+			}
+		})
+	}
+}
+
+// mustContainAll fails for each of the lines that logs does not hold.
+func mustContainAll(t *testing.T, logs string, lines ...string) {
+	t.Helper()
+	for _, line := range lines {
+		if !strings.Contains(logs, line) {
+			t.Errorf("no %s line:\n%s", line, logs)
+		}
 	}
 }

@@ -1050,7 +1050,8 @@ func TestRunner_NoTimeLeftSkipsDriver(t *testing.T) { // P6
 		t.Errorf("%d driver calls and %d records with no time left", r.driver.calls, rs.records.Load())
 	}
 	rs.wantReleases(t, job, holdout.ReleaseUnavailable)
-	mustContain(t, "the log", r.logs.String(), "acceptance_driver_unavailable")
+	mustContain(t, "the log", r.logs.String(), "acceptance_no_time_left")
+	mustNotContain(t, "the log", r.logs.String(), "acceptance_driver_unavailable")
 }
 
 // wantAttemptReleased checks the holdout store's view: the job's attempt is opened, recorded nothing and released with

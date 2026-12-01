@@ -150,7 +150,7 @@ from the pins, including the switch key and the pinned canonical config text (`D
 attempt and assignment of the job (which `OpenPinned` authenticated); (4) **the deadline**: the driver's context ends
 at `Reader.ReportBy()` minus `RecordMargin` (default 30 seconds) on the runner's clock, with cause `ErrReportDeadline`
 (`context.Cause`), and `DriverInput.Deadline` carries that time. With no time left the driver is not
-called (`ErrDriverUnavailable`); (5) the `Driver`, called through a function that recovers a panic and discards its value
+called (`ErrDriverUnavailable`, log `acceptance_no_time_left`); (5) the `Driver`, called through a function that recovers a panic and discards its value
 (it may hold private text): a panic is `ErrDriverUnavailable`. The driver may also return a `Cleanup`, which the runner
 calls exactly once, last, after the outcome was recorded or the attempt released and the scheduler woken, on a context
 detached from the job's and with a contained panic (`acceptance_driver_cleanup_panicked`). So teardown no longer voids a
@@ -171,16 +171,27 @@ refusal on the first attempt is returned as it is. A failed record and a failed 
 
 **Driver attribution of the report deadline (WI-24cf, PIP-15, P6).** The production driver attributes a report deadline by
 phase and cause. Only a deadline whose cause is `ErrReportDeadline` can be the candidate's, and only after the environment
-is up and with at least `MinTestBudget` (default 2 minutes) of test time left when the layers started. Then the interrupted
+is up and with a sizing window that covers `MinTestBudget` (default 2 minutes) and the bound suite's worst case
+(per layer, `ceil(scenarios / parallelism) x ScenarioTimeout` from `Deps.Bounds`, summed; WI-24ci). The sizing window runs from provision
+start to the deadline minus `Deps.ProvisionTimeout`, so the candidate's readiness inside that bound cannot change the verdict. A
+`Provision` that overruns its declared bound is never charged (`acceptance_provision_overran`), because the adapter broke its bound (whatever it returned, `ErrCandidateDown` included). The bound covers the whole `Provision` call, so an adapter's readiness timeout must sit below it with explicit headroom, or a candidate that becomes ready at the edge escapes a charge. Then the interrupted
 layer's unreported scenarios are `timeout` and later layers are left out of the report, which the runner records as
 `not-run`. Before that (the deadline passed while provisioning, or with less than `MinTestBudget` left), or with any other
 cause (a fence, a shutdown, a foreign deadline), the attempt is unavailable and records nothing. A report outside its
-layer is `ErrBadReport` even after the deadline. A complete report whose last-returning layer has no error and no `timeout`,
+layer is `ErrBadReport` even after the deadline. A suite whose worst case exceeds that window logs `acceptance_suite_budget_short` and the overrun is unavailable
+(`acceptance_driver_deadline_too_soon`), because a suite that cannot fit in the run is the platform's sizing fault. A complete report whose last-returning layer has no error and no `timeout`,
 `candidate-unavailable` or `unexpected-error` symptom is returned whatever the budget; an executor's partial reports returned with an error after
 the deadline are kept and checked against their layer; `ErrCandidateDown` after the deadline is treated the same way:
 its reports are kept and checked, and the layer is interrupted; any other too-soon deadline is unavailable. A stalled candidate is thus a repair charged to the coder, bounded by the
-repair cap, and not a page. WI-24eba's stalled-candidate rule is met for the production driver by
+repair cap, and not a page, when the bound suite fits that window; otherwise the attempt is unavailable and logs `acceptance_suite_budget_short`. WI-24eba's stalled-candidate rule is met for the production driver by
 `TestRunnerDriver_StalledCandidate*`.
+
+**Run budget (WI-24ci, PIP-15, P6).** `driver.Budget` (`MaxRunDuration` M, `RecordMargin` R, `AdmissionWait` A,
+`ExecutorGrace` G; P is `Deps.ProvisionTimeout`, required and positive; zero R, A and G take `DefaultRecordMargin`, `DefaultAdmissionWait` and
+`DefaultExecutorGrace`) is checked by `Layered.CheckBudget`, which reports every violation as `ErrBudget`: (0) M
+positive, R, A and G not negative (P must be positive too, which `driver.New` enforces); (1) M > R; (2) R >= G + `MinRecordWindow` (10s); (3) P + `MinTestBudget` + R <= M;
+(4) a floor, not a suite sizing: P + one scenario round of every layer (the sum of the layers' `ScenarioTimeout`) + R <= M; (5) A > M + `TeardownTimeout` + R. WI-24b (#158) must call
+`CheckBudget` at serve and refuse to start on an error.
 
 **The record-nothing contract.** An attempt that will record nothing is released, so it ends at once and does not hold
 the run, a successor approval or the time to page (WI-24ca). A pre-Open refusal (a job whose pins differ from the grant)
@@ -487,7 +498,7 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   (7) Production `RunnerCredentials` must mint a session per assignment (WI-24b).
 - **WI-24cb:** the `Environments`, `Executors`, `Artifacts` and `Verifier` adapters do not exist yet; they need WI-28a,
   WI-30 and WI-25b. Environment resources must be unique per (RunID, Attempt), because one attempt's teardown can overlap
-  the next attempt's provision on another worker, and executors must return within a few seconds of ctx ending, and a scenario cut short because ctx ended must be left unreported, or reported as `timeout` or `candidate-unavailable`, never as `behavior-mismatch` or a pass. The adapter's readiness bound must leave at least `Deps.MinTestBudget` before `DriverInput.Deadline`; if it does not, a slow-to-ready candidate is classed unavailable, not charged. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
+  the next attempt's provision on another worker, and executors must return within `Budget.ExecutorGrace` of ctx ending and enforce their `Deps.Bounds` (passed as `ExecInput.Bound`), and `Provision`, readiness included, must finish within the declared `Deps.ProvisionTimeout`, and a scenario cut short because ctx ended must be left unreported, or reported as `timeout` or `candidate-unavailable`, never as `behavior-mismatch` or a pass. The adapter's readiness bound must leave at least `Deps.MinTestBudget` before `DriverInput.Deadline`; if it does not, a slow-to-ready candidate is classed unavailable, not charged. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
   candidate at `Endpoint()`, so an adapter must keep these invariants (acceptance criteria): the environment has no
   network egress (SEC-1); candidate stdout, logs and artifacts never reach a coder-, PR- or issue-visible surface
   (AGT-2, PIP-15); `Endpoint()` is an address the adapter assigns inside the sandbox network, never one the candidate
@@ -504,14 +515,15 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   drivers, by design).
 - **WI-24cf (done):** `teardown-voids-report` and `slow-candidate-misattributed` (#285). Residuals: (1) an
   executor-infrastructure stall after the environment is up, with at least `MinTestBudget` spent, is charged `timeout`,
-  bounded by the repair cap and page (#277); (2) a suite whose per-scenario bounds sum past the budget fails the same tail
-  every round (sizing check, #288); (3) an executor or Cleanup that ignores ctx holds the worker (WI-24ce residual 4);
+  bounded by the repair cap and page (#277); (2) WI-24ci makes an oversized suite non-chargeable, sized so the candidate cannot move the verdict;
+  refusing an oversized suite statically is a follow-up on #155 (a per-layer scenario cap in holdout suite writes, which `CheckBudget` then sizes against); (3) an executor or Cleanup that ignores ctx holds the worker (WI-24ce residual 4);
   (4) the wake lands while the worker still tears down, so a retry's Admit can return `ErrBusy` once, which the backoff
   and `AdmissionWait` absorb; (5) a non-production driver that returns an empty nil-error report after the deadline
   records `not-run`. The `AdmissionWait` sizing (`MaxRunDuration` + `TeardownTimeout` + `RecordMargin`) stays correct.
 - **WI-24cg:** `picker-scheduler-integration`: the Picker is not tested through the scheduler.
 - **WI-24ch:** `driver-error-logged-thrice`: a driver error is logged at three layers.
-- **WI-24ci:** `recordmargin-vs-maxrunduration`: `RecordMargin` is not checked against `MaxRunDuration`.
+- **WI-24ci (done):** `recordmargin-vs-maxrunduration` (#288): `driver.Layered.CheckBudget` checks `RecordMargin`
+  against `MaxRunDuration` and the other run bounds (check (4) is a one-round-per-layer floor); an overrun is charged only when the bound suite and `MinTestBudget` both fit the window from provision start to the deadline minus `Deps.ProvisionTimeout`, so the candidate's readiness cannot move the verdict, and a `Provision` that overruns its declared bound is never charged, whatever it returns (`acceptance_provision_overran`; the adapter's readiness timeout needs headroom below the bound); wiring it at serve is on the WI-24b checklist.
 - **Acceptance serves only the feature switch.** The prerequisite closure, the v3 format that carries dependencies, and
   the rule for prerequisites owned by unaccepted features land with WI-26a (#163), which first produces and authorizes
   plan dependencies.

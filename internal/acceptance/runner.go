@@ -22,9 +22,13 @@ var ErrHalted = loop.ErrHalted
 // failure must not lose a run that already finished.
 const recordAttempts = 3
 
-// defaultRecordMargin is how long before the report deadline the runner stops the driver, so the outcome can still be
-// recorded.
-const defaultRecordMargin = 30 * time.Second
+// DefaultRecordMargin is how long before the report deadline the runner stops the driver, so the outcome can still be
+// recorded. It is the [RunnerDeps.RecordMargin] default.
+const DefaultRecordMargin = 30 * time.Second
+
+// MinRecordWindow is the least part of RecordMargin left for the post-driver halt read and the record tries, after the
+// executor's return grace.
+const MinRecordWindow = 10 * time.Second
 
 // releaseTimeout bounds the release of an attempt and the wake that follows it. It runs detached from the job's
 // context, which a fence or a shutdown has already cancelled (SEC-6).
@@ -40,7 +44,8 @@ type RunnerDeps struct {
 	Halt Halt
 	// Clock is compared with the attempt's report deadline to bound the driver.
 	Clock func() time.Time
-	// RecordMargin is how long before the report deadline the driver's context ends. Zero means 30 seconds.
+	// RecordMargin is how long before the report deadline the driver's context ends. Zero means
+	// [DefaultRecordMargin]. It must be less than MaxRunDuration and at least the executor's return grace plus MinRecordWindow; see driver.Layered.CheckBudget.
 	RecordMargin time.Duration
 	Logger       *slog.Logger
 }
@@ -76,7 +81,7 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 		return nil, errors.New("acceptance: negative record margin")
 	}
 	if d.RecordMargin == 0 {
-		d.RecordMargin = defaultRecordMargin
+		d.RecordMargin = DefaultRecordMargin
 	}
 	return &Runner{d: d}, nil
 }
@@ -157,7 +162,7 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 	slices.Sort(ids)
 	remaining := rd.ReportBy().Sub(r.d.Clock()) - r.d.RecordMargin
 	if remaining <= 0 {
-		r.d.Logger.ErrorContext(ctx, "acceptance_driver_unavailable")
+		r.d.Logger.ErrorContext(ctx, "acceptance_no_time_left")
 		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return ErrDriverUnavailable
 	}

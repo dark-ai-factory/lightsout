@@ -94,6 +94,12 @@ func layeredCandidate(t *testing.T, r *rig, trees fixedTrees, sha string) accept
 // layeredRigMargin is layeredRigWith with the runner's record margin.
 func layeredRigMargin(t *testing.T, envs driver.Environments, ex driver.Executor, w *countingWaker, margin time.Duration) (*rig, *acceptance.Runner) {
 	t.Helper()
+	return layeredRigBound(t, envs, ex, w, margin, driver.LayerBound{ScenarioTimeout: time.Nanosecond})
+}
+
+// layeredRigBound is layeredRigMargin with the layer bound the driver sizes the suite from.
+func layeredRigBound(t *testing.T, envs driver.Environments, ex driver.Executor, w *countingWaker, margin time.Duration, bound driver.LayerBound) (*rig, *acceptance.Runner) {
+	t.Helper()
 	// A runner margin leaves the driver almost no time, so the budget floor is lowered to match.
 	var minBudget time.Duration
 	if margin > 0 {
@@ -104,6 +110,7 @@ func layeredRigMargin(t *testing.T, envs driver.Environments, ex driver.Executor
 	r.cands.cand = layeredCandidate(t, r, trees, sha3)
 	d, err := driver.New(driver.Deps{
 		Trees: trees, Environments: envs, Executors: map[string]driver.Executor{"go-integration": ex},
+		Bounds: map[string]driver.LayerBound{"go-integration": bound}, ProvisionTimeout: time.Nanosecond,
 		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), Clock: r.now, MinTestBudget: minBudget,
 	})
 	if err != nil {
@@ -428,5 +435,43 @@ func TestRunnerDriver_StalledCandidateEveryRoundHitsRepairCap(t *testing.T) { //
 	pages := r.pager.all()
 	if len(pages) != 1 || pages[0].Reason != acceptance.ReasonRepairCap {
 		t.Fatalf("pages = %+v, want one repair-cap page", pages)
+	}
+}
+
+func TestRunnerDriver_OversizedSuiteIsReleasedUnavailable(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	// Two scenarios at 10m each in one layer cannot fit the stallBudget window, so the executor's stall past the
+	// deadline is the platform's sizing fault: the attempt is released and nothing is charged.
+	started := &atomic.Bool{}
+	ex := funcExecutor(func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		started.Store(true)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	w := &countingWaker{}
+	r, rn := layeredRigBound(t, stubEnvironments{}, ex, w, 30*time.Minute-stallBudget, driver.LayerBound{ScenarioTimeout: 10 * time.Minute, Parallelism: 1})
+	r.startedRun()
+	job := r.disp.all()[0]
+	err := rn.Run(t.Context(), job)
+	wantStalled(t, started)
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) {
+		t.Fatalf("Run = %v, want ErrDriverUnavailable", err)
+	}
+	wantAttemptReleased(t, r, job, holdout.ReleaseUnavailable)
+	res, rerr := r.testResult(job)
+	if rerr != nil || res.Final || len(res.FailedScenarios) != 0 || len(res.Symptoms) != 0 {
+		t.Errorf("result = %+v, %v; want no outcome and no scenario result", res, rerr)
+	}
+	for _, line := range []string{"acceptance_suite_budget_short", "acceptance_driver_deadline_too_soon"} {
+		if !strings.Contains(r.logs.String(), line) {
+			t.Errorf("no %s in the log:\n%s", line, r.logs.String())
+		}
+	}
+	r.mustReread()
+	if v := r.wantState("running"); v.Repairs != 0 || len(r.repairs.all()) != 0 {
+		t.Errorf("repairs = %d, requests = %d, want none", v.Repairs, len(r.repairs.all()))
+	}
+	if pages := r.pager.all(); len(pages) != 0 {
+		t.Errorf("pages = %+v, want none", pages)
 	}
 }
