@@ -427,3 +427,31 @@ func TestRepairPrompt_OnlyPIP15Fields(t *testing.T) { // PIP-15, SEC-11
 		t.Error("RepairPrompt is not pure")
 	}
 }
+
+func TestStartPR_SchedulerNotServingStartsNothing(t *testing.T) { // COST-2
+	t.Parallel()
+	r := newRig(t, rigOpts{noSchedRun: true})
+	_, err := r.coder.StartPR(t.Context(), coder.Assignment{Feature: featureNode, PR: "flag"})
+	if !errors.Is(err, quota.ErrNotRunning) {
+		t.Fatalf("StartPR = %v, want quota.ErrNotRunning", err)
+	}
+	if n := len(r.starts()); n != 0 {
+		t.Errorf("runtime starts = %d, want 0", n)
+	}
+	if n := r.sessions.calls(); n != 1 {
+		t.Errorf("scheduler calls = %d, want 1 (the request must reach the scheduler)", n)
+	}
+}
+
+func TestRig_WaitServingWaitsForScheduler(t *testing.T) { // #235
+	t.Parallel()
+	// waitServing must open a held scheduler and wait until it serves; otherwise this StartPR fails with
+	// quota.ErrNotRunning (#235).
+	r := newRig(t, rigOpts{holdScheduler: true})
+	if _, err := r.coder.StartPR(t.Context(), coder.Assignment{Feature: featureNode, PR: "flag"}); err != nil {
+		t.Fatalf("StartPR = %v (quota.ErrNotRunning: %t), want nil", err, errors.Is(err, quota.ErrNotRunning))
+	}
+	if n := len(r.starts()); n != 1 {
+		t.Errorf("runtime starts = %d, want 1", n)
+	}
+}

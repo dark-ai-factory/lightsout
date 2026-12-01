@@ -214,14 +214,17 @@ boundary for what they can do.
    of the current plan revision is committed (`ErrNotHandedOff`, INT-5);
 3. refuses a pull request that is not in the plan (`ErrUnknownPR`) or not in `specplan.Ready(plan, merged)`
    (`ErrNotReady`, INT-14; with the switch pull request first, every pull request depends on it);
-4. builds the task: source (repo, committed ref and SHA, branch `lightsout/<key>/pr/<id>`), the embedded instructions
-   (`instructions/coder.md`: the inner loop is advisory and never a gate result, push only to your own branch, in CI
-   mode work out the repository's local build and test steps yourself (AGT-1), run them as an advisory inner loop, then
-   push and wait for the gate-of-record CI, which is limited per change, COST-3) and the prompt (pull request ID,
+4. builds the task: source (repo, committed ref and SHA, branch `lightsout/<key>/pr/<id>`), no instructions (the launcher fills
+   `Task.Instructions` from the coder's catalog template `internal/catalog/templates/coder.md`, which the template
+   digest covers, and it refuses a task that supplies its own: `instructions-supplied`, see [catalog.md](catalog.md)). The template says
+   the inner loop is advisory and never a gate result, push only to your own branch, in CI mode work out the
+   repository's local build and test steps yourself (AGT-1), run them as an advisory inner loop, then push and wait for
+   the gate-of-record CI, which is limited per change (COST-3). The task carries the prompt (pull request ID,
    escaped title, spec item IDs, plan revision, spec ref and SHA, and the guidance: the recipe's steps with its digest and
    generation, or the CI fallback);
 5. starts the session only through `Sessions.Start`, the quota scheduler, so the quota, the halt fence and the audit
-   apply: a request over its team's quota is `quota.ErrQueued` and nothing reaches the runtime. The request ID is
+   apply: a request over its team's quota is `quota.ErrQueued` and nothing reaches the runtime, and a scheduler whose
+   `Run` is not serving answers `quota.ErrNotRunning` with the same result. The request ID is
    `coder.` plus 32 hex of sha256 over the feature, pull request, plan revision and attempt, and the subject is the
    feature's issue.
 

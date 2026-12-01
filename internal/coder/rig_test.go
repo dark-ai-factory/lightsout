@@ -298,8 +298,22 @@ type rig struct {
 	log      *audit.Log
 	logs     *syncBuffer
 	rec      *recLogs
+	sched    *quota.Scheduler
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+	// schedGate, when set, holds the scheduler's Run until openGate closes it.
+	schedGate chan struct{}
+	gateOnce  sync.Once
+	// noSchedRun is rigOpts.noSchedRun: waitServing waits only for the coder.
+	noSchedRun bool
+}
+
+// openGate lets a held scheduler start serving. It is safe to call more than once and when no gate is set.
+func (r *rig) openGate() {
+	if r.schedGate == nil {
+		return
+	}
+	r.gateOnce.Do(func() { close(r.schedGate) })
 }
 
 type rigOpts struct {
@@ -308,7 +322,9 @@ type rigOpts struct {
 	// usageErr, meterErr and notifyErr make the session-end accounting fail at that step.
 	usageErr, meterErr, notifyErr error
 	// afterStart runs inside Sessions.Start after the scheduler started the session.
-	afterStart func()
+	afterStart    func()
+	holdScheduler bool // the scheduler's Run waits until waitServing has seen it not serving, so a test can check that the rig waits for it
+	noSchedRun    bool // the coder's Run serves but the scheduler's Run never starts
 }
 
 func newRig(t *testing.T, o rigOpts) *rig {
@@ -369,6 +385,7 @@ func newRig(t *testing.T, o rigOpts) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.sched = sched
 	r.sessions = &spySessions{inner: sched, afterStart: o.afterStart}
 	ledger := memrecord.New()
 	m, err := cost.New(cost.Config{Ledger: ledger, Install: src, Clock: now, Logger: quiet})
@@ -394,9 +411,23 @@ func newRig(t *testing.T, o rigOpts) *rig {
 	ctx, cancel := context.WithCancel(t.Context())
 	r.cancel = cancel
 	// Run shares its context with the scheduler's Run: both stop together.
+	if o.holdScheduler {
+		r.schedGate = make(chan struct{})
+	}
+	r.noSchedRun = o.noSchedRun
 	r.wg.Add(2)
 	go func() {
 		defer r.wg.Done()
+		if o.noSchedRun {
+			return
+		}
+		if r.schedGate != nil {
+			select {
+			case <-r.schedGate:
+			case <-ctx.Done():
+				return
+			}
+		}
 		if rerr := sched.Run(ctx); rerr != nil {
 			t.Errorf("scheduler Run = %v", rerr)
 		}
@@ -408,6 +439,7 @@ func newRig(t *testing.T, o rigOpts) *rig {
 		}
 	}()
 	t.Cleanup(func() {
+		r.openGate()
 		cancel()
 		done := make(chan struct{})
 		go func() { r.wg.Wait(); close(done) }()
@@ -421,19 +453,39 @@ func newRig(t *testing.T, o rigOpts) *rig {
 	return r
 }
 
-// waitServing blocks until StartPR no longer answers ErrNotRunning. It starts nothing.
+// waitServing blocks until neither the coder nor the quota scheduler answers ErrNotRunning. It starts nothing. Both are
+// probed because the coder's probe returns ErrUnknownPR without reaching the scheduler, so it cannot tell whether the
+// scheduler's Run is serving yet.
 func (r *rig) waitServing() {
 	r.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		// An unknown PR is refused after the running check, so this probes Run without starting a session.
 		_, err := r.coder.StartPR(r.t.Context(), coder.Assignment{Feature: featureNode, PR: "no-such-pr"})
-		if !errors.Is(err, coder.ErrNotRunning) {
-			return
+		coderUp := !errors.Is(err, coder.ErrNotRunning)
+		// A zero request fails validation right after the scheduler's running check, before the fence, the quota store
+		// or the launcher, so it has no side effects and bypasses spySessions.
+		_, err = r.sched.Start(r.t.Context(), runtime.StartRequest{})
+		switch {
+		case errors.Is(err, quota.ErrNotRunning):
+			if r.noSchedRun {
+				// The scheduler is meant to stay down: wait only for the coder.
+				if coderUp {
+					return
+				}
+				break
+			}
+			r.openGate()
+		case errors.Is(err, runtime.ErrInvalidRequest):
+			if coderUp {
+				return
+			}
+		default:
+			r.t.Fatalf("scheduler probe = %v, want quota.ErrNotRunning or runtime.ErrInvalidRequest", err)
 		}
 		time.Sleep(time.Millisecond)
 	}
-	r.t.Fatal("the coder did not start serving")
+	r.t.Fatal("the coder and the quota scheduler did not both start serving")
 }
 
 func (r *rig) starts() []runtime.Spec { return r.rt.Starts() }
