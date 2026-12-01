@@ -1092,3 +1092,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **An independent model's ratings need a verifier against current code (AGT-5).** An outside reviewer looking at one commit can't see later fixes or what is wired, so the factory checks every outside finding against the live tree before acting on its severity.
 - **Re-check triage that drops findings.** When findings are dropped under a floor, the factory samples them for an independent re-review once one is available, and tracks how often a dropped finding comes back at medium. That rate is the measure of how well the floor is calibrated.
 - **Clear review debt in bursts when quota returns.** Holding live work and running catch-ups back to back, each verified, cleared two days of debt in a few hours without reopening noise.
+
+## 86. Earlier rounds' nits fell out of the record again, and a PRD question stayed in a round summary
+
+**What happened.** WI-24ceb (2c89470) pages the owner when a run that starts through grant waits too long for admission (PIP-15, P6; #297, from the Gemini catch-up in note 85). It closed after 4 review rounds with no new issues, two follow-ups posted on existing issues (#158, #265), one wiring item on WI-24b (#158) and seven nits on #297.
+- **Round-cap nits from earlier rounds were dropped again.** Rounds 2 to 4 each told the record step to list `admission-paged-no-last-fallback` and `admission-gap-near-2x-poll-untested` once on #297. The final record carried only the last round's seven nits, so those two exist only in the round summaries. This is the gap note 84 described, recurring one item later.
+- **Reviewers asked for opposite changes, and the orchestrator decided alone.** The stand-in's missed-page finding and the go and prd reviewers' early-false-page finding pulled the episode clock rule in opposite directions. Codex was at its weekly limit until 2026-12-05 and Gemini returned 429 for about 40 minutes, so the orchestrator chose a gap rule for paged episodes only, on P6's preference for a false page over silence, and kept the other side as a documented residual.
+- **A PRD question has no owner.** The prd reviewer noted that P6 and PIP-15 don't literally require a bound or a page for resource waits; the rule comes from #297's reading of P6. The run suggested an owner clarification, but the remark stayed in a round summary and was not raised anywhere the owner would see it.
+
+**Product implication.**
+- **Note 84's running record has to be built, not restated.** Every nit or wiring decision from any round goes into the item's running record when it is made, and the record step checks that each key a round summary names appears in what it posts.
+- **A "the PRD may need clarifying" remark is an owner decision request (P7, note 83).** The factory raises it on the item's issue with the reading it chose and the alternative, instead of leaving it in reviewer prose.
