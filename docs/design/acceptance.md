@@ -75,6 +75,7 @@ the run was pinned to. A pass that does not stand keeps state `passed`, stays in
 view's (a view ahead of the live intent), or a live intent that is pending or different) or `plan-not-ready`, with no receipt. The first look at which it stands tells the pass observers inside the
 `finish` transaction and records the run in `observed_run`; a later look at the same run only leaves the open set, so a
 run is observed once even when the plan flickers. A pass that finishes after the plan's key changed is not observed: the feature stays open and the next look starts a `plan-change` run. A deferral of the observer rolls `observed_run` back with the rest.
+A passed row is labelled `lightsout:acceptance-waiting` (PIP-3) when it has a wait reason, its `passed_plan_revision` is not the view's revision, its run's switch key is not the view's key, a repair merged that the run's candidate does not contain, or its run's intent revision is not the view's. A waiting row whose current run passed, seen again at its passed plan revision and switch key with no new repair, returns to `passed` with audit basis `pass-restored` (PIP-3, AGT-6), carrying `wait_reason` when the restored pass does not stand; it is then observed or kept open as usual. The candidate and admission wait episodes are cleared whenever a pass is seen at the current plan, in any state, so an unpaged episode left by a refused replan start cannot page a later refusal at once. A label that moves between `passed` and `waiting` while the state stays `passed` gets one record, basis `pass-withheld` (with `wait_reason`) or `pass-stands`. The flip is decided from the label state stored on the row (`shown`), committed in the same transaction as its record. The forge label is a projection, so a label edit by a person neither adds nor suppresses a record. The stored decision (`shown`) never changes without a record committed alongside it. The forge label is written before the commit, so it can briefly show an uncommitted decision until the next pass sets it back.
 
 ### Pins and candidate selection
 
@@ -573,11 +574,12 @@ place being asked about.
 
 A receipt is idempotent by the marker line `<!-- lightsout:acceptance:<run or node@repo#n>:<event> -->`: it is posted unless a
 comment of the factory starts with the marker and equals the body. The issue carries exactly one
-`lightsout:acceptance-<state>` label. Receipts render only public scenario IDs, the approved Then text, the fixed
+`lightsout:acceptance-<state>` label, except that a passed row shows `waiting` when it has a wait reason or its pass is not for the view's plan revision, switch key, repairs and intent revision. Receipts render only public scenario IDs, the approved Then text, the fixed
 symptom texts, the run ID, the candidate SHA, the artifact and switch-config digests and the suite and intent revisions,
 all through `markdown.Escape`. Every transition is an `ActionStateTransition` record by `{factory, lightsout-acceptance}`
 with the build version (#103), subject `{issue, repo, node ID}` and attributes `from, basis, run_id, attempt, candidate,
 artifact, switch_config, suite_revision, intent_revision, plan_revision, repairs` (and `failed` for a failure).
+Every state change is such a record, including `passed` -> `waiting` on a kept-open pass (basis `waiting`) and the return to `passed` (basis `pass-restored`). A wait receipt is posted when the reason changes or the row was a kept-open pass.
 
 Every receipt is capped at 60000 bytes, below GitHub's comment limit. Table rows are fitted whole with a "not shown"
 trailer, cells and ID lists end in "and N more", and a long merged-without-pass marker event is hashed (`boundedEvent`).

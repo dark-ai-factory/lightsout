@@ -51,6 +51,13 @@ const (
 	basisFeatureMerge    = "feature-merge"
 	basisSuperseded      = "suite-superseded"
 	basisTransferred     = "transferred"
+	// basisPassRestored is the transition that returns a waiting row to passed when the plan is back at the revision its
+	// current run passed for (PIP-3, AGT-6).
+	basisPassRestored = "pass-restored"
+	// basisPassWithheld and basisPassStands are the records of a label that moves between passed and waiting while the
+	// row stays passed (PIP-3, AGT-6).
+	basisPassWithheld = "pass-withheld"
+	basisPassStands   = "pass-stands"
 	// basisCandidateWaitPaged is the basis of the record that notes the owner was paged for a candidate wait (PIP-15, P6).
 	basisCandidateWaitPaged = "candidate-wait-paged"
 	// basisAdmissionWedged is the basis of the record that notes the owner was paged for an admission wait (PIP-15, P6).
@@ -143,6 +150,9 @@ type featureRow struct {
 	Pinned             holdout.Revision `json:"pinned"`
 	IntentRevision     string           `json:"intent_revision"`
 	PassedPlanRevision string           `json:"passed_plan_revision"`
+	// Shown is the acceptance label state the factory last decided for the issue (passed, waiting, ...). It commits
+	// with the audit record that explains a change. Rows without it decode as before.
+	Shown string `json:"shown,omitempty"`
 	// Paged are the keys of the pages already sent for a merge without a pass, so a re-read does not send them again.
 	Paged []string `json:"paged"`
 	// Offenders are the pull requests whose merge without a Verify pass blocked the feature. The block is terminal in v1:

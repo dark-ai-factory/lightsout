@@ -48,10 +48,14 @@ type pass struct {
 	// from the row's, or by passStands. keepPassOpen's wait reason depends on whether it was read.
 	live *holdout.IntentState
 
-	held   heldRow
-	row    featureRow
-	before []byte // the row as read, encoded
-	ledger ledgerRow
+	held heldRow
+	row  featureRow
+	// startState is the row's state as the pass read it: a label flip with no state change gets its own audit record.
+	startState string
+	// stateChanged says a record this pass moved the row's state, so a label flip that follows is already explained.
+	stateChanged bool
+	before       []byte // the row as read, encoded
+	ledger       ledgerRow
 	// oldLedger is the merge ledger of the place a transferred feature came from, read for the reset (see transfer).
 	oldLedger ledgerRow
 
@@ -114,6 +118,7 @@ func (p *pass) load(ctx context.Context, tx store.Txn) error {
 	if p.row, p.foreign, err = decodeFeature(p.held, p.repo, p.node, p.number); err != nil {
 		return err
 	}
+	p.startState = p.row.State
 	if p.foreign != nil {
 		old := forge.RepoID(p.foreign.Repo)
 		oheld, oerr := getRow(ctx, tx, ledgerRowID(p.node, old, p.foreign.Issue))
@@ -564,7 +569,7 @@ func mergeFactsOf(ctx context.Context, merges Merges, repo forge.RepoID, view in
 func (p *pass) blockLedgerFull(ctx context.Context) error {
 	if p.row.State == stateBlocked && p.row.WaitReason == waitLedgerFull {
 		p.remove = true
-		return p.s.setLabel(ctx, p.repo, p.issue, p.row.State)
+		return p.s.setLabel(ctx, p.repo, p.issue, labelState(&p.row))
 	}
 	from := p.row.State
 	p.row.State, p.row.WaitReason = stateBlocked, waitLedgerFull
@@ -588,7 +593,8 @@ func (p *pass) blockLedgerFull(ctx context.Context) error {
 	}
 	p.record(from, "merge-ledger-full", p.row.Current, nil)
 	p.remove = true
-	return p.s.setLabel(ctx, p.repo, p.issue, p.row.State)
+	p.row.Shown = labelState(&p.row)
+	return p.s.setLabel(ctx, p.repo, p.issue, p.row.Shown)
 }
 
 // blockMergedWithoutPass: a pull request of the plan, or one attributed to the feature, merged without a Verify pass.
@@ -633,7 +639,8 @@ func (p *pass) blockMergedWithoutPass(ctx context.Context) error {
 		}
 		p.record(from, "merged-without-pass", r.Current, nil)
 	}
-	if err := p.s.setLabel(ctx, p.repo, p.issue, r.State); err != nil {
+	r.Shown = labelState(r)
+	if err := p.s.setLabel(ctx, p.repo, p.issue, r.Shown); err != nil {
 		return err
 	}
 	p.remove = true
@@ -706,6 +713,26 @@ func (p *pass) dispatch(ctx context.Context) error {
 	// Passed at the current plan revision with no new repair (e). The pass is observed once per run, and only while it
 	// stands; until then the feature stays open on the poll.
 	run := r.Current
+	from := r.State
+	restored := from == stateWaiting
+	if restored {
+		// A start for a plan or key change waited (plan not ready, candidate, admission, suite, intent) and the plan
+		// came back to the revision this run passed for: the pass is the feature's state again (PIP-3).
+		r.State = statePassed
+	}
+	// The episodes belonged to a start that the revert ended, whatever the row's state: a refused replan start can
+	// leave an unpaged admission episode on a passed row, and it must not page a later, unrelated refusal at once.
+	r.CandidateWait, r.AdmissionWait = nil, nil
+	restoreRecord := func(stands bool) {
+		if !restored {
+			return
+		}
+		var extra map[string]string
+		if !stands {
+			extra = map[string]string{attrWaitReason: r.WaitReason}
+		}
+		p.record(from, basisPassRestored, run, extra)
+	}
 	stands, err := p.passStands(ctx, run)
 	if err != nil {
 		return err
@@ -719,6 +746,7 @@ func (p *pass) dispatch(ctx context.Context) error {
 		} else {
 			p.keepPassOpen(run)
 		}
+		restoreRecord(stands)
 		return p.syncLabel(ctx)
 	}
 	if stands {
@@ -727,6 +755,7 @@ func (p *pass) dispatch(ctx context.Context) error {
 	} else {
 		p.keepPassOpen(run)
 	}
+	restoreRecord(stands)
 	return p.syncLabel(ctx)
 }
 
@@ -848,8 +877,9 @@ func (p *pass) hasNewRepair(run *runRow) bool {
 // wait records why the feature cannot move yet. The state changes to waiting only when no run is in the way.
 func (p *pass) wait(ctx context.Context, reason string, blocking []string) error {
 	r := &p.row
-	changed := r.WaitReason != reason
 	from := r.State
+	// A reason held on a passed row was set by keepPassOpen, which posts no receipt and changes no state.
+	announce := r.WaitReason != reason || r.State == statePassed
 	if r.State != stateBlocked {
 		r.WaitReason = reason
 	}
@@ -857,12 +887,12 @@ func (p *pass) wait(ctx context.Context, reason string, blocking []string) error
 		r.State = stateWaiting
 	}
 	p.after = p.now().Add(p.s.cfg.PollEvery)
-	if changed && reason != waitNotReady {
+	if announce && reason != waitNotReady {
 		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "wait-"+reason, renderWait(reason, blocking, p.scope(), "wait-"+reason)); err != nil {
 			return err
 		}
 	}
-	if changed && from != r.State {
+	if from != r.State {
 		p.record(from, "waiting", r.Current, map[string]string{attrWaitReason: reason})
 	}
 	return p.syncLabel(ctx)
@@ -993,11 +1023,75 @@ func (p *pass) applyAdmissionWaitState() {
 	}
 }
 
+// labelState is the state the label shows: a pass that does not stand is withheld, so it reads waiting (PIP-3).
+func labelState(r *featureRow) string {
+	if r.State == statePassed && r.WaitReason != "" {
+		return stateWaiting
+	}
+	return r.State
+}
+
+// withheldReason is why a passed row's pass is not for the current view, or "" when it is: the wait reason set by
+// keepPassOpen, else the plan or key change, else a repair the pass does not contain.
+func (p *pass) withheldReason() string {
+	r := &p.row
+	if r.State != statePassed {
+		return ""
+	}
+	if r.WaitReason != "" {
+		return r.WaitReason
+	}
+	if r.Current == nil {
+		return ""
+	}
+	if r.PassedPlanRevision != p.view.Revision || r.Current.Record.SwitchKey != p.view.Key {
+		return basisPlanChange
+	}
+	if p.hasNewRepair(r.Current) {
+		return basisFeatureMerge
+	}
+	if p.view.Intent != nil && r.Current.Record.IntentRevision != p.view.Intent.Revision {
+		return waitIntent
+	}
+	return ""
+}
+
+// labelState is the state the label shows for the pass: a passed row whose pass is withheld reads waiting (PIP-3).
+func (p *pass) labelState() string {
+	if !p.viewRead {
+		return labelState(&p.row)
+	}
+	if p.withheldReason() != "" {
+		return stateWaiting
+	}
+	return p.row.State
+}
+
+// syncLabel sets the acceptance label. A move between passed and waiting that no state change in this pass explains
+// gets its own audit record, so the label never changes without one (AGT-6, NFR-4). The flip is decided from the
+// label state stored on the row (Shown), which commits in the same transaction as its record. The forge label is only
+// a projection: a label edit by a person neither adds nor suppresses a record (SEC-1). The stored decision never
+// changes without a record committed alongside it. The label is written before the commit, so it can briefly show an
+// uncommitted decision until the next pass sets it back.
 func (p *pass) syncLabel(ctx context.Context) error {
 	if !p.held.exists && p.rowUnchanged() {
 		return nil // nothing was ever decided: no label either
 	}
-	return p.s.setLabel(ctx, p.repo, p.issue, p.row.State)
+	want := p.labelState()
+	prev := p.row.Shown
+	if prev == "" {
+		prev = p.startState // a legacy row's label was its state
+	}
+	if p.startState == statePassed && p.row.State == statePassed && !p.stateChanged && prev != want {
+		switch {
+		case prev == stateWaiting && want == statePassed:
+			p.record(statePassed, basisPassStands, p.row.Current, nil)
+		case prev == statePassed && want == stateWaiting:
+			p.record(statePassed, basisPassWithheld, p.row.Current, map[string]string{attrWaitReason: p.withheldReason()})
+		}
+	}
+	p.row.Shown = want
+	return p.s.setLabel(ctx, p.repo, p.issue, want)
 }
 
 func (p *pass) rowUnchanged() bool {
@@ -1597,8 +1691,12 @@ func (p *pass) passed(ctx context.Context, res holdout.RunResult) error {
 	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "passed", renderPassed(run)); err != nil {
 		return err
 	}
-	p.record(from, "passed", run, nil)
 	if run.PlanRevision != p.view.Revision || run.Record.SwitchKey != p.view.Key || p.hasNewRepair(run) || p.view.Intent != nil && run.Record.IntentRevision != p.view.Intent.Revision {
+		var extra map[string]string
+		if w := p.withheldReason(); w != "" {
+			extra = map[string]string{attrWaitReason: w}
+		}
+		p.record(from, "passed", run, extra)
 		// The pass is for an older plan or intent, or a repair merged while it ran: the feature stays in the open set
 		// and the next look runs the plan change or the rerun.
 		p.after = p.now()
@@ -1608,11 +1706,14 @@ func (p *pass) passed(ctx context.Context, res holdout.RunResult) error {
 	if err != nil {
 		return err
 	}
+	var extra map[string]string
 	if stands {
 		p.observePass(run)
 	} else {
 		p.keepPassOpen(run)
+		extra = map[string]string{attrWaitReason: r.WaitReason}
 	}
+	p.record(from, "passed", run, extra)
 	return p.syncLabel(ctx)
 }
 
@@ -1740,6 +1841,9 @@ func (p *pass) record(from, basis string, run *runRow, extra map[string]string) 
 	}
 	for k, v := range extra {
 		attrs[k] = v
+	}
+	if from != p.row.State {
+		p.stateChanged = true
 	}
 	p.audits = append(p.audits, audit.Record{
 		Actor:           audit.Actor{Kind: audit.ActorFactory, ID: "lightsout-acceptance"},
