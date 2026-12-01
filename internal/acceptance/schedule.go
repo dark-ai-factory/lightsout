@@ -253,9 +253,10 @@ func (p *pass) run(ctx context.Context) error {
 		return err
 	}
 	if held && p.row.State == stateBlocked {
-		// A block held for want of the live intent stays on the poll: no correction can start while the view runs ahead
-		// of the run's intent, so dispatch would only drop it from the open set.
-		p.pollRunnerBlock()
+		// A block held for want of the live intent stays on the poll, whether it was blocked when the pass began or the
+		// pass blocked it. Nothing can start while the view runs ahead of the run's intent, and the reset that lifts or
+		// re-budgets the block needs the live intent to confirm.
+		p.holdBlockOnPoll()
 		return p.syncLabel(ctx)
 	}
 	if p.row.Lifted != nil && !held {
@@ -265,7 +266,27 @@ func (p *pass) run(ctx context.Context) error {
 	} else if p.row.Lifted == nil && p.row.State == stateBlocked && p.row.WaitReason == waitRunnerGone {
 		return p.liftOnRunnerHealthy(ctx) // always ends the pass: the lift commits alone
 	}
-	return p.dispatch(ctx)
+	return p.dispatchHeld(ctx, held)
+}
+
+// dispatchHeld is [pass.dispatch], keeping a block that a held pass sets on the poll.
+func (p *pass) dispatchHeld(ctx context.Context, held bool) error {
+	if err := p.dispatch(ctx); err != nil {
+		return err
+	}
+	if held && p.row.State == stateBlocked {
+		// A run in flight on the old intent failed at the repair cap or lost its runner: the block stays on the poll
+		// until the live intent confirms the view (INT-9, SEC-10).
+		p.holdBlockOnPoll()
+	}
+	return nil
+}
+
+// holdBlockOnPoll keeps a block on a held pass in the open set until the live intent confirms the view (INT-9, SEC-10): at PollEvery, or at RunnerRecheck for a runner-unavailable block with lifts left.
+func (p *pass) holdBlockOnPoll() {
+	p.remove = false
+	p.after = p.now().Add(p.s.cfg.PollEvery)
+	p.pollRunnerBlock()
 }
 
 // pollRunnerBlock keeps a runner-unavailable block with lifts left on the poll at RunnerRecheck.
@@ -748,9 +769,12 @@ func (p *pass) observePass(run *runRow) {
 }
 
 // keepPassOpen keeps a pass that does not stand in the open set on the poll, with the reason in the row and no receipt.
+// intent-not-approved covers no intent, a run pinned to an intent other than the view's, and a live intent that is
+// pending or different.
 func (p *pass) keepPassOpen(run *runRow) {
 	reason := waitNotReady
-	if p.view.Intent == nil || p.live != nil && (p.live.Pending || p.live.Approved != run.Record.IntentRevision) {
+	if p.view.Intent == nil || run.Record.IntentRevision != p.view.Intent.Revision ||
+		p.live != nil && (p.live.Pending || p.live.Approved != run.Record.IntentRevision) {
 		reason = waitIntent
 	}
 	p.row.WaitReason = reason

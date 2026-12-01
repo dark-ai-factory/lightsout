@@ -57,8 +57,9 @@ A re-read, in order:
    run are reset: re-approving does not fix an infrastructure cause (owner decision, #270). The block lifts by the two
    exits in step 4 (a healthy runner, or an installation admin), never by the reset; the fresh budget is what the run
    after the lift starts with. A view that runs ahead of the live intent leaves the block, its reason, its budget and its
-   label as they were, and a held block stays on the poll (at `RunnerRecheck` for a runner-unavailable one) until the live
-   intent confirms (INT-9, SEC-10). Merged-without-pass and merge-ledger-full are checked first and stay
+   label as they were, and a held block stays on the poll (at `RunnerRecheck` for a runner-unavailable one with automatic lifts left, otherwise at `PollEvery`) until the live
+   intent confirms (INT-9, SEC-10). That includes a block the held pass sets itself, when a run in flight on the old intent
+   fails at the repair cap or loses its runner. Merged-without-pass and merge-ledger-full are checked first and stay
    (`TestRepair_CapLiftedByNewIntent`, `TestRepair_IntentResetRunnerUnavailableHeld`).
 4. **Cases.** No run, or a pass at an older plan revision or under a switch key other than the plan's current key, and ready: start (`initial` or `plan-change`). Running or
    retrying: poll. Repairing and ready: start on either trigger below. Blocked: a runner-unavailable block never starts a run here, even with no current run and even on a suite correction
@@ -70,8 +71,8 @@ A pass **stands** when the plan is ready (complete, handed off, with an approved
 place, the run is for the plan revision and the approved scenario revision in force, the run's pinned switch key is the plan's current key, no repair is waiting, and the live
 intent (`Deps.Intents`, the rule intake applies to Handoff, IssueGrant and Open) is not pending and is the revision
 the run was pinned to. A pass that does not stand keeps state `passed`, stays in the open set with
-`after = now + PollEvery`, and sets `wait_reason` to `intent-not-approved` (no intent, or a live intent that is pending
-or different) or `plan-not-ready`, with no receipt. The first look at which it stands tells the pass observers inside the
+`after = now + PollEvery`, and sets `wait_reason` to `intent-not-approved` (no intent, a run pinned to an intent other than the
+view's (a view ahead of the live intent), or a live intent that is pending or different) or `plan-not-ready`, with no receipt. The first look at which it stands tells the pass observers inside the
 `finish` transaction and records the run in `observed_run`; a later look at the same run only leaves the open set, so a
 run is observed once even when the plan flickers. A pass that finishes after the plan's key changed is not observed: the feature stays open and the next look starts a `plan-change` run. A deferral of the observer rolls `observed_run` back with the rest.
 
