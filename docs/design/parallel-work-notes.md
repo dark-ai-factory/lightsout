@@ -1103,3 +1103,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **Note 84's running record has to be built, not restated.** Every nit or wiring decision from any round goes into the item's running record when it is made, and the record step checks that each key a round summary names appears in what it posts.
 - **A "the PRD may need clarifying" remark is an owner decision request (P7, note 83).** The factory raises it on the item's issue with the reading it chose and the alternative, instead of leaving it in reviewer prose.
+
+## 87. A test written to close a finding never reached its block, and two reviewer-seen flakes went unrecorded
+
+**What happened.** WI-40cf (31a07b9) checks symlinks and submodules at wildcard-protected paths as protected-location-indirect (CON-6, SEC-1; #296, from the Gemini catch-up in note 85). It closed after the round cap with one follow-up (WI-40cfa, #298, medium) and five nits on #296.
+- **A fix that looked done was not.** A fix round added `lstat_errors_on_changed_link` to cover the Lstat failure path of `escapingSymlinks`. The subtest passed, but the collector Lstats the same path first, so the error came from there. Only a `-coverprofile` run in a later round showed the target block with 0 hits. The finding stayed open through 3 fix rounds and ended as a nit, although turning that `return` into `continue` would fail open with no test noticing.
+- **Evidence was borrowed across reviewers.** The orchestrator took one reviewer's mutation result and another's budget measurement without re-running either. It did reproduce every finding it rated medium with its own scratch probe.
+- **Flakes were seen and not recorded.** The go reviewer saw `internal/cost` `TestRecordCIJobs_EveryAttemptCounted` fail and the prd reviewer saw `cmd/factory` `TestServe_VerifyWritesAdmissionCheckWithWriterToken_PIP2` fail under load, both in packages this diff does not touch. Neither was re-run or added to the known-flake list, so the next item that hits them starts from nothing.
+- **The last-round finding came from the outside model alone.** Gemini raised `link-dir-prefix-unchecked` in round 4; no other reviewer had tested parent-directory collisions. With Codex at its limit until 2026-12-05, the orchestrator verified it with a probe and took no second outside view.
+
+**Product implication.**
+- **A test that claims to close a finding must show it reaches the code (AGT-5).** When a finding names an untested branch, the factory checks the fix with a coverage profile or a mutation of that branch, not by the new test passing.
+- **A flake a reviewer reports outside the diff is recorded when it is seen.** The factory re-runs it once and, if it fails or cannot be re-run, adds it to the known-flake list with the package, test and item that saw it, so later runs can tell it from a regression.
