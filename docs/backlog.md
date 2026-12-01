@@ -551,7 +551,7 @@ any whose dependencies aren't done.
 | WI-24cc | Escalate the candidate-unavailable wait and cache ancestry answers ([#282](https://github.com/dark-ai-factory/lightsout/issues/282)) | PIP-15, P6 | WI-24c | todo |
 | WI-24cd | Refuse a mismatched runner job before it opens the attempt ([#283](https://github.com/dark-ai-factory/lightsout/issues/283)) | PIP-15, SEC-10, P6 | WI-24c | done (7ee37d5) |
 | WI-24ce | Page the owner when a wedged pool keeps refusing admission ([#284](https://github.com/dark-ai-factory/lightsout/issues/284)) | PIP-15, P6 | WI-24c | done (01ae711) |
-| WI-24cea | TestScheduler_ShortOutageRecoversWithBackoff is flaky (about 1 in 15 to 30 package runs), also on main ([#295](https://github.com/dark-ai-factory/lightsout/issues/295)) | PIP-15 | WI-24ce | todo |
+| WI-24cea | TestScheduler_ShortOutageRecoversWithBackoff is flaky (about 1 in 15 to 30 package runs), also on main ([#295](https://github.com/dark-ai-factory/lightsout/issues/295)) | PIP-15 | WI-24ce | done (ae894cf) |
 | WI-24cf | Keep a completed report when teardown or a slow candidate overruns the run deadline ([#285](https://github.com/dark-ai-factory/lightsout/issues/285)) | PIP-15, P6 | WI-24c | done (34727ee) |
 | WI-24cg | Scheduler test with the production Picker as Candidates ([#286](https://github.com/dark-ai-factory/lightsout/issues/286)) | PIP-3 | WI-24c | todo |
 | WI-24ch | Log a driver failure once, with a fixed failure class ([#287](https://github.com/dark-ai-factory/lightsout/issues/287)) | PIP-3 | WI-24c | todo |

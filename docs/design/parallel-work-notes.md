@@ -1025,3 +1025,13 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A finding introduced by a fix carries its parent's key (AGT-5, note 76).** The review step links a new finding to the fix that caused it, so a chain of fix-induced findings counts as one recurring finding and triggers the design-ruling stop, instead of reading as fresh, unrelated keys.
 - **The cap leaves room to apply cheap fixes.** When the last review round confirms only low, doc- or comment-sized `fix` items, the factory applies them and runs the verify gate without another review round, rather than downgrading them to untracked nits. Anything that changes behavior still goes to a follow-up.
+
+## 80. A test's wait helper read a fake that the rig bypassed
+
+**What happened.** WI-24cea (ae894cf) fixed the flake in `TestScheduler_ShortOutageRecoversWithBackoff` that note 78 found (#295) and closed after 2 review rounds with no follow-ups and no nits.
+- **The wait observed the wrong fake.** The test's wait loop counted runs through `attemptCalls`, which reads the rig's fake dispatcher. The pool rig bypasses that dispatcher, so the count dropped on every pass and the wait returned before the scheduler had settled. The test then moved the clock early, about 1 time in 15 to 30.
+- **Three reviewers sent one finding.** In round 1 three of the four reviewers reported the same unused return value from `waitSettled`, and the orchestrator merged them by hand again (notes 7, 75, 77).
+- **Decided alone again.** No reviewers disagreed, and Codex and Gemini were out (notes 45–79), so no outside opinion was taken. The diff touched only test code.
+
+**Product implication.**
+- **A test wait observes the path under test (P6, note 78).** A helper that waits for the system to settle reads state the code under test writes, not a fake that one rig configuration bypasses. The factory's test review flags a wait or count that reads a fake the exercised path doesn't call, because such a wait passes by timing alone.
