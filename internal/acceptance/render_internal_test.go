@@ -13,6 +13,7 @@ import (
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/markdown"
+	"github.com/elliott-davis/lightsout/internal/store"
 )
 
 func testRunRow() *runRow {
@@ -91,6 +92,7 @@ func TestRender_ReceiptsFitLimit(t *testing.T) { // PIP-15, SEC-1
 		{"runner gone no lifts left", worst.RunID, "runner-gone", renderRunnerGone(worst, 3, strings.Repeat("a", 64), 0), whole, 0, ""},
 		{"lifted by the runner", row.RunID, eventLifted, renderRunnerLifted(liftNote{Kind: liftRunnerHealthy, BlockRun: row.RunID, Attempted: 1 << 62, Repairs: 1 << 62, Limit: 1 << 62}), whole, 0, ""},
 		{"lifted by an operator", row.RunID, eventLifted, renderRunnerLifted(liftNote{Kind: liftOperatorClear, BlockRun: row.RunID, Attempted: 2, Repairs: 0, Limit: 3}), whole, 0, ""},
+		{"candidate paged worst scope", worstScope, eventCandidatePagedPrefix + "-9223372036854775808", renderCandidatePaged(), whole, 0, ""},
 		{"awaiting runner", row.RunID, "awaiting-runner", renderAwaitingRunner(row), whole, 0, ""}, // SEC-11
 	}
 	for _, tc := range cases {
@@ -390,5 +392,44 @@ func TestRender_RunnerBlockAndLift(t *testing.T) { // PIP-15, P6, SEC-11
 				}
 			}
 		})
+	}
+}
+
+func TestRender_CandidatePagedFixedText(t *testing.T) { // PIP-15
+	t.Parallel()
+	const want = "Acceptance is still waiting: no merged build with a verified artifact and the switch on has become available, so the owner was paged. The run starts when one is available. The feature stays dark.\n"
+	if got := renderCandidatePaged(); got != want {
+		t.Errorf("body = %q, want the fixed text", got)
+	}
+	scope, event := strings.Repeat("n", 400), eventCandidatePagedPrefix+"-9223372036854775808"
+	if n := len(markerLine(scope, event)) + 1 + len(renderCandidatePaged()); n > maxReceiptBytes {
+		t.Errorf("receipt is %d bytes, over %d", n, maxReceiptBytes)
+	}
+}
+
+func TestDecodeFeature_MalformedCandidateWait(t *testing.T) { // P6
+	t.Parallel()
+	const goodSet = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	payload := func(since, set string) []byte {
+		return []byte(`{"v":` + strconv.Itoa(payloadVersion) + `,"node":"n1","repo":"o/r","issue":7,"state":"waiting","candidate_wait":{"since":"` + since + `"` + set + `}}`)
+	}
+	held := func(since, set string) heldRow {
+		return heldRow{row: store.Row{ID: "f:n1", Payload: payload(since, set)}, exists: true}
+	}
+	withSet := func(s string) string { return `,"set":"` + s + `"` }
+	const goodSince = "2026-12-01T10:00:00.123456789Z"
+	for name, h := range map[string]heldRow{
+		"bad since":     held("not-a-time", withSet(goodSet)),
+		"missing set":   held(goodSince, ""),
+		"malformed set": held(goodSince, withSet("sha256:xyz")),
+		"set w/o algo":  held(goodSince, withSet(strings.Repeat("0", 64))),
+	} {
+		if _, _, err := decodeFeature(h, "o/r", "n1", 7); err == nil || !strings.Contains(err.Error(), "malformed candidate wait") {
+			t.Errorf("%s: error = %v, want a malformed candidate wait", name, err)
+		}
+	}
+	f, _, err := decodeFeature(held(goodSince, withSet(goodSet)), "o/r", "n1", 7)
+	if err != nil || f.CandidateWait == nil || f.CandidateWait.Paged {
+		t.Errorf("decode = %+v, %v; want an unpaged wait", f.CandidateWait, err)
 	}
 }

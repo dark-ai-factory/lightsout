@@ -205,6 +205,7 @@ func (p *pass) run(ctx context.Context) error {
 		if p.held.exists && p.row.State != stateBlocked && p.row.WaitReason != waitClosed {
 			p.row.WaitReason = waitClosed
 		}
+		p.row.CandidateWait = nil // a reopened issue starts a fresh episode
 		p.remove = true
 		return nil
 	}
@@ -644,7 +645,7 @@ func (p *pass) resetOnIntentChange(ctx context.Context) (held bool, err error) {
 	r.Repairs, r.Refunded, r.Pinned = 0, nil, ""
 	r.IntentRevision, r.PassedPlanRevision = "", ""
 	if r.State == stateBlocked && r.WaitReason == waitRunnerGone {
-		p.record(from, basisIntentChanged, nil, map[string]string{"wait_reason": waitRunnerGone})
+		p.record(from, basisIntentChanged, nil, map[string]string{attrWaitReason: waitRunnerGone})
 		return false, nil
 	}
 	r.State, r.WaitReason = stateWaiting, ""
@@ -836,9 +837,49 @@ func (p *pass) wait(ctx context.Context, reason string, blocking []string) error
 		}
 	}
 	if changed && from != r.State {
-		p.record(from, "waiting", r.Current, map[string]string{"wait_reason": reason})
+		p.record(from, "waiting", r.Current, map[string]string{attrWaitReason: reason})
 	}
 	return p.syncLabel(ctx)
+}
+
+// attrWaitReason is the audit attribute that names a wait reason.
+const attrWaitReason = "wait_reason"
+
+// candidateWait is the wait for a candidate, bounded (PIP-15, P6). The first unavailable answer starts an episode;
+// once it has lasted CandidateWait the owner is paged once, with one receipt and one audit record. The page does not
+// block: the feature keeps waiting and the run starts when a candidate qualifies. The halt rule comes first, so a
+// halted installation defers without a page. The page is idempotent by its key (the episode's start), the receipt's
+// marker and the persisted Paged flag.
+func (p *pass) candidateWait(ctx context.Context) error {
+	r := &p.row
+	now := p.now()
+	set := mergeSetDigest(p.contains)
+	if r.CandidateWait == nil || r.CandidateWait.Set != set {
+		// An episode is bound to the merge set: a change in what the candidate must contain starts a fresh one.
+		r.CandidateWait = &candidateWait{Since: now.UTC().Format(time.RFC3339Nano), Set: set}
+	}
+	cw := r.CandidateWait
+	since, err := time.Parse(time.RFC3339Nano, cw.Since)
+	if err != nil {
+		return fmt.Errorf("read the candidate wait start: %w", err)
+	}
+	if !cw.Paged && !now.Before(since.Add(p.s.cfg.CandidateWait)) {
+		if _, err := p.s.guard(ctx); err != nil {
+			return err
+		}
+		nanos := strconv.FormatInt(since.UnixNano(), 10)
+		pg := Page{Key: "acceptance-page:candidate-unavailable:" + p.scope() + ":" + nanos, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonCandidateUnavailable}
+		if err := p.s.d.Pager.Page(ctx, pg); err != nil {
+			return fmt.Errorf("page the owner: %w", err)
+		}
+		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), eventCandidatePagedPrefix+nanos, renderCandidatePaged()); err != nil {
+			return err
+		}
+		cw.Paged = true
+		p.record(r.State, basisCandidateWaitPaged, nil, map[string]string{attrWaitReason: waitCandidate, "waiting_since": cw.Since})
+		p.s.d.Logger.WarnContext(ctx, "acceptance_candidate_wait_paged", "issue", p.number)
+	}
+	return p.wait(ctx, waitCandidate, nil)
 }
 
 func (p *pass) syncLabel(ctx context.Context) error {
@@ -951,6 +992,7 @@ func (p *pass) start(ctx context.Context, basis string) error {
 	r.Seq = seq
 	r.Current = &run
 	r.State, r.WaitReason = stateRunning, ""
+	r.CandidateWait = nil
 	r.IntentRevision = p.view.Intent.Revision
 	p.record(from, basis, r.Current, extra)
 	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "running", renderRunning(r.Current, false, corrects, replaced)); err != nil {
@@ -977,7 +1019,7 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	}
 	cand, err := p.s.d.Candidates.Candidate(ctx, CandidateRequest{Repo: p.repo, Contains: slices.Clone(p.contains), SwitchKey: p.view.Key})
 	if errors.Is(err, ErrCandidateUnavailable) {
-		return runRow{}, p.wait(ctx, waitCandidate, nil)
+		return runRow{}, p.candidateWait(ctx)
 	}
 	if err != nil {
 		return runRow{}, fmt.Errorf("pick the candidate: %w", err)
@@ -992,6 +1034,7 @@ func (p *pass) grant(ctx context.Context, basis, runID string, st holdout.SuiteS
 	if err != nil || SwitchConfigDigest(cand.SwitchConfig) != cand.SwitchConfigDigest || cfg.SHA != cand.SHA || cfg.Feature != p.view.Key {
 		return runRow{}, ErrBadCandidate
 	}
+	p.row.CandidateWait = nil // a candidate was found: the next unavailable answer starts a fresh episode
 	haltRev, gerr := p.s.guard(ctx)
 	if gerr != nil {
 		return runRow{}, gerr
@@ -1364,7 +1407,7 @@ func (p *pass) notAdmitted(ctx context.Context, run *runRow, next int, due time.
 	if attrs == nil {
 		attrs = map[string]string{}
 	}
-	attrs["wait_reason"] = waitAwaitingRunner
+	attrs[attrWaitReason] = waitAwaitingRunner
 	p.record(from, "admission-wedged", run, attrs)
 	p.s.d.Logger.WarnContext(ctx, "acceptance_admission_wedged", "run_id", run.RunID)
 	p.after = p.now().Add(p.s.cfg.PollEvery)

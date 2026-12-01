@@ -514,6 +514,8 @@ type countingForge struct {
 	onGet  func(i *forge.Issue, err *error)
 	// onComment, when set, runs before each CreateComment (the state of the world when a receipt is created).
 	onComment func(body string)
+	// failComment, when set, makes the next CreateComment fail once, before anything is posted.
+	failComment atomic.Bool
 	// repoErr, when set, makes GetRepo of that repository answer that error (wrapped).
 	repoErr map[forge.RepoID]error
 }
@@ -574,6 +576,9 @@ func (c *countingForge) CreateComment(ctx context.Context, repo forge.RepoID, is
 	c.hookMu.Unlock()
 	if fn != nil {
 		fn(body)
+	}
+	if c.failComment.CompareAndSwap(true, false) {
+		return forge.Comment{}, errors.New("forge down")
 	}
 	if len(body) > 65536 { // GitHub's comment limit
 		return forge.Comment{}, fmt.Errorf("comment body is %d bytes, over 65536: %w", len(body), forge.ErrInvalid)
@@ -926,7 +931,12 @@ type rowView struct {
 	Pinned     string   `json:"pinned"`
 	IntentRev  string   `json:"intent_revision"`
 	Passed     string   `json:"passed_plan_revision"`
-	Current    *struct {
+	// CandidateWait is the candidate-wait episode (PIP-15, P6).
+	CandidateWait *struct {
+		Since string `json:"since"`
+		Paged bool   `json:"paged"`
+	} `json:"candidate_wait"`
+	Current *struct {
 		RunID      string   `json:"run_id"`
 		Basis      string   `json:"basis"`
 		Verdict    string   `json:"verdict"`

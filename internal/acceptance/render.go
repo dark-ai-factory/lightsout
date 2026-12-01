@@ -363,6 +363,12 @@ func renderAwaitingRunner(r *runRow) string {
 	return "Acceptance is waiting: no runner has been free to retry this run, so the owner was paged. The retry starts when a runner is free. The feature stays dark.\n\n" + pinsLines(r)
 }
 
+// renderCandidatePaged is the receipt for a candidate wait that has lasted CandidateWait. The text is fixed, so a retry
+// renders the same bytes.
+func renderCandidatePaged() string {
+	return "Acceptance is still waiting: no merged build with a verified artifact and the switch on has become available, so the owner was paged. The run starts when one is available. The feature stays dark.\n"
+}
+
 // renderMergedWithoutPass is the receipt for the marker line of scope and event.
 func renderMergedWithoutPass(prs []int, scope, event string) string {
 	parts := make([]string, len(prs))
@@ -475,23 +481,31 @@ func lp(b *strings.Builder, s string) {
 // domainRunID separates run IDs from every other hash in the install.
 const domainRunID = "lightsout.acceptance.run-id.v1"
 
-// runIDOf names run number seq of a feature at a plan revision and suite head, for the merge set contains: "acc-" and
-// 40 hex digits of the SHA-256 over the length-prefixed fields. It is deterministic, so a crash after the grant finds
-// the same run again, and a crash followed by a new merge finds a different one, never a run whose candidate predates
-// the merge (PIP-15).
-func runIDOf(node, planRevision string, head holdout.Revision, seq int, contains []string) string {
+// mergeSetHex is the hex sha256 of the sorted, length-prefixed merge SHAs.
+func mergeSetHex(contains []string) string {
 	var cs strings.Builder
 	for _, c := range slices.Sorted(slices.Values(contains)) {
 		lp(&cs, c)
 	}
 	set := sha256.Sum256([]byte(cs.String()))
+	return hex.EncodeToString(set[:])
+}
+
+// mergeSetDigest names a merge set as "sha256:" and 64 lowercase hex digits.
+func mergeSetDigest(contains []string) string { return "sha256:" + mergeSetHex(contains) }
+
+// runIDOf names run number seq of a feature at a plan revision and suite head, for the merge set contains: "acc-" and
+// 40 hex digits of the SHA-256 over the length-prefixed fields. It is deterministic, so a crash after the grant finds
+// the same run again, and a crash followed by a new merge finds a different one, never a run whose candidate predates
+// the merge (PIP-15).
+func runIDOf(node, planRevision string, head holdout.Revision, seq int, contains []string) string {
 	var b strings.Builder
 	lp(&b, domainRunID)
 	lp(&b, node)
 	lp(&b, planRevision)
 	lp(&b, string(head))
 	lp(&b, strconv.Itoa(seq))
-	lp(&b, hex.EncodeToString(set[:]))
+	lp(&b, mergeSetHex(contains))
 	sum := sha256.Sum256([]byte(b.String()))
 	return "acc-" + hex.EncodeToString(sum[:20])
 }

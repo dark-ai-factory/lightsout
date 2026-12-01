@@ -9,6 +9,9 @@
 // The picker returns its canonical text with the digest, and the factory's driver re-derives it with [SwitchConfigAt]
 // and requires the same bytes, so a job cannot name one configuration and run another.
 //
+// The picker remembers definitive git-ancestry answers (commits are immutable) in a bounded cache; qualification reads
+// (artifact claim, verifier, tree) and the listing of commits after the newest merge are not cached.
+//
 // Everything the package reads from the forge is untrusted (SEC-1). It never logs tree content, a claim or forge error
 // text: its logs use fixed messages only. The errors it returns wrap port errors with %w so callers can branch with
 // errors.Is; callers must not log their text, and the loop logs only the error type.

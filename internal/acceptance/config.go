@@ -26,6 +26,9 @@ const (
 	DefaultRetryBackoff = time.Minute
 	// DefaultAdmissionWait is how long a dead run's next attempt may wait for admission before the owner is paged.
 	DefaultAdmissionWait = 2 * time.Hour
+	// DefaultCandidateWait is how long a feature may wait for a candidate before the owner is paged, the same as
+	// union's artifact timeout.
+	DefaultCandidateWait = 6 * time.Hour
 	// DefaultRunnerRecheck is how often a runner-unavailable block with automatic lifts left looks for evidence.
 	DefaultRunnerRecheck = 5 * time.Minute
 	// DefaultMaxRunnerLifts is how many times a runner-unavailable block lifts by itself per incident.
@@ -61,6 +64,10 @@ type Config struct {
 	// must exceed MaxRunDuration + TeardownTimeout + RecordMargin, with headroom for queue depth (WI-24b sets it).
 	// Zero means the default 2h.
 	AdmissionWait time.Duration
+	// CandidateWait is how long a feature may wait for a candidate before the owner is paged. It is counted from the
+	// first unavailable answer after the last candidate was found; the page does not block, and the run starts when a
+	// candidate qualifies. Zero means the default 6h.
+	CandidateWait time.Duration
 	// RunnerRecheck is how often a runner-unavailable block with automatic lifts left looks for evidence that a runner
 	// records a result again. Default 5m.
 	RunnerRecheck time.Duration
@@ -146,7 +153,7 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: a forge, a factory actor ID and a build version are required")
 	case cfg.Repairs < 1:
 		return nil, errors.New("acceptance: repairs must be at least 1")
-	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0 || cfg.AdmissionWait < 0 || cfg.RunnerRecheck < 0 || cfg.MaxRunnerLifts < 0:
+	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0 || cfg.AdmissionWait < 0 || cfg.CandidateWait < 0 || cfg.RunnerRecheck < 0 || cfg.MaxRunnerLifts < 0:
 		return nil, errors.New("acceptance: negative configuration")
 	}
 	if cfg.MaxAttempts == 0 {
@@ -166,6 +173,9 @@ func New(d Deps, cfg Config) (*Service, error) {
 	}
 	if cfg.AdmissionWait == 0 {
 		cfg.AdmissionWait = DefaultAdmissionWait
+	}
+	if cfg.CandidateWait == 0 {
+		cfg.CandidateWait = DefaultCandidateWait
 	}
 	if cfg.RunnerRecheck == 0 {
 		cfg.RunnerRecheck = DefaultRunnerRecheck

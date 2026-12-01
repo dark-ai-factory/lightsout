@@ -86,7 +86,8 @@ different run ID and can never adopt a stale run whose candidate predates the me
 or a sequence rewritten to fit another plan) is `ErrCorrupt`, an error and never a qualification. The assignment is `acceptance-run:<run>:<attempt>`. `RunResult(run)` comes first: **not found** means ask the `Candidates`
 port (a default-branch commit that contains every merge in `Contains` (the plan's merge commits and the ledger's
 Verify-passed commits), has a verified artifact and serves the switch on, the earliest such commit; none is
-`ErrCandidateUnavailable` and the feature waits) and issue attempt 1; **found** means a crash came after the grant, so
+`ErrCandidateUnavailable` and the feature waits, for `Config.CandidateWait` before the owner is paged; see
+[the candidate wait](#the-candidate-wait-wi-24cc-pip-15-p6)) and issue attempt 1; **found** means a crash came after the grant, so
 the stored run is adopted and neither `Candidates` nor a second grant is used. The scheduler validates the SHA (40 or 64
 lowercase hex) and the digests (`sha256:` and 64 hex). Grant refusals map to wait reasons: `not-attested` (INT-7
 requalification), `intent-not-approved` (stale or pending intent), `suite-not-eligible`.
@@ -194,6 +195,38 @@ short one answers no) plus the run that hit the cap (`TestRepair_CapPageDetailOn
 ### The intent reset
 
 See step 3: the intent revision is the unit a budget belongs to. A new approved revision gives a new budget.
+
+### The candidate wait (WI-24cc, PIP-15, P6)
+
+A feature whose merges are in but whose `Candidates` answer is `ErrCandidateUnavailable` (no merged build has a verified
+artifact and the switch on) would wait for ever without a word. `Config.CandidateWait` (default
+`DefaultCandidateWait`, 6h, the same as union's artifact timeout) bounds it. The row's `candidate_wait` field
+(`since`, an RFC3339Nano UTC time, `set` and `paged`) is set at the first unavailable answer after the last candidate
+was found. The episode is bound to the merge set: `set` is the digest (`sha256:` and 64 lowercase hex digits, the same
+encoding the run ID uses) of the merge SHAs the candidate must contain. A change in the merge set starts a fresh episode
+with a new `since`, a new page key and `paged` cleared, so a new merge, or a replan that changes the merge set, cannot inherit an old clock or an
+old page; a replan that leaves the merge set unchanged keeps the episode, because the candidate it needs is the same. A valid candidate (in `grant`, after the switch config binding check), a started or adopted run, a closed issue
+and a transfer (a fresh row) clear it; other waits (`suite-not-eligible`, `not-attested`, `intent-not-approved`) do
+not touch it, so they neither start nor reset the clock. A row without the field decodes as before; a `since` that
+does not parse, or a `set` that is missing or is not a digest, is a decode error.
+
+Once the episode has lasted `CandidateWait`, the pass pages the owner once: key
+`acceptance-page:candidate-unavailable:<node>@<repo>#<n>:<since in Unix nanoseconds>`, reason
+`ReasonCandidateUnavailable` (`acceptance-candidate-unavailable`), no `RunRef`. It posts one receipt (event
+`candidate-paged-<nanos>`, a fixed text with no config value and no run or forge text), writes one audit record with
+basis `candidate-wait-paged` (`wait_reason`, `waiting_since`) and sets `paged`. It is a page without a block: the
+feature stays `waiting` with reason `candidate-unavailable`, polls at `PollEvery`, and the run starts when a candidate
+qualifies. The halt rule runs before the page, so a halted installation defers with no page and no change to the row. The
+page is idempotent through the Pager key, the receipt's marker and the persisted `paged` flag; a pager error fails the
+pass with nothing persisted, and the retry pages with the same key. A new episode (after a candidate was found, or a
+close and reopen) has a new `since` and so a new key (`TestScheduler_CandidateWaitPagesOwnerAfterBound`,
+`TestScheduler_CandidateWaitPagesOnce`, `TestScheduler_CandidateWaitRunsWhenCandidateArrives`,
+`TestScheduler_CandidateFoundResetsWaitClock`, `TestScheduler_HaltedCandidateWaitNeverPages`,
+`TestScheduler_CandidateWaitPagerErrorRetries`, `TestScheduler_CandidateWaitClosedIssueResetsClock`,
+`TestScheduler_CandidateWaitSurvivesOtherWaits`, `TestScheduler_CandidateWaitMergeSetChangeStartsFreshEpisode`,
+`TestScheduler_CandidateWaitMergeSetChangeAfterPage`, `TestScheduler_CandidateFoundButGrantRefusedResetsWaitClock`,
+`TestScheduler_CandidateWaitReceiptFailureRetriesSamePage`, `TestScheduler_TransferClearsCandidateWait`, `TestNew_CandidateWaitConfig`, `TestDecodeFeature_MalformedCandidateWait`,
+`TestRender_CandidatePagedFixedText`).
 
 ## The runner
 
@@ -336,6 +369,14 @@ head's first-parent line (it came in through a second parent), only the head is 
 (`Artifacts`, untrusted), the `candidate.ArtifactVerifier` vouches for exactly that claim, and the feature switch can be
 served on. Only an empty, complete `Commits` answer proves containment (`Ancestry.Contains`): an incomplete answer is
 "no". A failed read is returned and is not `ErrCandidateUnavailable`.
+
+`Ancestry` caches definitive answers (commits are immutable): only a complete listing, empty (contained) or not,
+and only for two full SHAs, keyed by (repository, ancestor, descendant) in a bounded FIFO (`Config.AncestryCache`,
+default 4096; negative is an error). `forge.ErrNotFound`, `forge.ErrIncomplete` and any other error are not cached, nor are
+ref names. Qualification reads (the artifact claim, the verifier, the tree) and the `Commits(S, head)` listing are not cached,
+so a repeated pick makes no ancestry call but still repeats those (`TestPicker_SecondPickMakesNoAncestryCall`,
+`TestAncestry_CachesOnlyDefinitiveAnswers`, `TestAncestry_CacheIgnoresRefNames`, `TestAncestry_CacheKeyedByRepo`,
+`TestAncestryCache_BoundedEvictsOldest`, `TestAncestryCache_ConcurrentUse`).
 
 **`SwitchConfig` v2** (`internal/acceptance/switchconfig.go`). The configuration a candidate runs with, as one JSON
 document with fields in this order: `v` (the version, 2), `sha` (the full commit SHA), `flag_set` (the digest of the
@@ -575,7 +616,12 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   (AGT-2, PIP-15); `Endpoint()` is an address the adapter assigns inside the sandbox network, never one the candidate
   declares. The negative test WI-24cb must add: a candidate echoes the request bodies it receives to stdout and attempts
   egress, and no leak surface (`internal/secregress`) contains them.
-- **WI-24cc:** the `candidate-unavailable` wait has no escalation, and ancestry answers are not cached.
+- **WI-24cc (done):** `candidate-wait-no-page` (`Config.CandidateWait`, `ReasonCandidateUnavailable`) and the ancestry
+  cache (`Config.AncestryCache`). Residuals: (1) the bound counts halted time and factory downtime, so the first pass
+  after a long halt or outage can page at once (low, same as WI-24ce residual 2); (2) a forge error from `Candidates`
+  fails the pass and does not count toward the bound (the loop retries); (3) the cache lives in process memory, starts
+  empty after a restart, and does not cover qualification reads (artifact claim, verifier, tree) or the `toTry`
+  listing, which every pick repeats; (4) a blocked feature whose suite correction waits on a candidate can also page.
 - **WI-24ce (done):** `admission-wedge-no-page` (`Config.AdmissionWait`, `ReasonAdmissionWedged`). Residuals: (1) a
   feature with no run waits on admission without a page (low; listed once on #284, untracked); (2) the bound counts
   halted time, factory downtime and closed-issue time, so the first refused pass after a long halt, outage or reopen can

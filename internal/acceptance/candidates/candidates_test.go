@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/elliott-davis/lightsout/internal/acceptance"
 	"github.com/elliott-davis/lightsout/internal/acceptance/acceptancetest"
 	"github.com/elliott-davis/lightsout/internal/acceptance/candidates"
@@ -650,6 +652,9 @@ func TestNew_RejectsBadDeps(t *testing.T) {
 	if _, err := candidates.New(good, candidates.Config{MaxWalk: 1}); err == nil {
 		t.Error("MaxWalk 1 accepted")
 	}
+	if _, err := candidates.New(good, candidates.Config{AncestryCache: -1}); err == nil {
+		t.Error("negative AncestryCache accepted")
+	}
 	for name, mut := range map[string]func(*candidates.Deps){
 		"forge": func(d *candidates.Deps) { d.Forge = nil }, "artifacts": func(d *candidates.Deps) { d.Artifacts = nil },
 		"verifier": func(d *candidates.Deps) { d.Verifier = nil }, "forge name": func(d *candidates.Deps) { d.ForgeName = "" },
@@ -723,6 +728,210 @@ func TestAncestry_Contains(t *testing.T) { // PIP-3
 				t.Errorf("Commits(%s, %s), want base the descendant and head the ancestor", gotBase, gotHead)
 			}
 		})
+	}
+}
+
+func TestAncestry_CachesOnlyDefinitiveAnswers(t *testing.T) { // PIP-3
+	t.Parallel()
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	boom := errors.New("down")
+	tests := []struct {
+		name      string
+		list      []forge.Commit
+		err       error
+		want      bool
+		wantErr   bool
+		wantCalls int
+	}{
+		{name: "complete empty answer", want: true, wantCalls: 1},
+		{name: "complete non-empty answer", list: []forge.Commit{{SHA: b}}, want: false, wantCalls: 1},
+		{name: "not found", err: forge.ErrNotFound, wantCalls: 2},
+		{name: "incomplete", err: forge.ErrIncomplete, wantCalls: 2},
+		{name: "transport error", err: boom, wantErr: true, wantCalls: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			anc := candidates.Ancestry{Cache: candidates.NewAncestryCache(16), Forge: commitsFunc(func(_, _ string) ([]forge.Commit, error) {
+				calls++
+				return tt.list, tt.err
+			})}
+			for range 2 {
+				got, err := anc.Contains(t.Context(), "r", a, b)
+				if (err != nil) != tt.wantErr || got != tt.want {
+					t.Fatalf("Contains = %v, %v; want %v, error %v", got, err, tt.want, tt.wantErr)
+				}
+				if tt.wantErr && !errors.Is(err, boom) {
+					t.Errorf("error = %v, want the cause wrapped", err)
+				}
+			}
+			if calls != tt.wantCalls {
+				t.Errorf("forge calls = %d, want %d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestAncestry_CacheIgnoresRefNames(t *testing.T) { // PIP-3, SEC-10
+	t.Parallel()
+	sha := strings.Repeat("a", 40)
+	calls := 0
+	anc := candidates.Ancestry{Cache: candidates.NewAncestryCache(16), Forge: commitsFunc(func(_, _ string) ([]forge.Commit, error) {
+		calls++
+		return nil, nil
+	})}
+	for range 2 {
+		for _, pair := range [][2]string{{"main", sha}, {sha, "refs/heads/main"}} {
+			if _, err := anc.Contains(t.Context(), "r", pair[0], pair[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if calls != 4 {
+		t.Errorf("forge calls = %d, want 4: a ref name must never be cached", calls)
+	}
+}
+
+func TestAncestry_ZeroValueCacheIsSafe(t *testing.T) { // PIP-3
+	t.Parallel()
+	anc, desc := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	calls := 0
+	a := candidates.Ancestry{Cache: &candidates.AncestryCache{}, Forge: commitsFunc(func(_, _ string) ([]forge.Commit, error) {
+		calls++
+		return nil, nil
+	})}
+	for range 2 {
+		got, err := a.Contains(t.Context(), "r", anc, desc)
+		if err != nil || !got {
+			t.Fatalf("Contains = %v, %v; want true", got, err)
+		}
+	}
+	if calls != 2 {
+		t.Errorf("forge calls = %d, want 2: a zero-value cache stores nothing", calls)
+	}
+}
+
+func TestAncestry_CacheKeyedByRepo(t *testing.T) { // SEC-10
+	t.Parallel()
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	var repos []forge.RepoID
+	anc := candidates.Ancestry{Cache: candidates.NewAncestryCache(16), Forge: repoCommits(func(r forge.RepoID) { repos = append(repos, r) })}
+	for _, r := range []forge.RepoID{"one", "two", "one", "two"} {
+		if _, err := anc.Contains(t.Context(), r, a, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if diff := cmp.Diff([]forge.RepoID{"one", "two"}, repos); diff != "" {
+		t.Errorf("repos asked (-want +got):\n%s", diff)
+	}
+}
+
+type repoCommits func(forge.RepoID)
+
+func (f repoCommits) Commits(_ context.Context, repo forge.RepoID, _, _ string) ([]forge.Commit, error) {
+	f(repo)
+	return nil, nil
+}
+
+func TestAncestryCache_BoundedEvictsOldest(t *testing.T) { // PIP-3
+	t.Parallel()
+	shas := []string{strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40)}
+	asked := map[string]int{}
+	anc := candidates.Ancestry{Cache: candidates.NewAncestryCache(2), Forge: commitsFunc(func(_, head string) ([]forge.Commit, error) {
+		asked[head]++
+		return nil, nil
+	})}
+	contains := func(ancestor string) {
+		t.Helper()
+		if _, err := anc.Contains(t.Context(), "r", ancestor, strings.Repeat("f", 40)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range shas {
+		contains(s)
+	}
+	// The last two are remembered; the first was evicted, so it is asked again (checked last: it evicts the second).
+	for _, s := range []string{shas[1], shas[2], shas[0]} {
+		contains(s)
+	}
+	if asked[shas[1]] != 1 || asked[shas[2]] != 1 || asked[shas[0]] != 2 {
+		t.Errorf("asked = %v, want the last two asked once and the first twice", asked)
+	}
+	if got := candidates.NewAncestryCache(0); got == nil {
+		t.Error("NewAncestryCache(0) is nil")
+	}
+}
+
+func TestAncestryCache_ConcurrentUse(t *testing.T) { // PIP-3
+	t.Parallel()
+	anc := candidates.Ancestry{Cache: candidates.NewAncestryCache(4), Forge: commitsFunc(func(_, head string) ([]forge.Commit, error) {
+		if head[0] == '1' {
+			return []forge.Commit{{SHA: head}}, nil
+		}
+		return nil, nil
+	})}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for g := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 50 {
+				ancestor := strings.Repeat(string(rune('0'+(g+i)%6)), 40)
+				got, err := anc.Contains(t.Context(), "r", ancestor, strings.Repeat("f", 40))
+				switch {
+				case err != nil:
+					errs <- err
+					return
+				case got != (ancestor[0] != '1'):
+					errs <- fmt.Errorf("Contains(%s) = %v", ancestor[:1], got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+func TestPicker_SecondPickMakesNoAncestryCall(t *testing.T) { // PIP-3, P6
+	t.Parallel()
+	r := newPickerRig(t)
+	w := r.w
+	m1 := w.commit("m1", goodFiles(), w.init)
+	m2 := w.commit("m2", goodFiles(), m1)
+	head := w.commit("head", goodFiles(), m2)
+	w.setMain(head)
+	r.arts.claim(m2, head)
+	type call struct{ Base, Head string }
+	var calls []call
+	r.fl.commits = func(base, head string) ([]forge.Commit, error, bool) {
+		calls = append(calls, call{base, head})
+		return nil, nil, false
+	}
+	p := r.picker(0)
+	req := acceptance.CandidateRequest{Repo: w.repo, Contains: sorted(m1, m2), SwitchKey: switchKey}
+	first, err := p.Candidate(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) < 2 {
+		t.Fatalf("the first pick made %d Commits calls, want its ancestry calls and the listing", len(calls))
+	}
+	calls = nil
+	second, err := p.Candidate(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]call{{Base: m2, Head: head}}, calls); diff != "" {
+		t.Errorf("second pick Commits calls (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(first, second); diff != "" {
+		t.Errorf("candidates differ (-first +second):\n%s", diff)
 	}
 }
 

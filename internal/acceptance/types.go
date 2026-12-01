@@ -114,6 +114,9 @@ const (
 	ReasonMergedWithoutPass = "acceptance-merged-without-pass"
 	ReasonLedgerFull        = "acceptance-ledger-full"
 	ReasonAdmissionWedged   = "acceptance-admission-wedged"
+	// ReasonCandidateUnavailable: the feature has waited Config.CandidateWait for a candidate. The page does not block
+	// the feature (PIP-15, P6).
+	ReasonCandidateUnavailable = "acceptance-candidate-unavailable"
 )
 
 // PageDetailAllTimeouts is the [Page.Detail] of a repair-cap page whose every failed scenario, in every run that

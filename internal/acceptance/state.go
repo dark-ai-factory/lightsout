@@ -51,6 +51,8 @@ const (
 	basisFeatureMerge    = "feature-merge"
 	basisSuperseded      = "suite-superseded"
 	basisTransferred     = "transferred"
+	// basisCandidateWaitPaged is the basis of the record that notes the owner was paged for a candidate wait (PIP-15, P6).
+	basisCandidateWaitPaged = "candidate-wait-paged"
 	// basisRunnerLifted is the basis of the transition that lifts a runner-unavailable block (PIP-15, P6).
 	basisRunnerLifted = "runner-lifted"
 )
@@ -66,6 +68,10 @@ const eventLifted = "lifted"
 
 // eventTransferred is the event of the receipt a transfer posts at the new place.
 const eventTransferred = "transferred"
+
+// eventCandidatePagedPrefix starts the event of the receipt a candidate-wait page posts; the wait's start in Unix
+// nanoseconds follows, so each wait episode has its own receipt.
+const eventCandidatePagedPrefix = "candidate-paged-"
 
 // Run verdicts.
 const (
@@ -94,6 +100,17 @@ const (
 	waitAwaitingRunner = "awaiting-runner"
 )
 
+// candidateWait is one episode of waiting for a candidate (P6).
+type candidateWait struct {
+	// Since is the start of the episode, RFC3339Nano in UTC.
+	Since string `json:"since"`
+	// Set is the digest of the merge set the candidate had to contain when the episode started. A change in the
+	// merge set starts a fresh episode.
+	Set string `json:"set"`
+	// Paged says the owner was paged for this episode.
+	Paged bool `json:"paged,omitempty"`
+}
+
 // featureRow is the payload of "f:<issue node ID>": a feature's acceptance state.
 type featureRow struct {
 	V                  int              `json:"v"`
@@ -120,9 +137,14 @@ type featureRow struct {
 	Carried         []carriedPR `json:"carried"`
 	CarriedOverflow bool        `json:"carried_overflow"`
 	// ObservedRun is the run whose pass the pass observers were told of, so a run is observed once (PIP-3).
-	ObservedRun string   `json:"observed_run"`
-	Current     *runRow  `json:"current"`
-	History     []runRow `json:"history"`
+	ObservedRun string `json:"observed_run"`
+	// CandidateWait is set at the first ErrCandidateUnavailable. It is cleared when a valid candidate is found, when a
+	// run starts, when the issue closes, and by a transfer (a fresh row); other waits do not touch it. When the merge
+	// set it is bound to (Set) changes, it is replaced with a fresh episode (new Since, Paged cleared). Rows without it
+	// decode as before.
+	CandidateWait *candidateWait `json:"candidate_wait,omitempty"`
+	Current       *runRow        `json:"current"`
+	History       []runRow       `json:"history"`
 	// Transferred is the frozen note of a reset the transferred receipt has not been posted for yet. The reset commits it,
 	// and the next pass posts the receipt from it alone and clears it in the commit that follows, so a retry renders the
 	// same bytes. Rows without it decode as before.
@@ -401,6 +423,11 @@ func decodeFeature(h heldRow, repo forge.RepoID, node string, number int) (featu
 		return featureRow{}, nil, fmt.Errorf("acceptance row %s: unknown state", h.row.ID)
 	case len(f.Carried) > maxLedger:
 		return featureRow{}, nil, fmt.Errorf("acceptance row %s: too many carried offenders", h.row.ID)
+	}
+	if f.CandidateWait != nil {
+		if _, err := time.Parse(time.RFC3339Nano, f.CandidateWait.Since); err != nil || !validDigest(f.CandidateWait.Set) {
+			return featureRow{}, nil, fmt.Errorf("acceptance row %s: malformed candidate wait", h.row.ID)
+		}
 	}
 	if f.Repo != string(repo) || f.Issue != number {
 		return f, &place{Repo: f.Repo, Issue: f.Issue}, nil

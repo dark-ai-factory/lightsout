@@ -44,9 +44,14 @@ type Deps struct {
 type Config struct {
 	// MaxWalk bounds how many commits one pick qualifies. Default 32; below 2 is an error.
 	MaxWalk int
+	// AncestryCache is how many ancestry answers the picker remembers. 0 means the default (4096); negative is an error.
+	AncestryCache int
 }
 
-const defaultMaxWalk = 32
+const (
+	defaultMaxWalk       = 32
+	defaultAncestryCache = 4096
+)
 
 // ErrBadRequest says a [acceptance.CandidateRequest] is malformed. It is not [acceptance.ErrCandidateUnavailable]:
 // waiting cannot fix it.
@@ -76,11 +81,16 @@ func New(d Deps, cfg Config) (*Picker, error) {
 		return nil, errors.New("candidates: nil logger")
 	case cfg.MaxWalk < 0 || cfg.MaxWalk == 1:
 		return nil, errors.New("candidates: MaxWalk must be at least 2")
+	case cfg.AncestryCache < 0:
+		return nil, errors.New("candidates: AncestryCache must not be negative")
 	}
 	if cfg.MaxWalk == 0 {
 		cfg.MaxWalk = defaultMaxWalk
 	}
-	return &Picker{d: d, maxWalk: cfg.MaxWalk, anc: Ancestry{Forge: d.Forge}}, nil
+	if cfg.AncestryCache == 0 {
+		cfg.AncestryCache = defaultAncestryCache
+	}
+	return &Picker{d: d, maxWalk: cfg.MaxWalk, anc: Ancestry{Forge: d.Forge, Cache: NewAncestryCache(cfg.AncestryCache)}}, nil
 }
 
 // Candidate picks the earliest commit on the default branch's first-parent line, at or after the newest merge, that
