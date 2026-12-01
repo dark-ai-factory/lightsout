@@ -39,6 +39,7 @@ var (
 	artifact = "sha256:" + strings.Repeat("e", 64)
 	layerA   = "layer-" + canary + "-a"
 	layerB   = "layer-" + canary + "-b"
+	layerC   = "layer-" + canary + "-c"
 )
 
 // trees serves one tree for every commit and counts reads.
@@ -87,9 +88,14 @@ type environments struct {
 	specs []driver.Spec
 	err   error
 	env   *fakeEnv
+	// hook runs first in Provision: a test cancels the context or moves the clock there.
+	hook func()
 }
 
 func (e *environments) Provision(_ context.Context, s driver.Spec) (driver.Environment, error) {
+	if e.hook != nil {
+		e.hook()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.specs = append(e.specs, s)
@@ -122,9 +128,35 @@ type rig struct {
 	job   acceptance.Job
 	rd    *holdout.Reader
 	ho    *acceptancetest.Holdouts
+	// now is the fake clock, in unix nanoseconds. deadline is how far ahead of it in.Deadline is; the default leaves
+	// every run chargeable.
+	now      atomic.Int64
+	deadline time.Duration
+	// minBudget is Deps.MinTestBudget; zero is the default.
+	minBudget time.Duration
+}
+
+var epoch = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+func (r *rig) clock() time.Time { return time.Unix(0, r.now.Load()).UTC() }
+
+func (r *rig) setClock(t time.Time) { r.now.Store(t.UnixNano()) }
+
+func (r *rig) input() acceptance.DriverInput {
+	return acceptance.DriverInput{Job: r.job, Bindings: r.rd.Bindings(), Deadline: r.clock().Add(r.deadline)}
 }
 
 func newRig(t *testing.T) *rig {
+	t.Helper()
+	return newRigWith(t, []holdout.Binding{
+		{ScenarioID: "s1", Layer: layerA, Entry: "entry-" + canary + "-1", Private: []string{"priv-" + canary + "-1"}},
+		{ScenarioID: "s2", Layer: layerB, Entry: "entry-" + canary + "-2", Private: []string{"priv-" + canary + "-2"}},
+		{ScenarioID: "s3", Layer: layerA, Entry: "entry-" + canary + "-3"},
+	})
+}
+
+// newRigWith is newRig with the given bindings.
+func newRigWith(t *testing.T, bindings []holdout.Binding) *rig {
 	t.Helper()
 	tr := newTrees(t, flagsDoc)
 	cfg, err := candidates.SwitchConfigAt(t.Context(), tr, "r1", sha1, switchKey)
@@ -136,12 +168,8 @@ func newRig(t *testing.T) *rig {
 		t.Fatal(err)
 	}
 	ho := acceptancetest.New(t, "r1", 7, holdout.Bundle{
-		Scenarios: []holdout.Binding{
-			{ScenarioID: "s1", Layer: layerA, Entry: "entry-" + canary + "-1", Private: []string{"priv-" + canary + "-1"}},
-			{ScenarioID: "s2", Layer: layerB, Entry: "entry-" + canary + "-2", Private: []string{"priv-" + canary + "-2"}},
-			{ScenarioID: "s3", Layer: layerA, Entry: "entry-" + canary + "-3"},
-		},
-		Files: []holdout.File{{Path: "tests/" + canary + "_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package t // " + canary)}},
+		Scenarios: bindings,
+		Files:     []holdout.File{{Path: "tests/" + canary + "_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package t // " + canary)}},
 	})
 	job := ho.Grant(acceptancetest.Pins{RunID: "run-1", SwitchKey: switchKey, CandidateSHA: sha1, ArtifactDigest: artifact, SwitchConfigDigest: digest}, 1)
 	rd, err := ho.Store.Open(t.Context(), holdout.Credential("runner:"+job.Assignment), job.RunID, 1)
@@ -149,7 +177,9 @@ func newRig(t *testing.T) *rig {
 		t.Fatal(err)
 	}
 	tr.calls = 0
-	return &rig{t: t, trees: tr, envs: &environments{env: &fakeEnv{}}, logs: &bytes.Buffer{}, job: job, rd: rd, ho: ho}
+	r := &rig{t: t, trees: tr, envs: &environments{env: &fakeEnv{}}, logs: &bytes.Buffer{}, job: job, rd: rd, ho: ho, deadline: time.Hour}
+	r.setClock(epoch)
+	return r
 }
 
 func (r *rig) driver(exs map[string]executor) *driver.Layered {
@@ -158,16 +188,38 @@ func (r *rig) driver(exs map[string]executor) *driver.Layered {
 	for k, v := range exs {
 		m[k] = v
 	}
-	d, err := driver.New(driver.Deps{Trees: r.trees, Environments: r.envs, Executors: m, Logger: slog.New(slog.NewJSONHandler(r.logs, nil))})
+	d, err := driver.New(driver.Deps{Trees: r.trees, Environments: r.envs, Executors: m, Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), Clock: r.clock, MinTestBudget: r.minBudget})
 	if err != nil {
 		r.t.Fatal(err)
 	}
 	return d
 }
 
+// run runs the driver and then its cleanup, as the runner would after the record.
 func (r *rig) run(d *driver.Layered) (acceptance.Report, error) {
 	r.t.Helper()
-	return d.Run(r.t.Context(), acceptance.DriverInput{Job: r.job, Bindings: r.rd.Bindings()}, r.rd)
+	return r.runCtx(r.t.Context(), d)
+}
+
+// runCtx is run with a given context.
+func (r *rig) runCtx(ctx context.Context, d *driver.Layered) (acceptance.Report, error) {
+	r.t.Helper()
+	rep, cleanup, err := r.runRawCtx(ctx, d)
+	if cleanup != nil {
+		cleanup(context.WithoutCancel(ctx))
+	}
+	return rep, err
+}
+
+// runRaw runs the driver and returns its cleanup uncalled.
+func (r *rig) runRaw(d *driver.Layered) (acceptance.Report, acceptance.Cleanup, error) {
+	r.t.Helper()
+	return r.runRawCtx(r.t.Context(), d)
+}
+
+func (r *rig) runRawCtx(ctx context.Context, d *driver.Layered) (acceptance.Report, acceptance.Cleanup, error) {
+	r.t.Helper()
+	return d.Run(ctx, r.input(), r.rd)
 }
 
 // readPrivate is what a real executor does: it reads the private files and bindings.
@@ -384,7 +436,7 @@ func TestDriver_TeardownRunsAfterCancellationAndFailureIsStatic(t *testing.T) {
 		cancel()
 		return pass("s1", "s3"), nil
 	}
-	_, err := r.driver(exs).Run(ctx, acceptance.DriverInput{Job: r.job, Bindings: r.rd.Bindings()}, r.rd)
+	_, err := r.runCtx(ctx, r.driver(exs))
 	if !errors.Is(err, acceptance.ErrDriverUnavailable) {
 		t.Fatalf("error = %v, want ErrDriverUnavailable", err)
 	}
@@ -447,13 +499,14 @@ func TestDriver_MergesLayerReports(t *testing.T) {
 func TestNew_RejectsBadDeps(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
-	good := driver.Deps{Trees: r.trees, Environments: r.envs, Executors: map[string]driver.Executor{"x": executor(nil)}, Logger: slog.New(slog.DiscardHandler)}
+	good := driver.Deps{Trees: r.trees, Environments: r.envs, Executors: map[string]driver.Executor{"x": executor(nil)}, Logger: slog.New(slog.DiscardHandler), Clock: r.clock}
 	if _, err := driver.New(good); err != nil {
 		t.Fatal(err)
 	}
 	for name, mut := range map[string]func(*driver.Deps){
 		"trees": func(d *driver.Deps) { d.Trees = nil }, "environments": func(d *driver.Deps) { d.Environments = nil },
 		"executors": func(d *driver.Deps) { d.Executors = nil }, "logger": func(d *driver.Deps) { d.Logger = nil },
+		"clock": func(d *driver.Deps) { d.Clock = nil }, "a negative test budget": func(d *driver.Deps) { d.MinTestBudget = -time.Second },
 		"a nil executor": func(d *driver.Deps) { d.Executors = map[string]driver.Executor{"x": nil} },
 	} {
 		d := good
@@ -493,14 +546,14 @@ func TestDriver_TeardownIsBounded(t *testing.T) { // SEC-6, P6
 		}), layerB: executor(func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
 			return pass("s2"), nil
 		})},
-		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), TeardownTimeout: 5 * time.Millisecond,
+		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), TeardownTimeout: 5 * time.Millisecond, Clock: r.clock,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, rerr := d.Run(ctx, acceptance.DriverInput{Job: r.job, Bindings: r.rd.Bindings()}, r.rd)
+		_, rerr := r.runCtx(ctx, d)
 		done <- rerr
 	}()
 	<-env.started
@@ -528,7 +581,7 @@ func TestDriver_CancelledRunStopsBeforeNextLayer(t *testing.T) { // SEC-6, AGT-2
 		bCalls.Add(1)
 		return pass("s2"), nil
 	})})
-	_, err := d.Run(ctx, acceptance.DriverInput{Job: r.job, Bindings: r.rd.Bindings()}, r.rd)
+	_, err := r.runCtx(ctx, d)
 	if !errors.Is(err, acceptance.ErrDriverUnavailable) {
 		t.Errorf("Run = %v, want ErrDriverUnavailable", err)
 	}
@@ -551,7 +604,7 @@ func TestDriver_CancelledBeforeProvisionProvisionsNothing(t *testing.T) { // SEC
 		}),
 		layerB: executor(func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) { return pass("s2"), nil }),
 	})
-	_, err := d.Run(ctx, acceptance.DriverInput{Job: r.job, Bindings: r.rd.Bindings()}, r.rd)
+	_, err := r.runCtx(ctx, d)
 	if !errors.Is(err, acceptance.ErrDriverUnavailable) {
 		t.Errorf("Run = %v, want ErrDriverUnavailable", err)
 	}
@@ -564,4 +617,695 @@ type envFunc struct{ env driver.Environment }
 
 func (e *envFunc) Provision(context.Context, driver.Spec) (driver.Environment, error) {
 	return e.env, nil
+}
+
+// torn reads the environment's teardown count.
+func (r *rig) torn() int {
+	r.envs.env.mu.Lock()
+	defer r.envs.env.mu.Unlock()
+	return r.envs.env.torn
+}
+
+func TestDriver_TeardownWaitsForCleanup(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := newRig(t)
+	r.envs.env.tearDown = fmt.Errorf("the platform said %s", canary)
+	rep, cleanup, err := r.runRaw(r.driver(allPass()))
+	if err != nil || len(rep.Scenarios) != 3 {
+		t.Fatalf("report = %+v, error = %v; want a full report and a nil error", rep, err)
+	}
+	if cleanup == nil {
+		t.Fatal("no cleanup")
+	}
+	if n := r.torn(); n != 0 {
+		t.Fatalf("%d teardowns before the cleanup, want 0", n)
+	}
+	cleanup(t.Context())
+	if n := r.torn(); n != 1 {
+		t.Errorf("%d teardowns after the cleanup, want 1", n)
+	}
+	if !strings.Contains(r.logs.String(), "acceptance_environment_teardown_failed") {
+		t.Errorf("no teardown failure logged:\n%s", r.logs.String())
+	}
+	mustNotContain(t, r.logs.String())
+}
+
+func TestDriver_ErrorPathsHandTeardownToCleanup(t *testing.T) { // P6, SEC-6
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		want error
+		mut  func(r *rig, exs map[string]executor, cancel context.CancelCauseFunc)
+	}{
+		{"executor error", acceptance.ErrDriverUnavailable, func(_ *rig, exs map[string]executor, _ context.CancelCauseFunc) {
+			exs[layerA] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				return nil, fmt.Errorf("the executor said %s", canary)
+			}
+		}},
+		{"report outside its layer", acceptance.ErrBadReport, func(_ *rig, exs map[string]executor, _ context.CancelCauseFunc) {
+			exs[layerA] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				return pass("s1", "s2"), nil
+			}
+		}},
+		{"fence mid-executor", acceptance.ErrDriverUnavailable, func(_ *rig, exs map[string]executor, cancel context.CancelCauseFunc) {
+			exs[layerA] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				cancel(context.Canceled)
+				return pass("s1", "s3"), nil
+			}
+		}},
+		{"context ended during provision", acceptance.ErrDriverUnavailable, func(r *rig, _ map[string]executor, cancel context.CancelCauseFunc) {
+			r.envs.hook = func() { cancel(context.Canceled) }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			exs := allPass()
+			tc.mut(r, exs, cancel)
+			_, cleanup, err := r.runRawCtx(ctx, r.driver(exs))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+			mustNotContain(t, err.Error(), r.logs.String())
+			if cleanup == nil {
+				t.Fatal("no cleanup")
+			}
+			if n := r.torn(); n != 0 {
+				t.Fatalf("%d teardowns at return, want 0", n)
+			}
+			cleanup(context.WithoutCancel(ctx))
+			if n := r.torn(); n != 1 {
+				t.Errorf("%d teardowns after the cleanup, want 1", n)
+			}
+		})
+	}
+}
+
+type attrPhase struct {
+	name string
+	// arrange installs the phase's fakes. cancel ends the context with the row's cause.
+	arrange func(r *rig, exs map[string]executor, cancel func())
+	// before is true when the context ends before the driver runs.
+	before bool
+	// aWant is the report a deadline row gets.
+	aWant []acceptance.ScenarioReport
+	// bCalls is how many times layer B ran.
+	aCalls int32
+}
+
+func attrPhases() []attrPhase {
+	return []attrPhase{
+		{name: "before provision", before: true},
+		{name: "during provision", arrange: func(r *rig, _ map[string]executor, cancel func()) { r.envs.hook = cancel }},
+		{
+			name: "between layers", aCalls: 1, aWant: []acceptance.ScenarioReport{{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Passed: true}},
+			arrange: func(_ *rig, exs map[string]executor, cancel func()) {
+				exs[layerA] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+					cancel()
+					return pass("s1", "s3"), nil
+				}
+			},
+		},
+		{
+			name: "mid-executor returning the context error", aCalls: 1,
+			aWant: []acceptance.ScenarioReport{{ScenarioID: "s1", Symptom: holdout.SymptomTimeout}, {ScenarioID: "s3", Symptom: holdout.SymptomTimeout}},
+			arrange: func(_ *rig, exs map[string]executor, cancel func()) {
+				exs[layerA] = func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+					cancel()
+					return nil, ctx.Err()
+				}
+			},
+		},
+		{
+			name: "mid-executor returning a partial report", aCalls: 1,
+			aWant: []acceptance.ScenarioReport{{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Symptom: holdout.SymptomTimeout}},
+			arrange: func(_ *rig, exs map[string]executor, cancel func()) {
+				exs[layerA] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+					cancel()
+					return pass("s1"), nil
+				}
+			},
+		},
+	}
+}
+
+func TestDriver_AttributionTable(t *testing.T) { // PIP-15, P6, SEC-6
+	t.Parallel()
+	causes := []struct {
+		name string
+		err  error
+	}{
+		{"report deadline", acceptance.ErrReportDeadline},
+		{"a foreign deadline", context.DeadlineExceeded},
+		{"a fence", context.Canceled},
+	}
+	for _, ph := range attrPhases() {
+		for _, cs := range causes {
+			t.Run(ph.name+"/"+cs.name, func(t *testing.T) {
+				t.Parallel()
+				checkAttribution(t, ph, cs.err)
+			})
+		}
+	}
+}
+
+// checkAttribution runs one phase with the context ended by cause and checks the driver's attribution.
+func checkAttribution(t *testing.T, ph attrPhase, cause error) {
+	t.Helper()
+	r := newRig(t)
+	ctx, cancelCause := context.WithCancelCause(t.Context())
+	defer cancelCause(nil)
+	cancel := func() { cancelCause(cause) }
+	var aCalls, bCalls atomic.Int32
+	exs := allPass()
+	if ph.arrange != nil {
+		ph.arrange(r, exs, cancel)
+	}
+	wrap := func(n *atomic.Int32, ex executor) executor {
+		return func(ctx context.Context, in driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+			n.Add(1)
+			return ex(ctx, in)
+		}
+	}
+	exs[layerA], exs[layerB] = wrap(&aCalls, exs[layerA]), wrap(&bCalls, exs[layerB])
+	if ph.before {
+		cancel()
+	}
+	rep, cleanup, err := r.runRawCtx(ctx, r.driver(exs))
+	if n := bCalls.Load(); n != 0 {
+		t.Errorf("layer B ran %d times", n)
+	}
+	if n := aCalls.Load(); n != ph.aCalls {
+		t.Errorf("layer A ran %d times, want %d", n, ph.aCalls)
+	}
+	mustNotContain(t, r.logs.String())
+	if cleanup != nil {
+		cleanup(context.WithoutCancel(ctx))
+	}
+	charged := errors.Is(cause, acceptance.ErrReportDeadline) && !ph.before && ph.aWant != nil
+	if !charged {
+		if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+			t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+		}
+		if strings.Contains(r.logs.String(), "acceptance_driver_deadline_overrun") {
+			t.Errorf("the overrun was logged for a row that is not the candidate's:\n%s", r.logs.String())
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("error = %v, want nil", err)
+	}
+	if diff := cmp.Diff(ph.aWant, rep.Scenarios); diff != "" {
+		t.Errorf("report (-want +got):\n%s", diff)
+	}
+	if !strings.Contains(r.logs.String(), "acceptance_driver_deadline_overrun") {
+		t.Errorf("no overrun logged:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_DeadlineSoonAfterProvisionIsUnavailable(t *testing.T) { // P6
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		left       time.Duration // test time left when Provision returns
+		chargeable bool
+	}{
+		{"below the budget floor", time.Second, false},
+		{"exactly the budget floor", driver.DefaultMinTestBudget, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			r.envs.hook = func() { r.setClock(epoch.Add(r.deadline - tc.left)) }
+			exs := allPass()
+			exs[layerA] = func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				cancel(acceptance.ErrReportDeadline)
+				return nil, ctx.Err()
+			}
+			rep, cleanup, err := r.runRawCtx(ctx, r.driver(exs))
+			if cleanup == nil {
+				t.Error("no cleanup")
+			}
+			mustNotContain(t, r.logs.String())
+			if tc.chargeable {
+				if err != nil || len(rep.Scenarios) != 2 {
+					t.Errorf("report = %+v, error = %v; want timeouts for the interrupted layer", rep, err)
+				}
+				return
+			}
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+			}
+			if !strings.Contains(r.logs.String(), "acceptance_driver_deadline_too_soon") {
+				t.Errorf("no too-soon log:\n%s", r.logs.String())
+			}
+		})
+	}
+}
+
+func TestDriver_OverrunSymptoms(t *testing.T) { // PIP-15
+	t.Parallel()
+	r := newRigWith(t, []holdout.Binding{
+		{ScenarioID: "s1", Layer: layerA, Entry: "entry-" + canary + "-1"},
+		{ScenarioID: "s2", Layer: layerB, Entry: "entry-" + canary + "-2"},
+		{ScenarioID: "s3", Layer: layerB, Entry: "entry-" + canary + "-3"},
+		{ScenarioID: "s4", Layer: layerC, Entry: "entry-" + canary + "-4"},
+	})
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	var cCalls atomic.Int32
+	d := r.driver(map[string]executor{
+		layerA: func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+			return []acceptance.ScenarioReport{{ScenarioID: "s1", Symptom: holdout.SymptomMismatch}}, nil
+		},
+		layerB: func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+			cancel(acceptance.ErrReportDeadline)
+			return pass("s2"), nil
+		},
+		layerC: func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+			cCalls.Add(1)
+			return pass("s4"), nil
+		},
+	})
+	rep, err := r.runCtx(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []acceptance.ScenarioReport{
+		{ScenarioID: "s1", Symptom: holdout.SymptomMismatch},
+		{ScenarioID: "s2", Passed: true},
+		{ScenarioID: "s3", Symptom: holdout.SymptomTimeout},
+	}
+	if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+		t.Errorf("report (-want +got):\n%s", diff)
+	}
+	if n := cCalls.Load(); n != 0 {
+		t.Errorf("layer C ran %d times", n)
+	}
+	mustNotContain(t, r.logs.String())
+}
+
+func TestDriver_BadReportAfterDeadlineIsBadReport(t *testing.T) { // PIP-15
+	t.Parallel()
+	r := newRig(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	exs := allPass()
+	exs[layerA] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return pass("s1", "s2"), nil // s2 is bound to the other layer
+	}
+	if _, err := r.runCtx(ctx, r.driver(exs)); !errors.Is(err, acceptance.ErrBadReport) {
+		t.Fatalf("error = %v, want ErrBadReport", err)
+	}
+}
+
+func TestDriver_CandidateDownAfterContextEndedIsUnavailable(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for _, cs := range []struct {
+		name string
+		err  error
+	}{
+		{"report deadline", acceptance.ErrReportDeadline},
+		{"a fence", context.Canceled},
+		{"a foreign deadline", context.DeadlineExceeded},
+	} {
+		t.Run(cs.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			r.envs.hook = func() { cancel(cs.err) }
+			r.envs.err = fmt.Errorf("%s: %w", canary, driver.ErrCandidateDown)
+			rep, cleanup, err := r.runRawCtx(ctx, r.driver(allPass()))
+			if cleanup != nil {
+				t.Error("a cleanup for an environment that does not exist")
+			}
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+			}
+			mustNotContain(t, r.logs.String())
+			if err != nil {
+				mustNotContain(t, err.Error())
+			}
+		})
+	}
+}
+
+func TestDriver_LastLayerEndedByForeignCauseIsUnavailable(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		cause error
+		// down makes the executor return ErrCandidateDown; otherwise it returns a complete report.
+		down bool
+	}{
+		{"a fence with a complete report", context.Canceled, false},
+		{"a foreign deadline with a complete report", context.DeadlineExceeded, false},
+		{"a fence with the candidate down", context.Canceled, true},
+		{"a foreign deadline with the candidate down", context.DeadlineExceeded, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			exs := allPass()
+			exs[layerB] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				cancel(tc.cause)
+				if tc.down {
+					return nil, driver.ErrCandidateDown
+				}
+				return pass("s2"), nil
+			}
+			rep, err := r.runCtx(ctx, r.driver(exs))
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+			}
+		})
+	}
+}
+
+func TestDriver_ReportDeadlineDuringLastLayerChargesItsUnreported(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := newRig(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	exs := allPass()
+	exs[layerB] = func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		return nil, ctx.Err()
+	}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []acceptance.ScenarioReport{
+		{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Passed: true}, {ScenarioID: "s2", Symptom: holdout.SymptomTimeout},
+	}
+	if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+		t.Errorf("report (-want +got):\n%s", diff)
+	}
+}
+
+func TestDriver_CompleteReportSurvivesTheDeadline(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for _, chargeable := range []bool{false, true} {
+		name := "not chargeable"
+		if chargeable {
+			name = "chargeable"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			if !chargeable {
+				r.envs.hook = func() { r.setClock(epoch.Add(r.deadline - time.Second)) }
+			}
+			exs := allPass()
+			exs[layerB] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				cancel(acceptance.ErrReportDeadline)
+				return pass("s2"), nil
+			}
+			rep, err := r.runCtx(ctx, r.driver(exs))
+			if err != nil {
+				t.Fatalf("error = %v, want nil", err)
+			}
+			if len(rep.Scenarios) != 3 {
+				t.Errorf("report = %+v, want every scenario", rep)
+			}
+			for _, sr := range rep.Scenarios {
+				if !sr.Passed {
+					t.Errorf("scenario %s = %+v, want the reported pass", sr.ScenarioID, sr)
+				}
+			}
+			for _, line := range []string{"acceptance_driver_deadline_overrun", "acceptance_driver_deadline_too_soon"} {
+				if strings.Contains(r.logs.String(), line) {
+					t.Errorf("the log has %s for a complete report:\n%s", line, r.logs.String())
+				}
+			}
+		})
+	}
+}
+
+func TestDriver_PartialReportWithErrorAfterDeadlineIsKept(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		partial []acceptance.ScenarioReport
+		want    []acceptance.ScenarioReport
+		wantErr error
+	}{
+		{
+			name:    "a partial report in the layer",
+			partial: []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomMismatch}},
+			want: []acceptance.ScenarioReport{
+				{ScenarioID: "s1", Passed: true},
+				{ScenarioID: "s2", Symptom: holdout.SymptomMismatch},
+				{ScenarioID: "s3", Symptom: holdout.SymptomTimeout},
+			},
+		},
+		{
+			name:    "a partial report outside the layer",
+			partial: pass("s4"),
+			wantErr: acceptance.ErrBadReport,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRigWith(t, []holdout.Binding{
+				{ScenarioID: "s1", Layer: layerA, Entry: "entry-" + canary + "-1"},
+				{ScenarioID: "s2", Layer: layerB, Entry: "entry-" + canary + "-2"},
+				{ScenarioID: "s3", Layer: layerB, Entry: "entry-" + canary + "-3"},
+				{ScenarioID: "s4", Layer: layerC, Entry: "entry-" + canary + "-4"},
+			})
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			var cCalls atomic.Int32
+			d := r.driver(map[string]executor{
+				layerA: func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) { return pass("s1"), nil },
+				layerB: func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+					cancel(acceptance.ErrReportDeadline)
+					return tc.partial, ctx.Err()
+				},
+				layerC: func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+					cCalls.Add(1)
+					return pass("s4"), nil
+				},
+			})
+			rep, err := r.runCtx(ctx, d)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, rep.Scenarios); diff != "" {
+				t.Errorf("report (-want +got):\n%s", diff)
+			}
+			if n := cCalls.Load(); n != 0 {
+				t.Errorf("layer C ran %d times", n)
+			}
+		})
+	}
+}
+
+// deadlineInLastLayer runs the three-scenario rig with layer B cancelling the driver context with the report
+// deadline and then returning what it is given.
+func deadlineInLastLayer(t *testing.T, chargeable bool, reports []acceptance.ScenarioReport, rerr error, ctxErr bool) (*rig, acceptance.Report, error) {
+	t.Helper()
+	r := newRig(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	if !chargeable {
+		r.envs.hook = func() { r.setClock(epoch.Add(r.deadline - time.Second)) }
+	}
+	exs := allPass()
+	exs[layerB] = func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		cancel(acceptance.ErrReportDeadline)
+		if ctxErr {
+			return reports, ctx.Err()
+		}
+		return reports, rerr
+	}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	return r, rep, err
+}
+
+func TestDriver_TooSoonDeadlineNeverChargesACompletedReport(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		reports []acceptance.ScenarioReport
+		rerr    error
+		ctxErr  bool
+	}{
+		{name: "candidate down after the deadline", rerr: driver.ErrCandidateDown},
+		{name: "a timeout with the context error", reports: []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomTimeout}}, ctxErr: true},
+		{name: "a timeout with no error", reports: []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomTimeout}}},
+		{name: "candidate-unavailable with no error", reports: []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomUnavailable}}},
+		{name: "an unexpected error with no error", reports: []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomError}}},
+		{name: "candidate down after the deadline with reports", reports: []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomMismatch}}, rerr: driver.ErrCandidateDown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, rep, err := deadlineInLastLayer(t, false, tc.reports, tc.rerr, tc.ctxErr)
+			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+			}
+			if !strings.Contains(r.logs.String(), "acceptance_driver_deadline_too_soon") {
+				t.Errorf("no too-soon log:\n%s", r.logs.String())
+			}
+		})
+	}
+}
+
+func TestDriver_TooSoonDeadlineKeepsAGenuineLastReport(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r, rep, err := deadlineInLastLayer(t, false, []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomMismatch}}, nil, false)
+	if err != nil {
+		t.Fatalf("error = %v, want nil", err)
+	}
+	want := []acceptance.ScenarioReport{
+		{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Passed: true}, {ScenarioID: "s2", Symptom: holdout.SymptomMismatch},
+	}
+	if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+		t.Errorf("report (-want +got):\n%s", diff)
+	}
+	if strings.Contains(r.logs.String(), "acceptance_driver_deadline_too_soon") {
+		t.Errorf("too-soon logged for a genuine report:\n%s", r.logs.String())
+	}
+}
+
+func TestDriver_CandidateDownAfterDeadlineIsAnInterruptedLayer(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	t.Run("last layer", func(t *testing.T) {
+		t.Parallel()
+		r, rep, err := deadlineInLastLayer(t, true, nil, driver.ErrCandidateDown, false)
+		if err != nil {
+			t.Fatalf("error = %v, want nil", err)
+		}
+		want := []acceptance.ScenarioReport{
+			{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Passed: true}, {ScenarioID: "s2", Symptom: holdout.SymptomTimeout},
+		}
+		if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+			t.Errorf("report (-want +got):\n%s", diff)
+		}
+		if !strings.Contains(r.logs.String(), "acceptance_driver_deadline_overrun") {
+			t.Errorf("no overrun logged:\n%s", r.logs.String())
+		}
+	})
+	t.Run("first of three layers", func(t *testing.T) {
+		t.Parallel()
+		r := newRigWith(t, []holdout.Binding{
+			{ScenarioID: "s1", Layer: layerA, Entry: "entry-" + canary + "-1"},
+			{ScenarioID: "s2", Layer: layerA, Entry: "entry-" + canary + "-2"},
+			{ScenarioID: "s4", Layer: layerC, Entry: "entry-" + canary + "-4"},
+		})
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		var cCalls atomic.Int32
+		d := r.driver(map[string]executor{
+			layerA: func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				cancel(acceptance.ErrReportDeadline)
+				return nil, driver.ErrCandidateDown
+			},
+			layerC: func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+				cCalls.Add(1)
+				return pass("s4"), nil
+			},
+		})
+		rep, err := r.runCtx(ctx, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []acceptance.ScenarioReport{
+			{ScenarioID: "s1", Symptom: holdout.SymptomTimeout}, {ScenarioID: "s2", Symptom: holdout.SymptomTimeout},
+		}
+		if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+			t.Errorf("report (-want +got):\n%s", diff)
+		}
+		if n := cCalls.Load(); n != 0 {
+			t.Errorf("layer C ran %d times", n)
+		}
+	})
+}
+
+func TestDriver_CandidateDownAfterDeadlineKeepsItsReports(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	t.Run("a report inside the layer", func(t *testing.T) {
+		t.Parallel()
+		_, rep, err := deadlineInLastLayer(t, true, []acceptance.ScenarioReport{{ScenarioID: "s2", Symptom: holdout.SymptomMismatch}}, driver.ErrCandidateDown, false)
+		if err != nil {
+			t.Fatalf("error = %v, want nil", err)
+		}
+		want := []acceptance.ScenarioReport{
+			{ScenarioID: "s1", Passed: true}, {ScenarioID: "s3", Passed: true}, {ScenarioID: "s2", Symptom: holdout.SymptomMismatch},
+		}
+		if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+			t.Errorf("report (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("a report outside the layer", func(t *testing.T) {
+		t.Parallel()
+		_, _, err := deadlineInLastLayer(t, true, []acceptance.ScenarioReport{{ScenarioID: "s1", Symptom: holdout.SymptomMismatch}}, driver.ErrCandidateDown, false)
+		if !errors.Is(err, acceptance.ErrBadReport) {
+			t.Errorf("error = %v, want ErrBadReport", err)
+		}
+	})
+}
+
+// deadlineOnSecondRead is a context whose report deadline fires on the second Err read (each Cause read starts with one) after arming, so the deadline
+// lands between the first read after a layer returns and the next one. It holds the base context's methods as
+// functions, not the context itself.
+type deadlineOnSecondRead struct {
+	deadline func() (time.Time, bool)
+	done     func() <-chan struct{}
+	err      func() error
+	value    func(any) any
+	cancel   context.CancelCauseFunc
+	armed    atomic.Bool
+	reads    atomic.Int32
+}
+
+func newDeadlineOnSecondRead(base context.Context, cancel context.CancelCauseFunc) *deadlineOnSecondRead {
+	return &deadlineOnSecondRead{deadline: base.Deadline, done: base.Done, err: base.Err, value: base.Value, cancel: cancel}
+}
+
+func (c *deadlineOnSecondRead) Deadline() (time.Time, bool) { return c.deadline() }
+func (c *deadlineOnSecondRead) Done() <-chan struct{}       { return c.done() }
+func (c *deadlineOnSecondRead) Value(key any) any           { return c.value(key) }
+
+// Err is the first thing [context.Cause] reads, so it counts the reads of the deadline.
+func (c *deadlineOnSecondRead) Err() error {
+	if c.armed.Load() && c.reads.Add(1) == 2 {
+		c.cancel(acceptance.ErrReportDeadline)
+	}
+	return c.err()
+}
+
+func TestDriver_DeadlineAfterExecutorInfraErrorIsUnavailable(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := newRig(t)
+	r.envs.hook = func() { r.setClock(epoch.Add(r.deadline - time.Second)) }
+	base, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	ctx := newDeadlineOnSecondRead(base, cancel)
+	exs := allPass()
+	exs[layerB] = func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		ctx.armed.Store(true)
+		return pass("s2"), errors.New("executor infrastructure failed")
+	}
+	rep, err := r.runCtx(ctx, r.driver(exs))
+	if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
+		t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
+	}
 }

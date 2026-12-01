@@ -157,7 +157,7 @@ func newProdLeakRig(t *testing.T, mk storeMaker) *leakRig {
 		trees := anyTreeOf{fg: r.fg, repo: r.repo, commit: commit}
 		st := &prodStack{envs: &recordingEnvs{}, exec: &scriptedExec{}, errs: make(chan error, 16), trees: trees}
 		drv, err := adriver.New(adriver.Deps{
-			Trees: trees, Environments: st.envs, Executors: map[string]adriver.Executor{"go-integration": st.exec}, Logger: log,
+			Trees: trees, Environments: st.envs, Executors: map[string]adriver.Executor{"go-integration": st.exec}, Logger: log, Clock: r.now,
 		})
 		if err != nil {
 			t.Fatal(err)

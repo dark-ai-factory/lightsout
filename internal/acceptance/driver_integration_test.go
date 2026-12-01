@@ -8,8 +8,11 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
 	"github.com/elliott-davis/lightsout/internal/acceptance/candidates"
@@ -58,14 +61,24 @@ func layeredRig(t *testing.T, envs driver.Environments) (*rig, *acceptance.Runne
 // layeredRigWith is layeredRig with the given executor, and a waker wrapper when w is not nil.
 func layeredRigWith(t *testing.T, envs driver.Environments, ex driver.Executor, w *countingWaker) (*rig, *acceptance.Runner) {
 	t.Helper()
-	r := newRig(t)
+	return layeredRigMargin(t, envs, ex, w, 0)
+}
+
+// layeredTrees serves a tree that defines the feature switch for every commit.
+func layeredTrees(t *testing.T) fixedTrees {
+	t.Helper()
 	const flags = `{"$schema":"https://flagd.dev/schema/v0/flags.json","flags":{"dark-mode":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off"}}}`
 	tree, err := gittree.New([]gittree.Entry{{Path: "src/flagd/flags.flagd.json", Mode: gittree.ModeBlob, Data: []byte(flags)}}, gittree.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	trees := fixedTrees{tree}
-	cfg, err := candidates.SwitchConfigAt(t.Context(), trees, r.repo, sha3, "dark-mode")
+	return fixedTrees{tree}
+}
+
+// layeredCandidate is the candidate at sha with the switch configuration digest the layered driver computes.
+func layeredCandidate(t *testing.T, r *rig, trees fixedTrees, sha string) acceptance.Candidate {
+	t.Helper()
+	cfg, err := candidates.SwitchConfigAt(t.Context(), trees, r.repo, sha, "dark-mode")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,10 +86,23 @@ func layeredRigWith(t *testing.T, envs driver.Environments, ex driver.Executor, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.cands.cand = acceptance.Candidate{SHA: sha3, ArtifactDigest: candidateOf(sha3).ArtifactDigest, SwitchConfigDigest: digest}
+	return acceptance.Candidate{SHA: sha, ArtifactDigest: candidateOf(sha).ArtifactDigest, SwitchConfigDigest: digest}
+}
+
+// layeredRigMargin is layeredRigWith with the runner's record margin.
+func layeredRigMargin(t *testing.T, envs driver.Environments, ex driver.Executor, w *countingWaker, margin time.Duration) (*rig, *acceptance.Runner) {
+	t.Helper()
+	// A runner margin leaves the driver almost no time, so the budget floor is lowered to match.
+	var minBudget time.Duration
+	if margin > 0 {
+		minBudget = time.Nanosecond
+	}
+	r := newRig(t)
+	trees := layeredTrees(t)
+	r.cands.cand = layeredCandidate(t, r, trees, sha3)
 	d, err := driver.New(driver.Deps{
 		Trees: trees, Environments: envs, Executors: map[string]driver.Executor{"go-integration": ex},
-		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)),
+		Logger: slog.New(slog.NewJSONHandler(r.logs, nil)), Clock: r.now, MinTestBudget: minBudget,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +112,7 @@ func layeredRigWith(t *testing.T, envs driver.Environments, ex driver.Executor, 
 		w.Waker = waker
 		waker = w
 	}
-	rn := r.runnerFor(d, r.ho, waker, r.halt, 0)
+	rn := r.runnerFor(d, r.ho, waker, r.halt, margin)
 	return r, rn
 }
 
@@ -203,5 +229,205 @@ func TestRunner_SwappedSwitchKeyRefusedByProductionDriver(t *testing.T) { // PIP
 				t.Errorf("qualification = %+v, %v; want not passed", q, qerr)
 			}
 		})
+	}
+}
+
+func TestRunnerDriver_StalledCandidateIsARepairNotAPage(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r, rn, started := stalledRig(t, stubEnvironments{}, nil)
+	r.startedRun()
+	job := r.disp.all()[0]
+	err := rn.Run(t.Context(), job)
+	wantStalled(t, started)
+	if err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	res, err := r.testResult(job)
+	if err != nil || !res.Final || res.Passed || len(res.FailedScenarios) != 2 {
+		t.Fatalf("result = %+v, %v; want a final failure of both scenarios", res, err)
+	}
+	for id, sy := range res.Symptoms {
+		if sy != holdout.SymptomTimeout {
+			t.Errorf("symptom of %s = %q, want timeout", id, sy)
+		}
+	}
+	if res.Revision != r.rev {
+		t.Errorf("suite revision = %q, want the frozen %q", res.Revision, r.rev)
+	}
+	r.mustReread()
+	v := r.wantState("repairing")
+	if v.Repairs != 1 {
+		t.Errorf("repairs = %d, want 1", v.Repairs)
+	}
+	reqs := r.repairs.all()
+	if len(reqs) != 1 || len(reqs[0].Failures) == 0 {
+		t.Fatalf("repair requests = %+v, want one", reqs)
+	}
+	for _, f := range reqs[0].Failures {
+		if f.Symptom != "the scenario did not finish in time" {
+			t.Errorf("feedback symptom = %q, want the timeout text", f.Symptom)
+		}
+	}
+	if pages := r.pager.all(); len(pages) != 0 {
+		t.Errorf("pages = %+v, want none", pages)
+	}
+	if res.Attempts[0].Released != "" {
+		t.Errorf("the attempt was released (%q), want it recorded", res.Attempts[0].Released)
+	}
+}
+
+// stallBudget is the driver's time before the report deadline in stalledRig. The runner's real-time timer must not
+// fire before runLayers starts, even on a loaded machine, so the stall is the executor's and not provisioning's.
+const stallBudget = 2 * time.Second
+
+// stalledRig is a layered rig whose executor blocks until the driver's deadline, which the margin makes stallBudget.
+// The returned flag is set when the executor started, so a test can tell a deadline that fired first.
+func stalledRig(t *testing.T, envs driver.Environments, w *countingWaker) (*rig, *acceptance.Runner, *atomic.Bool) {
+	t.Helper()
+	started := &atomic.Bool{}
+	ex := funcExecutor(func(ctx context.Context, _ driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+		started.Store(true)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	r, rn := layeredRigMargin(t, envs, ex, w, 30*time.Minute-stallBudget)
+	return r, rn, started
+}
+
+// wantStalled fails the test with a precise message when the executor never started.
+func wantStalled(t *testing.T, started *atomic.Bool) {
+	t.Helper()
+	if !started.Load() {
+		t.Fatal("deadline fired before the layers started")
+	}
+}
+
+// blockingEnv blocks in Teardown until it is released or its context ends.
+type blockingEnv struct {
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (e *blockingEnv) Endpoint() string { return "http://candidate.invalid" }
+
+func (e *blockingEnv) Teardown(ctx context.Context) error {
+	if e.calls.Add(1) == 1 {
+		close(e.entered)
+	}
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+type blockingEnvs struct{ env *blockingEnv }
+
+func (b blockingEnvs) Provision(context.Context, driver.Spec) (driver.Environment, error) {
+	return b.env, nil
+}
+
+func TestRunnerDriver_TeardownAfterRecord(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		ex   driver.Executor
+		// wantOutcome checks the store while Teardown is blocked.
+		wantOutcome func(t *testing.T, r *rig, job acceptance.Job)
+	}{
+		{"a recorded outcome", stubExecutor{}, func(t *testing.T, r *rig, job acceptance.Job) {
+			t.Helper()
+			res, err := r.testResult(job)
+			if err != nil || !res.Final || !res.Passed {
+				t.Errorf("result = %+v, %v; want a final pass recorded before the teardown", res, err)
+			}
+		}},
+		{"an executor failure", funcExecutor(func(context.Context, driver.ExecInput) ([]acceptance.ScenarioReport, error) {
+			return nil, errors.New("the executor failed")
+		}), func(t *testing.T, r *rig, job acceptance.Job) {
+			t.Helper()
+			wantAttemptReleased(t, r, job, holdout.ReleaseUnavailable)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := &blockingEnv{entered: make(chan struct{}), release: make(chan struct{})}
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(env.release) }) }
+			defer unblock()
+			w := &countingWaker{}
+			r, rn := layeredRigWith(t, blockingEnvs{env}, tc.ex, w)
+			r.startedRun()
+			job := r.disp.all()[0]
+			done := make(chan error, 1)
+			go func() { done <- rn.Run(t.Context(), job) }()
+			select {
+			case <-env.entered:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the teardown never started")
+			}
+			tc.wantOutcome(t, r, job)
+			if n := w.wakes.Load(); n != 1 {
+				t.Errorf("%d wakes while the teardown is blocked, want 1", n)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("Run returned (%v) while the teardown was blocked: the worker is not held", err)
+			default:
+			}
+			unblock()
+			select {
+			case rerr := <-done:
+				t.Logf("Run = %v", rerr)
+			case <-time.After(30 * time.Second):
+				t.Fatal("Run did not return after the teardown was released")
+			}
+			if n := env.calls.Load(); n != 1 {
+				t.Errorf("%d teardowns, want 1", n)
+			}
+		})
+	}
+}
+
+func TestRunnerDriver_StalledCandidateEveryRoundHitsRepairCap(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r, rn, started := stalledRig(t, stubEnvironments{}, nil)
+	r.startedRun()
+	stall := func() {
+		t.Helper()
+		jobs := r.disp.all()
+		started.Store(false)
+		err := rn.Run(t.Context(), jobs[len(jobs)-1])
+		wantStalled(t, started)
+		if err != nil {
+			t.Fatalf("Run = %v", err)
+		}
+		r.mustReread()
+	}
+	repairMerge := func(pr int, sha string) {
+		t.Helper()
+		r.cands.cand = layeredCandidate(t, r, layeredTrees(t), sha)
+		r.repairMerge(pr, sha)
+		r.mustReread()
+		r.wantState("running")
+	}
+	stall()
+	r.wantState("repairing")
+	repairMerge(103, sha4)
+	stall()
+	r.wantState("repairing")
+	if len(r.pager.all()) != 0 {
+		t.Fatal("paged before the limit")
+	}
+	repairMerge(104, strings.Repeat("9", 40))
+	stall()
+	v := r.wantState("blocked")
+	if v.WaitReason != "repair-cap" || v.Repairs != 2 {
+		t.Fatalf("row = %+v", v)
+	}
+	pages := r.pager.all()
+	if len(pages) != 1 || pages[0].Reason != acceptance.ReasonRepairCap {
+		t.Fatalf("pages = %+v, want one repair-cap page", pages)
 	}
 }

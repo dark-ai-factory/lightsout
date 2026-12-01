@@ -144,12 +144,17 @@ defence in depth**: the job is compared again with `Reader.Pins()` and `Reader.S
 reader was selected by it). Any difference is `ErrJobMismatch`, with the static log message `acceptance_job_mismatch` and
 no attribute taken from the job; the driver is not called and nothing is recorded or woken. The `DriverInput.Job` is built
 from the pins, plus the attempt and assignment of the job (which `OpenPinned` authenticated) and its switch key; (4) **the deadline**: the driver's context ends
-at `Reader.ReportBy()` minus `RecordMargin` (default 30 seconds) on the runner's clock. With no time left the driver is not
+at `Reader.ReportBy()` minus `RecordMargin` (default 30 seconds) on the runner's clock, with cause `ErrReportDeadline`
+(`context.Cause`), and `DriverInput.Deadline` carries that time. With no time left the driver is not
 called (`ErrDriverUnavailable`); (5) the `Driver`, called through a function that recovers a panic and discards its value
-(it may hold private text): a panic is `ErrDriverUnavailable`; (6) **the halt or cancel check after the driver**: if the
+(it may hold private text): a panic is `ErrDriverUnavailable`. The driver may also return a `Cleanup`, which the runner
+calls exactly once, last, after the outcome was recorded or the attempt released and the scheduler woken, on a context
+detached from the job's and with a contained panic (`acceptance_driver_cleanup_panicked`). So teardown no longer voids a
+report or delays a release (WI-24cf); (6) **the halt or cancel check after the driver**: if the
 runner's context ended (a fence or a shutdown), or the installation is halted, or the halt state cannot be read, the run
-returns `ErrHalted` (joined with the read error when there is one) and records nothing; (7) a deadline overrun or an
-`ErrDriverUnavailable` is `ErrDriverUnavailable`, and an `ErrJobMismatch` from the driver is `ErrJobMismatch` (log `acceptance_job_mismatch`) and an `ErrBadReport` from the
+returns `ErrHalted` (joined with the read error when there is one) and records nothing; (7) a driver error returned after the deadline, or an
+`ErrDriverUnavailable`, is `ErrDriverUnavailable` unless it is an `ErrJobMismatch` or an `ErrBadReport`, which are checked first and keep their own result (a nil-error report is the candidate's verdict and is recorded even past
+the driver's deadline; the holdout store refuses it as `late` past `ReportBy`), and an `ErrJobMismatch` from the driver is `ErrJobMismatch` (log `acceptance_job_mismatch`) and an `ErrBadReport` from the
 driver (a scenario outside its layer) is `ErrBadReport` (log `acceptance_bad_report`), all recording nothing; (8) any other driver error records every bound scenario as `unexpected-error` and returns `ErrDriver`
 with the static log message `acceptance_driver_failed` (that path is for drivers that cannot classify a failure; the
 production driver always classifies); (9) otherwise the report is checked against the bindings (an unknown or duplicate
@@ -160,12 +165,25 @@ even a failed one**: the scheduler reads the outcome from the holdout store (P6)
 conflict) after a transient failure is `ErrOutcomeUncertain`, not a denial: the earlier attempt may have committed. A
 refusal on the first attempt is returned as it is. A failed record and a failed wake are joined.
 
+**Driver attribution of the report deadline (WI-24cf, PIP-15, P6).** The production driver attributes a report deadline by
+phase and cause. Only a deadline whose cause is `ErrReportDeadline` can be the candidate's, and only after the environment
+is up and with at least `MinTestBudget` (default 2 minutes) of test time left when the layers started. Then the interrupted
+layer's unreported scenarios are `timeout` and later layers are left out of the report, which the runner records as
+`not-run`. Before that (the deadline passed while provisioning, or with less than `MinTestBudget` left), or with any other
+cause (a fence, a shutdown, a foreign deadline), the attempt is unavailable and records nothing. A report outside its
+layer is `ErrBadReport` even after the deadline. A complete report whose last-returning layer has no error and no `timeout`,
+`candidate-unavailable` or `unexpected-error` symptom is returned whatever the budget; an executor's partial reports returned with an error after
+the deadline are kept and checked against their layer; `ErrCandidateDown` after the deadline is treated the same way:
+its reports are kept and checked, and the layer is interrupted; any other too-soon deadline is unavailable. A stalled candidate is thus a repair charged to the coder, bounded by the
+repair cap, and not a page. WI-24eba's stalled-candidate rule is met for the production driver by
+`TestRunnerDriver_StalledCandidate*`.
+
 **The record-nothing contract.** An attempt that will record nothing is released, so it ends at once and does not hold
 the run, a successor approval or the time to page (WI-24ca). A pre-Open refusal (a job whose pins differ from the grant)
 is refused by the store, which releases the unopened attempt with cause `pins`; the runner releases nothing and wakes
 nothing for an Open denial, and the scheduler sees the release at its next look (at most `PollEvery`). Once the attempt is
 opened, the runner releases it, and wakes the scheduler, for: an unavailable driver, a job mismatch (the post-Open check or
-the driver's switch-key check), a bad report, a panic, a deadline overrun, no time left for the driver, and an `OpenPinned`
+the driver's switch-key check), a bad report, a panic, a driver error after the deadline, no time left for the driver, and an `OpenPinned`
 error that is not a denial (the open may have committed) as `fenced` if the job's context has ended (a fence or
 shutdown) and as `unavailable` otherwise; and for a halt, fence or cancellation observed
 by the post-driver check (6), or a record that the store refused as halted, as `fenced`. A release is made on a context
@@ -436,11 +454,12 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
 - **WI-24ca residuals.** (1) A crash outside a halt charges its attempt at `ReportBy`. (2) The runner declares `fenced`
   for any cancellation and for its own halt reads, bounded by `MaxFencedAttempts`. (3) An unopened attempt costs one
   audited `RunResult` per `PollEvery`. (4) `unusable`, `stale`, `pending`, `intent-unavailable` and `session` Open
-  denials are retried each poll until the grant expires. (5) A candidate that hangs to the driver deadline is classed
-  `unavailable` (WI-24cf, #285). (6) Up to `MaxAttempts` + `MaxFencedAttempts` retry receipts can be posted per run.
+  denials are retried each poll until the grant expires. (5) Resolved by WI-24cf: a candidate that hangs to the driver
+  deadline is charged `timeout`. (6) Up to `MaxAttempts` + `MaxFencedAttempts` retry receipts can be posted per run.
   (7) Production `RunnerCredentials` must mint a session per assignment (WI-24b).
 - **WI-24cb:** the `Environments`, `Executors`, `Artifacts` and `Verifier` adapters do not exist yet; they need WI-28a,
-  WI-30 and WI-25b. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
+  WI-30 and WI-25b. Environment resources must be unique per (RunID, Attempt), because one attempt's teardown can overlap
+  the next attempt's provision on another worker, and executors must return within a few seconds of ctx ending, and a scenario cut short because ctx ended must be left unreported, or reported as `timeout` or `candidate-unavailable`, never as `behavior-mismatch` or a pass. The adapter's readiness bound must leave at least `Deps.MinTestBudget` before `DriverInput.Deadline`; if it does not, a slow-to-ready candidate is classed unavailable, not charged. The `Environment` receives a public `Spec` only, but executors send private case inputs to the
   candidate at `Endpoint()`, so an adapter must keep these invariants (acceptance criteria): the environment has no
   network egress (SEC-1); candidate stdout, logs and artifacts never reach a coder-, PR- or issue-visible surface
   (AGT-2, PIP-15); `Endpoint()` is an address the adapter assigns inside the sandbox network, never one the candidate
@@ -455,7 +474,13 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   scheduler's first pass, because a pre-Run `Admit` returns `ErrBusy`/`ErrClosed`, which counts as a non-halt refusal;
   (4) a hung adapter keeps its worker until restart, and the pool's shutdown waits on it (the runner does not abandon
   drivers, by design).
-- **WI-24cf:** `teardown-voids-report`: a failing `Teardown` can void an otherwise good report.
+- **WI-24cf (done):** `teardown-voids-report` and `slow-candidate-misattributed` (#285). Residuals: (1) an
+  executor-infrastructure stall after the environment is up, with at least `MinTestBudget` spent, is charged `timeout`,
+  bounded by the repair cap and page (#277); (2) a suite whose per-scenario bounds sum past the budget fails the same tail
+  every round (sizing check, #288); (3) an executor or Cleanup that ignores ctx holds the worker (WI-24ce residual 4);
+  (4) the wake lands while the worker still tears down, so a retry's Admit can return `ErrBusy` once, which the backoff
+  and `AdmissionWait` absorb; (5) a non-production driver that returns an empty nil-error report after the deadline
+  records `not-run`. The `AdmissionWait` sizing (`MaxRunDuration` + `TeardownTimeout` + `RecordMargin`) stays correct.
 - **WI-24cg:** `picker-scheduler-integration`: the Picker is not tested through the scheduler.
 - **WI-24ch:** `driver-error-logged-thrice`: a driver error is logged at three layers.
 - **WI-24ci:** `recordmargin-vs-maxrunduration`: `RecordMargin` is not checked against `MaxRunDuration`.

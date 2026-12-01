@@ -280,8 +280,9 @@ func blockingDriver(entered chan<- struct{}) acceptance.Driver {
 
 type driverFunc func(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error)
 
-func (f driverFunc) Run(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error) {
-	return f(ctx, in, rd)
+func (f driverFunc) Run(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, acceptance.Cleanup, error) {
+	rep, err := f(ctx, in, rd)
+	return rep, nil, err
 }
 
 // recordingRunner forwards to a runner and keeps what it returned.

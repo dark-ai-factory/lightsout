@@ -384,7 +384,12 @@ type fakeDriver struct {
 	saw   []acceptance.DriverInput
 }
 
-func (f *fakeDriver) Run(_ context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error) {
+func (f *fakeDriver) Run(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, acceptance.Cleanup, error) {
+	rep, err := f.run(ctx, in, rd)
+	return rep, nil, err
+}
+
+func (f *fakeDriver) run(_ context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++

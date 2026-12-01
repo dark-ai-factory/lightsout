@@ -173,13 +173,25 @@ type RunnerStore interface {
 //
 // The error contract: a report's per-scenario symptoms are the candidate's failures. [ErrDriverUnavailable],
 // [ErrJobMismatch], [ErrBadReport] (a report the driver itself found malformed, such as a scenario outside its
-// layer), a panic, a deadline overrun, a halt and a cancellation all record nothing, and the runner releases the
+// layer), a panic, an error returned after the deadline, a halt and a cancellation all record nothing, and the runner releases the
 // attempt so the scheduler need not wait for its deadline. Any other error
 // records every scenario as "unexpected-error"; that path exists for drivers that cannot classify a failure, and the
 // production driver always classifies.
+//
+// The ctx ends with cause [ErrReportDeadline] at in.Deadline. A nil-error report is the candidate's verdict and is
+// recorded even after the driver's deadline; the holdout store refuses it as "late" past ReportBy. A driver error
+// after the deadline records nothing (unavailable), unless it is [ErrBadReport] or [ErrJobMismatch], which keep their
+// own result and also record nothing.
+//
+// A non-nil [Cleanup] may come with any error. The runner calls it exactly once, after the outcome was recorded or the
+// attempt released and the scheduler woken, on a context detached from the job's. Cleanup must honor ctx and bound
+// itself: one that does not holds a pool worker until restart (WI-24ce). A driver may return a nil Cleanup.
 type Driver interface {
-	Run(ctx context.Context, in DriverInput, rd *holdout.Reader) (Report, error)
+	Run(ctx context.Context, in DriverInput, rd *holdout.Reader) (Report, Cleanup, error)
 }
+
+// Cleanup frees what a driver held for an attempt, such as its environment. See [Driver].
+type Cleanup func(ctx context.Context)
 
 // Waker wakes the scheduler after an outcome was recorded.
 type Waker interface {

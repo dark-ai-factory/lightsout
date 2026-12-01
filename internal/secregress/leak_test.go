@@ -187,7 +187,12 @@ type driver struct {
 	steps []driverStep
 }
 
-func (d *driver) Run(_ context.Context, _ acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error) {
+func (d *driver) Run(ctx context.Context, in acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, acceptance.Cleanup, error) {
+	rep, err := d.run(ctx, in, rd)
+	return rep, nil, err
+}
+
+func (d *driver) run(_ context.Context, _ acceptance.DriverInput, rd *holdout.Reader) (acceptance.Report, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(rd.Paths()) == 0 {

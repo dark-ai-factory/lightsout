@@ -85,7 +85,8 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 // is returned as it is. So is a job whose pinned fields differ from the grant: the holdout store refuses it before the
 // attempt is opened. [ErrJobMismatch] now comes from the post-Open defence-in-depth check or from the driver's
 // switch-key binding. A malformed report, from the driver or found by the runner, is [ErrBadReport].
-// An attempt the driver could not run (infrastructure, a panic, the deadline) is [ErrDriverUnavailable], and one cut
+// An attempt the driver could not run (infrastructure, a panic, an error after the deadline other than [ErrBadReport] or
+// [ErrJobMismatch], which keep their own result) is [ErrDriverUnavailable], and one cut
 // short by a halt, a fence or a shutdown is [ErrHalted]. All of these record nothing. Once the attempt is open, the
 // runner releases it (cause unavailable, or fenced for a halt, a fence or a shutdown) and wakes the scheduler, so the
 // attempt stops holding the run and the scheduler decides at once; a release that fails is logged and the attempt
@@ -96,6 +97,11 @@ func NewRunner(d RunnerDeps) (*Runner, error) {
 // [holdout.ErrHalted]: nothing was recorded, the store has released the attempt fenced, and the scheduler is woken (SEC-6).
 // A halt the store observes at Open is [ErrHalted] joined with [holdout.ErrHalted] as well: nothing is opened, released or
 // woken, and the scheduler re-dispatches the unopened attempt after the resume (SEC-6).
+//
+// The driver's context ends with cause [ErrReportDeadline] at DriverInput.Deadline. A nil-error report is recorded even
+// after that (the store refuses it as late past ReportBy); an error after it is [ErrDriverUnavailable], except [ErrJobMismatch]
+// and [ErrBadReport], which keep their own result. The driver's
+// [Cleanup] runs once, last, after the record or release and the wake, on every path.
 func (r *Runner) Run(ctx context.Context, job Job) error {
 	halted, err := r.d.Halt.HaltedNow(ctx)
 	if err != nil {
@@ -153,9 +159,12 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return ErrDriverUnavailable
 	}
-	dctx, cancel := context.WithTimeout(ctx, remaining)
+	in.Deadline = rd.ReportBy().Add(-r.d.RecordMargin)
+	dctx, cancel := context.WithTimeoutCause(ctx, remaining, ErrReportDeadline)
 	defer cancel()
-	report, derr := runDriver(dctx, r.d.Driver, in, rd)
+	report, cleanup, derr := runDriver(dctx, r.d.Driver, in, rd)
+	// Cleanup runs last, after the record or release and the wake, so teardown cannot void a report or delay a release.
+	defer r.cleanup(ctx, cleanup)
 	// A fence or shutdown (the parent context) or a halt means the run was cut short: record nothing (SEC-6).
 	if ctx.Err() != nil {
 		r.d.Logger.ErrorContext(ctx, "acceptance_run_halted")
@@ -171,11 +180,6 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		}
 		return ErrHalted
 	}
-	if dctx.Err() != nil || errors.Is(derr, ErrDriverUnavailable) {
-		r.d.Logger.ErrorContext(ctx, "acceptance_driver_unavailable")
-		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
-		return ErrDriverUnavailable
-	}
 	if errors.Is(derr, ErrJobMismatch) {
 		r.d.Logger.ErrorContext(ctx, "acceptance_job_mismatch")
 		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
@@ -187,6 +191,11 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 		r.d.Logger.ErrorContext(ctx, "acceptance_bad_report")
 		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
 		return ErrBadReport
+	}
+	if errors.Is(derr, ErrDriverUnavailable) || (derr != nil && dctx.Err() != nil) {
+		r.d.Logger.ErrorContext(ctx, "acceptance_driver_unavailable")
+		r.release(ctx, cred, job, holdout.ReleaseUnavailable)
+		return ErrDriverUnavailable
 	}
 	if derr != nil {
 		// Static message only: the error text may hold private content (SEC-11).
@@ -225,13 +234,27 @@ func (r *Runner) Run(ctx context.Context, job Job) error {
 
 // runDriver calls the driver and turns a panic into [ErrDriverUnavailable]. The panic value is discarded: it may hold
 // private text (SEC-11).
-func runDriver(ctx context.Context, d Driver, in DriverInput, rd *holdout.Reader) (rep Report, err error) {
+func runDriver(ctx context.Context, d Driver, in DriverInput, rd *holdout.Reader) (rep Report, c Cleanup, err error) {
 	defer func() {
 		if recover() != nil {
-			rep, err = Report{}, fmt.Errorf("driver panicked: %w", ErrDriverUnavailable)
+			rep, c, err = Report{}, nil, fmt.Errorf("driver panicked: %w", ErrDriverUnavailable)
 		}
 	}()
 	return d.Run(ctx, in, rd)
+}
+
+// cleanup calls the driver's Cleanup on a context detached from the job's, which a fence or a shutdown may have
+// cancelled. A panic is contained and its value discarded: it may hold private text (SEC-11).
+func (r *Runner) cleanup(ctx context.Context, c Cleanup) {
+	if c == nil {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			r.d.Logger.ErrorContext(ctx, "acceptance_driver_cleanup_panicked")
+		}
+	}()
+	c(context.WithoutCancel(ctx))
 }
 
 // release ends an opened attempt the runner will record nothing for, then wakes the scheduler so it need not wait for the

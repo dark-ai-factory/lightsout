@@ -5,6 +5,7 @@ package acceptance
 
 import (
 	"errors"
+	"time"
 
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
@@ -29,6 +30,9 @@ var (
 	// ErrDriverUnavailable says the driver could not run the attempt (infrastructure, panic or deadline); nothing was
 	// recorded and the attempt is released.
 	ErrDriverUnavailable = errors.New("acceptance: the driver could not run the attempt (infrastructure, panic or deadline); nothing was recorded, the attempt is released")
+	// ErrReportDeadline is the cause (see [context.Cause]) the [Runner] sets on the driver context's deadline, so a driver
+	// can tell its report deadline from a fence, a shutdown or another deadline.
+	ErrReportDeadline = errors.New("acceptance: the attempt's report deadline passed")
 	// ErrNotAdmitted says the dispatcher cannot start a run now; no grant was issued.
 	ErrNotAdmitted = errors.New("acceptance: the dispatcher cannot start a run now; no grant was issued")
 	// ErrCorrupt says an acceptance row disagrees with its own inputs.
@@ -53,6 +57,8 @@ type Job struct {
 type DriverInput struct {
 	Job      Job
 	Bindings []holdout.Binding
+	// Deadline is when the driver's ctx ends (the report deadline less the record margin), on the runner's clock.
+	Deadline time.Time
 }
 
 // Report is a driver's per-scenario result. There is deliberately no free-text field.
