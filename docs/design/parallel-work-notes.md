@@ -1013,3 +1013,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A fake records; it doesn't decide (P6).** A hand-written fake for an outbound port (pager, notifier, forge) records every call as made. Dedup, idempotency and rate rules belong to the code under test, and the factory's test review flags a fake that reimplements them, because then removing the real rule breaks no test.
 - **Repeated runs belong to the gate, not to whoever happens to triage (NFR-5, notes 33, 34).** The verify step runs each changed package several times with `-shuffle=on`, checks failures against a per-test flake baseline on main, and files a pre-existing flake against the package rather than the item that hit it.
+
+## 79. A fix's regression got a new key, and the last round's fixes became nits
+
+**What happened.** WI-24cf (34727ee) records a stalled candidate as a timeout and tears down after the record (PIP-15, P6) and closed after 4 review rounds with no new follow-ups, two medium findings added to WI-24eba (#277) and WI-24ci (#288), two wiring items on WI-24cb (#281) and four nits on #285.
+- **The regression was filed under a new key.** The round-2 fix for `complete-report-voided-at-deadline` added an `allReported` shortcut that let a report cut by the deadline bypass the chargeable-budget check. All four reviewers found it in round 3, and two confirmed it with probes. The orchestrator closed the old key because its original defect was fixed and tracked the regression as `allreported-bypasses-chargeable`. The key history no longer shows that one fix caused the next finding, which is the pattern note 76 asks the factory to catch.
+- **Each round's fix opened the next round's findings.** Round 3 found a double read of the deadline and dropped `ErrCandidateDown` reports; the round-3 fix added the `unexpected-error` taint, and round 4 found that the Executor contract and the code disagree about that symptom, plus a stale comment and a misdescribed edge case. All were low and cheap, and all were marked `fix`.
+- **The cap turned fix items into nits.** Round 4 was the last round, so its three `fix` items were never applied. They were recorded as untracked nits on #285, including a one-line comment correction three reviewers reported.
+- **Decided alone again.** No reviewers disagreed, and Codex and Gemini were out (notes 45–78), so no outside opinion was taken on a diff that reorders runner gate checks and changes how untrusted executor reports are charged.
+
+**Product implication.**
+- **A finding introduced by a fix carries its parent's key (AGT-5, note 76).** The review step links a new finding to the fix that caused it, so a chain of fix-induced findings counts as one recurring finding and triggers the design-ruling stop, instead of reading as fresh, unrelated keys.
+- **The cap leaves room to apply cheap fixes.** When the last review round confirms only low, doc- or comment-sized `fix` items, the factory applies them and runs the verify gate without another review round, rather than downgrading them to untracked nits. Anything that changes behavior still goes to a follow-up.
