@@ -46,6 +46,11 @@ type world struct {
 	rawHarness string
 	rawPool    string
 
+	// Optional hooks that reshape what the fake serves, applied under the lock: a duplicate or another agent.
+	harnesses func([]Harness) []Harness
+	pools     func([]WorkerPool) []WorkerPool
+	agentRef  *ResourceReference
+
 	// resourceVersions the fake serves, as kagent does under metadata.resourceVersion. Bump one whenever an object changes.
 	agentRV, harnessRV, poolRV int
 }
@@ -156,6 +161,9 @@ func (f *fakeAPI) GetAgent(_ context.Context, ref ResourceReference) (Agent, err
 			"spec":     map[string]any{"harnessRef": map[string]any{"name": f.w.harness}},
 		}))
 	}
+	if f.w.agentRef != nil {
+		ref = *f.w.agentRef
+	}
 	a := Agent{Ref: ref, Resource: StructuredObject{APIVersion: "kagent.dev/v1alpha3", Kind: "Agent", Value: []byte(val)}}
 	if f.afterGet != nil {
 		defer f.afterGet(f.getAgents, &f.w)
@@ -173,10 +181,14 @@ func (f *fakeAPI) ListHarnesses(_ context.Context, namespace string) ([]Harness,
 			"spec":     map[string]any{"substrate": map[string]any{"workerPoolRef": map[string]any{"name": f.w.pool}}},
 		}))
 	}
-	return []Harness{
+	served := []Harness{
 		{Ref: ResourceReference{Namespace: namespace, Name: "unrelated"}, WorkloadImage: "x", Resource: StructuredObject{Value: []byte(`{}`)}},
 		{Ref: ResourceReference{Namespace: namespace, Name: f.w.harness}, Runtime: "claude", WorkloadImage: f.w.image, Resource: StructuredObject{Value: []byte(val)}},
-	}, nil
+	}
+	if f.w.harnesses != nil {
+		return f.w.harnesses(served), nil
+	}
+	return served, nil
 }
 
 func (f *fakeAPI) ListWorkerPools(_ context.Context, namespace string) ([]WorkerPool, error) {
@@ -193,10 +205,14 @@ func (f *fakeAPI) ListWorkerPools(_ context.Context, namespace string) ([]Worker
 			"spec":     map[string]any{"sandboxClasses": classes},
 		}))
 	}
-	return []WorkerPool{
+	served := []WorkerPool{
 		{Ref: ResourceReference{Namespace: namespace, Name: "other-pool"}, Resource: StructuredObject{Value: []byte(`{"metadata":{"resourceVersion":"1"},"spec":{"sandboxClasses":[{"name":"runc"}]}}`)}},
 		{Ref: ResourceReference{Namespace: namespace, Name: f.w.pool}, Resource: StructuredObject{Value: []byte(val)}},
-	}, nil
+	}
+	if f.w.pools != nil {
+		return f.w.pools(served), nil
+	}
+	return served, nil
 }
 
 func (f *fakeAPI) StreamEvents(_ context.Context, sessionID string) (WireStream, error) {
@@ -965,5 +981,226 @@ func TestAdapter_NilHarnessRefused(t *testing.T) { // SEC-9
 	}
 	if len(f.order()) != 0 {
 		t.Errorf("the API was called: %v", f.order())
+	}
+}
+
+// duplicateHarness is a second Harness under the served name, with another image and a valid resource.
+func duplicateHarness() Harness {
+	return Harness{
+		Ref:           ResourceReference{Namespace: testNS, Name: "coder-harness"},
+		Runtime:       "claude",
+		WorkloadImage: "registry.internal/agent@sha256:" + strings.Repeat("3", 64),
+		Resource: StructuredObject{Value: []byte(
+			`{"metadata":{"resourceVersion":"1"},"spec":{"substrate":{"workerPoolRef":{"name":"pool-a"}}}}`)},
+	}
+}
+
+// duplicatePool is a second WorkerPool under the served name, with a runc class.
+func duplicatePool() WorkerPool {
+	return WorkerPool{
+		Ref:      ResourceReference{Namespace: testNS, Name: "pool-a"},
+		Resource: StructuredObject{Value: []byte(`{"metadata":{"resourceVersion":"1"},"spec":{"sandboxClasses":[{"name":"runc"}]}}`)},
+	}
+}
+
+func lastHarness(hs []Harness) Harness    { return hs[len(hs)-1] }
+func lastPool(ps []WorkerPool) WorkerPool { return ps[len(ps)-1] }
+
+func TestAdapter_RefusesDuplicateResources(t *testing.T) { // RUN-2, RUN-6, SEC-11
+	t.Parallel()
+	tests := map[string]func(w *world){
+		"harness duplicate first": func(w *world) {
+			w.harnesses = func(hs []Harness) []Harness { return append([]Harness{duplicateHarness()}, hs...) }
+		},
+		"harness duplicate last": func(w *world) {
+			w.harnesses = func(hs []Harness) []Harness { return append(hs, duplicateHarness()) }
+		},
+		"harness identical duplicate": func(w *world) {
+			w.harnesses = func(hs []Harness) []Harness { return append(hs, lastHarness(hs)) }
+		},
+		"pool duplicate first": func(w *world) {
+			w.pools = func(ps []WorkerPool) []WorkerPool { return append([]WorkerPool{duplicatePool()}, ps...) }
+		},
+		"pool duplicate last": func(w *world) {
+			w.pools = func(ps []WorkerPool) []WorkerPool { return append(ps, duplicatePool()) }
+		},
+		"pool identical duplicate": func(w *world) {
+			w.pools = func(ps []WorkerPool) []WorkerPool { return append(ps, lastPool(ps)) }
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			mutate(&f.w)
+			_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+			if err == nil || !strings.Contains(err.Error(), "found 2, want 1") {
+				t.Fatalf("Start = %v, want a found 2, want 1 refusal", err)
+			}
+			if errors.Is(err, runtime.ErrImageMismatch) || errors.Is(err, runtime.ErrNotSandboxed) {
+				t.Errorf("Start = %v: refused through another check, not the duplicate", err)
+			}
+			if f.numCreates() != 0 {
+				t.Error("a session was created")
+			}
+			for _, c := range f.order() {
+				if c == "StageHarness" || c == "CreateSession" {
+					t.Errorf("calls = %v, want neither StageHarness nor CreateSession", f.order())
+				}
+			}
+		})
+	}
+
+	t.Run("duplicate appears at re-inspection", func(t *testing.T) {
+		t.Parallel()
+		f := newFake()
+		f.afterGet = func(n int, w *world) {
+			if n == 2 { // the re-inspection
+				w.harnesses = func(hs []Harness) []Harness { return append(hs, duplicateHarness()) }
+			}
+		}
+		_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+		if err == nil || !strings.Contains(err.Error(), "found 2, want 1") {
+			t.Fatalf("Start = %v, want a found 2, want 1 refusal", err)
+		}
+		if f.numCreates() != 1 {
+			t.Errorf("creates = %d, want 1", f.numCreates())
+		}
+		want := []DeleteSessionRequest{{SessionID: "sess-1", Force: true}}
+		if diff := cmp.Diff(want, f.deleted()); diff != "" {
+			t.Errorf("deletes (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestAdapter_RefusesForeignAgent(t *testing.T) { // RUN-6, SEC-11
+	t.Parallel()
+	tests := map[string]ResourceReference{
+		"other name":      {Namespace: testNS, Name: "reviewer"},
+		"other namespace": {Namespace: "other-ns", Name: "coder"},
+	}
+	for name, other := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			f.w.agentRef = &other
+			_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+			if err == nil || !strings.Contains(err.Error(), "kagent returned agent") {
+				t.Fatalf("Start = %v, want a refusal of the foreign agent", err)
+			}
+			if f.numCreates() != 0 {
+				t.Error("a session was created")
+			}
+			for _, c := range f.order() {
+				if c == "StageHarness" || c == "CreateSession" {
+					t.Errorf("calls = %v, want neither StageHarness nor CreateSession", f.order())
+				}
+			}
+		})
+	}
+
+	t.Run("foreign agent at re-inspection", func(t *testing.T) {
+		t.Parallel()
+		f := newFake()
+		f.afterGet = func(n int, w *world) {
+			if n == 1 { // the next GetAgent is the re-inspection
+				w.agentRef = &ResourceReference{Namespace: testNS, Name: "reviewer"}
+			}
+		}
+		_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+		if err == nil {
+			t.Fatal("Start succeeded")
+		}
+		if !strings.Contains(err.Error(), "kagent returned agent") {
+			t.Errorf("Start = %v, want a foreign agent refusal", err)
+		}
+		if errors.Is(err, ErrConfigChanged) {
+			t.Errorf("Start = %v: refused as a config change, not as a foreign agent", err)
+		}
+		if f.numCreates() != 1 {
+			t.Errorf("creates = %d, want 1", f.numCreates())
+		}
+		want := []DeleteSessionRequest{{SessionID: "sess-1", Force: true}}
+		if diff := cmp.Diff(want, f.deleted()); diff != "" {
+			t.Errorf("deletes (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// dropHarness and dropPool remove the served resource, so the lookup finds zero.
+func dropHarness(hs []Harness) []Harness {
+	var out []Harness
+	for _, h := range hs {
+		if h.Ref.Name != "coder-harness" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func dropPool(ps []WorkerPool) []WorkerPool {
+	var out []WorkerPool
+	for _, p := range ps {
+		if p.Ref.Name != "pool-a" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func TestAdapter_RefusesZeroMatchResources(t *testing.T) { // RUN-2, RUN-6, SEC-11
+	t.Parallel()
+	tests := map[string]func(w *world){
+		"harness zero match": func(w *world) { w.harnesses = dropHarness },
+		"pool zero match":    func(w *world) { w.pools = dropPool },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			mutate(&f.w)
+			_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+			if err == nil || !strings.Contains(err.Error(), "found 0, want 1") {
+				t.Fatalf("Start = %v, want a found 0, want 1 refusal", err)
+			}
+			if f.numCreates() != 0 {
+				t.Error("a session was created")
+			}
+			for _, c := range f.order() {
+				if c == "StageHarness" || c == "CreateSession" {
+					t.Errorf("calls = %v, want neither StageHarness nor CreateSession", f.order())
+				}
+			}
+		})
+	}
+}
+
+func TestAdapter_RefusesZeroMatchAtReinspection(t *testing.T) { // RUN-2, RUN-6, SEC-11
+	t.Parallel()
+	tests := map[string]func(w *world){
+		"zero match at re-inspection":      func(w *world) { w.harnesses = dropHarness },
+		"pool zero match at re-inspection": func(w *world) { w.pools = dropPool },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			f.afterGet = func(n int, w *world) {
+				if n == 2 { // the re-inspection
+					mutate(w)
+				}
+			}
+			_, err := newAdapter(t, f).Start(t.Context(), coderSpec(t))
+			if err == nil || !strings.Contains(err.Error(), "found 0, want 1") {
+				t.Fatalf("Start = %v, want a found 0, want 1 refusal", err)
+			}
+			if f.numCreates() != 1 {
+				t.Errorf("creates = %d, want 1", f.numCreates())
+			}
+			want := []DeleteSessionRequest{{SessionID: "sess-1", Force: true}}
+			if diff := cmp.Diff(want, f.deleted()); diff != "" {
+				t.Errorf("deletes (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

@@ -254,13 +254,41 @@ func TestSession_AuditFailureStopsSession(t *testing.T) { // AGT-6
 	}
 }
 
-func TestSession_StopTimesOut(t *testing.T) {
+func TestSession_StopTimesOut(t *testing.T) { // RUN-2
 	t.Parallel()
+	// remaining is the time left on the stop context when the hook starts, in nanoseconds. The default fallback
+	// is 5s, so a value of at most 1s proves the configured 1ms DetachTimeout set the deadline. It can be negative when
+	// scheduling delays the hook past the deadline, so only the upper bound is checked. A missing deadline stores 1h.
+	var remaining atomic.Int64
 	rt := &fake.Runtime{StopHook: func(ctx context.Context) error {
+		if dl, ok := ctx.Deadline(); ok {
+			remaining.Store(int64(time.Until(dl)))
+		} else {
+			remaining.Store(int64(time.Hour))
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	}}
-	e := newEnv(t, envOpts{rt: rt, detach: time.Millisecond})
+	// DetachTimeout bounds both the hanging stop and the session-stopped append that follows it. On a slow
+	// scheduler the append can miss its own 1ms deadline, which made this test flaky. The wrapper decouples
+	// them: the append always arrives after its deadline has passed (the worst case, made deterministic
+	// without a sleep) and is then written with an uncancelled context.
+	var stoppedWithDeadline, stoppedWithoutDeadline atomic.Bool
+	wrap := func(next runtime.Auditor) runtime.Auditor {
+		return auditorFunc(func(ctx context.Context, r audit.Record) (audit.Entry, error) {
+			if r.Target != "session-stopped" {
+				return next.Append(ctx, r)
+			}
+			if _, has := ctx.Deadline(); has {
+				stoppedWithDeadline.Store(true)
+				<-ctx.Done()
+			} else {
+				stoppedWithoutDeadline.Store(true)
+			}
+			return next.Append(context.WithoutCancel(ctx), r)
+		})
+	}
+	e := newEnv(t, envOpts{rt: rt, detach: time.Millisecond, wrap: wrap})
 	s := e.startCoder(t)
 	emit(t, rt, s.ID(), runtime.Event{Kind: "bogus", Target: "t", Outcome: "ok"})
 	done := make(chan error, 1)
@@ -274,8 +302,15 @@ func TestSession_StopTimesOut(t *testing.T) {
 		t.Fatal("Pump hangs on a runtime that does not stop")
 	}
 	stopped := byTarget(e.entries(t), "session-stopped")
-	if len(stopped) != 1 || stopped[0].Outcome != "error" {
+	if len(stopped) != 1 || stopped[0].Outcome != "error" || stopped[0].Attrs["reason"] != "malformed-event" {
 		t.Errorf("stopped = %v", stopped)
+	}
+	if got := time.Duration(remaining.Load()); got > time.Second {
+		t.Errorf("stop deadline had %v left at the hook, want at most 1s (DetachTimeout, not the 5s fallback)", got)
+	}
+	if !stoppedWithDeadline.Load() || stoppedWithoutDeadline.Load() {
+		t.Errorf("session-stopped append had a deadline = %v, had none = %v; want bounded by DetachTimeout",
+			stoppedWithDeadline.Load(), stoppedWithoutDeadline.Load())
 	}
 }
 

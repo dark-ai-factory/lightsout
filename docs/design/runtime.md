@@ -17,6 +17,14 @@ Two checks hold the line. depguard rejects a kagent import outside the adapter (
 and `TestKagentBoundaryCheck_FlagsViolations` plants both kinds of violation in a `MapFS` so the check cannot rot into
 a no-op.
 
+The in-memory fakes (`internal/runtime/fake`, `internal/forge/fake`) are test-only. The runtime fake's zero value
+reports gVisor and echoes the admitted image, so production must never link it. The forge fake fabricates forge
+state, reviews and checks, so production must never link that either. `TestFakesOnlyInTests` fails on any non-test file
+that imports a package with a `fake` path segment, repo-wide (`cmd/` and helper packages included). Only tests and
+other fakes may import a fake, so no production import chain reaches one. The check also covers main packages, even
+under a `fake` directory, and nested modules such as `testbeds`, which import this module's internal packages and
+build binaries. `TestFakeBoundaryCheck_FlagsViolations` keeps the check honest.
+
 ## The wire fixture
 
 A hand-written mirror can drift from the real API. `kagent/testdata/kagent-v1-fields.golden` lists every
@@ -131,6 +139,10 @@ cancelled context, then the stream or audit failure. `Pump` is single-use: a sec
 without opening a stream or stopping anything, so it cannot replay events into the log. The end of the stream
 (`io.EOF`) also stops the session, with reason `stream-ended`; `Stop` is idempotent, so a session the caller already
 stopped adds no runtime stop and no entry.
+
+The adapter's inspection refuses a Harness or WorkerPool name that lists more or fewer than one match, and an Agent
+whose returned ref differs from the requested one. It does so both before `CreateSession` and at re-inspection (which
+deletes the session), and tests pin both.
 
 That is all the code guarantees. Known gaps, with their owners:
 

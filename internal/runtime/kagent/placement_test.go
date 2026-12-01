@@ -5,6 +5,7 @@ package kagent
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -76,6 +77,79 @@ func TestAdapter_Placement_CrossNamespaceRefused(t *testing.T) { // SEC-1
 			mutate(&f.w)
 			if _, err := newAdapter(t, f).Placement(t.Context(), "coder"); err == nil {
 				t.Error("Placement succeeded")
+			}
+		})
+	}
+}
+
+func TestAdapter_Placement_RefusesDuplicatePool(t *testing.T) { // RUN-2
+	t.Parallel()
+	tests := map[string]func(w *world){
+		"identical pool": func(w *world) {
+			w.pools = func(ps []WorkerPool) []WorkerPool { return append(ps, lastPool(ps)) }
+		},
+		"different pool": func(w *world) {
+			w.pools = func(ps []WorkerPool) []WorkerPool { return append([]WorkerPool{duplicatePool()}, ps...) }
+		},
+		"harness": func(w *world) {
+			w.harnesses = func(hs []Harness) []Harness { return append(hs, lastHarness(hs)) }
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			mutate(&f.w)
+			_, err := newAdapter(t, f).Placement(t.Context(), "coder")
+			if err == nil || !strings.Contains(err.Error(), "found 2, want 1") {
+				t.Fatalf("Placement = %v, want a found 2, want 1 refusal", err)
+			}
+			if f.numCreates() != 0 {
+				t.Error("Placement created a session")
+			}
+		})
+	}
+}
+
+func TestAdapter_Placement_RefusesForeignAgent(t *testing.T) { // RUN-2, RUN-6, SEC-11
+	t.Parallel()
+	tests := map[string]ResourceReference{
+		"other name":      {Namespace: testNS, Name: "reviewer"},
+		"other namespace": {Namespace: "elsewhere", Name: "coder"},
+	}
+	for name, ref := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			f.w.agentRef = &ref
+			_, err := newAdapter(t, f).Placement(t.Context(), "coder")
+			if err == nil || !strings.Contains(err.Error(), "kagent returned agent") {
+				t.Fatalf("Placement = %v, want a refusal of the foreign agent", err)
+			}
+			if f.numCreates() != 0 {
+				t.Error("Placement created a session")
+			}
+		})
+	}
+}
+
+func TestAdapter_Placement_RefusesZeroMatch(t *testing.T) { // RUN-2, SEC-11
+	t.Parallel()
+	tests := map[string]func(w *world){
+		"pool":    func(w *world) { w.pools = dropPool },
+		"harness": func(w *world) { w.harnesses = dropHarness },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFake()
+			mutate(&f.w)
+			_, err := newAdapter(t, f).Placement(t.Context(), "coder")
+			if err == nil || !strings.Contains(err.Error(), "found 0, want 1") {
+				t.Fatalf("Placement = %v, want a found 0, want 1 refusal", err)
+			}
+			if f.numCreates() != 0 {
+				t.Error("Placement created a session")
 			}
 		})
 	}
