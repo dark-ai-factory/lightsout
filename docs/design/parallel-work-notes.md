@@ -1212,3 +1212,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A provisional decision on an owner question is a tracked record (P4, AGT-5).** When the factory ships the conservative reading of an open question, it writes a decision record linked to the question's issue and keeps that issue in the owner's queue, so closing the work item does not close the question. The dispatcher builds the owner queue from those records, not from free-text field notes.
 - **Reviewer disputes about what a test proves are settled by a recorded mutation run (SEC-11).** The factory runs the named mutant against the suite, stores the mutant and its result with the round, and hands that to the reviewers, instead of asking another model or keeping the run only in a deleted scratch copy (notes 90, 91).
+
+## 97. The only outside model left was the dissenting reviewer, so a severity split was settled alone
+
+**What happened.** WI-26dc (fda552b) rejects a configuration matrix whose proposal dependencies make an all-on or all-off extreme unsatisfiable (PIP-5, SEC-11; #244). It closed after four rounds with no follow-ups and four nits on #244.
+- **One finding, four reports.** In rounds 3 and 4 every reviewer raised the same test-strength gap (first the clip test without a denial case, then the multibyte clip test aligned to a rune boundary). The orchestrator merged each set into one key by hand (note 94).
+- **The tiebreaker was a party to the dispute.** In round 4 Gemini rated the multibyte finding medium and the other three reviewers rated it low. Codex was at its weekly limit (notes 86 to 96), and Gemini was the dissenting reviewer, so asking it again would not have been an independent opinion. The orchestrator decided alone on the evidence: production `clipText` is correct, so the finding is low and a nit, which keeps it out of the follow-up queue.
+- **The deciding probe stayed in scratch.** A scratch program showed that a naive byte cut also passes the test on the aligned input and fails on a shifted one. It stayed in the session scratchpad (notes 90, 95).
+
+**Product implication.**
+- **An outside opinion must come from a model that did not take a side (AGT-5, P4).** The factory records which model produced each review and refuses to use a reviewer as the tiebreaker on its own finding. When no independent model is available, the round record says the severity was decided alone and on what evidence, and a split on a security-tagged item that touches a gate goes to the owner queue instead of being closed as a nit.
+- **Duplicate findings are merged by the round record, not by the orchestrator (AGT-5).** Findings that name the same file, line and defect collapse to one key with every reporter listed, so the agreement is visible and the merge cannot drop a reporter's severity.
