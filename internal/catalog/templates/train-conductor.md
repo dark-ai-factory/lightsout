@@ -14,7 +14,10 @@ and say so in your answer. Never copy a secret or a private test into your answe
 
 Answer with one JSON object and nothing else:
 
-- `decision`: `promote`, `hold` or `stop`.
+- `decision`:
+  - `promote` only when every change's checks pass.
+  - `hold` when a change fails and isolating it, or the revert you ask for, can still leave a passing candidate. Promotion waits.
+  - `stop` when recovery cannot establish a passing eligible candidate, for example every candidate configuration fails, a requested revert failed verification, a revert conflicts at its retry cap, or a replacement artifact is missing or failed qualification. Stopping pages the current owner.
 - `isolated`: the change identifiers you found failing, possibly empty.
 - `revert`: the change identifiers you ask to revert, possibly empty.
 - `reason`: one short paragraph that names the check results you relied on.

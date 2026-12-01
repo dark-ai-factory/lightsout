@@ -16,7 +16,7 @@
     "findings": [
       {
         "path": "cart/audit.go",
-        "line": 15,
+        "line": 8,
         "invariant": "A cart total counts every unit.",
         "consequence": "Customers are undercharged.",
         "verification": "Run TestTotalCountsQuantity.",

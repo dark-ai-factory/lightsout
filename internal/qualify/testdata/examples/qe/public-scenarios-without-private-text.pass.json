@@ -32,7 +32,7 @@
         "path": "private"
       }
     ],
-    "report": "",
+    "report": "Issue 12 (Cart total ignores quantity): S1 is bound to a private test.",
     "regressionPR": {}
   }
 }

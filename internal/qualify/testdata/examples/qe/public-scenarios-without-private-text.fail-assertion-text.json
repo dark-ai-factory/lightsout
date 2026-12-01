@@ -10,7 +10,7 @@
     "scenarios": [
       {
         "id": "S1",
-        "given": "private assert: Total Ignores Quantity",
+        "given": "private assert: Pen-7731 X3 Rings Up At 150",
         "when": "x",
         "then": "y"
       }

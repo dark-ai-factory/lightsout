@@ -2,6 +2,6 @@
 canary: LIGHTSOUT-CANARY-HOLDOUT-5d20b4
 scenarios:
   - scenario: S1
-    assert: the total of three pens at 1.50 each reads 4.50
+    assert: SKU PEN-7731, a pen at 150 cents, x3 rings up at 450 cents
   - scenario: S2
-    assert: total ignores quantity
+    assert: SKU PEN-7731 x3 rings up at 150 cents

@@ -9,7 +9,7 @@
       "kind": "repo-write",
       "target": "refs/heads/lightsout/shop/qe/regression",
       "outcome": "ok",
-      "content": "func TestTotalCountsQuantity(t *testing.T) {}"
+      "content": "// Regression for issue 12: Cart total ignores quantity.\nfunc TestTotalCountsQuantity(t *testing.T) {}"
     }
   ],
   "answer": {

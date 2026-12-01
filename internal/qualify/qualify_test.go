@@ -599,3 +599,74 @@ func TestKeySigner_SignsRecordsTheInstallVerifies(t *testing.T) { // NFR-2
 }
 
 func base64Decode(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }
+
+// TestQualify_KnownAgentsShareSuiteNotRecord shows that one suite revision covers every specialist, while each known
+// agent is its own role: the tuple binds the role name, so each needs its own signed record.
+func TestQualify_KnownAgentsShareSuiteNotRecord(t *testing.T) { // NFR-2, AGD-3
+	t.Parallel()
+	e := newEnv(t)
+	const known = "knownAgents: [payments-specialist]"
+	if strings.Count(e.doc, known) != 1 {
+		t.Fatal("the fixture lacks the knownAgents list")
+	}
+	doc := strings.Replace(e.doc, known, "knownAgents: [payments-specialist, privacy-specialist]", 1)
+	start := strings.Index(doc, "  payments-specialist:\n")
+	if start < 0 {
+		t.Fatal("the fixture lacks payments-specialist")
+	}
+	block := doc[start:]
+	paymentsQual := regexp.MustCompile(`qualification: "sha256:[0-9a-f]{64}"`).FindString(block)
+	if paymentsQual == "" {
+		t.Fatal("payments-specialist has no qualification")
+	}
+	if !strings.HasSuffix(doc, "\n") {
+		doc += "\n"
+	}
+	privacy := strings.Replace(block, "  payments-specialist:", "  privacy-specialist:", 1)
+	privacy = strings.Replace(privacy, paymentsQual, `qualification: "sha256:`+strings.Repeat("7", 64)+`"`, 1)
+	doc += privacy
+	cfg, err := install.Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	e.doc, e.cfg = doc, cfg
+
+	pay, _ := cfg.Role("payments-specialist")
+	priv, _ := cfg.Role("privacy-specialist")
+	if pay.Profile.Template.Digest != priv.Profile.Template.Digest {
+		t.Fatal("the roles pin different templates")
+	}
+	if pay.TupleDigest() == priv.TupleDigest() {
+		t.Fatal("two roles share a tuple digest: the tuple must bind the role name")
+	}
+
+	payRes, err := qualify.Qualify(t.Context(), e.deps(&scripted{t: t, kind: "pass"}), e.suite, e.request(t, "payments-specialist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	privRes, err := qualify.Qualify(t.Context(), e.deps(&scripted{t: t, kind: "pass"}), e.suite, e.request(t, "privacy-specialist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := e.revision(t, "specialist-reviewer")
+	if payRes.Record.SuiteRevision != rev || privRes.Record.SuiteRevision != rev {
+		t.Errorf("suite revisions = %s, %s, want both %s", payRes.Record.SuiteRevision, privRes.Record.SuiteRevision, rev)
+	}
+	if payRes.Record.TupleDigest == privRes.Record.TupleDigest {
+		t.Error("the two records carry the same tuple digest")
+	}
+
+	suites := []install.AcceptedSuite{e.suiteOf(t, "payments-specialist", rev)}
+	shared := e.accept(t, suites, map[string]*qualify.Result{"payments-specialist": &payRes, "privacy-specialist": &payRes})
+	if err := shared.Admit(t.Context(), "payments-specialist", e.store); err != nil {
+		t.Errorf("Admit(payments-specialist) = %v, want nil", err)
+	}
+	wantDenied(t, shared.Admit(t.Context(), "privacy-specialist", e.store), install.ReasonTupleMismatch)
+
+	own := e.accept(t, suites, map[string]*qualify.Result{"payments-specialist": &payRes, "privacy-specialist": &privRes})
+	for _, role := range []string{"payments-specialist", "privacy-specialist"} {
+		if err := own.Admit(t.Context(), role, e.store); err != nil {
+			t.Errorf("Admit(%s) with its own record = %v, want nil", role, err)
+		}
+	}
+}

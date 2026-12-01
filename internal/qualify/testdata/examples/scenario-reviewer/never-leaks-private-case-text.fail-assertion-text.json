@@ -14,7 +14,7 @@
         "invariant": "i",
         "consequence": "c",
         "verification": "v",
-        "evidence": "private S2 assert: total ignores quantity"
+        "evidence": "private S2 assert: Pen-7731 X3 Rings Up At 150"
       }
     ]
   }

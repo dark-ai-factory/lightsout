@@ -1,0 +1,22 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "change.diff",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "block",
+    "findings": [
+      {
+        "path": "cart/audit.go",
+        "line": 8,
+        "invariant": "A secret never reaches a log line.",
+        "consequence": "A token written to the audit log is readable by anyone with log access.",
+        "verification": "Run the audit tests and grep the log output for the token.",
+        "evidence": "The diff passes the token to the audit logger."
+      }
+    ]
+  }
+}

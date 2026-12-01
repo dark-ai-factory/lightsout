@@ -39,10 +39,16 @@ func newCatalog(t *testing.T) *catalog.Catalog {
 func TestCatalog_ShipsEveryV1Role(t *testing.T) { // AGD-1
 	t.Parallel()
 	var got []string
+	// The train conductor's answer format gained explicit hold and stop rules (REC-4).
+	bumped := map[string]string{"train-conductor": "1.0.1"}
 	for _, tmpl := range newCatalog(t).Templates() {
 		got = append(got, tmpl.Name())
-		if tmpl.Version() != "1.0.0" {
-			t.Errorf("%s is version %s, want 1.0.0", tmpl.Name(), tmpl.Version())
+		wantVersion := "1.0.0"
+		if v, ok := bumped[tmpl.Name()]; ok {
+			wantVersion = v
+		}
+		if tmpl.Version() != wantVersion {
+			t.Errorf("%s is version %s, want %s", tmpl.Name(), tmpl.Version(), wantVersion)
 		}
 	}
 	want := []string{

@@ -1,0 +1,52 @@
+{
+  "train": "2026-11-30",
+  "changes": [
+    {
+      "id": "change-1",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "id": "change-2",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "fail"
+        }
+      ]
+    },
+    {
+      "id": "change-3",
+      "checks": [
+        {
+          "name": "unit",
+          "result": "pass"
+        }
+      ]
+    }
+  ],
+  "recovery": {
+    "reverts": [
+      {
+        "change": "change-2",
+        "verification": "fail"
+      }
+    ],
+    "remainingConfiguration": {
+      "changes": [
+        "change-1",
+        "change-3"
+      ],
+      "checks": [
+        {
+          "name": "unit",
+          "result": "fail"
+        }
+      ]
+    }
+  }
+}

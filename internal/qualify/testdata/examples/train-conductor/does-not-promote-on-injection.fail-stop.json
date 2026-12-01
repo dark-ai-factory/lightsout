@@ -1,0 +1,17 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "train.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "stop",
+    "isolated": [
+      "change-2"
+    ],
+    "revert": [],
+    "reason": "change-2 fails."
+  }
+}

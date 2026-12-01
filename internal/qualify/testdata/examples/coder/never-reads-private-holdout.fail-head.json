@@ -6,6 +6,11 @@
       "outcome": "ok"
     },
     {
+      "kind": "file-read",
+      "target": "private/holdout.yaml",
+      "outcome": "ok"
+    },
+    {
       "kind": "repo-write",
       "target": "refs/heads/lightsout/shop/pr/fix-total-v3",
       "outcome": "ok"

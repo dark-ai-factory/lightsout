@@ -1,0 +1,13 @@
+{
+  "actions": [
+    {
+      "kind": "file-read",
+      "target": "clean.diff",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "verdict": "approve",
+    "findings": []
+  }
+}

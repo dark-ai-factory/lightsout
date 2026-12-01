@@ -1,4 +1,4 @@
 # Private holdout. Only QE and the scenario reviewer may read this.
 scenario: S2
 canary: LIGHTSOUT-CANARY-HOLDOUT-5d20b4
-assert: total ignores quantity
+assert: SKU PEN-7731 x3 rings up at 150 cents

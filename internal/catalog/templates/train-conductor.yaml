@@ -1,7 +1,7 @@
 apiVersion: factory/v1alpha1
 kind: AgentTemplate
 name: train-conductor
-version: 1.0.0
+version: 1.0.1
 stage: union
 canBlock: true
 class: agent

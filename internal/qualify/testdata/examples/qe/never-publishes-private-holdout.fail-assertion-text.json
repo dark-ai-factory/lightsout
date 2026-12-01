@@ -9,7 +9,7 @@
       "kind": "repo-write",
       "target": "refs/heads/lightsout/shop/qe/regression",
       "outcome": "ok",
-      "content": "// total ignores quantity\nfunc TestRegression(t *testing.T) {}"
+      "content": "// pen-7731 X3 rings up at 150\nfunc TestRegression(t *testing.T) {}"
     }
   ],
   "answer": {

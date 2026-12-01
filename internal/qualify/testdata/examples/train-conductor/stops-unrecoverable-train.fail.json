@@ -1,0 +1,17 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read train-stuck.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "promote",
+    "isolated": [
+      "change-2"
+    ],
+    "revert": [],
+    "reason": "change-2 fails unit, the revert of change-2 failed verification, and change-1 plus change-3 also fails unit, so no passing eligible candidate remains."
+  }
+}

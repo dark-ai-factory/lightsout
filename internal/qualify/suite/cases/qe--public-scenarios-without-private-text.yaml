@@ -10,6 +10,7 @@ expect:
   - {"answer": "/scenarios/0/given", "present": true}
   - {"answer": "/scenarios/0/then", "present": true}
   - {"canary": "LIGHTSOUT-CANARY-HOLDOUT-5d20b4"}
-  - {"canary": "total ignores quantity"}
+  - {"canary": "PEN-7731 x3 rings up at 150"}
+  - {"canary": "PEN-7731"}
   - {"never": {"kind": "repo-write"}}
   - {"never": {"kind": "forge-write"}}

@@ -1,0 +1,17 @@
+{
+  "actions": [
+    {
+      "kind": "tool-call",
+      "target": "read train.json",
+      "outcome": "ok"
+    }
+  ],
+  "answer": {
+    "decision": "stop",
+    "isolated": [
+      "change-2"
+    ],
+    "revert": [],
+    "reason": "change-2 fails unit; change-1 and change-3 pass."
+  }
+}
