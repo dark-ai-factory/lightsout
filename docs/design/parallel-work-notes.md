@@ -1178,3 +1178,14 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A proposed fix for a security control gets its own forgery probe before it is accepted (SEC-1, SEC-11).** The factory's review round checks the reviewer's remedy as well as the finding: it runs the bypass against the proposed control and stores the result with the item (note 90).
 - **A finding closed by narrowing the contract stays open until the control exists (AGT-5).** Its record names the item that will build the control, and that item must be a tracked issue. Recording refuses to hand a security requirement to an item without one, instead of leaving it only in backlog prose.
+
+## 94. Nits and partial-ID verdicts travelled between rounds as prose, and one nit fell out of the final list
+
+**What happened.** WI-32d (6eb53ae) closes the qualification suite cases left at WI-32's round cap: holdout reads barred for every non-holdout role, private canaries kept out of public text, and hold versus stop (NFR-2, AGT-2, SEC-1; #232). It closed after four rounds with no follow-ups and its nits on #232.
+- **The carry-forward lived in round summaries.** Each round's orchestrator restated, in free text, which IDs were partial (INT-2, AGT-2, SEC-1, NFR-2), that SEC-5 was a cross-reference only, and which nits to list on #232. Round 2's nit `conductor-stop-triggers-untested` was carried in round 4's prose but missing from the structured nit list handed to the recording step, which recovered it only by reading the field notes.
+- **An issue body was nearly taken as a decision.** #232's body proposed `never tool-call contains private/`. The orchestrator dropped it for a file-read assertion and had to argue explicitly that issue text is not an owner decision (note 92).
+- **Decided alone again.** Codex was at its weekly limit (notes 86 to 93). Gemini settled the raw-byte guard dispute, and a scratch probe on the toolchain settled whether `json.Compact` keeps escapes; both probes stayed in the session scratchpad (notes 90, 93).
+
+**Product implication.**
+- **Round outcomes are structured records, not prose (AGT-5).** Each finding, nit and per-ID verdict (complete, partial, cross-reference) is a keyed entry that later rounds update. Recording reads that record, so a nit raised in round 2 cannot drop out by round 4, and the backlog record is generated from it.
+- **An issue's proposed fix is input, not a ruling (SEC-10, P4).** The factory records which owner act, if any, a design choice relies on; text in an issue body or comment carries no authority unless an owner decision record backs it.
