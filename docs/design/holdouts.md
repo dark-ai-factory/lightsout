@@ -710,3 +710,21 @@ availability of INT-6's PG store writes, not its access clauses.
    return value is still a wrapped backend error, not `ErrDenied`. An unknown run on the scheduler path is still not audited,
    and the runner lookup still costs the same for a known and an unknown run.
 4. **Scope.** This advances only the audit-every-call reading of NFR-4. Its edit and delete clause is untouched. This item does not advance NFR-5: the authorization checks are unchanged, and a backend failure is only kept distinct from a denial.
+
+## Revisions for WI-21g (2026-12-02)
+
+1. **The suite repo and the workload repo follow the package text rule.** A suite whose repo fails it (empty, over
+   `maxFieldBytes`, invalid UTF-8, or a C0 control or DEL character) is invalid, so its denial or refusal is audited under the
+   install subject. A workload whose repo fails it, or whose non-empty `TemplateVersion` fails it, is unverified. Before, a C0 or DEL
+   repo passed both rules: such a suite was audited under an issue subject, and a workload with that repo verified and could act
+   on its own suite. Now the workload is unverified and the suite is invalid, so every such call is denied and audited under the
+   install subject.
+2. **`Config.Logger` is optional.** A failed denial or refusal append is logged at error level as `holdout_audit_append_failed`
+   with `op`, `reason`, `audit_error` and `field` only, never the error text (SEC-1). The call's result still does not depend on
+   the log. Serve wiring passes its logger in WI-24b ([#158](https://github.com/dark-ai-factory/lightsout/issues/158),
+   `holdout-logger-wiring`).
+3. **Scope.** This advances only the audit-every-call reading of NFR-4, not its edit and delete clause, and adds a SEC-11
+   private-fixture denial negative test. No schema or migration change. `CheckStorable`'s suite rule (it calls `SuiteID.valid`) now also
+   refuses C0 and DEL repos on the PG write and read paths. No migration is needed. No production binary constructs the holdout
+   store or a holdout `Verifier` yet (WI-30), and forge repo IDs are built from numeric forge database IDs, so no stored suite
+   can hold such a repo. A row like that would now read as `ErrInvalid`, and this is accepted.

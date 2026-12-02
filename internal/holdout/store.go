@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"strconv"
 	"time"
@@ -45,6 +46,9 @@ type Config struct {
 	// Limits is required: it reports a suite's current revision limit once the suite holds [BaseRevisionLimit]
 	// revisions (PIP-15, INT-9).
 	Limits RevisionLimits
+	// Logger is optional; nil discards. It receives only audit appends that failed for denials and refusals, as
+	// static fields (op, reason, audit_error, field), never the error text.
+	Logger *slog.Logger
 }
 
 // Store is the holdout store. It is safe for concurrent use if its backend is.
@@ -56,7 +60,7 @@ type Store struct {
 	cfg Config
 }
 
-// New returns a store. Every collaborator is required.
+// New returns a store. Every collaborator except Logger is required.
 func New(cfg Config) (*Store, error) {
 	switch {
 	case cfg.Backend == nil:
@@ -93,6 +97,9 @@ func New(cfg Config) (*Store, error) {
 	}
 	if cfg.GrantTTL == 0 {
 		cfg.GrantTTL = DefaultGrantTTL
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	// Every stored time is UTC at the microsecond precision PostgreSQL keeps, so a value round-trips unchanged
 	// through any backend (CheckStorable refuses anything else).
@@ -164,7 +171,11 @@ func hasRole(roles []Role, r Role) bool {
 
 // valid reports whether a verified workload carries what the store needs. A workload that does not is unverified.
 func (w Workload) valid() bool {
-	if !validText(string(w.Role), maxFieldBytes) || w.Repo == "" || len(w.Repo) > maxFieldBytes {
+	// Every field the store copies into an audit record must be auditable, or a denial could not be recorded.
+	if !validText(string(w.Role), maxFieldBytes) || !validRepo(w.Repo) {
+		return false
+	}
+	if w.TemplateVersion != "" && !validText(w.TemplateVersion, maxFieldBytes) {
 		return false
 	}
 	if !validText(w.Principal, maxFieldBytes) || !validText(w.Session, maxFieldBytes) {
@@ -196,7 +207,7 @@ func subjectOf(suite *SuiteID) audit.Subject {
 const auditDetachTimeout = 5 * time.Second
 
 // deny appends a denial entry. It is best effort: the caller is denied whether or not the append works, and the
-// denial itself must not depend on the log.
+// denial itself must not depend on the log. A failed append is logged (see [Store.unaudited]).
 func (s *Store) deny(ctx context.Context, w *Workload, op string, suite *SuiteID, reason string) {
 	rec := audit.Record{
 		Actor:   audit.Actor{Kind: audit.ActorExternal, ID: "unverified"},
@@ -218,10 +229,35 @@ func (s *Store) deny(ctx context.Context, w *Workload, op string, suite *SuiteID
 	}
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditDetachTimeout)
 	defer cancel()
-	_, _ = s.cfg.Audit.Append(actx, rec)
+	if _, err := s.cfg.Audit.Append(actx, rec); err != nil {
+		s.unaudited(actx, op, reason, err)
+	}
 }
 
-// refused appends an entry for an authorized call that was refused. Best effort, like [Store.deny]. An entry that
+// unaudited logs a denial or refusal whose audit append failed. It logs the failure's kind and field only: database
+// errors can carry row values, so the error text, credential, repo, session and suite never reach the log (SEC-1).
+func (s *Store) unaudited(ctx context.Context, op, reason string, err error) {
+	kind := "store"
+	switch {
+	case errors.Is(err, audit.ErrInvalidRecord):
+		kind = "invalid-record"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		kind = "context"
+	}
+	attrs := []slog.Attr{
+		slog.String("op", "holdout."+op),
+		slog.String("reason", reason),
+		slog.String("audit_error", kind),
+	}
+	var re *audit.RecordError
+	if errors.As(err, &re) {
+		attrs = append(attrs, slog.String("field", re.Field))
+	}
+	s.cfg.Logger.LogAttrs(ctx, slog.LevelError, "holdout_audit_append_failed", attrs...)
+}
+
+// refused appends an entry for an authorized call that was refused. Best effort, like [Store.deny]: the caller's
+// result never depends on the log, but a failed append is logged. An entry that
 // has no valid suite to name uses the decision form with the install-level subject, which the audit log accepts.
 func (s *Store) refused(ctx context.Context, w Workload, op string, suite SuiteID, err error) {
 	rec := audit.Record{
@@ -242,7 +278,9 @@ func (s *Store) refused(ctx context.Context, w Workload, op string, suite SuiteI
 	}
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditDetachTimeout)
 	defer cancel()
-	_, _ = s.cfg.Audit.Append(actx, rec)
+	if _, aerr := s.cfg.Audit.Append(actx, rec); aerr != nil {
+		s.unaudited(actx, op, refusalCode(err), aerr)
+	}
 }
 
 func refusalCode(err error) string {

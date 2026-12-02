@@ -178,6 +178,7 @@ func Run(t *testing.T, newBackend NewBackend) {
 	t.Run("RunnerUpdateFailureIsAudited", s.runnerUpdateFailureIsAudited)
 	t.Run("SEC11_DeniedCallersUniformAndNoBackendRead", s.sec11DeniedCallersUniformAndNoBackendRead)
 	t.Run("SEC11_RolesNotListedAreDeniedEverywhere", s.sec11RolesNotListedAreDeniedEverywhere)
+	t.Run("SEC11_UnauditableRepoDenialIsAudited", s.sec11UnauditableRepoDenialIsAudited)
 	t.Run("SchedulerRun_UnknownRunIsNotADenial", s.schedulerRunUnknownRunIsNotADenial)
 	t.Run("SettleRun_LateFailureRefusedAfterSettle", s.settleRunLateFailureRefusedAfterSettle)
 	t.Run("StagedAuditPairsWithState", s.stagedAuditPairsWithState)

@@ -24,14 +24,18 @@ import (
 const (
 	repo      = forge.RepoID("github:1")
 	otherRepo = forge.RepoID("github:2")
-	intentV1  = "intent-1"
-	intentV2  = "intent-2"
-	secret    = "SECRET-ASSERTION-BODY-do-not-leak"
+	// badRepo is not valid UTF-8, so the audit log refuses a record that names it (NFR-4).
+	badRepo  = forge.RepoID("github:1\xff")
+	intentV1 = "intent-1"
+	intentV2 = "intent-2"
+	secret   = "SECRET-ASSERTION-BODY-do-not-leak"
 )
 
 var (
 	suite  = holdout.SuiteID{Repo: repo, Issue: 7}
 	suite8 = holdout.SuiteID{Repo: repo, Issue: 8}
+
+	badSuite = holdout.SuiteID{Repo: badRepo, Issue: 1}
 )
 
 // fakeVerifier maps credentials to workloads. An unknown credential is unverified.
@@ -157,10 +161,10 @@ var workloads = map[holdout.Credential]holdout.Workload{
 	credRevSamePrincipal: {Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: principalQE, Session: sessionRev},
 	credRevSameSession:   {Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: principalReviewer, Session: sessionQE},
 	"rev-other":          {Role: holdout.RoleScenarioReviewer, Repo: otherRepo, Principal: principalReviewer, Session: "s-rev-o"},
-	credScheduler:        {Role: holdout.RoleAcceptanceScheduler, Repo: repo, Principal: "sched", Session: sessionSched},
+	credScheduler:        {Role: holdout.RoleAcceptanceScheduler, Repo: repo, Principal: principalSched, Session: sessionSched},
 	credRunnerA:          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: sessionR1, Assignment: asg1},
 	credRunnerB:          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: "s-r2", Assignment: asg2},
-	"sched-other":        {Role: holdout.RoleAcceptanceScheduler, Repo: otherRepo, Principal: "sched", Session: "s-sch-o"},
+	"sched-other":        {Role: holdout.RoleAcceptanceScheduler, Repo: otherRepo, Principal: principalSched, Session: "s-sch-o"},
 	"runner-s1":          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: sessionR1, Assignment: asg2},
 	"qe-bad":             {Role: holdout.RoleQE, Repo: repo, Assignment: holdout.SuiteID{Repo: repo}.Assignment(), Principal: principalQE, Session: "s-qe-bad"},
 	credRunnerOther:      {Role: holdout.RoleAcceptanceRunner, Repo: otherRepo, Principal: principalRunner, Session: "s-r3", Assignment: asg1},
@@ -172,6 +176,10 @@ var workloads = map[holdout.Credential]holdout.Workload{
 	credSpec:             {Role: "spec-writer", Repo: repo, Principal: principalSpec, Session: "s-s"},
 	"ci":                 {Role: "ci", Repo: repo, Principal: "ci", Session: "s-ci"},
 	credHuman:            {Role: roleHuman, Repo: repo, Principal: "github:1", Session: "s-h"},
+	credQEBadRepo:        {Role: holdout.RoleQE, Repo: badRepo, Assignment: badSuite.Assignment(), Principal: principalQE, Session: "s-qe-bad-repo"},
+	credReviewerBadRepo:  {Role: holdout.RoleScenarioReviewer, Repo: badRepo, Assignment: badSuite.Assignment(), Principal: principalReviewer, Session: "s-rev-bad-repo"},
+	credSchedulerBadRepo: {Role: holdout.RoleAcceptanceScheduler, Repo: badRepo, Principal: principalSched, Session: "s-sch-bad-repo"},
+	credQEBadTemplate:    {Role: holdout.RoleQE, Repo: repo, Assignment: suite.Assignment(), Principal: principalQE, Session: "s-qe-bad-tpl", TemplateVersion: "v\xff"},
 	"no-session":         {Role: holdout.RoleQE, Repo: repo, Assignment: suite.Assignment(), Principal: principalQE},
 }
 

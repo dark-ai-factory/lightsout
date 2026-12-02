@@ -31,6 +31,8 @@ var suite = holdout.SuiteID{Repo: repo, Issue: 7}
 // workloads is the one credential the constructor tests hand a verifier.
 var workloads = map[holdout.Credential]holdout.Workload{
 	"qe": {Role: holdout.RoleQE, Repo: repo, Assignment: suite.Assignment(), Principal: "qe-agent", Session: "s-qe"},
+	// qe-bad is assigned the suite with issue 0, so its Status call passes authorization and is then refused as invalid.
+	"qe-bad": {Role: holdout.RoleQE, Repo: repo, Assignment: holdout.SuiteID{Repo: repo}.Assignment(), Principal: "qe-agent", Session: "s-qe-bad"},
 }
 
 // fakeVerifier maps credentials to workloads. An unknown credential is unverified.

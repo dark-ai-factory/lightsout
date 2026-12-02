@@ -12,9 +12,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/elliott-davis/lightsout/internal/audit"
+	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/pathglob"
 )
@@ -920,4 +923,165 @@ func (s scenarios) proposePathBoundMatchesStorable(t *testing.T) {
 	if _, err := e.store.Propose(e.ctx(), "qe", b); err != nil {
 		t.Fatalf("a path of MaxPathBytes: %v", err)
 	}
+}
+
+// sec11UnauditableRepoDenialIsAudited checks that a denied call about a suite whose repo the audit log cannot name
+// (invalid UTF-8, or a control character) still leaves an entry, under the install subject, and that the hostile
+// bytes never reach the entry.
+func (s scenarios) sec11UnauditableRepoDenialIsAudited(t *testing.T) { // SEC-11, NFR-4
+	t.Parallel()
+	// Not parallel inside: the subtests share a backend call counter.
+	e := newEnv(t, s.nb)
+	rev := e.active()
+	install := installSubject()
+
+	ops := unauditableRepoOps(e, rev)
+
+	for _, r := range []forge.RepoID{"github:1\xff", "github:1\x01"} {
+		hostile := holdout.SuiteID{Repo: r, Issue: 1}
+		for _, o := range ops {
+			t.Run(fmt.Sprintf("%s/%q", o.target, string(r)), func(t *testing.T) {
+				e.checkUnauditableDenial(t, o, credUnknown, hostile, reasonUnverified, unverifiedActor, install)
+				e.checkUnauditableDenial(t, o, o.good, hostile, "repo", audit.Actor{Kind: audit.ActorAgent, ID: o.goodPrincipal}, install)
+				if r == badRepo {
+					e.checkUnauditableDenial(t, o, o.bad, hostile, reasonUnverified, unverifiedActor, install)
+				}
+			})
+		}
+	}
+	t.Run("coder role", func(t *testing.T) { // SEC-11
+		// A coder may not touch a private fixture, and the audit log cannot name the repo it asked about.
+		for _, r := range []forge.RepoID{"github:1\xff", "github:1\x01"} {
+			hostile := holdout.SuiteID{Repo: r, Issue: 1}
+			for _, o := range ops {
+				e.checkUnauditableDenial(t, o, credCoder, hostile, "role", audit.Actor{Kind: audit.ActorAgent, ID: roleCoder}, install)
+			}
+		}
+	})
+	t.Run("bad template version", func(t *testing.T) {
+		// The suite is fine, so the entry names it; the workload's template version never reaches the entry.
+		e.checkUnauditableDenial(t, ops[0], credQEBadTemplate, suite, reasonUnverified, unverifiedActor, audit.Subject{Kind: audit.SubjectIssue, Repo: string(repo), ID: "7"})
+	})
+}
+
+// unauditableRepoOp is one store call the SEC-11 scenario makes about a suite it names in the request.
+type unauditableRepoOp struct {
+	target string
+	// call makes the call on hostile (the suite named in the request) as cred.
+	call func(cred holdout.Credential, hostile holdout.SuiteID) error
+	// good is an in-role credential for a repo other than the hostile one; bad is the in-role credential whose
+	// workload repo is badRepo.
+	good, bad holdout.Credential
+	// goodPrincipal is the principal of the good credential's workload.
+	goodPrincipal string
+}
+
+// unauditableRepoOps lists the seven calls that audit a denial, with an in-role credential for another repo and one for
+// the unauditable repo.
+func unauditableRepoOps(e *env, rev holdout.Revision) []unauditableRepoOp {
+	return []unauditableRepoOp{
+		{targetRead, func(c holdout.Credential, h holdout.SuiteID) error {
+			_, err := e.store.Read(e.ctx(), c, h, rev)
+			return err
+		}, "qe", credQEBadRepo, principalQE},
+		{targetStatus, func(c holdout.Credential, h holdout.SuiteID) error {
+			_, err := e.store.Status(e.ctx(), c, h)
+			return err
+		}, "qe", credQEBadRepo, principalQE},
+		{targetPropose, func(c holdout.Credential, h holdout.SuiteID) error {
+			b := bundle(rev, intentV2)
+			b.Suite = h
+			_, err := e.store.Propose(e.ctx(), c, b)
+			return err
+		}, "qe", credQEBadRepo, principalQE},
+		{targetReview, func(c holdout.Credential, h holdout.SuiteID) error {
+			_, err := e.store.Review(e.ctx(), c, holdout.ReviewRequest{Suite: h, Revision: rev, IntentRevision: intentV1, Verdict: holdout.VerdictApprove})
+			return err
+		}, credReviewer, credReviewerBadRepo, principalReviewer},
+		{targetLeakCheck, func(c holdout.Credential, h holdout.SuiteID) error {
+			_, err := e.store.LeakCheck(e.ctx(), c, holdout.LeakRequest{Suite: h, Revision: rev})
+			return err
+		}, "qe", credQEBadRepo, principalQE},
+		{"holdout.attest-coverage", func(c holdout.Credential, h holdout.SuiteID) error {
+			return e.store.AttestCoverage(e.ctx(), c, holdout.CoverageRequest{Suite: h, Revision: rev})
+		}, credReviewer, credReviewerBadRepo, principalReviewer},
+		{targetIssueGrant, func(c holdout.Credential, h holdout.SuiteID) error {
+			r := runRecord(rev, "run-bad", asg1)
+			r.Suite = h
+			_, err := e.store.IssueGrant(e.ctx(), c, r)
+			return err
+		}, credScheduler, credSchedulerBadRepo, principalSched},
+	}
+}
+
+// reasonUnverified is the decision reason for a caller whose credential does not verify to a valid workload.
+const reasonUnverified = "unverified"
+
+// unverifiedActor is the actor of an entry for a caller that did not verify.
+var unverifiedActor = audit.Actor{Kind: audit.ActorExternal, ID: reasonUnverified}
+
+// checkUnauditableDenial makes one call and asserts it was denied uniformly, read nothing, and left exactly one
+// denied entry with the want subject, reason and actor, free of invalid UTF-8.
+func (e *env) checkUnauditableDenial(t *testing.T, o unauditableRepoOp, cred holdout.Credential, hostile holdout.SuiteID, wantReason string, wantActor audit.Actor, want audit.Subject) {
+	t.Helper()
+	install := installSubject()
+	before := e.backend.calls.Load()
+	n := len(deniedFor(e.entries(), o.target))
+	err := o.call(cred, hostile)
+	if !errors.Is(err, holdout.ErrDenied) {
+		t.Fatalf("got %v, want ErrDenied", err)
+	}
+	if err.Error() != holdout.ErrDenied.Error() {
+		t.Fatalf("denial carries detail: %q", err)
+	}
+	if c := e.backend.calls.Load() - before; c != 0 {
+		t.Fatalf("denied caller caused %d backend calls", c)
+	}
+	got := deniedFor(e.entries(), o.target)
+	if len(got) != n+1 {
+		t.Fatalf("denied entries for %s: got %d, want %d", o.target, len(got), n+1)
+	}
+	en := got[len(got)-1]
+	if diff := cmp.Diff(want, en.Subject); diff != "" {
+		t.Errorf("subject (-want +got):\n%s", diff)
+	}
+	if en.Decision == nil || en.Decision.Reason != wantReason {
+		t.Errorf("decision = %+v, want reason %q", en.Decision, wantReason)
+	}
+	if diff := cmp.Diff(wantActor, en.Actor); diff != "" {
+		t.Errorf("actor (-want +got):\n%s", diff)
+	}
+	for _, f := range entryStrings(en.Record) {
+		if !utf8.ValidString(f) {
+			t.Errorf("entry carries invalid UTF-8: %q", f)
+		}
+		if want == install && strings.Contains(f, string(hostile.Repo)) {
+			t.Errorf("entry carries the hostile repo: %q", f)
+		}
+	}
+}
+
+// entryStrings returns every raw string of r. Formatting the entry would not do: its String method quotes every value,
+// which hides invalid UTF-8 and hostile bytes.
+func entryStrings(r audit.Record) []string {
+	out := []string{
+		string(r.Actor.Kind), r.Actor.ID, r.Actor.Display, r.TemplateVersion,
+		string(r.Subject.Kind), r.Subject.Repo, r.Subject.ID,
+		string(r.Action), r.Target, r.Outcome,
+	}
+	if d := r.Decision; d != nil {
+		out = append(out, d.Operation, d.Role, d.Revision, string(d.Verdict), d.Reason)
+	}
+	if l := r.Link; l != nil {
+		out = append(out, string(l.Kind), l.Repo, l.ID)
+	}
+	for k, v := range r.Attrs {
+		out = append(out, k, v)
+	}
+	return out
+}
+
+// installSubject is the subject of an entry that cannot name a suite.
+func installSubject() audit.Subject {
+	return audit.Subject{Kind: audit.SubjectInstall, ID: "holdout"}
 }

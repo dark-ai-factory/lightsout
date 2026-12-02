@@ -454,9 +454,11 @@ func (b Bundle) ScenarioIDs() []string {
 }
 
 // valid reports whether id names a suite. Issue numbers are stored as 32-bit integers (int4), so one past
-// math.MaxInt32 is invalid, not a database error.
+// math.MaxInt32 is invalid, not a database error. The repo follows the package text rule (non-empty, at most
+// maxFieldBytes, valid UTF-8, no C0 control or DEL), so any suite that passes can be named in an audit subject; one
+// that fails is audited under the install subject (NFR-4).
 func (id SuiteID) valid() bool {
-	return id.Repo != "" && id.Issue > 0 && id.Issue <= math.MaxInt32 && len(id.Repo) <= maxFieldBytes
+	return validRepo(id.Repo) && id.Issue > 0 && id.Issue <= math.MaxInt32
 }
 
 // Assignment is the canonical assignment string WI-30 issues to the QE and scenario reviewer sessions that work on
@@ -481,6 +483,8 @@ func validToken(s string, limit int) bool {
 	}
 	return true
 }
+
+func validRepo(r forge.RepoID) bool { return validText(string(r), maxFieldBytes) }
 
 func validText(s string, limit int) bool {
 	if s == "" || len(s) > limit || !utf8.ValidString(s) {

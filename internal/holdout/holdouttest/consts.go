@@ -24,6 +24,12 @@ const (
 	credRevSameSession   = "rev-sameS"
 	credRevSamePrincipal = "rev-sameP"
 	credUnknown          = "unknown-credential"
+
+	// Workloads whose repo or template version cannot be named in an audit record, so they are unverified.
+	credQEBadRepo        = "qe-b-r"
+	credReviewerBadRepo  = "reviewer-bad-repo"
+	credSchedulerBadRepo = "scheduler-bad-repo"
+	credQEBadTemplate    = "qe-b-t"
 )
 
 // Principals and sessions of the workloads.
@@ -31,6 +37,7 @@ const (
 	principalRunner   = "runner"
 	principalQE       = "qe-agent"
 	principalReviewer = "rev-agent"
+	principalSched    = "sched"
 	sessionRev        = "s-rev"
 	sessionR1         = "s-r1"
 	sessionQE         = "s-qe"
