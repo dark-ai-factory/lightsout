@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +51,12 @@ func newRig(t *testing.T, l runrecord.Ledger, cfg *install.Config) *rig {
 	r := &rig{t: t, l: l, src: costtest.NewSource(cfg), clock: costtest.NewClock(now0), logs: &bytes.Buffer{}}
 	m, err := cost.New(cost.Config{
 		Ledger: l, Install: r.src, Clock: r.clock.Now,
-		Logger: slog.New(slog.NewTextHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Logger: slog.New(slog.NewTextHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		}})),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -185,12 +191,15 @@ func job(run, attempt, id string, c forge.CheckConclusion, secs int) forge.JobEx
 	}
 }
 
+// The anomalous job is j13 / run11 (35*86400+1 s); none of its values may reach the log. The leak list is
+// derived from that fixture, in every rendering a log call could plausibly use.
 func TestRecordCIJobs_EveryAttemptCounted(t *testing.T) { // COST-5
 	t.Parallel()
 	eachLedger(t, func(t *testing.T, r *rig) {
 		t.Helper()
 		ctx := t.Context()
 		a := cost.Attribution{Repo: costtest.Listed, Feature: "I_f1", Change: "c1", PlanRevision: "pr1"}
+		anomalous := job("run11", "1", "j13", forge.ConclusionSuccess, 35*86400+1)
 		jobs := []forge.JobExecution{
 			job("run1", "1", "j1", forge.ConclusionFailure, 61),   // 2 minutes' worth: 61 s
 			job("run1", "2", "j2", forge.ConclusionSuccess, 30),   // attempt 2
@@ -204,7 +213,7 @@ func TestRecordCIJobs_EveryAttemptCounted(t *testing.T) { // COST-5
 			job("", "1", "j10", forge.ConclusionSuccess, 1),       // no run ID
 			job("run9", "1", "j11", forge.CheckConclusion(99), 1), // unknown conclusion
 			job("run10", "1", "j12", forge.ConclusionSuccess, 0),  // zero seconds: recorded as zero
-			job("run11", "1", "j13", forge.ConclusionSuccess, 35*86400+1),
+			anomalous,
 		}
 		foreign := job("run12", "1", "j14", forge.ConclusionSuccess, 9)
 		foreign.Repo = "999"
@@ -232,8 +241,31 @@ func TestRecordCIJobs_EveryAttemptCounted(t *testing.T) { // COST-5
 		if diff := cmp.Diff(wantTot, tot); diff != "" {
 			t.Errorf("totals (-want +got):\n%s", diff)
 		}
-		if strings.Contains(r.logs.String(), "35") || strings.Contains(r.logs.String(), "j13") {
-			t.Errorf("the anomaly log carries job values: %s", r.logs)
+		logs := r.logs.String()
+		var anomalies []string
+		for _, line := range strings.Split(logs, "\n") {
+			if strings.Contains(line, "msg=cost_ci_job_anomalous") {
+				anomalies = append(anomalies, line)
+			}
+		}
+		if len(anomalies) != 1 || anomalies[0] != "level=WARN msg=cost_ci_job_anomalous" {
+			t.Errorf("anomaly log lines = %q, want exactly [level=WARN msg=cost_ci_job_anomalous]; log:\n%s", anomalies, logs)
+		}
+		// No line in the log, not only the anomaly line, may carry the anomalous job's values (SEC-1).
+		d := anomalous.Completed.Sub(anomalous.Started)
+		leaks := []string{
+			anomalous.JobID, anomalous.RunID,
+			strconv.Itoa(35*86400 + 1), d.String(),
+			strconv.FormatFloat(d.Seconds(), 'g', -1, 64), strconv.FormatFloat(d.Hours(), 'g', -1, 64),
+			anomalous.Started.Format(time.RFC3339), anomalous.Completed.Format(time.RFC3339),
+			anomalous.Started.Format(time.RFC3339Nano), anomalous.Completed.Format(time.RFC3339Nano),
+			strconv.FormatInt(anomalous.Started.Unix(), 10), strconv.FormatInt(anomalous.Completed.Unix(), 10),
+			"2026-11-", "2026-12-",
+		}
+		for _, leak := range leaks {
+			if strings.Contains(logs, leak) {
+				t.Errorf("the log carries %q; log:\n%s", leak, logs)
+			}
 		}
 		// A replay is a repeat.
 		again, err := r.m.RecordCIJobs(ctx, a, jobs[:2])

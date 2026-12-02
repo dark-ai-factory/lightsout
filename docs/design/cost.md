@@ -137,7 +137,8 @@ The cc line names the ideator and the code owners, at most 10, then "and N more"
 - A login that fails the format is never written, so no text from the forge or from CODEOWNERS can inject another mention.
   Every other interpolated string goes through `internal/markdown`.
 - No active policy, a blocked policy, untrusted CODEOWNERS, no paths, an invalid path, a team too large to vet
-  (`forge.ErrTooLarge`) or no mentionable owner all post the
+  (`forge.ErrTooLarge`) or no mentionable owner (which includes owners whose login, org or team slug fails the
+  format check) all post the
   notice with "No code owner could be resolved for these paths." Other failures are returned.
 - Bodies, logins and usage are never logged at info level.
 

@@ -159,8 +159,9 @@ func attrs(v view, planRevision string) map[string]string {
 
 // ccLine names who is told, from the subject of the issue (which the caller has checked is current): the ideator, if
 // the forge still knows them, and the code owners of the paths of the issue's classification that may be mentioned. A person is mentioned only if their login has the shape of a GitHub
-// login, so no text of the forge or of CODEOWNERS can inject another mention. It returns an error only for a failed
-// lookup that a retry may clear.
+// login, so no text of the forge or of CODEOWNERS can inject another mention. The no-owner line is added when no owner
+// could be resolved or none of them passes the login/slug format check. It returns an error only for a failed lookup
+// that a retry may clear.
 func (n *Notifier) ccLine(ctx context.Context, issue forge.Issue, subj intake.NoticeSubject, installForge string) (string, error) {
 	var mentions []string
 	seen := map[string]bool{}
@@ -180,15 +181,18 @@ func (n *Notifier) ccLine(ctx context.Context, issue forge.Issue, subj intake.No
 			add("@" + actor.Login)
 		}
 	}
-	owners, resolved, err := n.owners(ctx, issue.Repo, subj.Paths)
+	owners, err := n.owners(ctx, issue.Repo, subj.Paths)
 	if err != nil {
 		return "", err
 	}
+	ownerShown := false
 	for _, o := range owners {
 		switch {
 		case o.Kind == codeowners.OwnerUser && loginPattern.MatchString(o.Login):
+			ownerShown = true
 			add("@" + o.Login)
 		case o.Kind == codeowners.OwnerTeam && loginPattern.MatchString(o.Org) && teamSlugPattern.MatchString(o.Team):
+			ownerShown = true
 			add("@" + o.Org + "/" + o.Team)
 		}
 	}
@@ -201,37 +205,37 @@ func (n *Notifier) ccLine(ctx context.Context, issue forge.Issue, subj intake.No
 		}
 		lines = append(lines, line)
 	}
-	if !resolved {
+	if !ownerShown {
 		lines = append(lines, noOwners)
 	}
 	return strings.Join(lines, "\n\n"), nil
 }
 
-// owners resolves the mentionable code owners of paths under the repository's active policy. resolved is false when no
-// owner could be found for a reason that is a fact about the policy or the paths (no active policy, a blocked one,
-// untrusted CODEOWNERS, no or invalid paths, no mentionable owner). Other failures are errors.
-func (n *Notifier) owners(ctx context.Context, repo forge.RepoID, paths []string) (_ []codeowners.Owner, resolved bool, _ error) {
+// owners resolves the mentionable code owners of paths under the repository's active policy. An empty list means no
+// owner could be resolved: no active policy, a blocked one, untrusted CODEOWNERS, no or invalid paths, a team too
+// large to vet, or no mentionable owner. Other failures are errors.
+func (n *Notifier) owners(ctx context.Context, repo forge.RepoID, paths []string) ([]codeowners.Owner, error) {
 	if len(paths) == 0 || slices.ContainsFunc(paths, func(p string) bool { return pathglob.ValidatePath(p) != nil }) {
-		return nil, false, nil
+		return nil, nil
 	}
 	act, err := n.cfg.Policy.Active(ctx, repo)
 	var blocked *activation.BlockedError
 	if unavailable := errors.Is(err, activation.ErrNoActivePolicy) || errors.As(err, &blocked); unavailable {
-		return nil, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("read active policy: %w", err)
+		return nil, fmt.Errorf("read active policy: %w", err)
 	}
 	if trusted := act != nil && act.Owners != nil && act.OwnersErr == nil; !trusted {
-		return nil, false, nil
+		return nil, nil
 	}
 	list, err := n.cfg.Owners(ctx, act).MentionableOwners(ctx, paths)
 	if errors.Is(err, forge.ErrTooLarge) {
 		// A team too large to vet is a fact about the owners, not a failure: the notice still posts, with no owner.
-		return nil, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("resolve code owners: %w", err)
+		return nil, fmt.Errorf("resolve code owners: %w", err)
 	}
-	return list, len(list) > 0, nil
+	return list, nil
 }

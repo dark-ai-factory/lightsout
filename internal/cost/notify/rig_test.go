@@ -437,3 +437,47 @@ func (e *env) withConfig(mod func(*Config)) {
 	}
 	e.n = n
 }
+
+// row reads the payload of a cost-notice row.
+func (e *env) row(id string) (p payload, found bool) {
+	e.t.Helper()
+	err := e.fs.Tx(e.t.Context(), func(ctx context.Context, tx store.Txn) error {
+		r, gerr := tx.Get(ctx, store.KindCostNotice, id)
+		if errors.Is(gerr, store.ErrNotFound) {
+			return nil
+		}
+		if gerr != nil {
+			return gerr
+		}
+		found = true
+		var derr error
+		p, derr = decodeRow(r)
+		return derr
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return p, found
+}
+
+// seedTeam seeds a pending team row, past its lease, pinned to issue.
+func (e *env) seedTeam(issue forge.Issue, body string) string {
+	e.t.Helper()
+	id := noticeID(scopeTeam, costtest.Team, "2026-11", "")
+	e.seed(payload{
+		Scope: scopeTeam, Node: issue.NodeID, Repo: string(issue.Repo), Number: issue.Number, Team: costtest.Team, Period: "2026-11",
+		State: statePending, Body: markerLine(id) + "\n" + body + "\n", LeaseUntil: now0.Add(-time.Minute),
+	}, id, costtest.Team)
+	return id
+}
+
+// otherIssue is a second issue of the repo with a bound intake row.
+func (e *env) otherIssue(title string) forge.Issue {
+	e.t.Helper()
+	i, err := e.fk.AddIssue(e.t.Context(), e.repo, e.alice, title, "x")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.subjects.subj[i.NodeID] = intake.NoticeSubject{Ideator: &intake.Person{Forge: "github", ID: e.alice.ID}}
+	return i
+}
