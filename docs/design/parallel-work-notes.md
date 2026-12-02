@@ -1259,3 +1259,16 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A reviewer's suggested fix is a hypothesis checked against the code (AGT-5).** The round record keeps the finding and its suggested fix apart; the implementor brief cites the code that confirms the fix, and a fix that contradicts the code is recorded as rejected with that citation, however many reviewers proposed it.
 - **Probes that decide a design are kept with the round (AGT-5).** A lint or behaviour probe that picks the shape of the code is stored with its input and output, so a later item that hits the same rule reuses the answer instead of re-probing in a scratch copy.
 - **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 and 99, for a security-tagged item the factory runs the affected database suite on the final revision itself.
+
+## 101. Shipped code named a follow-up ID that only the recording step would create
+
+**What happened.** WI-21k (ad7f274) caps holdout revisions, bundle metadata and per-layer scenarios, and sizes the caps in `CheckBudget` (INT-6, SEC-1, PIP-15; #155). It closed after four rounds with one follow-up, WI-21ka (#301), one wiring item on #158 and two nits on #155.
+- **A forward reference crossed the commit boundary.** The fix rounds wrote "WI-21ka" into `docs/design/holdouts.md` and the `ErrLimit` godoc before any issue or backlog row existed. Until the recording step ran, the code commit pointed at an ID nobody had reserved. The orchestrator repeated the reminder in rounds 2, 3 and 4 so the ID would not be lost or reused.
+- **A severity split went to the only outside model left.** The go and security reviewers rated the cap dead end medium and the PRD tracer rated it low. Codex was at its weekly limit, so Gemini was asked. It agreed with the medium rating and with splitting the finding into a doc fix and a follow-up (notes 97, 100).
+- **A stale-reference claim was settled by counting.** Two reviewers said the "check (5)" reference in `docs/backlog.md` was stale. Counting the checks in code order showed it was still right, because one check was removed and another added. The truly stale number was in `budget_test.go`, and round 3 replaced numbered references with named ones.
+- **The orchestrator again did not run the PostgreSQL suite.** `LIGHTSOUT_TEST_POSTGRES_URL` was unset in its session, so the PG half of `RevisionCapRefusesCorrection` was left to `make test-postgres` before commit (notes 98 to 100).
+
+**Product implication.**
+- **Follow-up IDs are reserved when a round first cites them (AGT-5).** When a fix round writes a follow-up's ID into code or docs, the factory reserves the ID and opens its issue then, not at recording time. That way a merged commit never names an item that does not exist, and a parallel item cannot take the same suffix.
+- **Check references in prose use names, not ordinals (NFR-5).** Numbered references to an ordered list of checks go stale silently when the list changes. The factory's style rules prefer naming a check by what it tests.
+- **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 100, for a security-tagged item the factory runs the affected database suite on the final revision itself.
