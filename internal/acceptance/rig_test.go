@@ -26,6 +26,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/forge/fake"
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
 	"github.com/elliott-davis/lightsout/internal/install"
 	"github.com/elliott-davis/lightsout/internal/intake"
@@ -731,7 +732,7 @@ func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance
 		AllowNonDurable: true,
 		LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
 		Limits:          limits,
-		Halt:            r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
+		Halt:            r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Issues: &holdouttest.Issues{}, Audit: r.audit, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

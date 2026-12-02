@@ -51,11 +51,11 @@ func (s *Store) Review(ctx context.Context, cred Credential, req ReviewRequest) 
 	}
 	if req.Verdict != VerdictApprove && req.Verdict != VerdictReject {
 		err = invalidf("verdict")
-		s.refused(ctx, w, op, req.Suite, err)
+		s.refused(ctx, w, op, suiteRef(req.Suite), err)
 		return ReviewResult{}, err
 	}
 	var res ReviewResult
-	err = s.run(ctx, w, op, req.Suite, func(st *State, _ WriteTx, buf *auditBuf) error {
+	err = s.run(ctx, w, op, suiteRef(req.Suite), func(st *State, _ WriteTx, buf *auditBuf, rf ref) error {
 		rec := st.Revisions[req.Revision]
 		switch {
 		case rec == nil:
@@ -68,9 +68,9 @@ func (s *Store) Review(ctx context.Context, cred Credential, req ReviewRequest) 
 			return ErrIntentMismatch
 		}
 		if req.Verdict == VerdictReject {
-			return s.reject(ctx, w, buf, st, rec, req, &res)
+			return s.reject(ctx, w, buf, rf, st, rec, req, &res)
 		}
-		return s.approve(ctx, w, buf, st, rec, req, &res)
+		return s.approve(ctx, w, buf, rf, st, rec, req, &res)
 	})
 	if err != nil {
 		return ReviewResult{}, err
@@ -78,7 +78,7 @@ func (s *Store) Review(ctx context.Context, cred Credential, req ReviewRequest) 
 	return res, nil
 }
 
-func (s *Store) reject(ctx context.Context, w Workload, buf *auditBuf, st *State, rec *RevisionRecord, req ReviewRequest, res *ReviewResult) error {
+func (s *Store) reject(ctx context.Context, w Workload, buf *auditBuf, rf ref, st *State, rec *RevisionRecord, req ReviewRequest, res *ReviewResult) error {
 	if !validText(req.Reason, maxReasonBytes) {
 		return invalidf("reject must carry a reason")
 	}
@@ -100,7 +100,7 @@ func (s *Store) reject(ctx context.Context, w Workload, buf *auditBuf, st *State
 		attrRevision: string(rec.Revision), "verdict": string(VerdictReject),
 		"reason_len": strconv.Itoa(len(req.Reason)), "reason_sha256": sha256Hex(req.Reason),
 	}
-	s.commitTx(buf, w, "review", rec.Bundle.Suite, attrs)
+	s.commitTx(buf, w, "review", rf, attrs)
 	rec.Status = StatusRejected
 	rec.Review = &ReviewRecord{
 		Reviewer: w.author(), Verdict: VerdictReject, IntentRevision: req.IntentRevision, Mismatched: mm,
@@ -114,13 +114,13 @@ func (s *Store) reject(ctx context.Context, w Workload, buf *auditBuf, st *State
 	return nil
 }
 
-func (s *Store) approve(ctx context.Context, w Workload, buf *auditBuf, st *State, rec *RevisionRecord, req ReviewRequest, res *ReviewResult) error {
+func (s *Store) approve(ctx context.Context, w Workload, buf *auditBuf, rf ref, st *State, rec *RevisionRecord, req ReviewRequest, res *ReviewResult) error {
 	parent := st.Revisions[rec.Bundle.Parent]
 	if rec.Bundle.Parent != "" && parent == nil { // a successor whose parent is gone means a corrupt backend: fail closed
 		return ErrConflict
 	}
 	if parent != nil {
-		if s.abandonedOrBlocked(w, buf, st, parent) {
+		if s.abandonedOrBlocked(w, buf, rf, st, parent) {
 			return ErrState
 		}
 		if err := freezeGate(st, parent, rec.Bundle); err != nil {
@@ -135,7 +135,7 @@ func (s *Store) approve(ctx context.Context, w Workload, buf *auditBuf, st *Stat
 		return &MismatchError{ScenarioIDs: missing, Extra: extra}
 	}
 	attrs := map[string]string{attrRevision: string(rec.Revision), "verdict": string(VerdictApprove)}
-	s.commitTx(buf, w, "review", rec.Bundle.Suite, attrs)
+	s.commitTx(buf, w, "review", rf, attrs)
 	rec.Status = StatusActive
 	rec.Review = &ReviewRecord{Reviewer: w.author(), Verdict: VerdictApprove, IntentRevision: req.IntentRevision, At: s.cfg.Clock()}
 	if parent != nil && parent.Status != StatusRejected {
@@ -170,7 +170,7 @@ func freezeGate(st *State, parent *RevisionRecord, b Bundle) error {
 // A released attempt can no longer record, so it never blocks (INT-9, P6). One past its deadline is abandoned: it no longer blocks, and the first call that observes it appends an
 // "abandoned" audit entry and marks it, so the abandonment is on record. Fencing is not an unblock mechanism, since
 // a fenced attempt may still report a failure until its own deadline.
-func (s *Store) abandonedOrBlocked(w Workload, buf *auditBuf, st *State, parent *RevisionRecord) (blocked bool) {
+func (s *Store) abandonedOrBlocked(w Workload, buf *auditBuf, rf ref, st *State, parent *RevisionRecord) (blocked bool) {
 	now := s.cfg.Clock()
 	for _, id := range slices.Sorted(maps.Keys(st.Runs)) {
 		run := st.Runs[id]
@@ -187,7 +187,7 @@ func (s *Store) abandonedOrBlocked(w Workload, buf *auditBuf, st *State, parent 
 				continue
 			}
 			attrs := map[string]string{attrRevision: string(parent.Revision), attrRunID: clean(id), attrAttempt: strconv.Itoa(at.Number)}
-			s.appendOK(buf, w, "abandoned", parent.Bundle.Suite, attrs)
+			s.appendOK(buf, w, "abandoned", rf, attrs)
 			at.Abandoned = true
 		}
 	}

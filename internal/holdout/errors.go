@@ -38,6 +38,12 @@ var (
 	ErrIntentPending = errors.New("holdout: an unapproved intent edit is pending")
 	// ErrIntentUnavailable means the intent source failed; the store fails closed.
 	ErrIntentUnavailable = errors.New("holdout: intent source unavailable")
+	// ErrIssueUnavailable means the suite's issue could not be resolved to its node ID (the forge failed, the issue is
+	// gone, is a pull request, moved to another repo or number, or the node is not storable text), or the node the
+	// forge now reports differs from the one bound to the suite (NFR-4, AGT-6). The resolve failures are refused
+	// before any backend work; a node that differs from the bound one is refused inside the transaction and audited
+	// under the bound node. Only [Store.Propose] returns it.
+	ErrIssueUnavailable = errors.New("holdout: issue node unavailable")
 	// ErrNotDurable means [Config.AllowNonDurable] is not set and the backend does not store state durably.
 	ErrNotDurable = errors.New("holdout: backend is not durable")
 	// ErrHalted means the installation is halted, or its halt state could not be read, so [Store.RecordOutcome]

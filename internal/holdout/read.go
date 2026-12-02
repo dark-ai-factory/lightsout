@@ -27,7 +27,9 @@ func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Re
 	}
 	var out RevisionView
 	var refusal error
+	rf := suiteRef(suite)
 	err = s.cfg.Backend.View(ctx, suite, func(st *State, tx ReadTx) error {
+		rf = rf.at(st)
 		rec := st.Revisions[rev]
 		if rec == nil {
 			refusal = ErrNotFound
@@ -38,7 +40,7 @@ func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Re
 			return ierr
 		}
 		// The audit entry is committed before any private byte leaves the store.
-		if ierr := s.commitAudit(ctx, w, op, suite, map[string]string{attrRevision: string(rev)}); ierr != nil {
+		if ierr := s.commitAudit(ctx, w, op, rf, map[string]string{attrRevision: string(rev)}); ierr != nil {
 			return ierr
 		}
 		status, _, _ := s.effective(ctx, st, rec)
@@ -48,11 +50,11 @@ func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Re
 		return nil
 	})
 	if err != nil {
-		s.refused(ctx, w, op, suite, err)
+		s.refused(ctx, w, op, rf, err)
 		return RevisionView{}, wrapOp(op, err)
 	}
 	if refusal != nil {
-		s.refused(ctx, w, op, suite, refusal)
+		s.refused(ctx, w, op, rf, refusal)
 		return RevisionView{}, refusal
 	}
 	return out, nil

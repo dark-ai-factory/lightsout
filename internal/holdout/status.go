@@ -56,12 +56,14 @@ func (s *Store) Status(ctx context.Context, cred Credential, suite SuiteID) (Sui
 		return SuiteStatus{}, cerr
 	}
 	var out SuiteStatus
+	rf := suiteRef(suite)
 	err = s.cfg.Backend.View(ctx, suite, func(st *State, _ ReadTx) error {
+		rf = rf.at(st)
 		limit, lerr := s.revisionLimit(ctx, suite, len(st.Revisions))
 		if lerr != nil {
 			return lerr
 		}
-		if ierr := s.commitAudit(ctx, w, op, suite, nil); ierr != nil {
+		if ierr := s.commitAudit(ctx, w, op, rf, nil); ierr != nil {
 			return ierr
 		}
 		out = SuiteStatus{
@@ -79,7 +81,7 @@ func (s *Store) Status(ctx context.Context, cred Credential, suite SuiteID) (Sui
 		return nil
 	})
 	if err != nil {
-		s.refused(ctx, w, op, suite, err)
+		s.refused(ctx, w, op, rf, err)
 		return SuiteStatus{}, wrapOp(op, err)
 	}
 	return out, nil

@@ -170,16 +170,16 @@ func loadHoldout(ctx context.Context, q queryer, suite holdout.SuiteID) (holdout
 		Disclosed: map[string]bool{},
 	}
 	repo, issue := string(suite.Repo), suite.Issue
-	var head string
+	var head, issueNode string
 	var lastReject []string
-	err := q.QueryRow(ctx, `SELECT head, last_reject FROM holdout_suites WHERE repo = $1 AND issue = $2`, repo, issue).Scan(&head, &lastReject)
+	err := q.QueryRow(ctx, `SELECT head, last_reject, issue_node FROM holdout_suites WHERE repo = $1 AND issue = $2`, repo, issue).Scan(&head, &lastReject, &issueNode)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return st, nil
 	case err != nil:
 		return holdout.State{}, holdoutErr("holdout load suite", err)
 	}
-	st.Head, st.LastReject = holdout.Revision(head), lastReject
+	st.Head, st.LastReject, st.IssueNode = holdout.Revision(head), lastReject, issueNode
 	steps := []func() error{
 		func() error { return loadRevisions(ctx, q, &st, repo, issue) },
 		func() error { return loadReviews(ctx, q, &st, repo, issue) },
@@ -444,12 +444,12 @@ func sameAttestation(a, b *holdout.Attestation) bool {
 }
 
 // writeHoldoutDiff writes what changed between before and st in foreign-key order and returns how many statements it ran. The two have passed
-// CheckStorable and CheckAppendOnly, so every change is an insert, a status change, or a head or last_reject change.
+// CheckStorable and CheckAppendOnly, so every change is an insert, a status change, or a head, last_reject or issue node change.
 func writeHoldoutDiff(ctx context.Context, q queryer, suite holdout.SuiteID, before, st *holdout.State) (int, error) {
 	w := diffWriter{q: q, repo: string(suite.Repo), issue: suite.Issue}
-	if st.Head != before.Head || !slices.Equal(st.LastReject, before.LastReject) {
-		w.exec(ctx, `UPDATE holdout_suites SET head = $3, last_reject = $4 WHERE repo = $1 AND issue = $2`,
-			string(st.Head), nonNil(slices.Clone(st.LastReject)))
+	if st.Head != before.Head || !slices.Equal(st.LastReject, before.LastReject) || st.IssueNode != before.IssueNode {
+		w.exec(ctx, `UPDATE holdout_suites SET head = $3, last_reject = $4, issue_node = $5 WHERE repo = $1 AND issue = $2`,
+			string(st.Head), nonNil(slices.Clone(st.LastReject)), st.IssueNode)
 	}
 	for _, rev := range slices.Sorted(maps.Keys(st.Revisions)) {
 		w.revision(ctx, rev, before.Revisions[rev], st.Revisions[rev])

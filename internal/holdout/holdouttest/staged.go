@@ -246,7 +246,7 @@ func (p *stagedProbe) commitTimeConflict() {
 	refused := 0
 	for i := range fresh {
 		en := &fresh[i]
-		if en.Target != targetIssueGrant || en.Subject.ID != "8" {
+		if en.Target != targetIssueGrant || en.Subject.ID != NodeOf(suite8) {
 			continue
 		}
 		switch {

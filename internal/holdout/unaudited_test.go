@@ -32,7 +32,7 @@ func newLoggedStore(t *testing.T, a holdout.Auditor, logger *slog.Logger) *holdo
 	t.Helper()
 	s, err := holdout.New(holdout.Config{
 		AllowNonDurable: true,
-		LayerCaps:       holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: a,
+		LayerCaps:       holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Issues: &holdouttest.Issues{}, Audit: a,
 		Clock: time.Now, MaxRunDuration: time.Minute, Logger: logger,
 	})
 	if err != nil {

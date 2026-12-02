@@ -115,24 +115,26 @@ func (s *Store) RunResult(ctx context.Context, cred Credential, runID string) (R
 	}
 	var out RunResult
 	var refusal error
+	rf := suiteRef(suite)
 	err = s.cfg.Backend.View(ctx, suite, func(st *State, _ ReadTx) error {
+		rf = rf.at(st)
 		run := st.Runs[runID]
 		if run == nil || run.Record.Suite != suite {
 			refusal = ErrNotFound
 			return nil
 		}
-		if ierr := s.commitAudit(ctx, w, op, suite, map[string]string{attrRunID: clean(runID)}); ierr != nil {
+		if ierr := s.commitAudit(ctx, w, op, rf, map[string]string{attrRunID: clean(runID)}); ierr != nil {
 			return ierr
 		}
 		out = s.resultOf(st, run)
 		return nil
 	})
 	if err != nil {
-		s.refused(ctx, w, op, suite, err)
+		s.refused(ctx, w, op, rf, err)
 		return RunResult{}, wrapOp(op, err)
 	}
 	if refusal != nil {
-		s.refused(ctx, w, op, suite, refusal)
+		s.refused(ctx, w, op, rf, refusal)
 		return RunResult{}, refusal
 	}
 	return out, nil
@@ -148,7 +150,7 @@ func (s *Store) SettleRun(ctx context.Context, cred Credential, runID string) (R
 		return RunResult{}, err
 	}
 	var out RunResult
-	err = s.run(ctx, w, op, suite, func(st *State, _ WriteTx, buf *auditBuf) error {
+	err = s.run(ctx, w, op, suiteRef(suite), func(st *State, _ WriteTx, buf *auditBuf, rf ref) error {
 		run := st.Runs[runID]
 		if run == nil || run.Record.Suite != suite {
 			return ErrNotFound
@@ -163,11 +165,11 @@ func (s *Store) SettleRun(ctx context.Context, cred Credential, runID string) (R
 			attrs := map[string]string{
 				attrRevision: string(run.Record.SuiteRevision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(at.Number),
 			}
-			s.appendOK(buf, w, "abandoned", suite, attrs)
+			s.appendOK(buf, w, "abandoned", rf, attrs)
 			at.Abandoned = true
 			settled++
 		}
-		s.commitTx(buf, w, op, suite, map[string]string{attrRunID: clean(runID), "settled": strconv.Itoa(settled)})
+		s.commitTx(buf, w, op, rf, map[string]string{attrRunID: clean(runID), "settled": strconv.Itoa(settled)})
 		out = s.resultOf(st, run)
 		return nil
 	})
@@ -188,7 +190,7 @@ func (s *Store) schedulerRun(ctx context.Context, cred Credential, op, runID str
 	}
 	suite, found, err := s.cfg.Backend.SuiteOfRun(ctx, runID)
 	if err != nil {
-		s.deny(ctx, &w, op, nil, refusalCode(err))
+		s.deny(ctx, &w, op, ref{}, refusalCode(err))
 		return Workload{}, SuiteID{}, wrapOp(op, err)
 	}
 	if !found {
@@ -196,7 +198,7 @@ func (s *Store) schedulerRun(ctx context.Context, cred Credential, op, runID str
 		return Workload{}, SuiteID{}, ErrNotFound
 	}
 	if suite.Repo != w.Repo {
-		s.deny(ctx, &w, op, nil, reasonUnknown)
+		s.deny(ctx, &w, op, ref{}, reasonUnknown)
 		return Workload{}, SuiteID{}, ErrNotFound
 	}
 	return w, suite, nil

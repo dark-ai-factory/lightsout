@@ -133,7 +133,7 @@ func (e *hoEnv) buildWith(st *pgstore.Store, backend holdout.Backend, halt holdo
 	hs, err := holdout.New(holdout.Config{
 		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
 		Limits:    limits,
-		Halt:      halt, Backend: backend, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
+		Halt:      halt, Backend: backend, Verifier: hoVerifier{}, Intents: e.intents, Issues: &holdouttest.Issues{}, Audit: log, Clock: e.clock.Now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -989,7 +989,7 @@ func TestIssueGrantCommitConflictAudited_PG(t *testing.T) { // NFR-4
 				AllowNonDurable: true,
 				LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
 				Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-				Halt:            rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
+				Halt:            rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Issues: &holdouttest.Issues{}, Audit: log, Clock: e.clock.Now,
 				GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 			})
 			if err != nil {
@@ -1051,9 +1051,10 @@ func TestHoldoutAuditAppendErrorIsSanitized_PG(t *testing.T) { // AGT-2, INT-6
 	if strings.Contains(err.Error(), "canceling statement") {
 		t.Errorf("the error carries the driver's text: %v", err)
 	}
-	// The failed call is recorded as one refusal on the denial chain and left no success entry or state (NFR-4).
-	if n := countEntries(chain(t, e.st.Denials(), e.clock.Now), "holdout.propose", "refused"); n != 1 {
-		t.Errorf("%d holdout.propose refused entries on the denial chain, want 1", n)
+	// The failed call is recorded as one entry on the denial chain and left no success entry or state. The suite was
+	// never bound, so the entry is the install decision form (outcome denied), not an issue subject (NFR-4, AGT-6).
+	if n := countEntries(chain(t, e.st.Denials(), e.clock.Now), "holdout.propose", "denied"); n != 1 {
+		t.Errorf("%d holdout.propose denied entries on the denial chain, want 1", n)
 	}
 	if n := countEntries(chain(t, e.st.Decisions(), e.clock.Now), "holdout.propose", "ok"); n != 0 {
 		t.Errorf("%d holdout.propose ok entries on the decision chain, want 0", n)

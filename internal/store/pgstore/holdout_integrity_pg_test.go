@@ -490,3 +490,39 @@ func TestHoldoutLoadRefusesTooManyRevisions_PG(t *testing.T) { // INT-6, SEC-1
 		t.Errorf("%d revision rows, want %d: the refused Update stored something", n, holdout.MaxRevisions+1)
 	}
 }
+
+func TestHoldoutSuiteNodeGuard_PG(t *testing.T) { // NFR-4, AGT-6
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	roles := map[string]*pgx.Conn{"runtime": admin(t, e.runURL), "owner": admin(t, e.owner)}
+	const key = `repo = 'github:1' AND issue = 78`
+	insert := `INSERT INTO holdout_suites (repo, issue) VALUES ('github:1', 78)`
+	bind := `UPDATE holdout_suites SET issue_node = 'I_kwDO1' WHERE ` + key
+	for role, c := range roles {
+		t.Run(role+"/allowed/bind from empty", func(t *testing.T) {
+			if err := runRolledBack(t, c, []string{insert, bind}); err != nil {
+				t.Errorf("refused: %v", err)
+			}
+		})
+		t.Run(role+"/allowed/same node again", func(t *testing.T) {
+			if err := runRolledBack(t, c, []string{insert, bind, bind}); err != nil {
+				t.Errorf("refused: %v", err)
+			}
+		})
+		t.Run(role+"/allowed/head moves with a bound node", func(t *testing.T) {
+			if err := runRolledBack(t, c, []string{insert, bind, `UPDATE holdout_suites SET head = 'x' WHERE ` + key}); err != nil {
+				t.Errorf("refused: %v", err)
+			}
+		})
+		for name, stmt := range map[string]string{
+			"rebind": `UPDATE holdout_suites SET issue_node = 'I_other' WHERE ` + key,
+			"clear":  `UPDATE holdout_suites SET issue_node = '' WHERE ` + key,
+		} {
+			t.Run(role+"/denied/"+name, func(t *testing.T) {
+				if got := sqlCode(runRolledBack(t, c, []string{insert, bind, stmt})); got != sqlRestrict {
+					t.Errorf("SQLSTATE = %q, want %s", got, sqlRestrict)
+				}
+			})
+		}
+	}
+}

@@ -26,8 +26,11 @@ type Config struct {
 	Backend  Backend
 	Verifier Verifier
 	Intents  IntentSource
-	Audit    Auditor
-	Clock    func() time.Time
+	// Issues is required. [Store.Propose] asks it for the suite's issue node ID, which becomes the ID of every issue
+	// audit subject of the suite (NFR-4, AGT-6). No other call uses it.
+	Issues IssueNodes
+	Audit  Auditor
+	Clock  func() time.Time
 	// GrantTTL is the lifetime of a grant. Zero means [DefaultGrantTTL].
 	GrantTTL time.Duration
 	// MaxRunDuration bounds how long an opened attempt may take to report. It is required and must be positive.
@@ -69,6 +72,8 @@ func New(cfg Config) (*Store, error) {
 		return nil, errors.New("holdout: nil verifier")
 	case cfg.Intents == nil:
 		return nil, errors.New("holdout: nil intent source")
+	case cfg.Issues == nil:
+		return nil, errors.New("holdout: nil issue resolver")
 	case cfg.Audit == nil:
 		return nil, errors.New("holdout: nil auditor")
 	case cfg.Clock == nil:
@@ -116,6 +121,7 @@ const (
 	attrCause    = "cause"
 	attrRunID    = "run_id"
 	attrAttempt  = "attempt"
+	attrSuite    = "suite"
 )
 
 // Reason codes written to the audit log for denials. They never reveal whether a suite, revision or grant exists.
@@ -132,29 +138,35 @@ func (s *Store) checkSuite(ctx context.Context, w Workload, op string, suite Sui
 		return nil
 	}
 	err := invalidf("suite")
-	s.refused(ctx, w, op, suite, err)
+	s.refused(ctx, w, op, suiteRef(suite), err)
 	return err
 }
 
 // authorize verifies the credential and checks role and repo scope. It touches no backend. A denial is audited and
 // returned as [ErrDenied] with no further detail.
 func (s *Store) authorize(ctx context.Context, cred Credential, op string, suite *SuiteID, roles ...Role) (Workload, error) {
+	// A denied caller drives no read and no forge call, and its claim is untrusted: the entry names the claimed suite
+	// in an attribute and never an issue subject (SEC-11, NFR-4).
+	var rf ref
+	if suite != nil {
+		rf = suiteRef(*suite)
+	}
 	w, err := s.cfg.Verifier.Verify(ctx, cred)
 	if err != nil || !w.valid() {
-		s.deny(ctx, nil, op, suite, reasonUnverified)
+		s.deny(ctx, nil, op, rf, reasonUnverified)
 		return Workload{}, ErrDenied
 	}
 	if !hasRole(roles, w.Role) {
-		s.deny(ctx, &w, op, suite, reasonRole)
+		s.deny(ctx, &w, op, rf, reasonRole)
 		return Workload{}, ErrDenied
 	}
 	if suite != nil && w.Repo != suite.Repo {
-		s.deny(ctx, &w, op, suite, reasonRepo)
+		s.deny(ctx, &w, op, rf, reasonRepo)
 		return Workload{}, ErrDenied
 	}
 	// QE and the scenario reviewer work on one suite: repo scope alone is not enough (INT-6).
 	if suite != nil && (w.Role == RoleQE || w.Role == RoleScenarioReviewer) && w.Assignment != suite.Assignment() {
-		s.deny(ctx, &w, op, suite, reasonAssignment)
+		s.deny(ctx, &w, op, rf, reasonAssignment)
 		return Workload{}, ErrDenied
 	}
 	return w, nil
@@ -195,11 +207,56 @@ func (w Workload) templateVersion() string {
 	return w.TemplateVersion
 }
 
-func subjectOf(suite *SuiteID) audit.Subject {
-	if suite == nil || !suite.valid() {
-		return audit.Subject{Kind: audit.SubjectInstall, ID: "holdout"}
+// ref names what an audit entry is about: the suite a call claims, if any, and the issue node bound to the suite in
+// its stored state. A call that has not read the suite's state has no node, so its entry uses the install subject and
+// carries the claimed suite as an attribute. An issue subject is never built without a node, and never from the
+// issue number (NFR-4, AGT-6).
+type ref struct {
+	suite    SuiteID
+	hasSuite bool
+	node     string
+}
+
+// suiteRef claims a suite with no node.
+func suiteRef(suite SuiteID) ref { return ref{suite: suite, hasSuite: true} }
+
+// at returns r with the node of st, when st has one bound. Callers use it inside a transaction.
+func (r ref) at(st *State) ref {
+	if st.IssueNode != "" {
+		r.node = st.IssueNode
 	}
-	return audit.Subject{Kind: audit.SubjectIssue, Repo: string(suite.Repo), ID: strconv.Itoa(suite.Issue)}
+	return r
+}
+
+func (r ref) subject() audit.Subject {
+	if r.node != "" && r.hasSuite && r.suite.valid() {
+		return audit.Subject{Kind: audit.SubjectIssue, Repo: string(r.suite.Repo), ID: r.node}
+	}
+	return audit.Subject{Kind: audit.SubjectInstall, ID: "holdout"}
+}
+
+// successSubject is the subject of an entry for a call that succeeded. The audit log accepts a tool call only on a
+// change, issue or repo subject, so a suite with no bound node (never proposed) falls back to its repo as a whole
+// (ID equals Repo, see [audit.SubjectRepo]), not to an issue named by number (NFR-4, AGT-6).
+func (r ref) successSubject() audit.Subject {
+	if s := r.subject(); s.Kind == audit.SubjectIssue || !r.hasSuite || !r.suite.valid() {
+		return s
+	}
+	return audit.Subject{Kind: audit.SubjectRepo, Repo: string(r.suite.Repo), ID: string(r.suite.Repo)}
+}
+
+// addSuiteAttr names the claimed suite on an entry that does not name the issue, so an investigator can still find
+// claims and calls on a suite that has no bound node. It runs only for a suite that passes valid(), so the text is
+// bounded and has no control characters; it is quoted whole, never truncated, so suites that differ only in a long
+// repo ID's tail stay distinct.
+func (r ref) addSuiteAttr(rec *audit.Record) {
+	if rec.Subject.Kind == audit.SubjectIssue || !r.hasSuite || !r.suite.valid() {
+		return
+	}
+	if rec.Attrs == nil {
+		rec.Attrs = map[string]string{}
+	}
+	rec.Attrs[attrSuite] = strconv.QuoteToASCII(r.suite.String())
 }
 
 // auditDetachTimeout bounds a denial or refusal append. The append is detached from the caller's cancellation so a
@@ -208,10 +265,10 @@ const auditDetachTimeout = 5 * time.Second
 
 // deny appends a denial entry. It is best effort: the caller is denied whether or not the append works, and the
 // denial itself must not depend on the log. A failed append is logged (see [Store.unaudited]).
-func (s *Store) deny(ctx context.Context, w *Workload, op string, suite *SuiteID, reason string) {
+func (s *Store) deny(ctx context.Context, w *Workload, op string, rf ref, reason string) {
 	rec := audit.Record{
 		Actor:   audit.Actor{Kind: audit.ActorExternal, ID: "unverified"},
-		Subject: subjectOf(suite),
+		Subject: rf.subject(),
 		Action:  audit.ActionDecision,
 		Target:  "holdout." + op,
 		Outcome: string(audit.VerdictDenied),
@@ -227,6 +284,7 @@ func (s *Store) deny(ctx context.Context, w *Workload, op string, suite *SuiteID
 		rec.Decision.Role = string(w.Role)
 		rec.Attrs = map[string]string{attrSession: clean(w.Session)}
 	}
+	rf.addSuiteAttr(&rec)
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditDetachTimeout)
 	defer cancel()
 	if _, err := s.cfg.Audit.Append(actx, rec); err != nil {
@@ -259,11 +317,11 @@ func (s *Store) unaudited(ctx context.Context, op, reason string, err error) {
 // refused appends an entry for an authorized call that was refused. Best effort, like [Store.deny]: the caller's
 // result never depends on the log, but a failed append is logged. An entry that
 // has no valid suite to name uses the decision form with the install-level subject, which the audit log accepts.
-func (s *Store) refused(ctx context.Context, w Workload, op string, suite SuiteID, err error) {
+func (s *Store) refused(ctx context.Context, w Workload, op string, rf ref, err error) {
 	rec := audit.Record{
 		Actor:           w.actor(),
 		TemplateVersion: w.templateVersion(),
-		Subject:         subjectOf(&suite),
+		Subject:         rf.subject(),
 		Action:          audit.ActionToolCall,
 		Target:          "holdout." + op,
 		Outcome:         "refused",
@@ -275,6 +333,7 @@ func (s *Store) refused(ctx context.Context, w Workload, op string, suite SuiteI
 		rec.Decision = &audit.Decision{
 			Operation: "holdout." + op, Role: string(w.Role), Verdict: audit.VerdictDenied, Reason: refusalCode(err),
 		}
+		rf.addSuiteAttr(&rec)
 	}
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditDetachTimeout)
 	defer cancel()
@@ -303,6 +362,7 @@ func refusalCode(err error) string {
 		{ErrStaleIntent, "stale-intent"},
 		{ErrIntentPending, "intent-pending"},
 		{ErrIntentUnavailable, "intent-unavailable"},
+		{ErrIssueUnavailable, "issue-unavailable"},
 		{ErrDenied, "denied"},
 		{store.ErrRetry, "retry"},
 		{ErrAudit, "audit"},
@@ -330,8 +390,8 @@ type auditBuf struct{ recs []audit.Record }
 // commitAudit appends the success entry of a read path directly. Callers do it before returning private bytes, and
 // release nothing when it fails. Update paths use [Store.commitTx]. Inside a View callback it must be the last
 // fallible step, after every ReadTx read, because pgstore's View returns a sticky ReadTx error after fn.
-func (s *Store) commitAudit(ctx context.Context, w Workload, op string, suite SuiteID, attrs map[string]string) error {
-	_, err := s.cfg.Audit.Append(ctx, s.outcomeRecord(w, op, "ok", suite, attrs))
+func (s *Store) commitAudit(ctx context.Context, w Workload, op string, rf ref, attrs map[string]string) error {
+	_, err := s.cfg.Audit.Append(ctx, s.outcomeRecord(w, op, "ok", rf, attrs))
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrAudit, err)
 	}
@@ -339,29 +399,31 @@ func (s *Store) commitAudit(ctx context.Context, w Workload, op string, suite Su
 }
 
 // commitTx buffers the success entry of an update path; see [auditBuf].
-func (s *Store) commitTx(buf *auditBuf, w Workload, op string, suite SuiteID, attrs map[string]string) {
-	buf.recs = append(buf.recs, s.outcomeRecord(w, op, "ok", suite, attrs))
+func (s *Store) commitTx(buf *auditBuf, w Workload, op string, rf ref, attrs map[string]string) {
+	buf.recs = append(buf.recs, s.outcomeRecord(w, op, "ok", rf, attrs))
 }
 
 // appendOK buffers an "abandoned"-style state entry.
-func (s *Store) appendOK(buf *auditBuf, w Workload, op string, suite SuiteID, attrs map[string]string) {
-	buf.recs = append(buf.recs, s.outcomeRecord(w, op, op, suite, attrs))
+func (s *Store) appendOK(buf *auditBuf, w Workload, op string, rf ref, attrs map[string]string) {
+	buf.recs = append(buf.recs, s.outcomeRecord(w, op, op, rf, attrs))
 }
 
-func (s *Store) outcomeRecord(w Workload, op, outcome string, suite SuiteID, attrs map[string]string) audit.Record {
+func (s *Store) outcomeRecord(w Workload, op, outcome string, rf ref, attrs map[string]string) audit.Record {
 	a := map[string]string{attrRole: string(w.Role), attrSession: clean(w.Session)}
 	for k, v := range attrs {
 		a[k] = v
 	}
-	return audit.Record{
+	rec := audit.Record{
 		Actor:           w.actor(),
 		TemplateVersion: w.templateVersion(),
-		Subject:         subjectOf(&suite),
+		Subject:         rf.successSubject(),
 		Action:          audit.ActionToolCall,
 		Target:          "holdout." + op,
 		Outcome:         outcome,
 		Attrs:           a,
 	}
+	rf.addSuiteAttr(&rec) // an unbound suite's success entry is still findable by suite
+	return rec
 }
 
 // flush appends the buffered entries, through the transaction's own auditor when the backend provides one (so they
@@ -443,12 +505,13 @@ func abort(err error) error { return &abortError{err: err} }
 
 // run executes a transactional step. A plain error returned by fn is a refusal: it commits whatever fn changed so
 // far (only stale marking) and is returned after the refusal is audited. An [abort] error aborts the transaction.
-func (s *Store) run(ctx context.Context, w Workload, op string, suite SuiteID, fn func(*State, WriteTx, *auditBuf) error) error {
+func (s *Store) run(ctx context.Context, w Workload, op string, rf ref, fn func(*State, WriteTx, *auditBuf, ref) error) error {
 	var refusal error
-	err := s.cfg.Backend.Update(ctx, suite, func(st *State, tx WriteTx) error {
+	err := s.cfg.Backend.Update(ctx, rf.suite, func(st *State, tx WriteTx) error {
 		initState(st)
+		rf = rf.at(st)
 		buf := &auditBuf{}
-		r := fn(st, tx, buf)
+		r := fn(st, tx, buf, rf)
 		var a *abortError
 		if errors.As(r, &a) {
 			return a.err
@@ -463,11 +526,11 @@ func (s *Store) run(ctx context.Context, w Workload, op string, suite SuiteID, f
 		// Whatever failed (a conflict only the commit can see, a busy suite, a database error), the success entry
 		// rolled back with the transaction, so the denial chain must still record the call (NFR-4). Best effort:
 		// it goes to the reserved pool, so it is attempted even when the decision chain's append was what failed.
-		s.refused(ctx, w, op, suite, err)
+		s.refused(ctx, w, op, rf, err)
 		return wrapOp(op, err)
 	}
 	if refusal != nil {
-		s.refused(ctx, w, op, suite, refusal)
+		s.refused(ctx, w, op, rf, refusal)
 	}
 	return refusal
 }

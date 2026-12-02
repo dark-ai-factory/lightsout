@@ -24,6 +24,8 @@ const (
 	credRevSameSession   = "rev-sameS"
 	credRevSamePrincipal = "rev-sameP"
 	credUnknown          = "unknown-credential"
+	credRevOther         = "rev-other"
+	credSchedOther       = "sched-other"
 
 	// Workloads whose repo or template version cannot be named in an audit record, so they are unverified.
 	credQEBadRepo        = "qe-b-r"

@@ -49,7 +49,7 @@ func capsConfig(caps holdout.LayerCaps) holdout.Config {
 	return holdout.Config{
 		AllowNonDurable: true,
 		LayerCaps:       caps, Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads},
-		Intents: &fakeIntents{}, Audit: &recordingAudit{}, Clock: time.Now, MaxRunDuration: time.Minute,
+		Intents: &fakeIntents{}, Issues: &holdouttest.Issues{}, Audit: &recordingAudit{}, Clock: time.Now, MaxRunDuration: time.Minute,
 	}
 }
 

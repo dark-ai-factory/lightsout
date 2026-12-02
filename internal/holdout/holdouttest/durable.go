@@ -119,7 +119,7 @@ func (s scenarios) runAuditFlushedOnlyOnCommit(t *testing.T) { // NFR-4
 	tb := &txAuditBackend{Backend: e.raw}
 	st, err := holdout.New(holdout.Config{
 		AllowNonDurable: true,
-		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Issues: e.issues, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -168,7 +168,7 @@ func (s scenarios) runCommitConflictIsAudited(t *testing.T) { // NFR-4
 	tb := &txAuditBackend{Backend: e.raw}
 	st, err := holdout.New(holdout.Config{
 		AllowNonDurable: true,
-		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Issues: e.issues, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -202,7 +202,7 @@ func (s scenarios) runAuditFlushWithoutTxAuditor(t *testing.T) { // NFR-4
 	rec := &recordingAudit{}
 	s2, err := holdout.New(holdout.Config{
 		AllowNonDurable: true,
-		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.raw}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.raw}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Issues: e.issues, Audit: rec,
 		Clock: func() time.Time { return *e.now }, MaxRunDuration: time.Minute,
 	})
 	if err != nil {
@@ -259,7 +259,7 @@ func (s scenarios) approveAbandonedEntryFlushedAfterIntentLookup(t *testing.T) {
 	log := &orderLog{}
 	st, err := holdout.New(holdout.Config{
 		AllowNonDurable: true,
-		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.backend}, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Audit: orderAudit{log},
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.backend}, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Issues: e.issues, Audit: orderAudit{log},
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -348,8 +348,8 @@ func (s scenarios) updateFailureIsAudited(t *testing.T) { // NFR-4
 			if _, err := st.Propose(e.ctx(), "qe", bundle("", intentV1)); !errors.Is(err, c.err) {
 				t.Fatalf("Propose: got %v, want %v", err, c.err)
 			}
-			if got := reasonsOf(e.entries(), "holdout.propose", outcomeRefused); !slices.Equal(got, []string{c.reason}) {
-				t.Errorf("refused reasons = %v, want [%s]", got, c.reason)
+			if got := reasonsOf(e.entries(), "holdout.propose", outcomeDenied); !slices.Equal(got, []string{c.reason}) {
+				t.Errorf("denied reasons = %v, want [%s]", got, c.reason)
 			}
 		})
 	}
@@ -415,7 +415,7 @@ func (s scenarios) auditSurvivesCancelledCaller(t *testing.T) { // NFR-4
 	la := &liveCtxAudit{inner: e.audit}
 	st, err := holdout.New(holdout.Config{
 		AllowNonDurable: true,
-		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: la,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Issues: e.issues, Audit: la,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -497,13 +497,19 @@ func (s scenarios) viewFailureIsAudited(t *testing.T) { // NFR-4, INT-6
 				if !errors.Is(err, c.err) || errors.Is(err, holdout.ErrDenied) {
 					t.Errorf("%s: got %v, want the backend error and not ErrDenied", op.target, err)
 				}
-				if got := reasonsOf(e.entries(), op.target, outcomeRefused); !slices.Equal(got, []string{c.reason}) {
-					t.Errorf("%s refused reasons = %v, want [%s]", op.target, got, c.reason)
+				// The backend failed before the suite's state was read, so the entry has no bound node to name: it is the
+				// install decision form, and the suite it was about is an attribute (NFR-4, AGT-6).
+				if got := reasonsOf(e.entries(), op.target, outcomeDenied); !slices.Equal(got, []string{c.reason}) {
+					t.Errorf("%s denied reasons = %v, want [%s]", op.target, got, c.reason)
 				}
+				if got := reasonsOf(e.entries(), op.target, outcomeRefused); len(got) != 0 {
+					t.Errorf("%s refused reasons = %v, want none", op.target, got)
+				}
+				e.checkNoIssueSubject(t, op.target)
 				if n := e.okCount(op.target); n != 0 {
 					t.Errorf("%s ok entries = %d, want 0", op.target, n)
 				}
-				noBackendTextInRefusals(t, e.entries(), op.target)
+				noBackendTextInEntries(t, e.entries(), op.target)
 			}
 		})
 	}
@@ -527,9 +533,9 @@ func cancelledViewCallsAreAudited(t *testing.T, e *env) {
 		other   string
 		call    func(ctx context.Context) error
 	}{
-		{targetRead, outcomeRefused, outcomeDenied, func(ctx context.Context) error { _, err := e.store.Read(ctx, "qe", suite, rev); return err }},
-		{targetStatus, outcomeRefused, outcomeDenied, func(ctx context.Context) error { _, err := e.store.Status(ctx, credScheduler, suite); return err }},
-		{targetLeakCheck, outcomeRefused, outcomeDenied, func(ctx context.Context) error {
+		{targetRead, outcomeDenied, outcomeRefused, func(ctx context.Context) error { _, err := e.store.Read(ctx, "qe", suite, rev); return err }},
+		{targetStatus, outcomeDenied, outcomeRefused, func(ctx context.Context) error { _, err := e.store.Status(ctx, credScheduler, suite); return err }},
+		{targetLeakCheck, outcomeDenied, outcomeRefused, func(ctx context.Context) error {
 			_, err := e.store.LeakCheck(ctx, "qe", holdout.LeakRequest{
 				Suite: suite, Revision: rev,
 				Files: []holdout.PublicFile{{Path: publicFile, Bytes: []byte("package a")}},
@@ -557,13 +563,13 @@ func cancelledViewCallsAreAudited(t *testing.T, e *env) {
 	}
 }
 
-// noBackendTextInRefusals checks that the backend's error text ("database down") is not in any refused entry for
-// target: it is untrusted detail and stays out of the audit log (SEC-1).
-func noBackendTextInRefusals(t *testing.T, entries []audit.Entry, target string) {
+// noBackendTextInEntries checks that the backend's error text ("database down") is not in any entry for target,
+// whatever its outcome (denied, refused or ok): it is untrusted detail and stays out of the audit log (SEC-1).
+func noBackendTextInEntries(t *testing.T, entries []audit.Entry, target string) {
 	t.Helper()
 	for i := range entries {
-		if entries[i].Target == target && entries[i].Outcome == outcomeRefused && strings.Contains(fmt.Sprintf("%+v", entries[i]), "database down") {
-			t.Errorf("%s refused entry contains the backend error text: %+v", target, entries[i])
+		if entries[i].Target == target && strings.Contains(fmt.Sprintf("%+v", entries[i]), "database down") {
+			t.Errorf("%s %s entry contains the backend error text: %+v", target, entries[i].Outcome, entries[i])
 		}
 	}
 }

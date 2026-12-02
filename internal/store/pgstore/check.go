@@ -49,8 +49,8 @@ type triggerSpec struct {
 // protectedTriggers are the triggers that make the audit tables, the consumed set, the delivery receipts and the
 // insert-only holdout tables append-only and keep chain heads advancing by one, with the table, timing, level,
 // events and function each must have. It also holds the two holdout guards of migration 0017 (the revision status
-// transitions and the outcome rules). The holdout blob tables and holdout_suites have none, by design (see
-// migration 0006). Open refuses a schema in which any is missing, disabled or different.
+// transitions and the outcome rules) and the write-once issue node guard of migration 0018 on holdout_suites. The
+// holdout blob tables have no triggers, by design (see migration 0006). Open refuses a schema in which any is missing, disabled or different.
 func protectedTriggers() map[string]triggerSpec {
 	out := map[string]triggerSpec{
 		"audit_chain_heads_advance":     {tblHeads, tgRow | tgBefore | tgUpdate, "head_advance_only"},
@@ -59,6 +59,7 @@ func protectedTriggers() map[string]triggerSpec {
 	}
 	out["holdout_revision_status_guard"] = triggerSpec{"holdout_revision_status", tgRow | tgBefore | tgInsert | tgUpdate, "holdout_status_guard"}
 	out["holdout_outcomes_guard"] = triggerSpec{"holdout_outcomes", tgRow | tgBefore | tgInsert, "holdout_outcome_guard"}
+	out["holdout_suites_node_guard"] = triggerSpec{"holdout_suites", tgRow | tgBefore | tgUpdate, "holdout_suite_node_guard"}
 	for _, t := range append([]string{"audit_entries", "consumed_decisions", "deliveries"}, insertOnlyTables()...) {
 		out[t+"_append_only_row"] = triggerSpec{t, tgRow | tgBefore | tgUpdate | tgDelete, fnForbid}
 		out[t+"_append_only_stmt"] = triggerSpec{t, tgBefore | tgTruncate, fnForbid}
@@ -92,7 +93,9 @@ func protectedFunctions() map[string]fnSpec {
 		// The holdout guards read other tables as the caller, so they pin search_path like the definer functions do.
 		"holdout_status_guard":  {lang: langPlpgsql, args: "", result: resTrigger, pinned: true},
 		"holdout_outcome_guard": {lang: langPlpgsql, args: "", result: resTrigger, pinned: true},
-		"audit_lock_head":       {lang: "sql", secdef: true, retset: true, args: "p_chain text", result: "TABLE(head_seq bigint, head_hash bytea)"},
+		// Pinned although it reads no table, like the other holdout guards.
+		"holdout_suite_node_guard": {lang: langPlpgsql, args: "", result: resTrigger, pinned: true},
+		"audit_lock_head":          {lang: "sql", secdef: true, retset: true, args: "p_chain text", result: "TABLE(head_seq bigint, head_hash bytea)"},
 		"audit_append": {
 			lang: langPlpgsql, secdef: true, result: "void",
 			args: "p_chain text, p_seq bigint, p_format integer, p_at timestamp with time zone, p_record bytea, p_prev_hash bytea, p_hash bytea",

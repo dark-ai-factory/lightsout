@@ -587,7 +587,7 @@ func TestUpgradeFromFirstMigration_PG(t *testing.T) { // NFR-4
 	f.exec(t, `DROP TABLE holdout_releases, holdout_outcome_symptoms, holdout_outcomes, holdout_abandonments, holdout_redemptions, holdout_attempts, holdout_runs,
 		holdout_disclosures, holdout_attestations, holdout_reviews, holdout_revision_status, holdout_revisions,
 		holdout_blob_files, holdout_blob_sets, holdout_suites`) // migration 6 created them
-	f.exec(t, `DROP FUNCTION holdout_status_guard(), holdout_outcome_guard()`) // migration 17 created them
+	f.exec(t, `DROP FUNCTION holdout_status_guard(), holdout_outcome_guard(), holdout_suite_node_guard()`) // migrations 17 and 18 created them
 	for _, tbl := range []string{"audit_chain_heads", "audit_entries", "consumed_decisions", "deliveries"} {
 		f.exec(t, `ALTER TABLE `+tbl+` ENABLE TRIGGER USER`) // what 0001 left: enabled for origin only
 	}

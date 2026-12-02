@@ -244,7 +244,9 @@ column holdout_suites.repo type=text notnull=t default= generated= identity= col
 column holdout_suites.issue type=integer notnull=t default= generated= identity= collation=
 column holdout_suites.head type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 column holdout_suites.last_reject type=text[] notnull=t default='{}'::text[] generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
+column holdout_suites.issue_node type=text notnull=t default=''::text generated= identity= collation=pg_catalog."default" provider=d deterministic=t collate= ctype=
 constraint holdout_suites.holdout_suites_issue_check type=c validated=t def=CHECK ((issue > 0))
+constraint holdout_suites.holdout_suites_issue_node_check type=c validated=t def=CHECK ((octet_length(issue_node) <= 256))
 constraint holdout_suites.holdout_suites_pkey type=p validated=t def=PRIMARY KEY (repo, issue)
 constraint holdout_suites.holdout_suites_repo_check type=c validated=t def=CHECK (((length(repo) >= 1) AND (length(repo) <= 256)))
 index holdout_suites.holdout_suites_pkey valid=t def=CREATE UNIQUE INDEX holdout_suites_pkey ON holdout_suites USING btree (repo, issue)

@@ -145,6 +145,7 @@ type env struct {
 	top     holdout.Backend  // backend with the harness backend's capabilities, the store's own
 	raw     holdout.Backend  // the harness backend itself, uncounted
 	intents *fakeIntents
+	issues  *Issues // the store's issue resolver
 	audit   *failAudit
 	nb      NewBackend
 	b       Backend
@@ -160,11 +161,11 @@ var workloads = map[holdout.Credential]holdout.Workload{
 	credReviewer:         {Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: principalReviewer, Session: sessionRev},
 	credRevSamePrincipal: {Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: principalQE, Session: sessionRev},
 	credRevSameSession:   {Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: principalReviewer, Session: sessionQE},
-	"rev-other":          {Role: holdout.RoleScenarioReviewer, Repo: otherRepo, Principal: principalReviewer, Session: "s-rev-o"},
+	credRevOther:         {Role: holdout.RoleScenarioReviewer, Repo: otherRepo, Principal: principalReviewer, Session: "s-rev-o"},
 	credScheduler:        {Role: holdout.RoleAcceptanceScheduler, Repo: repo, Principal: principalSched, Session: sessionSched},
 	credRunnerA:          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: sessionR1, Assignment: asg1},
 	credRunnerB:          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: "s-r2", Assignment: asg2},
-	"sched-other":        {Role: holdout.RoleAcceptanceScheduler, Repo: otherRepo, Principal: principalSched, Session: "s-sch-o"},
+	credSchedOther:       {Role: holdout.RoleAcceptanceScheduler, Repo: otherRepo, Principal: principalSched, Session: "s-sch-o"},
 	"runner-s1":          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: sessionR1, Assignment: asg2},
 	"qe-bad":             {Role: holdout.RoleQE, Repo: repo, Assignment: holdout.SuiteID{Repo: repo}.Assignment(), Principal: principalQE, Session: "s-qe-bad"},
 	credRunnerOther:      {Role: holdout.RoleAcceptanceRunner, Repo: otherRepo, Principal: principalRunner, Session: "s-r3", Assignment: asg1},
@@ -193,6 +194,7 @@ func newEnv(t *testing.T, nb NewBackend) *env {
 	e.backend = &countingBackend{Backend: e.raw, audit: e.audit}
 	e.top = wrapBackend(e.raw, e.backend)
 	e.intents = &fakeIntents{st: approved(intentV1)}
+	e.issues = &Issues{}
 	e.store = e.storeOn(e.top)
 	return e
 }
@@ -231,7 +233,7 @@ func (e *env) storeOn(b holdout.Backend) *holdout.Store { return e.storeWith(b, 
 func (e *env) storeWith(b holdout.Backend, tweak func(*holdout.Config)) *holdout.Store {
 	e.t.Helper()
 	cfg := holdout.Config{
-		LayerCaps: LayerCaps(), Limits: e.limits, Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		LayerCaps: LayerCaps(), Limits: e.limits, Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Issues: e.issues, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 		AllowNonDurable: !isDurable(b),
 	}

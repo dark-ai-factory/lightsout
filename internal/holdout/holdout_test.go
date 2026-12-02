@@ -70,6 +70,15 @@ func TestNewRequiresRevisionLimits(t *testing.T) { // PIP-15
 	}
 }
 
+func TestNewRequiresIssueResolver(t *testing.T) { // NFR-4, AGT-6
+	t.Parallel()
+	cfg := capsConfig(holdouttest.LayerCaps())
+	cfg.Issues = nil
+	if _, err := holdout.New(cfg); err == nil || !strings.Contains(err.Error(), "nil issue resolver") {
+		t.Fatalf("New without an issue resolver = %v, want a nil issue resolver error", err)
+	}
+}
+
 func TestRevisionLimitConstants(t *testing.T) { // PIP-15
 	t.Parallel()
 	if (holdout.MaxRevisions-holdout.BaseRevisionLimit)%holdout.RevisionRaiseStep != 0 {

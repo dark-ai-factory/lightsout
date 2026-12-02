@@ -329,6 +329,8 @@ A deduplicated delivery (receipts are keyed by body digest) must never lose a re
 - **`loop.WantReread(ctx, tx, key)`** is `Events`' own coalescing in package form: `wanted++`, and enqueue a re-read only when none is outstanding, the subject written before the work item. A state machine that needs another look at a subject after its own write calls it, **before** it reads or writes any row it also locks, so every transaction takes the subject first. **Subject order (NFR-5, P6).** A re-read always takes its own subject first (`Events` settles it before running the act). After that, every transaction that takes more than one subject (today `Events.handleEvent` for an issue event and verify's repository pass `applyRepo`) takes the others in this order: pull request subjects, then issue subjects, then acceptance subjects, each group in ascending number. The rule is not yet global: verify's pull request re-read can still take the verify subject or other pull request subjects after its own, and a resulting deadlock (40P01) is retried through `store.ErrRetry`.
 - **Plain comments.** When `Issues` is set and `Route` says a comment holds no command (`no-command`, and only that reply), the re-read of the comment also calls `WantReread` for the comment's issue, so the ideator's conversation reaches intake. Bad syntax, an unknown verb, bad arguments, a rate-limited or a refused comment never do.
 
+- **Audit subjects use the node.** An issue audit subject's ID is the issue node ID everywhere, including the holdout store (WI-21h), never the issue number. The `issue/n<number>` keys of `subject_sched` are scheduling keys, not audit subjects.
+
 ### Decision routing (comments)
 
 `loop.Router` handles a re-read comment, in this order:

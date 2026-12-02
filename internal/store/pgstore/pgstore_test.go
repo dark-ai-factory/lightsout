@@ -30,7 +30,7 @@ import (
 )
 
 // embeddedMigrations is how many migrations the package embeds (migrations/NNNN_*.sql).
-const embeddedMigrations = 17
+const embeddedMigrations = 18
 
 const envURL = "LIGHTSOUT_TEST_POSTGRES_URL"
 

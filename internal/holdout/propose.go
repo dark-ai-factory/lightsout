@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 )
 
@@ -25,6 +26,13 @@ import (
 // revisions; a failed read, or a value outside [BaseRevisionLimit, MaxRevisions], fails closed as an error that is
 // not [ErrLimit], storing nothing.
 //
+// It resolves the suite's issue node through [Config.Issues] after authorization and before any backend read, with
+// no cache. The resolved node is never used to audit a refusal before the transaction has compared it with the bound
+// one: those refusals, and a backend failure before the transaction body runs, use the install form with the suite
+// attribute. An issue that cannot be resolved, or whose node differs from the one bound to the suite, is
+// [ErrIssueUnavailable] (audited as reason "issue-unavailable"). The first Propose that stores a revision binds the
+// node to the suite (NFR-4, AGT-6).
+//
 // It refuses, before any backend read, a bundle whose metadata is over [MaxMetadataBytes] or that binds a layer with
 // no cap or more scenarios than its cap in [Config.LayerCaps] ([ErrInvalid]). It refuses a suite that already holds
 // its current limit of revisions with [ErrLimit] (audited as reason "limit"), storing nothing (INT-6, SEC-1, PIP-15).
@@ -37,17 +45,29 @@ func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revisio
 	if cerr := s.checkSuite(ctx, w, op, b.Suite); cerr != nil {
 		return "", cerr
 	}
+	node, err := s.resolve(ctx, w, op, b.Suite)
+	if err != nil {
+		return "", err
+	}
+	// The resolved node stays a local value: the ref used for auditing gets a node only from stored state, or inside
+	// the transaction once the binding is checked (NFR-4, AGT-6).
+	rf := suiteRef(b.Suite)
 	n := b.normalized()
 	if ierr := n.validate(); ierr != nil {
-		s.refused(ctx, w, op, b.Suite, ierr)
+		s.refused(ctx, w, op, rf, ierr)
 		return "", ierr
 	}
 	if ierr := s.cfg.LayerCaps.check(n); ierr != nil {
-		s.refused(ctx, w, op, b.Suite, ierr)
+		s.refused(ctx, w, op, rf, ierr)
 		return "", ierr
 	}
 	rev := n.Revision()
-	err = s.run(ctx, w, op, n.Suite, func(st *State, tx WriteTx, buf *auditBuf) error {
+	err = s.run(ctx, w, op, rf, func(st *State, tx WriteTx, buf *auditBuf, rf ref) error {
+		// The forge answered differently from the node bound at the first Propose: fail closed, audited under the
+		// bound node. The suite keeps the node it was first bound to (NFR-4).
+		if st.IssueNode != "" && st.IssueNode != node {
+			return ErrIssueUnavailable
+		}
 		limit, lerr := s.revisionLimit(ctx, n.Suite, len(st.Revisions))
 		if lerr != nil {
 			return abort(lerr) // a failed or absurd limit read is an error, not ErrLimit: nothing is stored or audited ok
@@ -60,19 +80,40 @@ func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revisio
 			return abort(ierr)
 		}
 		attrs := map[string]string{attrRevision: string(rev), "parent": string(n.Parent)}
-		s.commitTx(buf, w, op, n.Suite, attrs)
+		if st.IssueNode == "" {
+			rf.node = node // this Propose binds the node, so its success entry names it
+		}
+		s.commitTx(buf, w, op, rf, attrs)
 		meta := fileMetas(n.Files)
 		n.Files = nil // the bytes live in the blob store
 		st.Revisions[rev] = &RevisionRecord{
 			Revision: rev, Bundle: n, Files: meta, Status: StatusProposed, Author: w.author(), ProposedAt: s.cfg.Clock(),
 		}
 		st.Head = rev
+		st.IssueNode = node // write-once: bound by the first Propose that stores a revision
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
 	return rev, nil
+}
+
+// resolve asks the forge for the suite's issue node. Only Propose calls it, after authorization and before any
+// backend work, and nothing is cached: every other path reads the node bound in the suite's state, so a forge outage
+// cannot stop a fenced failure from landing and an audit label never changes an acceptance decision. The node is
+// untrusted forge text, so it must be storable and auditable (SEC-1). A failure is audited with no node.
+func (s *Store) resolve(ctx context.Context, w Workload, op string, suite SuiteID) (string, error) {
+	node, ok, err := s.cfg.Issues.IssueNode(ctx, suite)
+	if err == nil && ok && node != "" && validText(node, maxFieldBytes) {
+		return node, nil
+	}
+	reason := ErrIssueUnavailable
+	if err != nil {
+		reason = fmt.Errorf("%w: %w", ErrIssueUnavailable, err)
+	}
+	s.refused(ctx, w, op, suiteRef(suite), reason)
+	return "", reason
 }
 
 func proposeChecks(st *State, n Bundle, rev Revision, limit int) error {

@@ -258,7 +258,7 @@ func TestNew_WholeMicroseconds(t *testing.T) { // NFR-4
 	cfg := func(ttl, maxRun time.Duration) holdout.Config {
 		return holdout.Config{
 			AllowNonDurable: true,
-			LayerCaps:       holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+			LayerCaps:       holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Issues: &holdouttest.Issues{}, Audit: &recordingAudit{},
 			Clock: time.Now, GrantTTL: ttl, MaxRunDuration: maxRun,
 		}
 	}
@@ -277,7 +277,7 @@ func TestNew_RefusesNonDurableByDefault(t *testing.T) { // INT-6, NFR-4
 	t.Parallel()
 	cfg := func(b holdout.Backend, allow bool) holdout.Config {
 		return holdout.Config{
-			LayerCaps: holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+			LayerCaps: holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Issues: &holdouttest.Issues{}, Audit: &recordingAudit{},
 			Clock: time.Now, MaxRunDuration: time.Minute, AllowNonDurable: allow,
 		}
 	}

@@ -83,7 +83,10 @@ const (
 	SubjectIssue   SubjectKind = "issue"   // intake work before any PR exists
 	SubjectInstall SubjectKind = "install" // the whole installation
 	// SubjectRepo is one branch of a repository: Repo is the repository and ID is the branch (WI-18, the ruleset
-	// auditor's reads of branch rules).
+	// auditor's reads of branch rules). When ID equals Repo it is the repository as a whole. It cannot collide with a
+	// branch only while repo IDs contain a character git forbids in branch names, such as the ':' in the GitHub
+	// adapter's github:<n>; a forge adapter whose repo IDs could be valid branch names must keep that property. The
+	// holdout store uses this form for a successful call on a suite with no bound issue node.
 	SubjectRepo SubjectKind = "repo"
 	// SubjectTrain is one Union train (PIP-11): Repo is the repository and ID is the train ID. Only state
 	// transitions and decisions are about a train: an agent never calls a tool in one and nothing writes a repo in
@@ -96,7 +99,8 @@ type Subject struct {
 	Kind SubjectKind
 	// Repo is the forge-scoped repository ID. Required for change and issue, empty for install.
 	Repo string
-	// ID is the change ID, issue number or installation ID.
+	// ID is the change's pull request node ID, the issue's node ID (stable across a transfer, never its number), the
+	// branch (repo), the train ID, or the installation ID.
 	ID string
 }
 

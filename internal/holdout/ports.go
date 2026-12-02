@@ -37,6 +37,15 @@ type IntentSource interface {
 	Current(ctx context.Context, suite SuiteID) (IntentState, error)
 }
 
+// IssueNodes resolves a suite's issue to its forge node ID, the canonical ID of an issue audit subject (NFR-4, AGT-6).
+// The store calls it only from Propose, which binds the node to the suite once; every other call reads the bound node.
+type IssueNodes interface {
+	// IssueNode returns the node ID of the issue numbered suite.Issue in suite.Repo. An issue that is gone, is a pull
+	// request, or now lives at another repo or number (a transfer) is ok=false with a nil error; any other failure is an
+	// error. A closed issue resolves.
+	IssueNode(ctx context.Context, suite SuiteID) (node string, ok bool, err error)
+}
+
 // RevisionLimits reports how many revisions a suite may hold (PIP-15, INT-9).
 //
 // Limit returns [BaseRevisionLimit] plus the owner's raises, never more than [MaxRevisions]. It is read without a
@@ -211,11 +220,15 @@ type State struct {
 	Disclosed map[string]bool
 	// LastReject holds the public scenario IDs of the latest rejection, cleared on approval, for the hand-off gate.
 	LastReject []string
+	// IssueNode is the suite's issue node ID. The first Propose that stores a revision binds it; it is write-once and
+	// empty only for a suite that was never proposed (or was stored before WI-21h). It is outside [SuiteID] and every
+	// revision digest (NFR-4, AGT-6).
+	IssueNode string
 }
 
 // Clone returns a deep copy of s.
 func (s State) Clone() State {
-	c := State{Head: s.Head, Disclosed: maps.Clone(s.Disclosed), LastReject: slices.Clone(s.LastReject)}
+	c := State{Head: s.Head, IssueNode: s.IssueNode, Disclosed: maps.Clone(s.Disclosed), LastReject: slices.Clone(s.LastReject)}
 	if s.Revisions != nil {
 		c.Revisions = make(map[Revision]*RevisionRecord, len(s.Revisions))
 		for k, r := range s.Revisions {

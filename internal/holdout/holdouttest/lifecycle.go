@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,7 +151,7 @@ func (s scenarios) sec11DeniedCallersUniformAndNoBackendRead(t *testing.T) { // 
 	}
 	creds := []holdout.Credential{
 		credCoder, credPRReviewer, credSpec, "ci", credHuman, "no-session", credUnknown, "",
-		credQEOther, "rev-other", "sched-other", credQE8, credReviewer8, credQESibling, credScheduler, credRunnerA, credRunnerB, credRunnerOther, "qe", credQE2, credReviewer,
+		credQEOther, credRevOther, credSchedOther, credQE8, credReviewer8, credQESibling, credScheduler, credRunnerA, credRunnerB, credRunnerOther, "qe", credQE2, credReviewer,
 	}
 	for _, c := range calls {
 		for _, cred := range creds {
@@ -959,8 +960,9 @@ func (s scenarios) sec11UnauditableRepoDenialIsAudited(t *testing.T) { // SEC-11
 		}
 	})
 	t.Run("bad template version", func(t *testing.T) {
-		// The suite is fine, so the entry names it; the workload's template version never reaches the entry.
-		e.checkUnauditableDenial(t, ops[0], credQEBadTemplate, suite, reasonUnverified, unverifiedActor, audit.Subject{Kind: audit.SubjectIssue, Repo: string(repo), ID: "7"})
+		// The suite is fine, but a denied caller drives no read, so the entry has no bound node: it is the install
+		// subject with the claimed suite in the suite attribute. The workload's template version never reaches it.
+		e.checkUnauditableDenial(t, ops[0], credQEBadTemplate, suite, reasonUnverified, unverifiedActor, install)
 	})
 }
 
@@ -1026,6 +1028,7 @@ func (e *env) checkUnauditableDenial(t *testing.T, o unauditableRepoOp, cred hol
 	t.Helper()
 	install := installSubject()
 	before := e.backend.calls.Load()
+	issuesBefore := e.issues.Calls()
 	n := len(deniedFor(e.entries(), o.target))
 	err := o.call(cred, hostile)
 	if !errors.Is(err, holdout.ErrDenied) {
@@ -1036,6 +1039,9 @@ func (e *env) checkUnauditableDenial(t *testing.T, o unauditableRepoOp, cred hol
 	}
 	if c := e.backend.calls.Load() - before; c != 0 {
 		t.Fatalf("denied caller caused %d backend calls", c)
+	}
+	if c := e.issues.Calls() - issuesBefore; c != 0 {
+		t.Fatalf("denied caller caused %d issue lookups", c)
 	}
 	got := deniedFor(e.entries(), o.target)
 	if len(got) != n+1 {
@@ -1051,11 +1057,19 @@ func (e *env) checkUnauditableDenial(t *testing.T, o unauditableRepoOp, cred hol
 	if diff := cmp.Diff(wantActor, en.Actor); diff != "" {
 		t.Errorf("actor (-want +got):\n%s", diff)
 	}
+	// The claimed suite is named only when it is a valid one, so hostile bytes never reach the entry (SEC-11).
+	gotSuite, hasSuite := en.Attrs["suite"]
+	switch wantSuite := strconv.QuoteToASCII(hostile.String()); {
+	case validSuiteText(hostile) && (!hasSuite || gotSuite != wantSuite):
+		t.Errorf("suite attr = %q (present %v), want %q", gotSuite, hasSuite, wantSuite)
+	case !validSuiteText(hostile) && hasSuite:
+		t.Errorf("suite attr = %q for an unauditable suite, want none", gotSuite)
+	}
 	for _, f := range entryStrings(en.Record) {
 		if !utf8.ValidString(f) {
 			t.Errorf("entry carries invalid UTF-8: %q", f)
 		}
-		if want == install && strings.Contains(f, string(hostile.Repo)) {
+		if want == install && !validSuiteText(hostile) && strings.Contains(f, string(hostile.Repo)) {
 			t.Errorf("entry carries the hostile repo: %q", f)
 		}
 	}
@@ -1079,6 +1093,39 @@ func entryStrings(r audit.Record) []string {
 		out = append(out, k, v)
 	}
 	return out
+}
+
+// validSuiteText reports whether s names a suite the store accepts in an audit entry: a repo of valid text and a
+// positive issue number.
+func validSuiteText(s holdout.SuiteID) bool {
+	r := string(s.Repo)
+	if r == "" || len(r) > 256 || !utf8.ValidString(r) || s.Issue <= 0 {
+		return false
+	}
+	for _, c := range r {
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// checkNoIssueSubject asserts that no entry for target names an issue and that each names the claimed suite in the
+// suite attribute. It is for calls whose backend failed before the suite's state was read, so no node was known.
+func (e *env) checkNoIssueSubject(t *testing.T, target string) {
+	t.Helper()
+	entries := e.entries()
+	for i := range entries {
+		if entries[i].Target != target {
+			continue
+		}
+		if entries[i].Subject.Kind == audit.SubjectIssue {
+			t.Errorf("%s entry has the issue subject %+v without a node", target, entries[i].Subject)
+		}
+		if entries[i].Attrs["suite"] == "" {
+			t.Errorf("%s entry does not name the claimed suite: %+v", target, entries[i].Attrs)
+		}
+	}
 }
 
 // installSubject is the subject of an entry that cannot name a suite.

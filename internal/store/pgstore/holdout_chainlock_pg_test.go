@@ -239,8 +239,9 @@ func hoRefused0(t *testing.T) {
 	if n := hoSuiteRows(t, e); n != 0 {
 		t.Errorf("%d suite rows, want 0", n)
 	}
-	if n := countEntries(chain(t, e.st.Denials(), e.clock.Now), opIssueGrnt, "refused"); n != 1 {
-		t.Errorf("%d refused entries, want 1", n)
+	// The suite was never proposed, so it has no bound issue node: the refusal is the install decision form (WI-21h).
+	if n := countEntries(chain(t, e.st.Denials(), e.clock.Now), opIssueGrnt, "denied"); n != 1 {
+		t.Errorf("%d denied entries, want 1", n)
 	}
 }
 

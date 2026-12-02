@@ -52,6 +52,8 @@ func appendOnlyRecords(t *testing.T, b holdout.Backend, reopen func() holdout.Ba
 	t.Helper()
 	commitFull(t, b)
 	cases := []mutation{
+		{"issue node rebound", func(st *holdout.State) { st.IssueNode = "I_kwDOother" }},
+		{"issue node cleared", func(st *holdout.State) { st.IssueNode = "" }},
 		{"revision removed", func(st *holdout.State) { delete(st.Revisions, rev("0")) }},
 		{"bundle changed", func(st *holdout.State) { st.Revisions[rev("1")].Bundle.IntentRevision = mutated }},
 		{"bundle scenario changed", func(st *holdout.State) { st.Revisions[rev("1")].Bundle.Scenarios[0].Entry = mutated }},
@@ -164,6 +166,48 @@ func appendOnlyRecords(t *testing.T, b holdout.Backend, reopen func() holdout.Ba
 		}
 	}
 	storedEquals(t, reopen(), fullState())
+}
+
+// issueNodeWriteOnce checks that the suite's issue node binds once (NFR-4, AGT-6): it round-trips, an empty node may
+// become a value (alone, with no revision), the same value may be written again, and a different value or an empty
+// one is ErrConflict, leaving the stored node unchanged.
+func issueNodeWriteOnce(t *testing.T, b holdout.Backend, reopen func() holdout.Backend) {
+	t.Helper()
+	set := func(node string) error {
+		return b.Update(t.Context(), suiteA, func(st *holdout.State, _ holdout.WriteTx) error {
+			st.IssueNode = node
+			return nil
+		})
+	}
+	if err := set(issueNode); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if err := set(issueNode); err != nil {
+		t.Errorf("writing the bound node again: %v", err)
+	}
+	for _, node := range []string{"I_kwDOother", ""} {
+		if err := set(node); !errors.Is(err, holdout.ErrConflict) {
+			t.Errorf("node %q over a bound one: got %v, want ErrConflict", node, err)
+		}
+	}
+	// The node belongs to the suite: another suite binds its own.
+	if err := b.Update(t.Context(), suiteB, func(st *holdout.State, _ holdout.WriteTx) error {
+		st.IssueNode = "I_kwDOnode-B"
+		return nil
+	}); err != nil {
+		t.Errorf("another suite binds its own node: %v", err)
+	}
+
+	var got string
+	if err := reopen().View(t.Context(), suiteA, func(st *holdout.State, _ holdout.ReadTx) error {
+		got = st.IssueNode
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got != issueNode {
+		t.Errorf("stored node = %q, want %q", got, issueNode)
+	}
 }
 
 // allowedChanges checks that the changes the store makes still commit and read back.
@@ -296,6 +340,7 @@ func unstorableState(t *testing.T, b holdout.Backend, reopen func() holdout.Back
 		{"partly covered failure", func(st *holdout.State) {
 			attempt(st, 1).Outcome.FailedScenarios = []string{sc1, sc2}
 		}},
+		{"issue node past 256 bytes", func(st *holdout.State) { st.IssueNode = strings.Repeat("n", 257) }},
 		{"time past year 9999", func(st *holdout.State) {
 			st.Revisions[rev("1")].ProposedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 		}},
@@ -311,6 +356,7 @@ func unstorableState(t *testing.T, b holdout.Backend, reopen func() holdout.Back
 	// Every string field, map key and slice element refuses invalid UTF-8 and NUL.
 	strs := map[string]func(*holdout.State, string){
 		"head":              func(st *holdout.State, v string) { st.Head = holdout.Revision(v) },
+		"issue node":        func(st *holdout.State, v string) { st.IssueNode = v },
 		"last reject":       func(st *holdout.State, v string) { st.LastReject = []string{v} },
 		"disclosed key":     func(st *holdout.State, v string) { st.Disclosed[v] = true },
 		"revision key":      func(st *holdout.State, v string) { st.Revisions[holdout.Revision(v)] = st.Revisions[rev("0")] },

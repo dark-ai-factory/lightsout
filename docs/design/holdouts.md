@@ -87,7 +87,7 @@ in its own tables with the same exact-allowlist discipline. Content at rest is n
 is factory-owned and never reachable from coder or CI sandboxes (RUN, SEC-1).
 
 ## Audit
-Every call appends an `audit` entry: actor (the verified caller), subject (the issue), action, revision and outcome.
+Every call appends an `audit` entry: actor (the verified caller), subject (the issue, by its bound node ID, see WI-21h), action, revision and outcome.
 Denials are audited too. No audit entry contains private bytes.
 
 ## Tests (SEC-11 negative tests are mandatory)
@@ -728,3 +728,55 @@ availability of INT-6's PG store writes, not its access clauses.
    refuses C0 and DEL repos on the PG write and read paths. No migration is needed. No production binary constructs the holdout
    store or a holdout `Verifier` yet (WI-30), and forge repo IDs are built from numeric forge database IDs, so no stored suite
    can hold such a repo. A row like that would now read as `ErrInvalid`, and this is accepted.
+
+## Revisions for WI-21h (2026-12-02)
+
+1. **The issue node is the canonical audit subject ID.** The holdout store audited an issue subject with the issue number as
+   its ID, while every other package uses the issue's forge node ID, which is stable across a transfer. Now an issue audit
+   subject of the holdout store is `{issue, repo, node ID}`, and the number never appears as a subject ID. An investigator
+   joins holdout entries to intake's by one ID (`TestHoldoutAndIntakeShareIssueSubject`).
+2. **Bound once, on the first Propose.** `Config.Issues` (`holdout.IssueNodes`, implemented by `intake.Service.IssueNode`)
+   resolves a suite's issue to its node. The first Propose that stores a revision writes it to the suite as `State.IssueNode`
+   (migration 0018: `holdout_suites.issue_node`, with a trigger that refuses a change or a clear once it is set, as
+   `CheckAppendOnly` does). It lives outside `SuiteID`, `Bundle`, `RunRecord` and every revision digest, so none of them changes.
+3. **Only Propose consults the forge.** It resolves after authorization and the suite check and before any backend work, with no
+   cache. Every other call (Read, Status, LeakCheck, AttestCoverage, Review, IssueGrant, Open, OpenPinned, RecordOutcome,
+   ReleaseAttempt, RunResult, SettleRun) takes the node from the suite's stored state inside its own transaction. Runner and
+   scheduler paths never do forge I/O, so a forge outage cannot keep a fenced failure from landing, and an audit label never changes
+   an acceptance decision. `FencedFailureNeedsNoForge` proves it: a second Store over the same backend, whose resolver always
+   fails, records a fenced attempt's failure, freezes the revision, releases an attempt and settles the run, with zero lookups.
+   `RunnerPathsDoNoIssueLookup` and `DeniedCallerDrivesNoIssueLookup` prove the denial paths make none.
+4. **Subject rules.**
+   - Authorization-time denials (unverified, role, repo, assignment) use the install subject with the claimed suite in the
+     `suite` attribute (quoted whole, and only for a valid suite). A denied caller drives no read, and its claim is untrusted, so
+     the entry never names an issue.
+   - Run-lookup denials (`runSuite`, `schedulerRun`: an unknown run, another repo's run, a failed index lookup) are the bare
+     install subject with no `suite` attribute: they claim only a run ID.
+   - An issue audit subject always names the node bound in stored state, and a call that has not read the state has no node.
+     Propose keeps the node it resolved as a local value only. Its refusals before the transaction (an invalid bundle, a layer
+     over its cap) and a backend failure before the transaction body runs are the install decision form with the `suite`
+     attribute, even when the forge now reports another node. Inside the transaction, a success entry names the node (the one
+     this Propose binds, if the suite had none). A commit failure on the first bind rolls the binding back, so its refusal is
+     also the install form. `ProposeRefusalsNeverNameTheUnboundNode` and `FirstBindCommitFailureLeavesNoNode` pin this.
+   - The `suite` attribute is the claimed suite quoted whole (`strconv.QuoteToASCII`) and never truncated, so two suites of one
+     long repo stay distinct (`SuiteAttrIsNotTruncated`). The success form for an unbound suite is the repo subject with ID equal
+     to Repo, the repository as a whole (`UnboundSuiteSuccessUsesRepoSubject`).
+   - A call that read the suite's state names the bound node. A call whose backend failed before it read the state has no
+     node, so its entry is the install decision form with the `suite` attribute. A refusal is never skipped for want of a node.
+   - A suite with no bound node (never proposed, or stored before WI-21h) falls back the same way: install plus the `suite`
+     attribute, never a refusal. A success entry cannot use the install subject (the audit log accepts a tool call only on a
+     change, issue or repo subject), so a call that succeeds on an unbound suite (for example Status on a suite nothing was
+     proposed to) is recorded on the suite's repo subject with the `suite` attribute.
+   - An investigator finds an issue's holdout work by the node subject, and claims and calls on unbound suites by the `suite`
+     attribute. Decision-form entries are denials.
+5. **`ErrIssueUnavailable` (refusal code `issue-unavailable`) applies to Propose only.** It covers a port error, an issue that
+   is gone, a pull request, a transfer, a node that is not storable text (empty, over 256 bytes, invalid UTF-8, a control
+   character: the node is untrusted forge text, SEC-1), and a node that disagrees with the bound one. The last case is refused
+   inside the transaction and audited under the bound node: the forge answered inconsistently, so Propose fails closed and the
+   suite keeps the node it was first bound to.
+6. **Transfer.** The bound node stays, because it is stable. Propose on the old number is refused with `ErrIssueUnavailable`
+   (the number no longer resolves), while every other call keeps naming the same node.
+7. **No backfill and no legacy numeric entries.** `holdout.New` has no production caller before WI-24b, so no suite rows and no
+   numeric-ID entries exist. An empty node on a legacy row only makes its entries fall back to the install subject.
+8. **Scope.** This advances NFR-4's audit-every-call reading (not its edit and delete clause) and AGT-6's "with the work item
+   ID" clause for holdout calls. Wiring `Config.Issues` is WI-24b's ([#158](https://github.com/dark-ai-factory/lightsout/issues/158)).

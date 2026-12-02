@@ -162,6 +162,7 @@ var (
 	_ loop.IssueRereader   = (*Service)(nil)
 	_ loop.IssueHandler    = (*Service)(nil)
 	_ holdout.IntentSource = (*Service)(nil)
+	_ holdout.IssueNodes   = (*Service)(nil)
 )
 
 // New validates the dependencies and the configuration.

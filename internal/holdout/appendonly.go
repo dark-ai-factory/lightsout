@@ -14,7 +14,8 @@ import (
 // Every backend runs it before it commits, so the rules hold whatever code produced the new state. A violation wraps
 // [ErrConflict] and names only the kind of record, never a value.
 //
-// Free to change: the suite's Head and LastReject. A revision's Status moves only along proposed -> active (with an
+// Free to change: the suite's Head and LastReject. The suite's IssueNode is write-once: it may go from empty to a
+// value, and never changes or clears after that (NFR-4, AGT-6). A revision's Status moves only along proposed -> active (with an
 // approving review) or rejected (with a rejecting review), active -> stale, frozen-after-failure or superseded, and
 // stale or frozen-after-failure -> superseded; rejected and superseded are terminal. Fixed once set: a revision's Revision,
 // Bundle, Files, Author and ProposedAt, its Review, a run's Record, and each attempt's Number, Assignment and
@@ -27,6 +28,9 @@ import (
 // after the attempt). An outcome that appears in a write is a pass only on the run's last attempt in the new state
 // (a fenced attempt may still report a failure) and only when it names no failed scenario.
 func CheckAppendOnly(before, after *State) error {
+	if before.IssueNode != "" && after.IssueNode != before.IssueNode {
+		return appendOnlyf("issue node")
+	}
 	for id, old := range before.Revisions {
 		cur, ok := after.Revisions[id]
 		if !ok || cur == nil {

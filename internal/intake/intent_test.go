@@ -164,10 +164,10 @@ func (f failingGet) GetIssue(context.Context, forge.RepoID, int) (forge.Issue, e
 	return forge.Issue{}, f.err
 }
 
-func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
-	t.Parallel()
-	r := newRig(t)
-	i, rev := r.featurePlanning()
+// holdoutOver returns a holdout store whose intents and issue nodes both come from the rig's intake service, the
+// log it audits to and a bundle for the suite.
+func holdoutOver(t *testing.T, r *rig, i forge.Issue, rev string) (*holdout.Store, *audit.Log, holdout.Bundle) {
+	t.Helper()
 	suite := r.suite(i)
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	log, err := audit.New(audit.NewMemory(), func() time.Time { return now })
@@ -183,7 +183,7 @@ func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
 		AllowNonDurable: true,
 		LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
 		Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-		Halt:            running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Audit: log, Clock: func() time.Time { return now },
+		Halt:            running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Issues: r.svc, Audit: log, Clock: func() time.Time { return now },
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -197,6 +197,15 @@ func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
 		},
 		Files: []holdout.File{{Path: "tests/a_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package a")}},
 	}
+	return store, log, bundle
+}
+
+func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
+	t.Parallel()
+	r := newRig(t)
+	i, rev := r.featurePlanning()
+	suite := r.suite(i)
+	store, _, bundle := holdoutOver(t, r, i, rev)
 	head, err := store.Propose(t.Context(), "qe", bundle)
 	if err != nil {
 		t.Fatalf("propose: %v", err)
@@ -217,6 +226,131 @@ func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
 	if err != nil || st.Eligible || st.Status == holdout.StatusActive {
 		t.Errorf("status after an edit = %+v, %v", st, err)
 	}
+}
+
+func TestHoldoutAndIntakeShareIssueSubject(t *testing.T) { // NFR-4, AGT-6
+	t.Parallel()
+	r := newRig(t)
+	i, rev := r.featurePlanning()
+	suite := r.suite(i)
+	store, log, bundle := holdoutOver(t, r, i, rev)
+	head, err := store.Propose(t.Context(), "qe", bundle)
+	if err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	if _, err = store.Review(t.Context(), "reviewer", holdout.ReviewRequest{Suite: suite, Revision: head, IntentRevision: rev, Verdict: holdout.VerdictApprove}); err != nil {
+		t.Fatalf("review: %v", err)
+	}
+	// Intake appended issue entries while it moved the issue to planning.
+	intakeEntries := r.transitions(i.NodeID)
+	if len(intakeEntries) == 0 {
+		t.Fatal("intake appended no issue entry")
+	}
+	want := intakeEntries[0].Subject
+	if want.ID != i.NodeID {
+		t.Fatalf("intake subject = %+v, want the issue node %q", want, i.NodeID)
+	}
+	entries, err := log.Read(t.Context(), 1, audit.MaxReadLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for k := range entries {
+		e := &entries[k]
+		if e.Target != "holdout.propose" && e.Target != "holdout.review" || e.Outcome != "ok" {
+			continue
+		}
+		seen++
+		if diff := cmp.Diff(want, e.Subject); diff != "" {
+			t.Errorf("%s subject, intake vs holdout (-intake +holdout):\n%s", e.Target, diff)
+		}
+	}
+	if seen != 2 {
+		t.Errorf("holdout ok entries for propose and review = %d, want 2", seen)
+	}
+}
+
+func TestIssueNode(t *testing.T) { //nolint:gocognit // one subtest per case // NFR-4, AGT-6
+	t.Parallel()
+	t.Run("open", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		i, _ := r.featurePlanning()
+		got, ok, err := r.svc.IssueNode(t.Context(), r.suite(i))
+		if err != nil || !ok || got != i.NodeID || got == "" {
+			t.Errorf("IssueNode = %q, %v, %v; want %q", got, ok, err, i.NodeID)
+		}
+	})
+	t.Run("closed", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		i, _ := r.featurePlanning()
+		if err := r.fg.SetIssueState(t.Context(), i.Repo, i.Number, forge.IssueClosed); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := r.svc.IssueNode(t.Context(), r.suite(i))
+		if err != nil || !ok || got != i.NodeID {
+			t.Errorf("IssueNode of a closed issue = %q, %v, %v; want %q", got, ok, err, i.NodeID)
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		got, ok, err := r.svc.IssueNode(t.Context(), holdout.SuiteID{Repo: r.repo, Issue: 999})
+		if err != nil || ok || got != "" {
+			t.Errorf("IssueNode = %q, %v, %v; want not ok", got, ok, err)
+		}
+	})
+	t.Run("pull request", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		ctx := t.Context()
+		base, err := r.fg.CommitTree(ctx, r.repo, nil, "base", []gittree.Entry{{Path: "a.txt", Mode: gittree.ModeBlob, Data: []byte("a")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, err := r.fg.CommitTree(ctx, r.repo, []string{base}, "head", []gittree.Entry{{Path: "a.txt", Mode: gittree.ModeBlob, Data: []byte("b")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ref, sha := range map[string]string{"refs/heads/main": base, "refs/heads/feature": head} {
+			if err = r.fg.SetRef(ctx, r.repo, ref, sha); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pr, err := r.fg.AddPullRequest(ctx, r.repo, r.alice, r.repo, "refs/heads/feature", "refs/heads/main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := r.svc.IssueNode(ctx, holdout.SuiteID{Repo: r.repo, Issue: pr.Number}); err != nil || ok || got != "" {
+			t.Errorf("IssueNode of a pull request = %q, %v, %v; want not ok", got, ok, err)
+		}
+	})
+	t.Run("transferred", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		i, _ := r.featurePlanning()
+		moved, err := r.fg.TransferIssue(t.Context(), r.repo, i.Number, r.repo2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := r.svc.IssueNode(t.Context(), r.suite(i)); err != nil || ok || got != "" {
+			t.Errorf("the old place = %q, %v, %v; want not ok", got, ok, err)
+		}
+		if got, ok, err := r.svc.IssueNode(t.Context(), r.suite(moved)); err != nil || !ok || got != moved.NodeID {
+			t.Errorf("the new place = %q, %v, %v; want %q", got, ok, err, moved.NodeID)
+		}
+	})
+	t.Run("forge error", func(t *testing.T) {
+		t.Parallel()
+		boom := errors.New("forge down")
+		r := newRig(t, func(o *rigOpts) {
+			o.wrapForge = func(f *fake.Forge) intake.Forge { return failingGet{Forge: f, err: boom} }
+		})
+		if got, ok, err := r.svc.IssueNode(t.Context(), holdout.SuiteID{Repo: r.repo, Issue: 1}); !errors.Is(err, boom) || ok || got != "" {
+			t.Errorf("IssueNode = %q, %v, %v; want the forge error", got, ok, err)
+		}
+	})
 }
 
 type mapVerifier map[holdout.Credential]holdout.Workload

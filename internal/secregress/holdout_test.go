@@ -86,7 +86,7 @@ func newHoldoutStore(t *testing.T, st store.Store, now func() time.Time, v holdo
 		AllowNonDurable: true,
 		LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
 		Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-		Halt:            running{}, Backend: memholdout.New(), Verifier: v, Intents: in, Audit: log, Clock: now,
+		Halt:            running{}, Backend: memholdout.New(), Verifier: v, Intents: in, Issues: &holdouttest.Issues{}, Audit: log, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	}
 	if pg, ok := st.(*pgstore.Store); ok {

@@ -21,14 +21,11 @@ import (
 // proposal takes the approval away. A scenario proposal that is open, and a feature that was approved once and is not
 // planning now, are pending, which blocks the use of an earlier approval.
 func (s *Service) Current(ctx context.Context, suite holdout.SuiteID) (holdout.IntentState, error) {
-	issue, err := s.d.Forge.GetIssue(ctx, suite.Repo, suite.Issue)
-	if errors.Is(err, forge.ErrNotFound) {
-		return holdout.IntentState{}, nil
-	}
+	issue, ok, err := s.liveIssue(ctx, suite)
 	if err != nil {
-		return holdout.IntentState{}, fmt.Errorf("get issue: %w", err)
+		return holdout.IntentState{}, err
 	}
-	if issue.IsPullRequest || issue.Repo != suite.Repo || issue.Number != suite.Issue {
+	if !ok {
 		return holdout.IntentState{}, nil
 	}
 	cur, found, err := s.readStored(ctx, issue.NodeID)
@@ -56,6 +53,34 @@ func (s *Service) Current(ctx context.Context, suite holdout.SuiteID) (holdout.I
 		out.ScenarioIDs = slices.Clone(sc.Approved.IDs)
 	}
 	return out, nil
+}
+
+// liveIssue reads the issue a suite names from the forge. It is not ok when the issue is gone, is a pull request, or
+// is not the issue as it lives now at that repo and number (a transfer).
+func (s *Service) liveIssue(ctx context.Context, suite holdout.SuiteID) (forge.Issue, bool, error) {
+	issue, err := s.d.Forge.GetIssue(ctx, suite.Repo, suite.Issue)
+	if errors.Is(err, forge.ErrNotFound) {
+		return forge.Issue{}, false, nil
+	}
+	if err != nil {
+		return forge.Issue{}, false, fmt.Errorf("get issue: %w", err)
+	}
+	if issue.IsPullRequest || issue.Repo != suite.Repo || issue.Number != suite.Issue {
+		return forge.Issue{}, false, nil
+	}
+	return issue, true, nil
+}
+
+// IssueNode implements [holdout.IssueNodes] (NFR-4, AGT-6): the forge node ID of the issue a suite names, which is
+// the ID of every issue audit subject, so the holdout store and intake name one issue the same way. A closed issue
+// resolves, because the node names the issue and not its state. A number that was transferred, a pull request and a
+// missing issue do not resolve (ok is false).
+func (s *Service) IssueNode(ctx context.Context, suite holdout.SuiteID) (string, bool, error) {
+	issue, ok, err := s.liveIssue(ctx, suite)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	return issue.NodeID, true, nil
 }
 
 // liveMatches reports whether the issue as the forge shows it now is the one the row was derived from: open, with a

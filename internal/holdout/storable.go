@@ -19,7 +19,7 @@ import (
 // numbers that are not positive and strictly increasing; a release that is not a defined cause, lacks its time, comes
 // with an outcome or an abandonment, or sits on an unopened attempt for any cause but pins; a Session, ReportBy, abandonment or outcome on an attempt
 // that was never opened; any string with invalid UTF-8 or a NUL byte, which PostgreSQL text cannot hold (File.Bytes
-// are exempt); more than [MaxRevisions] revisions; a revision whose metadata is over [MaxMetadataBytes]; any time outside years 1..9999 or with sub-microsecond precision; and an issue number or attempt number above
+// are exempt); more than [MaxRevisions] revisions; an issue node longer than 256 bytes; a revision whose metadata is over [MaxMetadataBytes]; any time outside years 1..9999 or with sub-microsecond precision; and an issue number or attempt number above
 // math.MaxInt32, which the integer columns cannot hold.
 func CheckStorable(suite SuiteID, st *State) error {
 	c := storableCheck{}
@@ -30,6 +30,9 @@ func CheckStorable(suite SuiteID, st *State) error {
 		c.fail("integer range")
 	}
 	c.text(string(st.Head))
+	if c.text(st.IssueNode) && len(st.IssueNode) > maxFieldBytes {
+		c.fail("issue node too long")
+	}
 	c.texts(st.LastReject)
 	c.set(st.Disclosed)
 	if len(st.Revisions) > MaxRevisions {

@@ -129,10 +129,11 @@ func capCorrection(e *env, rev holdout.Revision) holdout.Bundle {
 	return corr
 }
 
-// paddedBundle returns a bundle whose metadata measures exactly want bytes, built from Private case IDs of at most
+// paddedBundle returns a bundle whose metadata measures exactly [holdout.MaxMetadataBytes], built from Private case IDs of at most
 // 256 bytes each. It binds extra scenarios to hold them, because two scenarios hold too few.
-func paddedBundle(t *testing.T, want int) holdout.Bundle {
+func paddedBundle(t *testing.T) holdout.Bundle {
 	t.Helper()
+	const want = holdout.MaxMetadataBytes
 	b := bundle("", intentV1)
 	const extra = 10
 	for i := range extra {
@@ -165,7 +166,7 @@ func paddedBundle(t *testing.T, want int) holdout.Bundle {
 func (s scenarios) metadataCapAtAndPastLimit(t *testing.T) { // INT-6, SEC-1
 	t.Parallel()
 	e := newEnv(t, s.nb)
-	over := paddedBundle(t, holdout.MaxMetadataBytes)
+	over := paddedBundle(t)
 	over.Scenarios[2].Entry += "x" // one byte past the cap
 	if got := over.MetadataBytes(); got != holdout.MaxMetadataBytes+1 {
 		t.Fatalf("over-cap metadata = %d bytes", got)
@@ -177,13 +178,13 @@ func (s scenarios) metadataCapAtAndPastLimit(t *testing.T) { // INT-6, SEC-1
 	if n, head := e.revisionCount(); n != 0 || head != "" {
 		t.Errorf("after the refusal: %d revisions, head %q; want none", n, head)
 	}
-	if got := reasonsOf(e.entries(), targetPropose, outcomeRefused); len(got) != 1 || got[0] != reasonInvalid {
+	if got := reasonsOf(e.entries(), targetPropose, outcomeDenied); len(got) != 1 || got[0] != reasonInvalid {
 		t.Errorf("refusal reasons = %v, want [%s]", got, reasonInvalid)
 	}
 	if got := e.proposeEntries(outcomeOK); got != 0 {
 		t.Errorf("ok propose entries = %d, want 0", got)
 	}
-	exact := paddedBundle(t, holdout.MaxMetadataBytes)
+	exact := paddedBundle(t)
 	if _, err = e.store.Propose(e.ctx(), "qe", exact); err != nil {
 		t.Fatalf("propose exactly at the cap: %v", err)
 	}
@@ -221,7 +222,7 @@ func (s scenarios) layerCapsRefuseUnknownAndOverCap(t *testing.T) { // PIP-15, I
 			t.Errorf("%s: the error names a layer or case: %q", name, msg)
 		}
 	}
-	if got := reasonsOf(e.entries(), targetPropose, outcomeRefused); len(got) != 2 || got[0] != reasonInvalid || got[1] != reasonInvalid {
+	if got := reasonsOf(e.entries(), targetPropose, outcomeDenied); len(got) != 2 || got[0] != reasonInvalid || got[1] != reasonInvalid {
 		t.Errorf("refusal reasons = %v, want [%[2]s %[2]s]", got, reasonInvalid)
 	}
 	ok := bundle("", intentV1) // one go-integration and one cypress scenario
@@ -235,7 +236,7 @@ func (s scenarios) capRefusalsReadNoBackend(t *testing.T) { // SEC-1
 	e := newEnv(t, s.nb)
 	e.store = e.storeWith(e.top, func(c *holdout.Config) { c.LayerCaps = holdout.LayerCaps{layerCypress: 1} })
 	before := e.backend.suites.Load()
-	over := paddedBundle(t, holdout.MaxMetadataBytes)
+	over := paddedBundle(t)
 	over.Scenarios[2].Entry += "x"
 	for name, b := range map[string]holdout.Bundle{
 		"uncapped layer": bundle("", intentV1), // binds go-integration, which has no cap here

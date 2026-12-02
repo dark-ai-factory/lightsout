@@ -66,30 +66,32 @@ func (s *Store) LeakCheck(ctx context.Context, cred Credential, req LeakRequest)
 		return LeakReport{}, cerr
 	}
 	if ierr := req.validate(); ierr != nil {
-		s.refused(ctx, w, op, req.Suite, ierr)
+		s.refused(ctx, w, op, suiteRef(req.Suite), ierr)
 		return LeakReport{}, ierr
 	}
+	rf := suiteRef(req.Suite)
 	var rep LeakReport
 	var refusal error
 	err = s.cfg.Backend.View(ctx, req.Suite, func(st *State, _ ReadTx) error {
+		rf = rf.at(st)
 		rec := st.Revisions[req.Revision]
 		if rec == nil {
 			refusal = ErrNotFound
 			return nil
 		}
 		attrs := map[string]string{attrRevision: string(req.Revision)}
-		if ierr := s.commitAudit(ctx, w, op, req.Suite, attrs); ierr != nil {
+		if ierr := s.commitAudit(ctx, w, op, rf, attrs); ierr != nil {
 			return ierr
 		}
 		rep = leakReport(rec.Files, req)
 		return nil
 	})
 	if err != nil {
-		s.refused(ctx, w, op, req.Suite, err)
+		s.refused(ctx, w, op, rf, err)
 		return LeakReport{}, wrapOp(op, err)
 	}
 	if refusal != nil {
-		s.refused(ctx, w, op, req.Suite, refusal)
+		s.refused(ctx, w, op, rf, refusal)
 		return LeakReport{}, refusal
 	}
 	return rep, nil
@@ -175,10 +177,10 @@ func (s *Store) AttestCoverage(ctx context.Context, cred Credential, req Coverag
 	}
 	disclosed, err := cleanDisclosed(req.Disclosed)
 	if err != nil {
-		s.refused(ctx, w, op, req.Suite, err)
+		s.refused(ctx, w, op, suiteRef(req.Suite), err)
 		return err
 	}
-	return s.run(ctx, w, op, req.Suite, func(st *State, _ WriteTx, buf *auditBuf) error {
+	return s.run(ctx, w, op, suiteRef(req.Suite), func(st *State, _ WriteTx, buf *auditBuf, rf ref) error {
 		rec := st.Revisions[req.Revision]
 		switch {
 		case rec == nil:
@@ -195,7 +197,7 @@ func (s *Store) AttestCoverage(ctx context.Context, cred Credential, req Coverag
 			return cerr
 		}
 		attrs := map[string]string{attrRevision: string(req.Revision), "disclosed": strconv.Itoa(len(disclosed))}
-		s.commitTx(buf, w, op, req.Suite, attrs)
+		s.commitTx(buf, w, op, rf, attrs)
 		for id := range disclosed {
 			st.Disclosed[id] = true
 		}

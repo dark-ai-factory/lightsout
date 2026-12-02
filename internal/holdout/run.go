@@ -37,11 +37,11 @@ func (s *Store) IssueGrant(ctx context.Context, cred Credential, rr RunRecord) (
 		return Grant{}, cerr
 	}
 	if err = rr.validate(); err != nil {
-		s.refused(ctx, w, op, rr.Suite, err)
+		s.refused(ctx, w, op, suiteRef(rr.Suite), err)
 		return Grant{}, err
 	}
 	var g Grant
-	err = s.run(ctx, w, op, rr.Suite, func(st *State, tx WriteTx, buf *auditBuf) error {
+	err = s.run(ctx, w, op, suiteRef(rr.Suite), func(st *State, tx WriteTx, buf *auditBuf, rf ref) error {
 		rec := st.Revisions[rr.SuiteRevision]
 		switch {
 		case rec == nil:
@@ -82,7 +82,7 @@ func (s *Store) IssueGrant(ctx context.Context, cred Credential, rr RunRecord) (
 			"switch_key":      clean(rr.SwitchKey),
 			"intent_revision": clean(rr.IntentRevision), "assignment": clean(rr.Assignment),
 		}
-		s.commitTx(buf, w, op, rr.Suite, attrs)
+		s.commitTx(buf, w, op, rf, attrs)
 		if run == nil {
 			run = &RunState{Record: rr}
 			st.Runs[rr.RunID] = run
@@ -230,7 +230,7 @@ func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt
 		return nil, err
 	}
 	var rd *Reader
-	err = s.runnerStep(ctx, w, op, suite, runID, attempt, true, func(run *RunState, tx WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf) error {
+	err = s.runnerStep(ctx, w, op, suite, runID, attempt, true, func(run *RunState, tx WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf, rf ref) error {
 		switch {
 		case at.Opened:
 			return reasonError(reasonReused)
@@ -251,7 +251,7 @@ func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt
 			attrs := map[string]string{
 				attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt), attrCause: string(ReleasePins),
 			}
-			s.appendOK(buf, w, "released", suite, attrs)
+			s.appendOK(buf, w, "released", rf, attrs)
 			return reasonError(reasonPins)
 		}
 		if _, ierr := s.intentCheck(ctx, rec); ierr != nil {
@@ -272,7 +272,7 @@ func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt
 			return reasonError(reasonHalted)
 		}
 		attrs := map[string]string{attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt)}
-		s.commitTx(buf, w, op, suite, attrs)
+		s.commitTx(buf, w, op, rf, attrs)
 		at.Opened = true
 		at.Session = w.Session
 		at.ReportBy = s.cfg.Clock().Add(s.cfg.MaxRunDuration)
@@ -344,7 +344,7 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 	if !ok {
 		return err
 	}
-	return s.runnerStep(ctx, w, op, suite, runID, attempt, false, func(run *RunState, tx WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf) error {
+	return s.runnerStep(ctx, w, op, suite, runID, attempt, false, func(run *RunState, tx WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf, rf ref) error {
 		switch {
 		case !at.Opened:
 			return reasonError(reasonNotOpened)
@@ -379,14 +379,14 @@ func (s *Store) RecordOutcome(ctx context.Context, cred Credential, runID string
 			attrs := map[string]string{
 				attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt), attrCause: string(ReleaseFenced),
 			}
-			s.appendOK(buf, w, "released", suite, attrs)
+			s.appendOK(buf, w, "released", rf, attrs)
 			return reasonError(reasonHalted)
 		}
 		attrs := map[string]string{
 			attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt),
 			"passed": strconv.FormatBool(out.Passed),
 		}
-		s.commitTx(buf, w, op, suite, attrs)
+		s.commitTx(buf, w, op, rf, attrs)
 		at.Outcome = &Outcome{Passed: out.Passed, FailedScenarios: failed, Symptoms: symptoms}
 		if !out.Passed && rec.Status == StatusActive {
 			rec.Status = StatusFrozen
@@ -412,14 +412,14 @@ func (s *Store) ReleaseAttempt(ctx context.Context, cred Credential, runID strin
 	}
 	if cause != ReleaseFenced && cause != ReleaseUnavailable {
 		err = invalidf("release cause")
-		s.refused(ctx, w, op, SuiteID{}, err)
+		s.refused(ctx, w, op, ref{}, err)
 		return err
 	}
 	suite, ok, err := s.runSuite(ctx, w, op, runID)
 	if !ok {
 		return err
 	}
-	return s.runnerStep(ctx, w, op, suite, runID, attempt, false, func(_ *RunState, _ WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf) error {
+	return s.runnerStep(ctx, w, op, suite, runID, attempt, false, func(_ *RunState, _ WriteTx, rec *RevisionRecord, at *AttemptState, buf *auditBuf, rf ref) error {
 		attrs := map[string]string{
 			attrRevision: string(rec.Revision), attrRunID: clean(runID), attrAttempt: strconv.Itoa(attempt), attrCause: string(cause),
 		}
@@ -432,14 +432,14 @@ func (s *Store) ReleaseAttempt(ctx context.Context, cred Credential, runID strin
 			return reasonError(reasonRecorded)
 		case at.Released == cause:
 			attrs["repeat"] = "true"
-			s.commitTx(buf, w, op, suite, attrs)
+			s.commitTx(buf, w, op, rf, attrs)
 			return nil
 		case at.Released != "":
 			return reasonError(reasonReleased)
 		case at.Abandoned, !s.cfg.Clock().Before(at.ReportBy):
 			return reasonError(reasonLate)
 		}
-		s.commitTx(buf, w, op, suite, attrs)
+		s.commitTx(buf, w, op, rf, attrs)
 		at.Released = cause
 		at.ReleasedAt = s.cfg.Clock()
 		return nil
@@ -484,11 +484,11 @@ func cleanOutcome(o Outcome, b Bundle) (failed []string, symptoms map[string]Sym
 func (s *Store) runSuite(ctx context.Context, w Workload, op, runID string) (suite SuiteID, ok bool, err error) {
 	suite, found, err := s.cfg.Backend.SuiteOfRun(ctx, runID)
 	if err != nil {
-		s.deny(ctx, &w, op, nil, refusalCode(err))
+		s.deny(ctx, &w, op, ref{}, refusalCode(err))
 		return SuiteID{}, false, wrapOp(op, err)
 	}
 	if !found || suite.Repo != w.Repo {
-		s.deny(ctx, &w, op, nil, reasonUnknown)
+		s.deny(ctx, &w, op, ref{}, reasonUnknown)
 		return SuiteID{}, false, ErrDenied
 	}
 	return suite, true, nil
@@ -498,11 +498,13 @@ func (s *Store) runSuite(ctx context.Context, w Workload, op, runID string) (sui
 // runner's assignment before calling fn. With currentOnly false an older, fenced attempt is selected too. fn returns a reasonError for a refusal (committed as a no-op apart from
 // stale marking), an [abort] error for a real failure, or nil. A refusal is a denial.
 func (s *Store) runnerStep(ctx context.Context, w Workload, op string, suite SuiteID, runID string, attempt int, currentOnly bool,
-	fn func(*RunState, WriteTx, *RevisionRecord, *AttemptState, *auditBuf) error,
+	fn func(*RunState, WriteTx, *RevisionRecord, *AttemptState, *auditBuf, ref) error,
 ) error {
 	var reason string
+	rf := suiteRef(suite)
 	err := s.cfg.Backend.Update(ctx, suite, func(st *State, tx WriteTx) error {
 		initState(st)
+		rf = rf.at(st)
 		run := st.Runs[runID]
 		if run == nil || run.Record.Suite != suite || len(run.Attempts) == 0 {
 			reason = reasonUnknown
@@ -526,7 +528,7 @@ func (s *Store) runnerStep(ctx context.Context, w Workload, op string, suite Sui
 			return nil
 		}
 		buf := &auditBuf{}
-		r := fn(run, tx, rec, at, buf)
+		r := fn(run, tx, rec, at, buf, rf)
 		var a *abortError
 		var rr reasonError
 		if errors.As(r, &a) {
@@ -545,11 +547,11 @@ func (s *Store) runnerStep(ctx context.Context, w Workload, op string, suite Sui
 	})
 	if err != nil {
 		// The success entry rolled back with the transaction, so the denial chain records the call whatever failed (NFR-4).
-		s.deny(ctx, &w, op, &suite, refusalCode(err))
+		s.deny(ctx, &w, op, rf, refusalCode(err))
 		return wrapOp(op, err)
 	}
 	if reason != "" {
-		s.deny(ctx, &w, op, &suite, reason)
+		s.deny(ctx, &w, op, rf, reason)
 		if reason == reasonHalted {
 			return ErrHalted
 		}

@@ -156,6 +156,16 @@ func (i probeIntents) Current(ctx context.Context, s holdout.SuiteID) (holdout.I
 	return i.inner.Current(ctx, s)
 }
 
+type probeIssues struct {
+	inner holdout.IssueNodes
+	p     *flushProbe
+}
+
+func (i probeIssues) IssueNode(ctx context.Context, s holdout.SuiteID) (string, bool, error) {
+	i.p.event("IssueNodes.IssueNode")
+	return i.inner.IssueNode(ctx, s)
+}
+
 type probeLimits struct {
 	inner holdout.RevisionLimits
 	p     *flushProbe
@@ -195,6 +205,7 @@ func (v probeVerifier) Verify(ctx context.Context, c holdout.Credential) (holdou
 func (p *flushProbe) wrapConfig(c *holdout.Config) {
 	c.Audit = probeAuditor{inner: c.Audit, p: p}
 	c.Intents = probeIntents{inner: c.Intents, p: p}
+	c.Issues = probeIssues{inner: c.Issues, p: p}
 	c.Limits = probeLimits{inner: c.Limits, p: p}
 	c.Halt = probeHalt{inner: c.Halt, p: p}
 	c.Verifier = probeVerifier{inner: c.Verifier, p: p}

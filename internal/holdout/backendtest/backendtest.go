@@ -32,6 +32,7 @@ const (
 	caseA2        = "case-a2"
 	run1          = "run-1"
 	mutated       = "mutated"
+	issueNode     = "I_kwDOnode-A"
 	reviewerAgent = "rev-agent"
 )
 
@@ -99,6 +100,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) holdout.Backend, reopen fun
 
 		"AppendOnlyRecordsCannotChange":     withReopen(appendOnlyRecords),
 		"AllowedChangesCommit":              withReopen(allowedChanges),
+		"IssueNodeIsWriteOnce":              withReopen(issueNodeWriteOnce),
 		"UnstorableStateRefused":            withReopen(unstorableState),
 		"UnrepresentableLookupsAreNotFound": unrepresentableLookups,
 		"StatusTransitionsAreEnforced":      withReopen(statusTransitions),
@@ -125,7 +127,7 @@ func fullState() holdout.State {
 		Correction: &holdout.Correction{Replaces: rev("0"), FailedRun: run1, Reason: "fix"},
 	}
 	return holdout.State{
-		Head: rev("1"),
+		Head: rev("1"), IssueNode: issueNode,
 		Revisions: map[holdout.Revision]*holdout.RevisionRecord{
 			rev("0"): {
 				Revision: rev("0"), Bundle: holdout.Bundle{
@@ -230,7 +232,7 @@ func commitFullWith(t *testing.T, b holdout.Backend, pre func(holdout.WriteTx)) 
 				pre(tx)
 			}
 			f := fullState()
-			st.Head, st.LastReject, st.Disclosed = f.Head, f.LastReject, f.Disclosed
+			st.Head, st.LastReject, st.Disclosed, st.IssueNode = f.Head, f.LastReject, f.Disclosed, f.IssueNode
 			st.Revisions = map[holdout.Revision]*holdout.RevisionRecord{}
 			for id, rec := range f.Revisions {
 				rec.Status, rec.Review, rec.Attestation = holdout.StatusProposed, nil, nil
