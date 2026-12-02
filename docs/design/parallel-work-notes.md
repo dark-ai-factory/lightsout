@@ -1234,3 +1234,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A nit is a first-class round outcome (AGT-5).** The round record has a nit state distinct from rejected, and a rejected finding can be reclassified to a nit under its key. Recording generates the untracked-nit list from that record, so a nit cannot exist only in prose (note 94).
 - **Gate evidence the orchestrator relies on is a recorded run, not a reviewer's word (SEC-11, NFR-5).** For a security-tagged item that adds database controls, the factory runs the database suite once on the final revision in its own sandbox and attaches the result to the round; a reviewer's report of a pass is corroboration, not the evidence.
+
+## 99. Two findings were made nits because nothing wires the code yet, so they reach the wiring item untracked
+
+**What happened.** WI-21b (9a1e07a) makes holdout grants head-only while a proposed successor awaits review, anchors the private short-name rule and relaxes public leak-check paths (PIP-15, INT-7, INT-9; #19). It closed after four rounds with no follow-ups and six nits on #19.
+- **"Not wired yet" decided the action.** Two real findings were classed as nits mainly because `go list` showed that no `cmd/` binary imports `internal/acceptance` or `internal/holdout`: a successor review that outlasts `AdmissionWait` pages the owner on the first refused admission (`admission-wait-counts-successor-review`), and `IssueGrant` and the scheduler's pre-check disagree on a corrupt chain (`grant-precheck-predicate-mismatch`). Both become reachable the day `cmd/factory` wires the scheduler, but they sit only in a comment on #19, a closed item's issue, and on no wiring item's checklist.
+- **The orchestrator ran no tests of its own again.** It relied on the reviewers' `-race` runs and the security reviewer's probes, as in WI-21c (note 98). Mutation checks were run in a scratch copy and deleted (note 90).
+- **Decided alone again.** Codex was at its weekly limit (notes 86 to 98); no reviewer dispute was material, so no outside opinion was sought.
+- **Nits did reach recording.** This time the nits were carried from round to round by key and arrived in the structured hand-off, which is the fix note 98 asked for.
+
+**Product implication.**
+- **A finding deferred because its code is unreachable is attached to the item that makes it reachable (AGT-5).** When the factory classes a finding as a nit on the grounds that no production entry point uses the code, it records that ground and links the finding to the wiring item's checklist, so wiring cannot close without facing it. An untracked nit is only for findings that stay harmless once wired.
+- **Gate evidence the orchestrator relies on is a recorded run (SEC-11, NFR-5).** As in note 98: for a security-tagged item, the factory runs the affected suites with `-race` on the final revision itself and attaches the result to the round.
