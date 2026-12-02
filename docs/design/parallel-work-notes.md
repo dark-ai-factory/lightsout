@@ -1246,3 +1246,16 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **A finding deferred because its code is unreachable is attached to the item that makes it reachable (AGT-5).** When the factory classes a finding as a nit on the grounds that no production entry point uses the code, it records that ground and links the finding to the wiring item's checklist, so wiring cannot close without facing it. An untracked nit is only for findings that stay harmless once wired.
 - **Gate evidence the orchestrator relies on is a recorded run (SEC-11, NFR-5).** As in note 98: for a security-tagged item, the factory runs the affected suites with `-race` on the final revision itself and attaches the result to the round.
+
+## 100. Four reviewers proposed the same wrong fix, and the PG suite was again run only by reviewers
+
+**What happened.** WI-21f (2d13970) moves the holdout Store scenarios into `internal/holdout/holdouttest` and runs them on PostgreSQL as well as memholdout (INT-6, INT-9, SEC-11, NFR-4; #86). It closed after four rounds with no follow-ups and one nit on #86.
+- **A shared suggested fix was wrong.** In round 2 the reviewers asked `refusalForInvalidSuiteIsAudited` to filter on a "refused" outcome. The orchestrator read `store.go` and found that an invalid-suite refusal is recorded in decision form with outcome "denied" and reason "invalid", so it rejected the suggestion and briefed the implementor with the real shape. Agreement among reviewers was not evidence; the code was.
+- **A lint rule shaped the test design, found by a scratch probe.** To keep failure lines readable while passing `thelper`, `tparallel` and `paralleltest`, the orchestrator probed the pinned golangci-lint in scratch: methods passed directly to `t.Run` pass, closures and map-dispatched method values are flagged. The result reached the implementor only through the brief (notes 90, 95, 97).
+- **The orchestrator ran no PostgreSQL tests again.** It ran the memory suite with `-race`; in every round the reviewers started postgres:16 and reported the PG suite green (notes 98, 99).
+- **Severity splits settled alone.** Gemini rated two findings medium and the other reviewers low; the action was fix either way, so no outside opinion was sought.
+
+**Product implication.**
+- **A reviewer's suggested fix is a hypothesis checked against the code (AGT-5).** The round record keeps the finding and its suggested fix apart; the implementor brief cites the code that confirms the fix, and a fix that contradicts the code is recorded as rejected with that citation, however many reviewers proposed it.
+- **Probes that decide a design are kept with the round (AGT-5).** A lint or behaviour probe that picks the shape of the code is stored with its input and output, so a later item that hits the same rule reuses the answer instead of re-probing in a scratch copy.
+- **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 and 99, for a security-tagged item the factory runs the affected database suite on the final revision itself.
