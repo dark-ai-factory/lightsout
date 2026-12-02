@@ -1361,3 +1361,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A round-cap nit may not leave a stated invariant false (AGT-5, SEC-11).** When an unresolved finding contradicts a doc comment or design note the item itself added, the factory either narrows the statement to what the code enforces before closing or files the gap as a tracked follow-up; it never ships the wider claim as an untracked nit.
 - **A tie-breaker is chosen from outside the dispute (AGT-5).** As in note 107, a severity split goes to a model or reviewer that raised neither rating.
 - **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 107, the factory runs the affected database suite on the final revision of a security-tagged item itself.
+
+## 109. A doc correction took four rounds because each rewrite of the rule opened a narrower inaccuracy
+
+**What happened.** WI-21j (7cae571) corrects holdouts.md, which said re-approving an identical intent revives a stale revision, and adds the `StaleMarkIsPermanentOnReapproval` conformance scenario (INT-9; #95). It closed after four rounds with no follow-ups and three low nits on #95.
+- **Each rewrite of the rule was wrong in a new way.** Round 1 found that rule 4 still promised unconditional staleness and the residual missed the absent-intent case. Round 2 found the rewritten rule 4 wrong for frozen and pending revisions. Round 3 found the new sentence implied a pending edit displays stale and misnamed the Open reason (`pending`). Each fix was checked against reviewers' readings of `intentCheck` rather than against the switch's full set of states, so the next round found the next missing state.
+- **A design question closed as a nit.** Reviewers found that an absent intent during a transient forge 404 commits a permanent stale mark. It fails closed and is pre-existing, so it was left untracked on #95 with a note for WI-24b, though whether a transient 404 should mark at all is an owner decision.
+- **The PostgreSQL suite was again unrun.** The new scenario passed with `-race` on memholdout only (notes 98 to 108).
+
+**Product implication.**
+- **A rule that restates a decision table is checked against every row (AGT-5).** When an item rewrites a normative rule that mirrors a switch or state machine, the factory has the author enumerate the code's states (here moved, absent, pending, frozen, active, per write path) and map each to the doc's wording before review, so one round covers them all.
+- **A design question found in review is routed to the owner, not filed as a nit (AGT-5).** A finding that asks whether behaviour is intended, rather than whether the code matches its spec, goes to the decision queue even when it fails closed.
+- **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 108, the factory runs the affected database suite on the final revision of a security-tagged item itself.
