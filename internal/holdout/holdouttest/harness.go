@@ -169,6 +169,8 @@ func Run(t *testing.T, newBackend NewBackend) {
 	t.Run("StatusDeniedReadsNoLimit", s.statusDeniedReadsNoLimit)
 	t.Run("StatusLimitReadAfterSnapshot", s.statusLimitReadAfterSnapshot)
 	t.Run("StatusReportsLimit", s.statusReportsLimit)
+	t.Run("StatusHeadNumberIsStablePerRevision", s.statusHeadNumberIsStablePerRevision)
+	t.Run("StatusBrokenParentChainFailsClosed", s.statusBrokenParentChainFailsClosed)
 	t.Run("StatusIntentFailureIsAnError", s.statusIntentFailureIsAnError)
 	t.Run("StuckNeedsSuccessor", s.stuckNeedsSuccessor)
 	t.Run("StuckPredicate", s.stuckPredicate)

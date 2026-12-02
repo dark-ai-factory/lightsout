@@ -18,7 +18,7 @@ import (
 
 func testRunRow() *runRow {
 	return &runRow{
-		RunID: "acc-" + strings.Repeat("a", 40), Attempt: 1,
+		RunID: "acc-" + strings.Repeat("a", 40), Attempt: 1, SuiteNumber: 1,
 		Record: recordRow{
 			SuiteRevision: "rev", IntentRevision: "intent-1", CandidateSHA: strings.Repeat("d", 40),
 			ArtifactDigest: "sha256:" + strings.Repeat("e", 64), SwitchConfigDigest: "sha256:" + strings.Repeat("f", 64),
@@ -48,6 +48,7 @@ func TestRender_ReceiptsFitLimit(t *testing.T) { // PIP-15, SEC-1
 		*p = strings.Repeat("@", 200)
 	}
 	worst.Record.SuiteRevision = holdout.Revision(strings.Repeat("|", 200))
+	worst.SuiteNumber = 1 << 62
 	worstScope := strings.Repeat("n", 400)
 	tight := make([]Feedback, 4000)
 	for i := range tight {
@@ -86,7 +87,9 @@ func TestRender_ReceiptsFitLimit(t *testing.T) { // PIP-15, SEC-1
 		{"wait worst scope", worstScope, strings.Repeat("e", maxEventBytes), renderWait(waitSuiteNotElig, ids, worstScope, strings.Repeat("e", maxEventBytes)), list, 20000, "`s-"},
 		{"merged without pass", "node-1", "merged", renderMergedWithoutPass(prs, "node-1", "merged"), list, 9000, "#"},
 		{"merged without pass worst scope", worstScope, strings.Repeat("e", maxEventBytes), renderMergedWithoutPass(prs, worstScope, strings.Repeat("e", maxEventBytes)), list, 9000, "#"},
-		{"running", row.RunID, "running", renderRunning(row, false, "", ""), whole, 0, ""},
+		{"running", row.RunID, "running", renderRunning(row, false, nil), whole, 0, ""},
+		{"running after a correction refunded", worst.RunID, "running", renderRunning(worst, false, &correctionNote{Run: strings.Repeat("@", 200), Number: 64, Refund: refundRefunded, Used: 32, Allowed: 32}), whole, 0, ""},
+		{"running after a correction allowance used", worst.RunID, "running", renderRunning(worst, false, &correctionNote{Run: strings.Repeat("@", 200), Number: 64, Refund: refundAllowanceUsed, Used: 32, Allowed: 32}), whole, 0, ""},
 		{"runner gone", row.RunID, "runner-gone", renderRunnerGone(row, 3, strings.Repeat("a", 64), 2), whole, 0, ""},
 		{"runner gone worst pins", worst.RunID, "runner-gone", renderRunnerGone(worst, 1<<62, strings.Repeat("a", 64), 1<<62), whole, 0, ""},
 		{"runner gone no lifts left", worst.RunID, "runner-gone", renderRunnerGone(worst, 3, strings.Repeat("a", 64), 0), whole, 0, ""},

@@ -15,8 +15,11 @@ lives, and every read and write of it is authorized and audited.
   verifier; WI-21 defines the interface). Access is decided by role and binding at the moment of the call, never cached.
 - **Immutable, content-addressed revisions.** A suite revision is never edited. Its ID is the SHA-256 of its canonical
   encoding, so a run, review or regression PR can name exactly what it used (INT-7, PIP-3).
-- **Public and private are separate types.** The public view (scenario IDs, intent revision, suite revision ID, counts)
-  is a different Go type from the private bundle, so private data can't flow into an issue comment by accident.
+- **Public and private are separate types.** The public view (scenario IDs, intent revision, suite revision number, counts)
+  is a different Go type from the private bundle, so private data can't flow into an issue comment by accident. The
+  suite revision number is `SuiteStatus.HeadNumber`. The content-address revision ID is factory-internal: it is an
+  unsalted SHA-256 of the private bundle, so publishing it would be a guess-confirmation oracle, and it is never
+  published to the forge, a coder or a prompt (SEC-11, WI-24f).
 - **Fail closed and audit both outcomes.** An unknown role, a lookup error or a failed audit append denies.
 
 ## Model (`internal/holdout`)
@@ -172,7 +175,9 @@ result doesn't echo the private text.
 9. **`LeakCheck`** may be called by the scenario reviewer as well as QE, so the disclosure review is independent of the
    author.
 10. **`Status(ctx, cred, suite)`** for the scheduler, QE and the reviewer returns the head revision, its effective
-    status, the head's parent revision (`SuiteStatus.Parent`, "" when the head has none; public, like the head), whether it
+    status, the head's parent revision (`SuiteStatus.Parent`, "" when the head has none; a content address, factory-internal like the head), the head's public
+    number (`SuiteStatus.HeadNumber`: the head's 1-based depth in its Parent chain, 0 with no head; stable for a revision, a rejected proposal is not counted and
+    the next proposal reuses its number, which is harmless because a rejected revision never runs; it is no oracle for the private bytes), whether it
     is eligible for the current intent, and the public scenario IDs blocking since the last
     rejection. No private bytes. Others get the uniform denial before any backend read.
 11. **Runner denials** are one `ErrDenied` to the caller, with a specific audit reason (`unknown`, `assignment`,

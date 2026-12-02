@@ -196,6 +196,22 @@ func TestQualification_RunIDRebindDenied(t *testing.T) { // PIP-3, SEC-10
 	}
 }
 
+func TestQualification_RewrittenSuiteNumberIsCorrupt(t *testing.T) { // SEC-10, SEC-11
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	r.finishRun(allPass())
+	r.wantState("passed")
+	if q := r.qualReason(); !q.Passed {
+		t.Fatalf("qualification = %+v, want it qualified before the rewrite", q)
+	}
+	r.editRow("f:"+r.issue.NodeID, func(m map[string]any) { objectOf(t, m, "current")["suite_number"] = 9 })
+	q, err := r.svc.Qualification(t.Context(), r.repo, r.issue.Number)
+	if !errors.Is(err, acceptance.ErrCorrupt) || q.Passed {
+		t.Fatalf("qualification = %+v, %v; want ErrCorrupt", q, err)
+	}
+}
+
 func TestQualification_LiveEditWithdrawsPass(t *testing.T) { // SEC-10, INT-9
 	t.Parallel()
 	r := newRig(t)

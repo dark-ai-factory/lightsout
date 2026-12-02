@@ -1248,12 +1248,15 @@ func (p *pass) start(ctx context.Context, basis string) error {
 	if !st.Eligible {
 		return p.waitSuite(ctx, st)
 	}
+	if st.HeadNumber < 1 {
+		return errors.New("acceptance: suite status without a head number")
+	}
 	cred, err := p.credential(ctx)
 	if err != nil {
 		return err
 	}
 	seq := r.Seq + 1
-	runID := runIDOf(p.node, p.view.Revision, st.Head, seq, p.contains)
+	runID := runIDOf(p.node, p.view.Revision, st.HeadNumber, seq, p.contains)
 	res, err := p.s.d.Holdouts.RunResult(ctx, cred, runID)
 	var run runRow
 	var adopted *holdout.RunResult
@@ -1270,6 +1273,10 @@ func (p *pass) start(ctx context.Context, basis string) error {
 		if len(res.Attempts) == 0 {
 			return errors.New("acceptance: a run with no attempts")
 		}
+		if res.Record.SuiteRevision != st.Head {
+			// The run ID hashes the head's number, so a record for another revision means a corrupt store: fail closed.
+			return fmt.Errorf("%w: run %s records a suite revision other than the head", ErrCorrupt, runID)
+		}
 		adopted = &res
 		run = p.adopt(basis, &res)
 	}
@@ -1278,21 +1285,35 @@ func (p *pass) start(ctx context.Context, basis string) error {
 	}
 	from := r.State
 	// An INT-9 rerun links to the run it corrects. Only public IDs are kept: the correction's reason is private.
-	var corrects, replaced string
+	var note *correctionNote
 	var extra map[string]string
 	if basis == basisSuiteCorrection && r.Current != nil {
-		corrects, replaced = r.Current.RunID, string(r.Current.Record.SuiteRevision)
-		extra = map[string]string{"corrects_run": corrects, "replaced_revision": replaced}
-	}
-	if basis == basisSuiteCorrection && r.Current != nil && r.Current.Charged && !slices.Contains(r.Refunded, r.Current.RunID) {
-		r.Repairs = max(r.Repairs-1, 0)
-		r.Refunded = append(r.Refunded, r.Current.RunID)
-		if n := len(r.Refunded) - maxRefunds; n > 0 {
-			r.Refunded = slices.Clone(r.Refunded[n:])
+		note = &correctionNote{Run: r.Current.RunID, Number: r.Current.SuiteNumber, Allowed: p.s.cfg.MaxRefunds}
+		switch {
+		case !r.Current.Charged || slices.Contains(r.Refunded, r.Current.RunID):
+			note.Refund, note.Used = refundNotCharged, len(r.Refunded)
+		case len(r.Refunded) < p.s.cfg.MaxRefunds:
+			// A bounded refund per approved intent revision: past it the round counts, so a fail, correct, fail loop
+			// reaches the repair cap and pages the owner (PIP-15, INT-9, P6).
+			r.Repairs = max(r.Repairs-1, 0)
+			r.Refunded = append(r.Refunded, r.Current.RunID)
+			if n := len(r.Refunded) - maxRefunds; n > 0 {
+				r.Refunded = slices.Clone(r.Refunded[n:]) // defensive: MaxRefunds is at most maxRefunds
+			}
+			note.Refund, note.Used = refundRefunded, len(r.Refunded)
+		default:
+			note.Refund, note.Used = refundAllowanceUsed, len(r.Refunded)
+		}
+		extra = map[string]string{
+			"corrects_run":          note.Run,
+			"replaced_revision":     string(r.Current.Record.SuiteRevision),
+			"replaced_suite_number": strconv.Itoa(note.Number),
+			"refund":                note.Refund,
+			"refunds_used":          strconv.Itoa(note.Used),
+			"refunds_allowed":       strconv.Itoa(note.Allowed),
 		}
 	}
-	// The head is kept apart from the record: an adopted record is the holdout store's own and the hash is not.
-	run.Seq, run.Head = seq, st.Head
+	run.Seq, run.SuiteNumber = seq, st.HeadNumber
 	r.archive()
 	r.Seq = seq
 	r.Current = &run
@@ -1301,7 +1322,7 @@ func (p *pass) start(ctx context.Context, basis string) error {
 	r.AdmissionWait = nil
 	r.IntentRevision = p.view.Intent.Revision
 	p.record(from, basis, r.Current, extra)
-	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "running", renderRunning(r.Current, false, corrects, replaced)); err != nil {
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "running", renderRunning(r.Current, false, note)); err != nil {
 		return err
 	}
 	if adopted != nil && adopted.Final {
@@ -1791,7 +1812,7 @@ func (p *pass) beginAttempt(ctx context.Context, run *runRow, att holdout.Attemp
 	}
 	r.State, r.WaitReason = stateRetrying, ""
 	p.after = p.nextLook(att)
-	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "retry-"+strconv.Itoa(att.Number), renderRunning(run, true, "", "")); err != nil {
+	if err := p.s.postReceipt(ctx, p.repo, p.number, run.RunID, "retry-"+strconv.Itoa(att.Number), renderRunning(run, true, nil)); err != nil {
 		return err
 	}
 	p.record(from, "runner-retry", run, extra)
@@ -1968,7 +1989,9 @@ func (p *pass) allTimeouts(run *runRow) bool {
 	return failedAny
 }
 
-// record buffers a state-transition audit record for the feature (AGT-6). It holds public data only.
+// record buffers a state-transition audit record for the feature (AGT-6). The record holds no private bundle bytes, but suite_revision and
+// replaced_revision are factory-internal content addresses that no exporter may publish (SEC-11); suite_number is their
+// public counterpart.
 func (p *pass) record(from, basis string, run *runRow, extra map[string]string) {
 	attrs := map[string]string{
 		"from": from, attrBasis: basis, attrPlanRevision: p.view.Revision, "repairs": strconv.Itoa(p.row.Repairs),
@@ -1983,6 +2006,7 @@ func (p *pass) record(from, basis string, run *runRow, extra map[string]string) 
 		attrs["artifact"] = run.Record.ArtifactDigest
 		attrs["switch_config"] = run.Record.SwitchConfigDigest
 		attrs["suite_revision"] = string(run.Record.SuiteRevision)
+		attrs["suite_number"] = strconv.Itoa(run.SuiteNumber)
 		attrs["intent_revision"] = run.Record.IntentRevision
 	}
 	for k, v := range extra {

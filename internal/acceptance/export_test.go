@@ -14,6 +14,9 @@ func LedgerRowID(node string, repo forge.RepoID, number int) string {
 	return ledgerRowID(node, repo, number)
 }
 
+// MaxRefundsLimit exposes the largest MaxRefunds the config accepts to the external tests.
+const MaxRefundsLimit = maxRefunds
+
 // MaxReceiptBytes exposes the receipt size bound to the external tests.
 const MaxReceiptBytes = maxReceiptBytes
 

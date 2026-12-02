@@ -8,11 +8,22 @@ import (
 	"slices"
 )
 
-// SuiteStatus is the public hand-off view of a suite (INT-9). It holds no private data.
+// SuiteStatus is the hand-off view of a suite (INT-9). It holds no private bundle data, but its revisions are
+// factory-internal identifiers.
 type SuiteStatus struct {
-	// Head is the suite's head revision, or "" if the suite has none.
+	// Head is the suite's head revision, or "" if the suite has none. It is the content address of the private
+	// bundle, which is factory-internal: no caller may publish it to the forge, an issue, a coder or a prompt
+	// (SEC-11). Use HeadNumber for anything public.
 	Head Revision
-	// Parent is the head's parent revision, or "" if the head has none (public, like Head).
+	// HeadNumber is the head's 1-based depth in its Parent chain, 0 with no head. It is a position, so it is public
+	// and no oracle for the private bytes (SEC-11, INT-9). It is stable for a revision: Propose requires
+	// Parent == Head and refuses a proposed parent, and the head moves back only on Reject, so a rejected revision is
+	// a leaf, the other revisions form one chain, and no two revisions that can be granted a run share a depth.
+	// A rejected proposal is not counted, and the next proposal reuses its number, which is harmless because a
+	// rejected revision never runs.
+	HeadNumber int
+	// Parent is the head's parent revision, or "" if the head has none. Like Head it is a content address and
+	// factory-internal (SEC-11).
 	Parent Revision
 	// Status is the head's effective state: an active revision whose intent was superseded is reported stale.
 	Status Status
@@ -65,6 +76,21 @@ func (s *Store) Status(ctx context.Context, cred Credential, suite SuiteID) (Sui
 		}
 		// The lookup precedes the ok entry, so a failed lookup leaves only the refusal. An empty suite has no intent.
 		rec := st.Revisions[st.Head]
+		headNumber := 0
+		if st.Head != "" {
+			// Depth in the Parent chain, not len(st.Revisions): a rejected proposal stays in the map and the head
+			// returns to its parent, so a count would give the same revision a new number. A missing parent record
+			// or a walk past MaxRevisions means a corrupt backend: fail closed (as proposeChecks does), before any
+			// intent lookup or ok entry.
+			for rev := st.Head; rev != ""; {
+				step := st.Revisions[rev]
+				headNumber++
+				if step == nil || headNumber > MaxRevisions {
+					return ErrConflict
+				}
+				rev = step.Bundle.Parent
+			}
+		}
 		var in IntentState
 		if rec != nil {
 			if ierr := checkBound(suite, rec); ierr != nil {
@@ -81,6 +107,7 @@ func (s *Store) Status(ctx context.Context, cred Credential, suite SuiteID) (Sui
 		out = SuiteStatus{
 			Head: st.Head, Blocking: slices.Clone(st.LastReject), Limit: limit, AtLimit: len(st.Revisions) >= limit,
 		}
+		out.HeadNumber = headNumber
 		if rec != nil {
 			out.Parent = rec.Bundle.Parent
 			out.Status, out.Eligible, out.NeedsSuccessor = effective(st, rec, in)

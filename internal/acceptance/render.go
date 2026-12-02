@@ -234,7 +234,8 @@ func (s *Service) setLabel(ctx context.Context, repo forge.RepoID, issue forge.I
 }
 
 // ---- receipt bodies: public scenario IDs, approved Then text, fixed symptom texts, the run ID, the candidate SHA, the
-// artifact and switch-config digests, and the suite and intent revisions, all escaped ----
+// artifact and switch-config digests, the intent revision and the suite revision number, all escaped. The suite
+// revision is shown by number only, never the content address of the private bundle (SEC-11) ----
 
 func code(s string) string { return markdown.Code(s, shaLimit) }
 
@@ -244,21 +245,43 @@ func pinsLines(r *runRow) string {
 	fmt.Fprintf(&b, "- candidate: %s\n", code(r.Record.CandidateSHA))
 	fmt.Fprintf(&b, "- artifact: %s\n", code(r.Record.ArtifactDigest))
 	fmt.Fprintf(&b, "- switch config: %s\n", code(r.Record.SwitchConfigDigest))
-	fmt.Fprintf(&b, "- suite revision: %s\n", code(string(r.Record.SuiteRevision)))
+	fmt.Fprintf(&b, "- suite revision: %s\n", code(strconv.Itoa(r.SuiteNumber)))
 	fmt.Fprintf(&b, "- intent revision: %s\n", code(r.Record.IntentRevision))
 	return b.String()
 }
 
-// renderRunning is the running receipt. corrects and replaced, when set, name the failed run and its suite revision
-// that a correction of the private suite follows. They are public IDs; the correction's reason is never rendered.
-func renderRunning(r *runRow, retry bool, corrects, replaced string) string {
+// How a correction of the private suite treated the repair round of the run it corrects (INT-9, PIP-15).
+const (
+	refundRefunded      = "refunded"
+	refundAllowanceUsed = "allowance-used"
+	refundNotCharged    = "not-charged"
+)
+
+// correctionNote names the failed run a correction of the private suite follows, and what happened to its repair
+// round. Run and Number are public: the run ID and the suite revision number. The correction's reason is never
+// rendered.
+type correctionNote struct {
+	Run           string
+	Number        int
+	Refund        string
+	Used, Allowed int
+}
+
+// renderRunning is the running receipt. c, when set, says the run follows a correction of the private suite.
+func renderRunning(r *runRow, retry bool, c *correctionNote) string {
 	head := "Acceptance is running the approved scenarios against the merged feature with the switch on."
 	if retry {
 		head = "The runner of the last attempt did not report. Acceptance started another attempt."
 	}
-	if corrects != "" {
-		head += "\n\nThis run follows a correction of the private suite after run " + code(corrects) +
-			" failed on revision " + code(replaced) + "."
+	if c != nil {
+		head += "\n\nThis run follows a correction of the private suite after run " + code(c.Run) +
+			" failed on suite revision " + code(strconv.Itoa(c.Number)) + "."
+		switch c.Refund {
+		case refundRefunded:
+			head += fmt.Sprintf(" The repair round charged to that run was refunded (%d of %d refunds for this approval).", c.Used, c.Allowed)
+		case refundAllowanceUsed:
+			head += fmt.Sprintf(" The repair round charged to that run still counts: this approval's %d refunds are used.", c.Allowed)
+		}
 	}
 	return head + "\n\n" + pinsLines(r)
 }
@@ -555,7 +578,7 @@ func lp(b *strings.Builder, s string) {
 }
 
 // domainRunID separates run IDs from every other hash in the install.
-const domainRunID = "lightsout.acceptance.run-id.v1"
+const domainRunID = "lightsout.acceptance.run-id.v2"
 
 // mergeSetHex is the hex sha256 of the sorted, length-prefixed merge SHAs.
 func mergeSetHex(contains []string) string {
@@ -570,16 +593,18 @@ func mergeSetHex(contains []string) string {
 // mergeSetDigest names a merge set as "sha256:" and 64 lowercase hex digits.
 func mergeSetDigest(contains []string) string { return "sha256:" + mergeSetHex(contains) }
 
-// runIDOf names run number seq of a feature at a plan revision and suite head, for the merge set contains: "acc-" and
-// 40 hex digits of the SHA-256 over the length-prefixed fields. It is deterministic, so a crash after the grant finds
-// the same run again, and a crash followed by a new merge finds a different one, never a run whose candidate predates
-// the merge (PIP-15).
-func runIDOf(node, planRevision string, head holdout.Revision, seq int, contains []string) string {
+// runIDOf names run number seq of a feature at a plan revision and suite revision number, for the merge set contains:
+// "acc-" and 40 hex digits of the SHA-256 over the length-prefixed fields. It is deterministic, so a crash after the
+// grant finds the same run again, and a crash followed by a new merge finds a different one, never a run whose
+// candidate predates the merge (PIP-15). Every input is public, so the ID is no oracle for the private suite (SEC-11).
+// A suite correction is a new suite number and so a new ID: a crash after a grant followed by a correction never
+// adopts the run on the old revision.
+func runIDOf(node, planRevision string, suiteNumber, seq int, contains []string) string {
 	var b strings.Builder
 	lp(&b, domainRunID)
 	lp(&b, node)
 	lp(&b, planRevision)
-	lp(&b, string(head))
+	lp(&b, strconv.Itoa(suiteNumber))
 	lp(&b, strconv.Itoa(seq))
 	lp(&b, mergeSetHex(contains))
 	sum := sha256.Sum256([]byte(b.String()))

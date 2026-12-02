@@ -6,7 +6,10 @@ package holdouttest
 import (
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
 )
@@ -390,4 +393,115 @@ func (s scenarios) unattestableHead(t *testing.T) { // PIP-15, INT-9
 			t.Errorf("status with a failing intent source: %v, want ErrIntentUnavailable", err)
 		}
 	})
+}
+
+// HeadNumber is the head's depth in its Parent chain: public, stable per revision, never derived from the private bundle (INT-9, SEC-11).
+func (s scenarios) statusHeadNumberIsStablePerRevision(t *testing.T) { // INT-9, SEC-11
+	t.Parallel()
+	status := func(e *env) holdout.SuiteStatus {
+		t.Helper()
+		st, err := e.store.Status(e.ctx(), credScheduler, suite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	e := newEnv(t, s.nb)
+	if st := status(e); st.HeadNumber != 0 || st.Head != "" {
+		t.Fatalf("empty suite: head %q number %d, want none", st.Head, st.HeadNumber)
+	}
+	rev := e.active()
+	if st := status(e); st.HeadNumber != 1 || st.Head != rev {
+		t.Fatalf("after the first revision: head %q number %d, want %q and 1", st.Head, st.HeadNumber, rev)
+	}
+	e.failRun(rev, run1, asg1, credRunnerA)
+	corr := e.propose(capCorrection(e, rev))
+	if st := status(e); st.HeadNumber != 2 || st.Head != corr {
+		t.Fatalf("after a correction: head %q number %d, want %q and 2", st.Head, st.HeadNumber, corr)
+	}
+	// A rejected proposal is not counted: the head returns to its parent, which keeps its number.
+	e.reject(corr)
+	if st := status(e); st.Head != rev || st.HeadNumber != 1 {
+		t.Fatalf("after the rejection: head %q number %d, want %q and 1", st.Head, st.HeadNumber, rev)
+	}
+	again := capCorrection(e, rev)
+	again.Files[0].Bytes = []byte("corrected again") // the rejected bundle's content address is not reusable
+	corr2 := e.propose(again)
+	if st := status(e); st.HeadNumber != 2 || st.Head != corr2 {
+		t.Fatalf("after the next proposal: head %q number %d, want %q and 2", st.Head, st.HeadNumber, corr2)
+	}
+	// Rejected root revisions are leaves: the active one after them is number 1, whatever the limit.
+	f := newEnv(t, s.nb)
+	f.fill(holdout.BaseRevisionLimit - 1)
+	if st := status(f); st.HeadNumber != 0 {
+		t.Fatalf("a suite of rejected revisions has head number %d, want 0", st.HeadNumber)
+	}
+	last := f.active()
+	if st := status(f); !st.AtLimit || st.HeadNumber != 1 || st.Head != last {
+		t.Errorf("at the limit: head %q number %d limit %d at limit %v", st.Head, st.HeadNumber, st.Limit, st.AtLimit)
+	}
+}
+
+// A Parent chain the walk cannot follow (dangling parent, cycle, missing head record) is a corrupt backend: Status
+// fails closed with ErrConflict, before any intent lookup and without an ok audit entry (INT-9, SEC-11). The positive
+// control keeps the assertions from being vacuous.
+func (s scenarios) statusBrokenParentChainFailsClosed(t *testing.T) { // INT-9, SEC-11
+	t.Parallel()
+	// twoRevisions returns an env whose head is a correction (number 2) of the first revision.
+	twoRevisions := func(e *env) (root, head holdout.Revision) {
+		root = e.active()
+		e.failRun(root, run1, asg1, credRunnerA)
+		return root, e.propose(capCorrection(e, root))
+	}
+	for _, tc := range []struct {
+		name   string
+		tamper func(st *holdout.State, root holdout.Revision)
+		want   int // 0: the status must fail closed
+	}{
+		{"positive control: untampered chain", nil, 2},
+		{"dangling parent", func(st *holdout.State, _ holdout.Revision) {
+			st.Revisions[st.Head].Bundle.Parent = holdout.Revision("sha256:" + strings.Repeat("e", 64))
+		}, 0},
+		{"parent cycle", func(st *holdout.State, root holdout.Revision) {
+			st.Revisions[root].Bundle.Parent = st.Head
+		}, 0},
+		{"missing head record", func(st *holdout.State, _ holdout.Revision) {
+			delete(st.Revisions, st.Head)
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, s.nb)
+			root, _ := twoRevisions(e)
+			rec := &recordingIntents{IntentSource: e.intents}
+			bad := e.storeWith(e.wrap(faultBackend{Backend: e.backend, state: func(st *holdout.State) {
+				if tc.tamper != nil {
+					tc.tamper(st, root)
+				}
+			}}), func(c *holdout.Config) { c.Intents = rec })
+			before := e.okCount(targetStatus)
+			got, err := bad.Status(e.ctx(), credScheduler, suite)
+			if tc.want != 0 {
+				if err != nil || got.HeadNumber != tc.want {
+					t.Fatalf("status: number %d, err %v, want number %d", got.HeadNumber, err, tc.want)
+				}
+				if e.okCount(targetStatus) != before+1 || len(rec.asked()) != 1 {
+					t.Errorf("positive control: ok entries %d (was %d), intent lookups %d", e.okCount(targetStatus), before, len(rec.asked()))
+				}
+				return
+			}
+			if !errors.Is(err, holdout.ErrConflict) {
+				t.Errorf("status: %v, want ErrConflict", err)
+			}
+			if !cmp.Equal(holdout.SuiteStatus{}, got) {
+				t.Errorf("status returned data: %+v", got)
+			}
+			if n := e.okCount(targetStatus); n != before {
+				t.Errorf("ok status entries %d, want %d", n, before)
+			}
+			if asked := rec.asked(); len(asked) != 0 {
+				t.Errorf("intent lookups %v, want none", asked)
+			}
+		})
+	}
 }

@@ -129,7 +129,7 @@ func (s *Service) readFeature(ctx context.Context, repo forge.RepoID, number int
 
 // bound says the run's own inputs still hash to its ID and its sequence is the row's.
 func (run *runRow) bound(row featureRow, node string) bool {
-	return run.Seq == row.Seq && runIDOf(node, run.PlanRevision, run.Head, run.Seq, run.Contains) == run.RunID
+	return run.Seq == row.Seq && runIDOf(node, run.PlanRevision, run.SuiteNumber, run.Seq, run.Contains) == run.RunID
 }
 
 // liveIntentChanged reads the live intent and says it is no longer the revision the plan view and the run name.

@@ -674,6 +674,8 @@ type rig struct {
 	deps    acceptance.Deps
 	rev     holdout.Revision
 	audit   *audit.Log
+	// salt is appended to the private test file of every bundle the rig builds.
+	salt string
 
 	eventSeq int
 }
@@ -696,7 +698,14 @@ func newRigWith(t *testing.T, mut func(*acceptance.Deps)) *rig {
 // newRigCfg is newRigWith with the scheduler's configuration edited too.
 func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance.Config)) *rig {
 	t.Helper()
-	r := &rig{t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}}
+	return newRigSalt(t, "", mut, cfgMut)
+}
+
+// newRigSalt is newRigCfg whose private test bytes end with salt: two rigs that differ only in salt hold the same
+// public scenario IDs, symptoms and clock over different private bundles (SEC-11).
+func newRigSalt(t *testing.T, salt string, mut func(*acceptance.Deps), cfgMut func(*acceptance.Config)) *rig {
+	t.Helper()
+	r := &rig{t: t, clock: storetest.NewClock(), logs: &bytes.Buffer{}, salt: salt}
 	var err error
 	if r.st, err = memstore.New(r.clock.Now); err != nil {
 		t.Fatal(err)
@@ -826,7 +835,7 @@ func (r *rig) bundle(parent holdout.Revision, intent string, corr *holdout.Corre
 			{ScenarioID: "persist", Layer: "go-integration", Entry: "entry-" + canary + "-b", Private: []string{"priv-" + canary + "-b1"}},
 		},
 		Files: []holdout.File{
-			{Path: "tests/" + canary + "_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package t // " + canary + " " + string(parent))},
+			{Path: "tests/" + canary + "_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package t // " + canary + " " + string(parent) + r.salt)},
 			{Path: "fixtures/" + canary + ".json", Mode: 0o644, Kind: holdout.KindFixture, Bytes: []byte(`{"k":"` + canary + `"}`)},
 		},
 	}
@@ -1001,7 +1010,9 @@ type rowView struct {
 		GrantHalt  string   `json:"grant_halt"`
 		HaltFenced []int    `json:"halt_fenced"`
 		Contains   []string `json:"contains"`
-		Record     struct {
+		// SuiteNumber is the public suite revision number the run ID hashes (SEC-11).
+		SuiteNumber int `json:"suite_number"`
+		Record      struct {
 			SuiteRevision      string `json:"suite_revision"`
 			IntentRevision     string `json:"intent_revision"`
 			CandidateSHA       string `json:"candidate_sha"`

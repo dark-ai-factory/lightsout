@@ -82,10 +82,14 @@ A passed row is labelled `lightsout:acceptance-waiting` (PIP-3) when it has a wa
 `Start` asks the holdout store's `Status` for the suite; not eligible (including a correction proposed and not reviewed)
 is `wait suite-not-eligible` with a receipt listing the blocking public scenario IDs; a `Status` error (for example
 `ErrIntentUnavailable`) fails the pass and is retried, and is not `wait suite-not-eligible`. The **run ID** is
-`acc-` plus 40 hex digits of SHA-256 over a domain-prefixed, length-prefixed (node, plan revision, suite head, seq,
-SHA-256 of the sorted `contains` set). The merge set is in the hash, so a crash followed by a repair merge finds a
+`acc-` plus 40 hex digits of SHA-256 over a domain-prefixed (`lightsout.acceptance.run-id.v2`), length-prefixed (node,
+plan revision, suite revision number, seq, SHA-256 of the sorted `contains` set). The suite revision number is the public
+`SuiteStatus.HeadNumber`, not the head's content address: that address is an unsalted SHA-256 of the private bundle, so
+hashing it into a public ID would hand out a guess-confirmation oracle for the private suite (SEC-11). Every input is
+public. A suite correction is a new suite number and so a new run ID: a crash after a grant followed by a correction never
+adopts the run on the old revision (`TestAcceptance_CrashAfterGrantThenCorrectionGrantsOnNewHead`). The merge set is in the hash, so a crash followed by a repair merge finds a
 different run ID and can never adopt a stale run whose candidate predates the merge (PIP-15). The run row keeps its
-`seq` and `head`, and Qualification recomputes the ID from the row's own inputs: a mismatch (a plan revision, a merge set
+`seq` and `suite_number`, and Qualification recomputes the ID from the row's own inputs: a mismatch (a plan revision, a merge set
 or a sequence rewritten to fit another plan) is `ErrCorrupt`, an error and never a qualification. The assignment is `acceptance-run:<run>:<attempt>`. `RunResult(run)` comes first: **not found** means ask the `Candidates`
 port (a default-branch commit that contains every merge in `Contains` (the plan's merge commits and the ledger's
 Verify-passed commits), has a verified artifact and serves the switch on, the earliest such commit; none is
@@ -212,9 +216,25 @@ A repairing feature reruns on one of two triggers, both from rows that Verify wr
   reruns, and a merge without a pass blocks and pages. A repair is **not** a replan (INT-15).
 - **A corrected suite** (`basis suite-correction`, INT-9): the suite head is not the pinned revision, is eligible, and the
   approved intent is the failed run's. The round charged to the corrected failure is **refunded once** (`refunded` names
-  the run). The start's audit record carries `corrects_run` and `replaced_revision`, and the running receipt names both
-  run and revision. The correction's reason is private and is never read. A head change under another intent revision
-  is an intent reset instead.
+  the run), but refunds are **bounded per approved intent revision** by `Config.MaxRefunds` (default 3, at most 32).
+  Past the bound the correction still reruns, but the round stays charged, so a fail, correct, fail loop reaches the
+  repair cap, blocks and pages the owner (PIP-15, P6). A correction of a run that was not charged (the run that hit the cap)
+  or whose round is already refunded is `not-charged`: nothing changes. Corrections proposed after the cap rerun, re-block
+  and page once per new failed run (key `acceptance-page:<run>`), no repair is requested for them, and the loop is bounded
+  by the suite's revision limit and gated by QE and an independent review (`TestRepair_SuiteCorrectionRefundsBounded`). The
+  start's audit record carries `corrects_run`, `replaced_revision` (the raw address, as before), `replaced_suite_number`,
+  `refund` (`refunded`, `allowance-used` or `not-charged`), `refunds_used`, `refunds_allowed` and `suite_number`. The running receipt
+  says that the run follows a correction after run X failed on suite revision N, and then one of: "The repair round
+  charged to that run was refunded (U of A refunds for this approval)." (`refunded`), "The repair round charged to that
+  run still counts: this approval's A refunds are used." (`allowance-used`), or nothing (`not-charged`). The correction's
+  reason is private and is never read. A head change under another intent revision is an intent reset instead, which
+  restores the allowance with the budget.
+
+**Receipt pins** show the suite revision by number (`- suite revision: \`N\``), which is the head's 1-based depth in its
+Parent chain, 0 with no head. It is stable for a revision: a rejected proposal is not counted, and the next proposal reuses
+its number, which is harmless because a rejected revision never runs. The content address stays internal (the store, the rows, the grants and the audit's
+`suite_revision` attribute); the audit's `suite_number` attribute maps one to the other. No receipt, repair request,
+prompt, page or label names it (SEC-11, `TestLeak_PublicSurfacesNeverNameTheSuiteContentAddress`).
 
 A runner-unavailable block never reruns by itself, even with no current run and even on a suite correction
 (`TestRepair_RunnerUnavailableHeldStartsNothing`, `TestRepair_RunnerUnavailableHeldStartsNothingOnCorrection`): only its exits (step 4) lift it, and the run after a lift is a new `initial` run, not a rerun; any other blocked feature reruns only on a suite correction.
@@ -596,7 +616,7 @@ place being asked about.
   another place, or the number is a pull request, and writes nothing. A stale forge that still answers at the old place
   finds the feature row at the new one and parks.
 - **Row formats.** The WI-24d row formats changed under payload version 1: the place-keyed ledger
-  `m:<node>@<repo>#<n>`, run rows that carry `seq` and `head`, a run ID that hashes `contains`, and `observed_run`. No
+  `m:<node>@<repo>#<n>`, run rows that carry `seq` and `suite_number`, a run ID that hashes `contains` and the suite number (WI-24f), and `observed_run`. No
   migration exists because acceptance is not wired into a production binary yet (WI-24b). Rows from before WI-24d would
   read as `ErrCorrupt` (runs) or be ignored (ledgers), so the wiring item must start from an empty acceptance store.
 - **Orphans.** Old-place ledger rows are never collected, and a run in flight at the old place is never cancelled: its

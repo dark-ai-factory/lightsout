@@ -82,7 +82,7 @@ func (r *rig) wantOneWedgeReceipt() {
 		"- candidate: `" + c.Record.CandidateSHA + "`\n" +
 		"- artifact: `" + c.Record.ArtifactDigest + "`\n" +
 		"- switch config: `" + c.Record.SwitchConfigDigest + "`\n" +
-		"- suite revision: `" + c.Record.SuiteRevision + "`\n" +
+		"- suite revision: `" + strconv.Itoa(c.SuiteNumber) + "`\n" +
 		"- intent revision: `" + c.Record.IntentRevision + "`\n"
 	got := r.wedgeReceipts()
 	if len(got) != 1 {

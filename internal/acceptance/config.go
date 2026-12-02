@@ -34,6 +34,8 @@ const (
 	DefaultRunnerRecheck = 5 * time.Minute
 	// DefaultMaxRunnerLifts is how many times a runner-unavailable block lifts by itself per incident.
 	DefaultMaxRunnerLifts = 2
+	// DefaultMaxRefunds is how many INT-9 suite corrections per approved intent revision get the repair round back.
+	DefaultMaxRefunds = 3
 )
 
 // Config configures a [Service].
@@ -82,6 +84,10 @@ type Config struct {
 	// transfer) gets the feature out. The count resets on an operator clear, a finalized run of the feature or a
 	// transfer. Zero means the default 2; a negative value is an error.
 	MaxRunnerLifts int
+	// MaxRefunds is how many INT-9 suite corrections per approved intent revision get the repair round of the run they
+	// correct back. Past it a correction still reruns, but the round counts toward Repairs, so a fail, correct, fail
+	// loop reaches the cap and pages the owner (PIP-15, P6). Zero means the default 3. At most 32.
+	MaxRefunds int
 }
 
 // Deps are the scheduler's collaborators. All are required.
@@ -160,8 +166,10 @@ func New(d Deps, cfg Config) (*Service, error) {
 		return nil, errors.New("acceptance: a forge, a factory actor ID and a build version are required")
 	case cfg.Repairs < 1:
 		return nil, errors.New("acceptance: repairs must be at least 1")
-	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0 || cfg.AdmissionWait < 0 || cfg.CandidateWait < 0 || cfg.RunnerRecheck < 0 || cfg.MaxRunnerLifts < 0:
+	case cfg.MaxAttempts < 0 || cfg.PollEvery < 0 || cfg.HaltRecheck < 0 || cfg.MaxFencedAttempts < 0 || cfg.RetryBackoff < 0 || cfg.AdmissionWait < 0 || cfg.CandidateWait < 0 || cfg.RunnerRecheck < 0 || cfg.MaxRunnerLifts < 0 || cfg.MaxRefunds < 0:
 		return nil, errors.New("acceptance: negative configuration")
+	case cfg.MaxRefunds > maxRefunds:
+		return nil, fmt.Errorf("acceptance: max refunds %d is over %d", cfg.MaxRefunds, maxRefunds)
 	}
 	if cfg.MaxAttempts == 0 {
 		cfg.MaxAttempts = DefaultMaxAttempts
@@ -186,6 +194,9 @@ func New(d Deps, cfg Config) (*Service, error) {
 	}
 	if cfg.RunnerRecheck == 0 {
 		cfg.RunnerRecheck = DefaultRunnerRecheck
+	}
+	if cfg.MaxRefunds == 0 {
+		cfg.MaxRefunds = DefaultMaxRefunds
 	}
 	if cfg.MaxRunnerLifts == 0 {
 		cfg.MaxRunnerLifts = DefaultMaxRunnerLifts

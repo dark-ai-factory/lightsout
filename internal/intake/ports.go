@@ -80,7 +80,9 @@ type SpecCommit struct {
 	SwitchKey        string
 	PlanRevision     string
 	ScenarioRevision string
-	// SuiteHead is the holdout suite's head revision at the time, "" for a task or fix.
+	// SuiteHead is the raw content address of the private holdout suite's head at the time, "" for a task or fix. A
+	// committer must never write it to the forge, a commit message, a trailer or a file (SEC-11): use no suite
+	// identifier, or the public holdout HeadNumber.
 	SuiteHead string
 	Files     []forge.FileWrite
 }

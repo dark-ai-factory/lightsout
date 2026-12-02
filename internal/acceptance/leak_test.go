@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/elliott-davis/lightsout/internal/acceptance"
 	"github.com/elliott-davis/lightsout/internal/coder"
 	"github.com/elliott-davis/lightsout/internal/holdout"
@@ -315,5 +317,104 @@ func wantSurfaceCounts(t *testing.T, surfaces map[string]string, wantRows, wantR
 	}
 	if rows != wantRows || results != wantResults {
 		t.Errorf("scanned %d rows and %d run results, want %d and %d", rows, results, wantRows, wantResults)
+	}
+}
+
+// leakLoop drives fail, reviewed correction, rerun, and fail again past the repair cap, so the pins, the correction
+// sentence and the failed, repair, blocked and page outputs all exist. It returns every revision of the suite.
+func leakLoop(t *testing.T, r *rig) []holdout.Revision {
+	t.Helper()
+	revs := []holdout.Revision{r.rev}
+	r.startedRun()
+	for range 3 {
+		_, rev := r.correctAndRerun(r.failAndRepair(), intentV1)
+		revs = append(revs, rev)
+	}
+	r.finishRun(failing("toggle"))
+	if v := r.wantState("blocked"); v.WaitReason != "repair-cap" {
+		t.Fatalf("row = %+v", v)
+	}
+	return revs
+}
+
+// publicSurfaces are the surfaces a coder, an issue reader or the owner's pager can see. The rows, grants, audit chains
+// and run results legitimately hold the raw revision and are left out.
+func publicSurfaces(t *testing.T, r *rig) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for k, text := range leakSurfaces(t, r) {
+		for _, prefix := range []string{"comment ", "the issue", "check runs of ", "repair request ", "repair prompt ", "page "} {
+			if strings.HasPrefix(k, prefix) {
+				out[k] = text
+			}
+		}
+	}
+	return out
+}
+
+// scanForAddress fails for any surface that names a revision's content address, its hex part or a 16-hex window of it.
+func scanForAddress(t *testing.T, surfaces map[string]string, revs []holdout.Revision) {
+	t.Helper()
+	for _, rev := range revs {
+		hexPart := strings.TrimPrefix(string(rev), "sha256:")
+		for k, text := range surfaces {
+			if strings.Contains(text, string(rev)) || strings.Contains(text, hexPart) {
+				t.Errorf("%s names the suite content address %s", k, rev)
+			}
+			for i := 0; i+16 <= len(hexPart); i++ {
+				if strings.Contains(text, hexPart[i:i+16]) {
+					t.Errorf("%s holds a 16-hex window of the content address %s", k, rev)
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestLeak_PublicSurfacesNeverNameTheSuiteContentAddress(t *testing.T) { // SEC-11, INT-9, P3
+	t.Parallel()
+	const maxRefunds = 1 // not the default 3
+	cfg := func(c *acceptance.Config) { c.MaxRefunds = maxRefunds }
+	a := newRigSalt(t, "", nil, cfg)
+	b := newRigSalt(t, "-one-private-byte-differs", nil, cfg)
+	revsA, revsB := leakLoop(t, a), leakLoop(t, b)
+	if len(revsA) != 4 || len(revsB) != 4 {
+		t.Fatalf("%d and %d revisions, want 4", len(revsA), len(revsB))
+	}
+	for i := range revsA {
+		if revsA[i] == revsB[i] {
+			t.Fatalf("revision %d is the same in both rigs: the private bundles do not differ", i+1)
+		}
+	}
+	surfacesA, surfacesB := publicSurfaces(t, a), publicSurfaces(t, b)
+	for _, want := range []string{"comment ", "the issue", "check runs of ", "repair request ", "repair prompt ", "page "} {
+		found := false
+		for k := range surfacesA {
+			found = found || strings.HasPrefix(k, want)
+		}
+		if !found {
+			t.Errorf("no %q surface: the scenario writes one", want)
+		}
+	}
+	scanForAddress(t, surfacesA, revsA)
+	// The log is scanned for each rig but stays out of the equality comparison below.
+	scanForAddress(t, map[string]string{"the log (rig a)": leakSurfaces(t, a)["the log"]}, revsA)
+	scanForAddress(t, map[string]string{"the log (rig b)": leakSurfaces(t, b)["the log"]}, revsB)
+	// The pins show the suite revision number, and the correction sentence names the failed run's number.
+	var bodies []string
+	for k, text := range surfacesA {
+		if strings.HasPrefix(k, "comment ") {
+			bodies = append(bodies, text)
+		}
+	}
+	all := strings.Join(bodies, "\n")
+	for _, n := range []string{"1", "2"} {
+		mustContain(t, "the receipts", all, "- suite revision: `"+n+"`\n")
+	}
+	mustContain(t, "the receipts", all, "failed on suite revision `1`.")
+	// The oracle negative test: two rigs whose private bundles differ in one byte publish byte-identical surfaces, so
+	// nothing public is a function of the private bytes.
+	if diff := cmp.Diff(surfacesA, surfacesB); diff != "" {
+		t.Errorf("public surfaces depend on the private bundle (-a +b):\n%s", diff)
 	}
 }

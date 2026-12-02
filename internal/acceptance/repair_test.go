@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -293,7 +294,7 @@ func TestRepair_SuiteCorrectionReruns(t *testing.T) { // PIP-15, INT-9
 	}
 	t.Run("a corrected suite reruns and refunds the round once", func(t *testing.T) {
 		t.Parallel()
-		r := newRig(t)
+		r := newRigCfg(t, nil, func(c *acceptance.Config) { c.MaxRefunds = 2 }) // not the default 3
 		v := r.startedRun()
 		failed, oldRev := v.Current.RunID, v.Current.Record.SuiteRevision
 		v = r.failAndRepair()
@@ -321,6 +322,7 @@ func TestRepair_SuiteCorrectionReruns(t *testing.T) { // PIP-15, INT-9
 		}
 		r.wantFailedRunKept(v, failed)
 		r.wantCorrectionLink(failed, oldRev)
+		r.wantRefundAudit(v.Current.RunID, failed, oldRev, 2)
 		// The corrected run fails too: its own round is charged, and the first is not refunded again.
 		r.failAndRepair()
 		if v = r.row(); v.Repairs != 1 || len(v.Refunded) != 1 {
@@ -1221,4 +1223,388 @@ func TestRepair_CapPageDetailOnlyWhenAllTimeouts(t *testing.T) { // PIP-15, P6
 			}
 		})
 	}
+}
+
+// wantRefundAudit checks the first correction's audit record and receipt under a MaxRefunds of 2: the round was refunded
+// and the failed run's suite number is named.
+func (r *rig) wantRefundAudit(rerun, failed, oldRev string, maxRefunds int) {
+	r.t.Helper()
+	attrs := r.lastCorrectionAudit()
+	for k, want := range map[string]string{
+		"refund": "refunded", "refunds_used": "1", "refunds_allowed": strconv.Itoa(maxRefunds), "replaced_suite_number": "1", "suite_number": "2",
+		"corrects_run": failed, "replaced_revision": oldRev,
+	} {
+		if attrs[k] != want {
+			r.t.Errorf("audit %s = %q, want %q", k, attrs[k], want)
+		}
+	}
+	if body := r.runningReceipt(rerun); !strings.Contains(body, "failed on suite revision `1`") || !strings.Contains(body, "refunded (1 of "+strconv.Itoa(maxRefunds)) {
+		r.t.Errorf("running receipt = %q, want the failed run's suite number and the refund", body)
+	}
+}
+
+// proposeCorrection proposes a QE correction that replaces the revision, citing a run that failed on it.
+func (r *rig) proposeCorrection(replaces holdout.Revision, failedRun, intent string) holdout.Revision {
+	r.t.Helper()
+	b := r.bundle(replaces, intent, &holdout.Correction{Replaces: replaces, FailedRun: failedRun, Reason: "the test was wrong"})
+	b.Files[0].Bytes = append(b.Files[0].Bytes, " corrected"...)
+	rev, err := r.ho.Propose(r.t.Context(), "qe", b)
+	if err != nil {
+		r.t.Fatalf("propose the correction: %v", err)
+	}
+	return rev
+}
+
+// correctAndRerun corrects the pinned head of a failed feature (citing its current run), has it reviewed and re-reads:
+// the feature runs again on the corrected head.
+func (r *rig) correctAndRerun(v rowView, intent string) (rowView, holdout.Revision) {
+	r.t.Helper()
+	rev := r.proposeCorrection(holdout.Revision(v.Pinned), v.Current.RunID, intent)
+	r.review(rev, intent)
+	r.mustReread()
+	return r.wantState("running"), rev
+}
+
+// lastCorrectionAudit is the attributes of the newest suite-correction record of the feature's running state.
+func (r *rig) lastCorrectionAudit() map[string]string {
+	r.t.Helper()
+	es := r.acceptanceAudit("running")
+	for i := len(es) - 1; i >= 0; i-- {
+		if es[i].Attrs["basis"] == "suite-correction" {
+			return es[i].Attrs
+		}
+	}
+	r.t.Fatal("no suite-correction record")
+	return nil
+}
+
+// runningReceipt is the body of the running receipt of a run, or "".
+func (r *rig) runningReceipt(runID string) string {
+	r.t.Helper()
+	marker := acceptance.MarkerLine(runID, "running")
+	for _, c := range r.comments() { //nolint:gocritic // a test helper; the copy is harmless
+		if strings.HasPrefix(c.Body, marker) {
+			return c.Body
+		}
+	}
+	return ""
+}
+
+// boundedCapRig drives the fail, correct, fail loop with MaxRefunds 1 (not the default 3, and the install's repairs are 2)
+// to the repair cap. It returns the rig, the number of charged failed runs and the cap-blocking run.
+func boundedCapRig(t *testing.T) (r *rig, charged int, capRun string) {
+	t.Helper()
+	r = newRigCfg(t, nil, func(c *acceptance.Config) { c.MaxRefunds = 1 })
+	v := r.startedRun()
+	failedRun := v.Current.RunID
+	fail := func() {
+		v = r.failAndRepair()
+		charged++
+	}
+	fail()
+	if v.Repairs != 1 {
+		t.Fatalf("repairs = %d", v.Repairs)
+	}
+	// The first correction gets the round back.
+	v, _ = r.correctAndRerun(v, intentV1)
+	if v.Repairs != 0 || len(v.Refunded) != 1 || v.Refunded[0] != failedRun {
+		t.Fatalf("repairs %d refunded %v, want the round refunded", v.Repairs, v.Refunded)
+	}
+	if a := r.lastCorrectionAudit(); a["refund"] != "refunded" || a["refunds_used"] != "1" || a["refunds_allowed"] != "1" {
+		t.Errorf("audit = %v", a)
+	}
+	if body := r.runningReceipt(v.Current.RunID); !strings.Contains(body, "refunded (1 of 1") {
+		t.Errorf("receipt = %q", body)
+	}
+	// The second does not: the allowance is used, so the round counts.
+	fail()
+	if v.Repairs != 1 {
+		t.Fatalf("repairs = %d", v.Repairs)
+	}
+	v, _ = r.correctAndRerun(v, intentV1)
+	if v.Repairs != 1 || len(v.Refunded) != 1 {
+		t.Fatalf("repairs %d refunded %v, want the round kept", v.Repairs, v.Refunded)
+	}
+	if a := r.lastCorrectionAudit(); a["refund"] != "allowance-used" || a["refunds_used"] != "1" || a["refunds_allowed"] != "1" {
+		t.Errorf("audit = %v", a)
+	}
+	if body := r.runningReceipt(v.Current.RunID); !strings.Contains(body, "refunds are used") {
+		t.Errorf("receipt = %q", body)
+	}
+	// Keep failing and correcting until the cap blocks.
+	for v.Repairs < r.cfg.Repairs {
+		fail()
+		if v.Repairs < r.cfg.Repairs {
+			v, _ = r.correctAndRerun(v, intentV1)
+		}
+	}
+	v, _ = r.correctAndRerun(v, intentV1)
+	r.finishRun(failing("toggle"))
+	v = r.wantState("blocked")
+	if v.WaitReason != "repair-cap" {
+		t.Fatalf("wait reason = %q", v.WaitReason)
+	}
+	if want := r.cfg.Repairs + r.cfg.MaxRefunds; charged != want {
+		t.Errorf("%d charged failed runs before the cap, want repairs + refunds = %d", charged, want)
+	}
+	if got := len(r.repairs.all()); got != charged {
+		t.Errorf("%d repair requests, want %d", got, charged)
+	}
+	capRun = v.Current.RunID
+	pages := r.pager.all()
+	if len(pages) != 1 || pages[0].Reason != acceptance.ReasonRepairCap || pages[0].Key != "acceptance-page:"+capRun {
+		t.Fatalf("pages = %+v", pages)
+	}
+	return r, charged, capRun
+}
+
+func TestRepair_SuiteCorrectionRefundsBounded(t *testing.T) { // PIP-15, INT-9, P6
+	t.Parallel()
+	t.Run("the loop reaches the cap and pages once", func(t *testing.T) {
+		t.Parallel()
+		boundedCapRig(t)
+	})
+	t.Run("a correction of the cap-blocking run is not charged and pages again", func(t *testing.T) {
+		t.Parallel()
+		r, charged, capRun := boundedCapRig(t)
+		before := r.row()
+		nv, _ := r.correctAndRerun(before, intentV1)
+		if a := r.lastCorrectionAudit(); a["refund"] != "not-charged" || a["corrects_run"] != capRun || a["refunds_used"] != "1" {
+			t.Errorf("audit = %v", a)
+		}
+		if nv.Repairs != before.Repairs || len(nv.Refunded) != len(before.Refunded) {
+			t.Errorf("repairs %d refunded %v, want them unchanged (%d, %v)", nv.Repairs, nv.Refunded, before.Repairs, before.Refunded)
+		}
+		if body := r.runningReceipt(nv.Current.RunID); !strings.Contains(body, "follows a correction") || strings.Contains(body, "repair round charged") {
+			t.Errorf("receipt = %q", body)
+		}
+		r.finishRun(failing("toggle"))
+		nv = r.wantState("blocked")
+		if nv.WaitReason != "repair-cap" || nv.Repairs != before.Repairs {
+			t.Fatalf("row = %+v", nv)
+		}
+		pages := r.pager.all()
+		if len(pages) != 2 || pages[1].Key != "acceptance-page:"+nv.Current.RunID || pages[1].Key == pages[0].Key {
+			t.Errorf("pages = %+v, want one new page for the new run", pages)
+		}
+		if got := len(r.repairs.all()); got != charged {
+			t.Errorf("%d repair requests, want none for the post-cap runs (%d)", got, charged)
+		}
+	})
+	t.Run("an already-refunded run is not-charged", func(t *testing.T) {
+		t.Parallel()
+		r := newRigCfg(t, nil, func(c *acceptance.Config) { c.MaxRefunds = 2 })
+		r.startedRun()
+		v := r.failAndRepair()
+		failed := v.Current.RunID
+		r.editRow("f:"+r.issue.NodeID, func(m map[string]any) { m["refunded"] = []any{failed} })
+		nv, _ := r.correctAndRerun(r.row(), intentV1)
+		if a := r.lastCorrectionAudit(); a["refund"] != "not-charged" || a["refunds_used"] != "1" || a["refunds_allowed"] != "2" {
+			t.Errorf("audit = %v", a)
+		}
+		if nv.Repairs != 1 || !slices.Equal(nv.Refunded, []string{failed}) {
+			t.Errorf("repairs %d refunded %v, want them unchanged", nv.Repairs, nv.Refunded)
+		}
+	})
+	t.Run("an intent reset restores the allowance", func(t *testing.T) {
+		t.Parallel()
+		wantIntentResetRestoresAllowance(t)
+	})
+}
+
+// wantIntentResetRestoresAllowance uses up the refund allowance, approves intent-2 and checks the next correction is
+// refunded again under it.
+func wantIntentResetRestoresAllowance(t *testing.T) {
+	t.Helper()
+	r := newRigCfg(t, nil, func(c *acceptance.Config) { c.MaxRefunds = 1 })
+	r.startedRun()
+	v := r.failAndRepair()
+	r.correctAndRerun(v, intentV1)
+	v = r.failAndRepair()
+	_, head := r.correctAndRerun(v, intentV1)
+	if a := r.lastCorrectionAudit(); a["refund"] != "allowance-used" {
+		t.Fatalf("audit = %v, want the allowance used", a)
+	}
+	v = r.failAndRepair()
+	r.rev = head
+	r.newIntent(&holdout.Correction{Replaces: head, FailedRun: v.Current.RunID, Reason: "the test was wrong"})
+	r.mustReread()
+	v = r.wantState("running")
+	if v.Current.Record.IntentRevision != "intent-2" || v.Repairs != 0 || len(v.Refunded) != 0 {
+		t.Fatalf("after the reset: %+v repairs %d refunded %v", v.Current, v.Repairs, v.Refunded)
+	}
+	v = r.failAndRepair()
+	v, _ = r.correctAndRerun(v, "intent-2")
+	if a := r.lastCorrectionAudit(); a["refund"] != "refunded" || a["refunds_used"] != "1" {
+		t.Errorf("audit = %v, want a refund under intent-2", a)
+	}
+	if len(v.Refunded) != 1 {
+		t.Errorf("refunded = %v", v.Refunded)
+	}
+}
+
+func TestNew_MaxRefundsConfig(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := newRig(t)
+	for _, n := range []int{-1, acceptance.MaxRefundsLimit + 1} {
+		cfg := r.cfg
+		cfg.MaxRefunds = n
+		if _, err := acceptance.New(r.deps, cfg); err == nil {
+			t.Errorf("MaxRefunds %d was accepted", n)
+		}
+	}
+	cfg := r.cfg
+	cfg.MaxRefunds = acceptance.MaxRefundsLimit
+	if _, err := acceptance.New(r.deps, cfg); err != nil {
+		t.Errorf("MaxRefunds %d: %v", cfg.MaxRefunds, err)
+	}
+	// Zero behaves as the default.
+	if r.cfg.MaxRefunds != 0 {
+		t.Fatalf("the rig sets MaxRefunds %d", r.cfg.MaxRefunds)
+	}
+	r.startedRun()
+	v := r.failAndRepair()
+	r.correctAndRerun(v, intentV1)
+	if a := r.lastCorrectionAudit(); a["refunds_allowed"] != strconv.Itoa(acceptance.DefaultMaxRefunds) {
+		t.Errorf("refunds_allowed = %q, want the default %d", a["refunds_allowed"], acceptance.DefaultMaxRefunds)
+	}
+}
+
+func TestAcceptance_CrashAfterGrantThenCorrectionGrantsOnNewHead(t *testing.T) { // PIP-15, INT-9
+	t.Parallel()
+	r := newRig(t)
+	r.startedRun()
+	v := r.failAndRepair()
+	rev2 := r.proposeCorrection(holdout.Revision(v.Pinned), v.Current.RunID, intentV1)
+	r.review(rev2, intentV1)
+	if _, err := r.fn(); err != nil { // grants and dispatches on rev2, then the transaction is lost
+		t.Fatal(err)
+	}
+	jobs := r.disp.all()
+	crashed := jobs[len(jobs)-1].RunID
+	// The crashed run fails on rev2, and a second correction replaces rev2.
+	r.driver.script(failing("toggle"))
+	if err := r.runLatest(); err != nil {
+		t.Fatal(err)
+	}
+	rev3 := r.proposeCorrection(rev2, crashed, intentV1)
+	r.review(rev3, intentV1)
+	grants := r.hc.grants.Load()
+	r.mustReread()
+	v = r.wantState("running")
+	if v.Current.RunID == crashed {
+		t.Error("the run on the replaced revision was adopted")
+	}
+	if v.Current.SuiteNumber != 3 || v.Current.Record.SuiteRevision != string(rev3) {
+		t.Errorf("run = suite number %d revision %s, want 3 and the newest head", v.Current.SuiteNumber, v.Current.Record.SuiteRevision)
+	}
+	if n := r.hc.grants.Load(); n != grants+1 {
+		t.Errorf("%d grants, want a new one on the newest head", n-grants)
+	}
+}
+
+// TestAcceptance_CrashAfterGrantThenRejectedProposalAdoptsSameRun: a rejected proposal returns the head to its parent
+// and must not renumber it, so the retry adopts the orphaned run and reads the failure it recorded instead of granting
+// a second run on the same revision.
+func TestAcceptance_CrashAfterGrantThenRejectedProposalAdoptsSameRun(t *testing.T) { // PIP-15, INT-9, SEC-11
+	t.Parallel()
+	r := newRig(t)
+	r.mergeAll()
+	if _, err := r.fn(); err != nil { // grants and dispatches on the first revision, then the transaction is lost
+		t.Fatal(err)
+	}
+	jobs := r.disp.all()
+	crashed := jobs[len(jobs)-1]
+	g0 := r.hc.grants.Load()
+	// QE proposes a successor of the head while the orphaned runner still runs.
+	b := r.bundle(r.rev, intentV1, nil)
+	b.Files[0].Bytes = append(b.Files[0].Bytes, " successor"...)
+	rev2, err := r.ho.Propose(t.Context(), "qe", b)
+	if err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	r.driver.script(failing("toggle"))
+	if err := r.runner.Run(t.Context(), crashed); err != nil {
+		t.Fatalf("orphaned runner: %v", err)
+	}
+	req := holdout.ReviewRequest{
+		Suite: r.suite, Revision: rev2, IntentRevision: intentV1, Verdict: holdout.VerdictReject,
+		Mismatched: []string{"toggle"}, Reason: "no",
+	}
+	if _, err := r.ho.Review(t.Context(), "reviewer", req); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	r.mustReread()
+	v := r.row()
+	if v.Current.RunID != crashed.RunID {
+		t.Errorf("run = %s, want the crashed run %s adopted", v.Current.RunID, crashed.RunID)
+	}
+	if v.Current.SuiteNumber != 1 {
+		t.Errorf("suite number = %d, want 1 (unchanged by the rejection)", v.Current.SuiteNumber)
+	}
+	if n := r.hc.grants.Load(); n != g0 {
+		t.Errorf("%d new grants, want none", n-g0)
+	}
+	if v.State != "repairing" {
+		t.Errorf("state = %q (wait %q), want repairing: the recorded failure was read", v.State, v.WaitReason)
+	}
+	if q := r.qualReason(); q.Passed {
+		t.Error("the feature qualified although the crashed run failed")
+	}
+	// The rerun on the frozen revision pins the same number as the failed run.
+	r.repairMerge(103, sha4)
+	r.cands.set(candidateOf(sha4), nil)
+	r.mustReread()
+	v = r.wantState("running")
+	if v.Current.RunID == crashed.RunID || v.Current.SuiteNumber != 1 {
+		t.Errorf("rerun = %s number %d, want a new run on number 1", v.Current.RunID, v.Current.SuiteNumber)
+	}
+	cs := r.comments()
+	if len(cs) == 0 {
+		t.Fatal("no receipt")
+	}
+	mustContain(t, "the running receipt of the rerun", cs[len(cs)-1].Body, "- suite revision: `1`\n")
+}
+
+// A store whose answers disagree with each other stops the start before any grant, dispatch or receipt.
+func TestAcceptance_StartRefusesAnInconsistentHoldoutStore(t *testing.T) { // PIP-15, INT-9, SEC-11
+	t.Parallel()
+	t.Run("adopted record for another revision", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		r.mergeAll()
+		if _, err := r.fn(); err != nil { // grant and dispatch, then the transaction is lost
+			t.Fatal(err)
+		}
+		g0, c0 := r.hc.grants.Load(), len(r.comments())
+		r.hc.tamper = func(res *holdout.RunResult) {
+			res.Record.SuiteRevision = holdout.Revision("sha256:" + strings.Repeat("e", 64))
+		}
+		_, err := r.fn()
+		if !errors.Is(err, acceptance.ErrCorrupt) {
+			t.Fatalf("pass error = %v, want ErrCorrupt", err)
+		}
+		if n := r.hc.grants.Load(); n != g0 {
+			t.Errorf("%d new grants, want none", n-g0)
+		}
+		if n := len(r.comments()); n != c0 {
+			t.Errorf("%d new receipts, want none", n-c0)
+		}
+	})
+	t.Run("status without a head number", func(t *testing.T) {
+		t.Parallel()
+		r := newRig(t)
+		r.mergeAll()
+		r.hc.forceStatus(func(st *holdout.SuiteStatus) { st.HeadNumber = 0 }, nil)
+		g0, c0 := r.hc.grants.Load(), len(r.comments())
+		if _, err := r.fn(); err == nil {
+			t.Fatal("the pass accepted a status without a head number")
+		}
+		if n := r.hc.grants.Load(); n != g0 {
+			t.Errorf("%d new grants, want none", n-g0)
+		}
+		if n := len(r.comments()); n != c0 {
+			t.Errorf("%d new receipts, want none", n-c0)
+		}
+	})
 }

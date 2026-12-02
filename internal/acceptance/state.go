@@ -152,15 +152,16 @@ type admissionWait struct {
 
 // featureRow is the payload of "f:<issue node ID>": a feature's acceptance state.
 type featureRow struct {
-	V                  int              `json:"v"`
-	Node               string           `json:"node"`
-	Repo               string           `json:"repo"`
-	Issue              int              `json:"issue"`
-	SwitchKey          string           `json:"switch_key"`
-	State              string           `json:"state"`
-	WaitReason         string           `json:"wait_reason"`
-	Seq                int              `json:"seq"`
-	Repairs            int              `json:"repairs"`
+	V          int    `json:"v"`
+	Node       string `json:"node"`
+	Repo       string `json:"repo"`
+	Issue      int    `json:"issue"`
+	SwitchKey  string `json:"switch_key"`
+	State      string `json:"state"`
+	WaitReason string `json:"wait_reason"`
+	Seq        int    `json:"seq"`
+	Repairs    int    `json:"repairs"`
+	// Refunded are the runs whose repair round was refunded since the last intent reset, at most Config.MaxRefunds.
 	Refunded           []string         `json:"refunded"`
 	Pinned             holdout.Revision `json:"pinned"`
 	IntentRevision     string           `json:"intent_revision"`
@@ -262,17 +263,17 @@ type place struct {
 // runRow is one run of Acceptance.
 type runRow struct {
 	RunID string `json:"run_id"`
-	// Seq and Head are two of the inputs the run ID hashes: Qualification recomputes the ID from them (SEC-10, PIP-3).
-	Seq          int              `json:"seq"`
-	Head         holdout.Revision `json:"head"`
-	Basis        string           `json:"basis"`
-	Record       recordRow        `json:"record"`
-	PlanRevision string           `json:"plan_revision"`
-	Contains     []string         `json:"contains"`
-	Attempt      int              `json:"attempt"`
-	Assignment   string           `json:"assignment"`
-	ExpiresAt    string           `json:"expires_at"`
-	Dispatched   bool             `json:"dispatched"`
+	// Seq and SuiteNumber are inputs the run ID hashes: Qualification recomputes the ID from them (SEC-10, PIP-3).
+	Seq          int       `json:"seq"`
+	SuiteNumber  int       `json:"suite_number"`
+	Basis        string    `json:"basis"`
+	Record       recordRow `json:"record"`
+	PlanRevision string    `json:"plan_revision"`
+	Contains     []string  `json:"contains"`
+	Attempt      int       `json:"attempt"`
+	Assignment   string    `json:"assignment"`
+	ExpiresAt    string    `json:"expires_at"`
+	Dispatched   bool      `json:"dispatched"`
 	// WedgePaged is the attempt number whose admission wedge the owner was paged for. It survives a close and reopen,
 	// which reset the wait reason, so the page, the receipt and the audit record happen once per attempt (PIP-15, P6).
 	WedgePaged int `json:"wedge_paged,omitempty"`
