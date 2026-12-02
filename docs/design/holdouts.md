@@ -661,3 +661,36 @@ must treat `ErrLimit` as terminal at the ceiling and as "ask the owner" below it
 the decoder still caps (a forged cap row cannot raise the limit past the ceiling or off the step grid); a raise rolled back
 by an authz failure after the grant is recorded leaves the denial in the audit log and no raise, so the owner retries from the
 current receipt. WI-24b wiring: `Raiser.IssueVerbs` into the router, and `suitecap.Limits` into `holdout.Config`.
+
+## Revisions for WI-21da (2026-12-02)
+WI-21da guards the PostgreSQL write path that stages audit records (NFR-4, INT-6). It advances only NFR-4's audit-pairs-with-state reading, not its edit and delete clause, and only the
+availability of INT-6's PG store writes, not its access clauses.
+
+1. **Staging `Append` validates.** `holdoutWriteTx.Append` runs `audit.ValidateRecord` before it stages a copy. An invalid
+   record is refused and sets the transaction's sticky error, which keeps `holdout.ErrAudit` and the `*audit.RecordError`, so
+   the write fails even if the caller ignores the error. Before this, the record failed only at commit, after the function
+   had returned. A transaction that has already failed refuses every later `Append` with its sticky error. The returned
+   `Entry` is still zero, so a caller must not use its `Seq` or `Hash`. The `Backend` contract now says that a nil error from
+   a staging `Append` means the record commits with the state or the whole write fails, and that the flush is the last step
+   of the function: no I/O and no state change after it. `ValidateRecord` checks what `Log.Append` checks before sealing;
+   only the entry time is left to `Append`.
+2. **The flush-last scenario.** `FlushIsTheLastStepOfEveryWrite` runs the Store over a probe. The probe wraps the backend's
+   write function and every collaborator (transaction methods, the configured auditor, the intent source, revision limits,
+   halt state and verifier). Once the function appends its first audit record, any further I/O is a problem that names the
+   call, and the state must equal its snapshot at that first append when the function ends. The scenario drives propose,
+   review (reject and approve), attest, grant, open, a pins-mismatch release, record-outcome, release-attempt and settle-run
+   with an abandoned attempt. After each Store call it requires that call's own success target(s) among the entries flushed by
+   the write functions that call ran (a call may run a View and an Update), so a call that flushes nothing cannot pass on an
+   earlier call's entry. The probe also watches reads through a `Rows()` reader taken earlier. `TestFlushProbe_FlagsWorkAfterFlush` shows the probe flags each violation.
+3. **Staged then failed writes on PostgreSQL.** `TestHoldoutStagedThenFailedWriteLeavesNoEntry_PG` stages a valid record as
+   the first step and then fails by one path each: a sticky read failure the function ignores, a function error,
+   unstorable state (`CheckStorable`), a history rewrite (`CheckAppendOnly`) and a run ID conflict with another suite, refused by
+   the diff write. Each leaves no entry and no state change, and a later write on the same suite commits exactly one entry.
+   `TestHoldoutInvalidStagedRecordFailsAtAppend_PG` replaces the earlier test that expected the failure at commit.
+4. **The drift guard and the `ReleasedAt` fix.** `TestCanonicalState_CoversEveryNormalizedField` walks `holdout.State` and
+   compares every slice, map and `time.Time` field with the set `canonicalState` normalizes, so a new field fails the test
+   until it is covered. `TestCanonicalState_EquatesEquivalentSpellings` gives each covered field an equivalent spelling (empty
+   for nil, the same instant in another zone) and requires `holdoutVerify` to accept it, with two negatives that must still fail.
+   The test found that `canonicalState` did not convert `AttemptState.ReleasedAt` to UTC. The Store sets it from its clock, so
+   with a clock in another zone every release write would have failed verification as `ErrInvalid`. `canonicalState` now
+   converts it beside `ExpiresAt` and `ReportBy`.

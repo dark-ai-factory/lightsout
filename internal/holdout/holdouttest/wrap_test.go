@@ -8,6 +8,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/store"
@@ -158,6 +160,53 @@ func wantHooked(t *testing.T, w holdout.WriteTx) {
 	if a, ok := w.(holdout.Auditor); ok {
 		if _, err := a.Append(t.Context(), audit.Record{}); !errors.Is(err, errHookRan) {
 			t.Errorf("hooks: Append = %v, want the hook's error", err)
+		}
+	}
+}
+
+func TestWrapObserveSeesEveryMethod(t *testing.T) { // NFR-4
+	t.Parallel()
+	for name, c := range map[string]struct {
+		inner holdout.WriteTx
+		want  []string
+	}{
+		"plain":            {fakeTx{}, []string{"RunSuite", "AssignmentBound", "PutFiles", "Files"}},
+		"auditor":          {fakeAuditTx{}, []string{"RunSuite", "AssignmentBound", "PutFiles", "Files", "Append"}},
+		"rows":             {fakeRowsTx{}, []string{"RunSuite", "AssignmentBound", "PutFiles", "Files", "Rows"}},
+		"auditor and rows": {fakeBothTx{}, []string{"RunSuite", "AssignmentBound", "PutFiles", "Files", "Append", "Rows"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got []string
+			w := wrapTx(c.inner, txHooks{observe: func(m string) { got = append(got, m) }})
+			w.RunSuite("r")
+			w.AssignmentBound("a")
+			_ = w.PutFiles("rev", nil)
+			w.Files("rev")
+			if a, ok := w.(holdout.Auditor); ok {
+				if _, err := a.Append(t.Context(), audit.Record{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if r, ok := w.(holdout.RowsTx); ok {
+				r.Rows()
+			}
+			if diff := cmp.Diff(c.want, got); diff != "" {
+				t.Errorf("observed methods (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestWrapNilRowsStaysNil(t *testing.T) { // NFR-4
+	t.Parallel()
+	for name, inner := range map[string]holdout.WriteTx{"rows": fakeRowsTx{}, "auditor and rows": fakeBothTx{}} {
+		w, ok := wrapTx(inner, txHooks{observe: func(string) {}}).(holdout.RowsTx)
+		if !ok {
+			t.Fatalf("%s: wrapped tx is not a RowsTx", name)
+		}
+		if r := w.Rows(); r != nil {
+			t.Errorf("%s: Rows() = %v, want nil for a nil inner reader", name, r)
 		}
 	}
 }

@@ -26,6 +26,16 @@ type txHooks struct {
 	// runSuite and bound replace the global run-ID and assignment lookups, for a backend that lies about them.
 	runSuite func(runID string) (holdout.SuiteID, bool)
 	bound    func(assignment string) bool
+	// observe, when set, is called with the method name at the start of every transaction method, including "Append"
+	// and "Rows". It is also called with "Rows.GetForShare" for each read through a reader that Rows returned, even
+	// after Rows itself has returned. It sees a call before any other hook.
+	observe func(method string)
+}
+
+func (h txHooks) saw(method string) {
+	if h.observe != nil {
+		h.observe(method)
+	}
 }
 
 // wrapTx returns inner behind h. The result implements [holdout.Auditor] exactly when inner does and
@@ -53,6 +63,7 @@ type wrapTxBase struct {
 }
 
 func (t wrapTxBase) RunSuite(runID string) (holdout.SuiteID, bool) {
+	t.h.saw("RunSuite")
 	if t.h.runSuite != nil {
 		return t.h.runSuite(runID)
 	}
@@ -60,6 +71,7 @@ func (t wrapTxBase) RunSuite(runID string) (holdout.SuiteID, bool) {
 }
 
 func (t wrapTxBase) AssignmentBound(a string) bool {
+	t.h.saw("AssignmentBound")
 	if t.h.bound != nil {
 		return t.h.bound(a)
 	}
@@ -67,10 +79,12 @@ func (t wrapTxBase) AssignmentBound(a string) bool {
 }
 
 func (t wrapTxBase) PutFiles(rev holdout.Revision, f []holdout.File) error {
+	t.h.saw("PutFiles")
 	return t.inner.PutFiles(rev, f)
 }
 
 func (t wrapTxBase) Files(rev holdout.Revision) ([]holdout.File, bool) {
+	t.h.saw("Files")
 	files, ok := t.inner.Files(rev)
 	if t.h.files == nil {
 		return files, ok
@@ -79,6 +93,7 @@ func (t wrapTxBase) Files(rev holdout.Revision) ([]holdout.File, bool) {
 }
 
 func (t wrapTxBase) appendVia(ctx context.Context, r audit.Record, next holdout.Auditor) (audit.Entry, error) {
+	t.h.saw("Append")
 	if t.h.append == nil {
 		return next.Append(ctx, r)
 	}
@@ -99,7 +114,14 @@ type wrapTxRows struct {
 	rowsTx holdout.RowsTx
 }
 
-func (t wrapTxRows) Rows() store.SharedReader { return t.rowsTx.Rows() }
+func (t wrapTxRows) Rows() store.SharedReader {
+	t.h.saw("Rows")
+	inner := t.rowsTx.Rows()
+	if inner == nil {
+		return nil
+	}
+	return observedReader{inner: inner, h: t.h}
+}
 
 type wrapTxBoth struct {
 	wrapTxBase
@@ -110,7 +132,26 @@ type wrapTxBoth struct {
 func (t wrapTxBoth) Append(ctx context.Context, r audit.Record) (audit.Entry, error) {
 	return t.appendVia(ctx, r, t.next)
 }
-func (t wrapTxBoth) Rows() store.SharedReader { return t.rowsTx.Rows() }
+
+func (t wrapTxBoth) Rows() store.SharedReader {
+	t.h.saw("Rows")
+	inner := t.rowsTx.Rows()
+	if inner == nil {
+		return nil
+	}
+	return observedReader{inner: inner, h: t.h}
+}
+
+// observedReader reports its reads to the observe hook, so a read through a reader taken earlier is seen too.
+type observedReader struct {
+	inner store.SharedReader
+	h     txHooks
+}
+
+func (r observedReader) GetForShare(ctx context.Context, kind store.Kind, id string) (store.Row, error) {
+	r.h.saw("Rows.GetForShare")
+	return r.inner.GetForShare(ctx, kind, id)
+}
 
 // wrapBackend returns w, which wraps inner, with inner's durability: a [holdout.DurableBackend] when inner is one,
 // so a wrapper never hides the marker that makes the Store read the halt state through the write transaction.

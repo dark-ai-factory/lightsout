@@ -135,7 +135,7 @@ func (s scenarios) wedgedAttemptUnblocksAfterReportDeadline(t *testing.T) { // I
 	allEntries := e.entries()
 	for i := range allEntries {
 		en := &allEntries[i]
-		if en.Target == "holdout.abandoned" {
+		if en.Target == targetAbandoned {
 			n++
 		}
 	}

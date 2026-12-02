@@ -25,7 +25,7 @@ func TestExportedAPI_Allowlist(t *testing.T) {
 		"Action", "Actor", "ActorKind", "Backend", "ChainError", "Decision", "Entry", "File", "Hash", "Head", "Log",
 		"Memory", "Record", "RecordError", "SealFunc", "StoreError", "Subject", "SubjectKind", "Verdict",
 		// funcs
-		"CheckSuccessor", "CreateFile", "New", "NewMemory", "OpenFile",
+		"CheckSuccessor", "CreateFile", "New", "NewMemory", "OpenFile", "ValidateRecord",
 		// consts
 		"ActionAdmin", "ActionDecision", "ActionLink", "ActionModelCall", "ActionPrivilegedRead", "ActionRepoWrite", "ActionStateTransition",
 		"ActionToolCall", "ActorAgent", "ActorExternal", "ActorFactory", "ActorHuman", "FormatVersion", "MaxAttrKeyBytes", "MaxAttrs",

@@ -71,6 +71,7 @@ func Run(t *testing.T, newBackend NewBackend) {
 	t.Run("FencedAttemptMayStillReportAFailure", s.fencedAttemptMayStillReportAFailure)
 	t.Run("FencedAttempts", s.fencedAttempts)
 	t.Run("FileBlobsAreSeparateAndChecked", s.fileBlobsAreSeparateAndChecked)
+	t.Run("FlushIsTheLastStepOfEveryWrite", s.flushIsTheLastStepOfEveryWrite)
 	t.Run("FreezeAndCorrection", s.freezeAndCorrection)
 	t.Run("FreezeBypass_FailureAfterSupersedeAttempt", s.freezeBypassFailureAfterSupersedeAttempt)
 	t.Run("FreezeBypass_PreProposedSuccessor", s.freezeBypassPreProposedSuccessor)

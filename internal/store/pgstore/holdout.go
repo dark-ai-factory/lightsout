@@ -35,7 +35,7 @@ import (
 // the unique assignment of holdout_attempts, so a conflict between two suites is [holdout.ErrConflict] at the later
 // commit and the lookups in the function are advisory.
 //
-// The transaction's Auditor only stages records. Update appends them to the decision chain after the state is
+// The transaction's Auditor validates and stages records: an invalid record fails the write at once. Update appends them to the decision chain after the state is
 // written and verified, right before commit, so a refused commit leaves no entry behind. The append takes the
 // decision chain's head lock, so the lock covers the appends and the commit, not the function, the writes, the
 // reload or the verify. For that reason a holdout write must never be called while the caller holds a [store.Tx]
@@ -300,10 +300,20 @@ func (t *holdoutWriteTx) PutFiles(rev holdout.Revision, files []holdout.File) er
 	return nil
 }
 
-// Append implements [holdout.Auditor]: it stages a copy of r. The record is appended to the decision chain in this
-// transaction by Update, after the state is written and verified and right before commit, so it commits or rolls
-// back with the state. The returned Entry is zero because the entry is sealed at commit.
+// Append implements [holdout.Auditor]: it validates r with [audit.ValidateRecord] and stages a copy. An invalid record
+// is refused and also makes the write fail with [holdout.ErrAudit], even if the caller ignores the error, so a nil
+// error means the record commits with the state or the whole write fails (NFR-4). The staged record is appended to
+// the decision chain in this transaction by Update, after the state is written and verified and right before commit,
+// so it commits or rolls back with the state. A transaction that already failed refuses every Append with its sticky
+// error. The returned Entry is zero, with no Seq or Hash, because the entry is sealed at commit.
 func (t *holdoutWriteTx) Append(_ context.Context, r audit.Record) (audit.Entry, error) {
+	if t.sticky != nil {
+		return audit.Entry{}, t.sticky
+	}
+	if err := audit.ValidateRecord(r); err != nil {
+		t.fail("holdout stage audit", fmt.Errorf("%w: %w", holdout.ErrAudit, err))
+		return audit.Entry{}, t.sticky
+	}
 	t.staged = append(t.staged, r.Clone())
 	return audit.Entry{}, nil
 }
@@ -368,11 +378,7 @@ func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn f
 	wtx := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{ctx: ctx, tx: tx, suite: suite}}
 	ferr := fn(&st, wtx)
 	if wtx.sticky != nil {
-		// A caller that wrapped the sticky error (the fail-closed ErrHalted of RecordOutcome, Open and OpenPinned) keeps its own error.
-		if ferr != nil && errors.Is(ferr, wtx.sticky) {
-			return ferr
-		}
-		return wtx.sticky
+		return stickyResult(ferr, wtx.sticky)
 	}
 	if ferr != nil {
 		return ferr
@@ -398,6 +404,18 @@ func (b *HoldoutBackend) Update(ctx context.Context, suite holdout.SuiteID, fn f
 	}
 	committed = true
 	return nil
+}
+
+// stickyResult picks the error of a write whose transaction failed. A caller that wrapped the sticky error (the
+// fail-closed ErrHalted of RecordOutcome, Open and OpenPinned) keeps its own error. A wrap that adds
+// [holdout.ErrAudit] to a sticky error that lacks it (the Store wraps every failed Append that way) does not:
+// a read failure must not be reported as an audit failure. ErrHalted wins over that rule, so a wrapper that
+// carries both keeps the halt.
+func stickyResult(ferr, sticky error) error {
+	if ferr != nil && errors.Is(ferr, sticky) && (errors.Is(ferr, holdout.ErrHalted) || errors.Is(sticky, holdout.ErrAudit) || !errors.Is(ferr, holdout.ErrAudit)) {
+		return ferr
+	}
+	return sticky
 }
 
 // appendStaged appends the staged records to the decision chain in tx, in order. A failure is [holdout.ErrAudit]

@@ -10,6 +10,11 @@ import (
 	"unicode/utf8"
 )
 
+// ValidateRecord checks r the way [Log.Append] does before sealing: the closed sets, the agent and decision rules and
+// the size bounds. It returns a *RecordError wrapping [ErrInvalidRecord]. The entry time is checked only at Append.
+// Use it to refuse a record where it is created when the append itself happens later.
+func ValidateRecord(r Record) error { return validateRecord(r) }
+
 // validateRecord checks r against the closed sets, the agent rules (RUN-5, AGT-6), the decision evidence rules
 // (SEC-10) and the size bounds. It returns a *RecordError.
 func validateRecord(r Record) error {

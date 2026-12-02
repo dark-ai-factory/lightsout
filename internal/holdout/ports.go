@@ -83,6 +83,7 @@ type HaltState interface {
 	// An error from reading through r must be returned wrapped with %w, never replaced or formatted with %v: a
 	// backend whose shared reader fails (pgstore's sticky transaction error) has to tell a failed halt read apart
 	// from other failures, and pgstore returns a runner call's ErrHalted (RecordOutcome, Open, OpenPinned) only when the error wraps the reader's.
+	// pgstore reports a wrapper that adds ErrAudit (and not ErrHalted) to a plain read error as the read error.
 	HaltedShared(ctx context.Context, r store.SharedReader) (bool, error)
 	// HaltedNow reads the halt state in a transaction of its own.
 	HaltedNow(ctx context.Context) (bool, error)
@@ -110,7 +111,10 @@ type RowsTx interface {
 //   - A [WriteTx] that also implements [Auditor] appends audit records in the same transaction as the state, so a
 //     commit failure leaves no success entry. The store buffers its success entries and flushes them through it
 //     after fn's own I/O is done. The backend may stage the records and append them just before commit, after its
-//     own checks, so the audit chain's lock covers only the commit; Append then returns the zero Entry. A backend
+//     own checks, so the audit chain's lock covers only the commit; Append then returns the zero Entry. A staging
+//     Append still validates the record and fails the write on an invalid one, so a nil error means the record commits
+//     with the state or the whole write fails. Callers must not use the Entry's Seq or Hash. The flush is the last step
+//     of the function: no I/O (backend, intent source, limits, halt, verifier) and no state change after it. A backend
 //     whose WriteTx does not must serialize every writer, because the entries then go to the configured auditor
 //     before the commit.
 //   - Records are append-only per [CheckAppendOnly] ([ErrConflict]), and state a backend cannot store faithfully is

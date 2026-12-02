@@ -668,6 +668,7 @@ func canonicalState(s *holdout.State) holdout.State {
 			a := &r.Attempts[i]
 			a.ExpiresAt = a.ExpiresAt.UTC()
 			a.ReportBy = a.ReportBy.UTC()
+			a.ReleasedAt = a.ReleasedAt.UTC()
 			if a.Outcome != nil && len(a.Outcome.FailedScenarios) == 0 {
 				a.Outcome.FailedScenarios = nil
 			}

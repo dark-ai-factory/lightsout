@@ -423,7 +423,7 @@ func (s scenarios) abandonmentIsAuditedOnceAndOnlyForOpenedAttempts(t *testing.T
 	allEntries := e.entries()
 	for i := range allEntries {
 		en := &allEntries[i]
-		if en.Target == "holdout.abandoned" {
+		if en.Target == targetAbandoned {
 			n++
 			if !strings.Contains(fmt.Sprintf("%+v", *en), run1) {
 				t.Errorf("abandoned entry names the wrong run: %+v", *en)

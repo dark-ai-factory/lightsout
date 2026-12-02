@@ -20,6 +20,7 @@ const (
 	targetIssueGrant = "holdout.issue-grant"
 	targetOpen       = "holdout.open"
 	targetRead       = "holdout.read"
+	targetAbandoned  = "holdout.abandoned"
 
 	outcomeOK      = "ok"
 	outcomeRefused = "refused"

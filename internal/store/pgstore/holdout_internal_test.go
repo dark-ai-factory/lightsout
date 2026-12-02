@@ -462,27 +462,180 @@ func TestStoreHoldoutStateNoWriteStillVerifies(t *testing.T) { // NFR-4, INT-6 (
 
 func TestHoldoutWriteTxAppendStagesACopy(t *testing.T) { // NFR-4
 	t.Parallel()
-	w := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{}}
-	r := audit.Record{
-		Decision: &audit.Decision{Operation: "approve-scenarios", Role: "owner"},
-		Link:     &audit.Subject{Repo: "r", ID: "1"},
-		Attrs:    map[string]string{"k": "v"},
+	tests := map[string]struct {
+		rec    audit.Record
+		mutate func(r *audit.Record)
+	}{
+		"decision": {
+			rec: audit.Record{
+				Actor:    audit.Actor{Kind: audit.ActorHuman, ID: "github:9"},
+				Subject:  audit.Subject{Kind: audit.SubjectChange, Repo: "github:1", ID: "3"},
+				Action:   audit.ActionDecision,
+				Decision: &audit.Decision{Operation: "approve-scenarios", Role: "owner", Revision: strings.Repeat("a", 40), Verdict: audit.VerdictGranted},
+				Attrs:    map[string]string{"k": "v"},
+			},
+			mutate: func(r *audit.Record) { r.Decision.Role = "changed" },
+		},
+		"link": {
+			rec: audit.Record{
+				Actor:           audit.Actor{Kind: audit.ActorFactory, ID: "wl-factory"},
+				TemplateVersion: "factory@1",
+				Subject:         audit.Subject{Kind: audit.SubjectChange, Repo: "github:1", ID: "3"},
+				Action:          audit.ActionLink,
+				Link:            &audit.Subject{Kind: audit.SubjectIssue, Repo: "github:1", ID: "1"},
+				Attrs:           map[string]string{"k": "v"},
+			},
+			mutate: func(r *audit.Record) { r.Link.ID = "changed" },
+		},
 	}
-	want := r.Clone()
-	e, err := w.Append(t.Context(), r)
-	if err != nil {
-		t.Fatalf("Append: %v", err)
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{}}
+			r := tc.rec
+			want := r.Clone()
+			e, err := w.Append(t.Context(), r)
+			if err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			if diff := cmp.Diff(audit.Entry{}, e); diff != "" {
+				t.Errorf("Append returned a non-zero entry (-want +got):\n%s", diff)
+			}
+			r.Attrs["k"] = "changed"
+			tc.mutate(&r)
+			if len(w.staged) != 1 {
+				t.Fatalf("staged = %d records, want 1", len(w.staged))
+			}
+			if diff := cmp.Diff(want, w.staged[0]); diff != "" {
+				t.Errorf("the staged record shares memory with the caller's (-want +got):\n%s", diff)
+			}
+		})
 	}
-	if diff := cmp.Diff(audit.Entry{}, e); diff != "" {
-		t.Errorf("Append returned a non-zero entry (-want +got):\n%s", diff)
+}
+
+func newWriteTx(t *testing.T) *holdoutWriteTx {
+	t.Helper()
+	return &holdoutWriteTx{holdoutReadTx: &holdoutReadTx{ctx: t.Context()}}
+}
+
+func validRecord() audit.Record {
+	return audit.Record{
+		Actor:           audit.Actor{Kind: audit.ActorAgent, ID: "agent-1"},
+		TemplateVersion: "tpl@1",
+		Subject:         audit.Subject{Kind: audit.SubjectIssue, Repo: "github:1", ID: "7"},
+		Action:          audit.ActionToolCall,
+		Target:          "holdout.propose",
+		Outcome:         "ok",
+		Attrs:           map[string]string{"role": "qe"},
 	}
-	r.Attrs["k"] = "changed"
-	r.Decision.Role = "changed"
-	r.Link.ID = "changed"
-	if len(w.staged) != 1 {
-		t.Fatalf("staged = %d records, want 1", len(w.staged))
+}
+
+func TestHoldoutWriteTxAppendValidates(t *testing.T) { // NFR-4
+	t.Parallel()
+	newTx, valid := newWriteTx, validRecord
+
+	t.Run("invalid record is refused and poisons the write", func(t *testing.T) {
+		t.Parallel()
+		w := newTx(t)
+		entry, err := w.Append(t.Context(), audit.Record{})
+		if !errors.Is(err, audit.ErrInvalidRecord) || !errors.Is(err, holdout.ErrAudit) {
+			t.Fatalf("Append(zero) = %v, want both ErrInvalidRecord and ErrAudit", err)
+		}
+		if entry.Seq != 0 || entry.Hash != (audit.Hash{}) {
+			t.Errorf("entry = %+v, want zero", entry)
+		}
+		if len(w.staged) != 0 {
+			t.Errorf("staged %d records, want 0", len(w.staged))
+		}
+		if w.sticky == nil {
+			t.Fatal("sticky error not set")
+		}
+		if _, err = w.Append(t.Context(), valid()); err == nil || !errors.Is(err, holdout.ErrAudit) {
+			t.Errorf("later valid Append = %v, want the sticky ErrAudit", err)
+		}
+	})
+
+	t.Run("valid record is staged as a copy", func(t *testing.T) {
+		t.Parallel()
+		w := newTx(t)
+		r := valid()
+		entry, err := w.Append(t.Context(), r)
+		if err != nil {
+			t.Fatalf("Append = %v", err)
+		}
+		if entry.Seq != 0 || entry.Hash != (audit.Hash{}) {
+			t.Errorf("entry = %+v, want zero", entry)
+		}
+		if len(w.staged) != 1 {
+			t.Fatalf("staged %d records, want 1", len(w.staged))
+		}
+		r.Attrs["role"] = "mutated"
+		if got := w.staged[0].Attrs["role"]; got != "qe" {
+			t.Errorf("staged attr = %q, want the caller's mutation not to show", got)
+		}
+		if w.sticky != nil {
+			t.Errorf("sticky = %v, want nil", w.sticky)
+		}
+	})
+}
+
+func TestHoldoutStickyResult(t *testing.T) { // NFR-4
+	t.Parallel()
+	plain := errors.New("holdout files: database error")
+	recErr := fmt.Errorf("%w: %w", holdout.ErrAudit, audit.ValidateRecord(audit.Record{}))
+	marker := errors.New("fn marker")
+	tests := []struct {
+		name        string
+		ferr        error
+		sticky      error
+		want        error // the result must be this error (errors.Is)
+		wantFn      error // when non-nil, the result must also wrap this error, which only the function error carries
+		wantAudit   bool
+		wantHalted  bool
+		wantInvalid bool
+	}{
+		{name: "plain read error re-wrapped as audit", ferr: fmt.Errorf("%w: %w", holdout.ErrAudit, plain), sticky: plain, want: plain},
+		{name: "halted wrapper is kept", ferr: fmt.Errorf("%w: %w: %w", marker, holdout.ErrHalted, plain), sticky: plain, want: plain, wantFn: marker, wantHalted: true},
+		{name: "halted and audit wrapper keeps halted", ferr: fmt.Errorf("%w: %w: %w", holdout.ErrHalted, holdout.ErrAudit, plain), sticky: plain, want: plain, wantHalted: true, wantAudit: true},
+		{name: "audit sticky re-wrapped as audit", ferr: fmt.Errorf("%w: %w: %w", marker, holdout.ErrAudit, recErr), sticky: recErr, want: recErr, wantFn: marker, wantAudit: true, wantInvalid: true},
+		{name: "nil function error", ferr: nil, sticky: plain, want: plain},
+		{name: "unrelated function error", ferr: errors.New("other"), sticky: plain, want: plain},
 	}
-	if diff := cmp.Diff(want, w.staged[0]); diff != "" {
-		t.Errorf("the staged record shares memory with the caller's (-want +got):\n%s", diff)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := stickyResult(tt.ferr, tt.sticky)
+			if !errors.Is(got, tt.want) {
+				t.Fatalf("result = %v, want it to wrap %v", got, tt.want)
+			}
+			if tt.wantFn != nil && !errors.Is(got, tt.wantFn) {
+				t.Errorf("result = %v, want the function error %v to come back", got, tt.wantFn)
+			}
+			if errors.Is(got, holdout.ErrAudit) != tt.wantAudit {
+				t.Errorf("errors.Is(result, ErrAudit) = %v, want %v", !tt.wantAudit, tt.wantAudit)
+			}
+			if errors.Is(got, holdout.ErrHalted) != tt.wantHalted {
+				t.Errorf("errors.Is(result, ErrHalted) = %v, want %v", !tt.wantHalted, tt.wantHalted)
+			}
+			if errors.Is(got, audit.ErrInvalidRecord) != tt.wantInvalid {
+				t.Errorf("errors.Is(result, ErrInvalidRecord) = %v, want %v", !tt.wantInvalid, tt.wantInvalid)
+			}
+		})
+	}
+}
+
+func TestHoldoutWriteTxAppendAfterReadFailure(t *testing.T) { // NFR-4
+	t.Parallel()
+	w := newWriteTx(t)
+	w.fail("holdout files", errors.New("boom"))
+	entry, err := w.Append(t.Context(), validRecord())
+	if !errors.Is(err, w.sticky) {
+		t.Fatalf("Append after a read failure = %v, want the sticky error", err)
+	}
+	if len(w.staged) != 0 {
+		t.Errorf("staged %d records, want 0", len(w.staged))
+	}
+	if entry.Seq != 0 || entry.Hash != (audit.Hash{}) {
+		t.Errorf("entry = %+v, want zero", entry)
 	}
 }
