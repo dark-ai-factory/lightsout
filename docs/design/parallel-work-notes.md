@@ -1335,3 +1335,17 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A rejected finding stays rejected without restating it (AGT-5).** The round record stores the rejection with its evidence, and later rounds' reviewers see it, so it is reopened only with new evidence.
 - **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 105, for a security-tagged item the factory runs the affected database suite on the final revision itself.
 - **A proposed lint-policy change becomes an owner decision (P6).** A finding whose fix needs a `.golangci.yml` change opens an owner decision rather than an optional checklist line, since only a human can change lint config.
+
+## 107. A dispute between Codex and the PRD tracer was settled by asking Codex
+
+**What happened.** WI-21h (a6057ec) makes the holdout store audit an issue by the forge node ID bound once on the suite, as intake and the loop do (NFR-4, AGT-6; #92). It closed after four rounds with no follow-ups, one wiring item on #158 and four low nits on #92.
+- **One side of a dispute broke the tie.** In round 2 the PRD tracer wanted pre-transaction Propose refusals audited under the issue, and Codex wanted a stricter install form. The orchestrator asked Codex, which held that no fix satisfies both `CapRefusalsReadNoBackend` and rule 4, and the PRD finding was rejected. Notes 102 and 105 say a tie-breaker should come from outside the dispute; here the opinion came from a party to it.
+- **Reviewers rated one finding three ways apart.** In round 1 Codex rated the unbound-node Propose subject finding high and the other three reviewers rated it low. The orchestrator chose medium and did not seek another opinion, on the grounds that the action (fix) was the same at every rating. The recorded severity therefore reflects no reviewer's view.
+- **A fix weakened a test that an earlier round had tightened.** Round 3 rewrote the node-mismatch Propose subtest to use a helper that accepts any non-ok outcome, dropping the `refused` and `issue-unavailable` checks an earlier version pinned. Two reviewers raised it in round 4; it was left as a nit because a sibling scenario asserts the same path.
+- **The orchestrator again ran no PostgreSQL tests.** Every round notes that the pgstore suite, including the new write-once trigger and the changed `refused` to `denied` expectation, was unrun for want of a database, and left `make test-postgres` (user decision 5) to the commit step (notes 98 to 106).
+
+**Product implication.**
+- **A tie-breaker is chosen from outside the dispute (AGT-5).** When two reviewers disagree, the factory routes the question to a model or reviewer that raised neither position, and records which party answered.
+- **A severity split is recorded, not averaged (AGT-5).** The round record keeps each reviewer's rating and the evidence for the one chosen, so a later audit can see that the chosen severity matched no reviewer.
+- **A fix round may not loosen an assertion an earlier round added (AGT-5, SEC-11).** The factory diffs the assertions of tests touched by a fix and flags any check that was removed or widened, before review.
+- **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 106, for a security-tagged item that adds a migration or trigger, the factory runs the affected database suite on the final revision itself.
