@@ -282,14 +282,14 @@ func (s scenarios) stuckNeedsSuccessor(t *testing.T) { // PIP-15, INT-9, P6
 			t.Errorf("pending edit, no approved intent: %+v, want ineligible, not stuck", st)
 		}
 	})
-	t.Run("intent source error", func(t *testing.T) {
+	t.Run("intent source error", func(t *testing.T) { // INT-9: an error, never a stored status
 		t.Parallel()
 		e := newEnv(t, s.nb)
 		e.fill(last)
 		e.active()
 		e.intents.fail(errors.New("intent source down"))
-		if st := status(t, e); st.Eligible || st.Stuck() || st.NeedsSuccessor {
-			t.Errorf("intent error: %+v, want ineligible, not stuck", st)
+		if _, err := e.store.Status(e.ctx(), credScheduler, suite); !errors.Is(err, holdout.ErrIntentUnavailable) {
+			t.Errorf("status with a failing intent source: %v, want ErrIntentUnavailable", err)
 		}
 	})
 	t.Run("missing attestation", func(t *testing.T) {
@@ -330,34 +330,38 @@ func (s scenarios) suiteStatus(t *testing.T, e *env) holdout.SuiteStatus {
 	return st
 }
 
+// unattestableAtLimit returns an env at the revision limit whose head is approved but can never be attested: its
+// scenario binds only cases an earlier attestation already disclosed.
+func (s scenarios) unattestableAtLimit(t *testing.T) (*env, holdout.Revision) {
+	t.Helper()
+	last := holdout.BaseRevisionLimit - 1
+	e := newEnv(t, s.nb)
+	e.fill(last - 1)
+	a := e.active()
+	// A keeps case-a3 undisclosed, so this attestation stands.
+	if err := e.store.AttestCoverage(e.ctx(), credReviewer, holdout.CoverageRequest{Suite: suite, Revision: a, Disclosed: []string{caseA, caseA2}}); err != nil {
+		t.Fatal(err)
+	}
+	// B binds SC-1 to cases that are all disclosed already, so no attestation of B can pass coverage.
+	b := e.successor(a, "unattestable")
+	b.Scenarios[1].Private = []string{caseA2}
+	next := e.propose(b)
+	if err := e.review(credReviewer, next, intentV1); err != nil {
+		t.Fatal(err)
+	}
+	var ce *holdout.CoverageError
+	err := e.store.AttestCoverage(e.ctx(), credReviewer, holdout.CoverageRequest{Suite: suite, Revision: next, Disclosed: []string{caseA, caseA2}})
+	if !errors.As(err, &ce) {
+		t.Fatalf("attest B: %v, want a coverage error", err)
+	}
+	return e, next
+}
+
 // An approved head whose scenario binds only cases already disclosed can never be attested, so only a successor
-// helps, whatever the intent state: during a pending edit and while the intent source fails too (PIP-15, INT-9).
+// helps, whatever the intent state, including during a pending edit (PIP-15, INT-9). A failing intent source is
+// an error, not a status (INT-9).
 func (s scenarios) unattestableHead(t *testing.T) { // PIP-15, INT-9
 	t.Parallel()
-	reach := func(t *testing.T) (*env, holdout.Revision) {
-		t.Helper()
-		last := holdout.BaseRevisionLimit - 1
-		e := newEnv(t, s.nb)
-		e.fill(last - 1)
-		a := e.active()
-		// A keeps case-a3 undisclosed, so this attestation stands.
-		if err := e.store.AttestCoverage(e.ctx(), credReviewer, holdout.CoverageRequest{Suite: suite, Revision: a, Disclosed: []string{caseA, caseA2}}); err != nil {
-			t.Fatal(err)
-		}
-		// B binds SC-1 to cases that are all disclosed already, so no attestation of B can pass coverage.
-		b := e.successor(a, "unattestable")
-		b.Scenarios[1].Private = []string{caseA2}
-		next := e.propose(b)
-		if err := e.review(credReviewer, next, intentV1); err != nil {
-			t.Fatal(err)
-		}
-		var ce *holdout.CoverageError
-		err := e.store.AttestCoverage(e.ctx(), credReviewer, holdout.CoverageRequest{Suite: suite, Revision: next, Disclosed: []string{caseA, caseA2}})
-		if !errors.As(err, &ce) {
-			t.Fatalf("attest B: %v, want a coverage error", err)
-		}
-		return e, next
-	}
 	for _, tc := range []struct {
 		name   string
 		tamper func(e *env)
@@ -367,11 +371,10 @@ func (s scenarios) unattestableHead(t *testing.T) { // PIP-15, INT-9
 		{"pending edit with approved intent", func(e *env) {
 			e.intents.set(holdout.IntentState{Approved: intentV1, Pending: true, ScenarioIDs: []string{sc1, sc2}})
 		}},
-		{"intent source error", func(e *env) { e.intents.fail(errors.New("intent source down")) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			e, next := reach(t)
+			e, next := s.unattestableAtLimit(t)
 			tc.tamper(e)
 			st := s.suiteStatus(t, e)
 			if st.Head != next || !st.AtLimit || st.Eligible || !st.NeedsSuccessor || !st.Stuck() {
@@ -379,4 +382,12 @@ func (s scenarios) unattestableHead(t *testing.T) { // PIP-15, INT-9
 			}
 		})
 	}
+	t.Run("intent source error", func(t *testing.T) {
+		t.Parallel()
+		e, _ := s.unattestableAtLimit(t)
+		e.intents.fail(errors.New("intent source down"))
+		if _, err := e.store.Status(e.ctx(), credScheduler, suite); !errors.Is(err, holdout.ErrIntentUnavailable) {
+			t.Errorf("status with a failing intent source: %v, want ErrIntentUnavailable", err)
+		}
+	})
 }

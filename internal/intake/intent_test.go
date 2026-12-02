@@ -168,6 +168,12 @@ func (f failingGet) GetIssue(context.Context, forge.RepoID, int) (forge.Issue, e
 // log it audits to and a bundle for the suite.
 func holdoutOver(t *testing.T, r *rig, i forge.Issue, rev string) (*holdout.Store, *audit.Log, holdout.Bundle) {
 	t.Helper()
+	return holdoutOverWith(t, r, i, rev, r.svc)
+}
+
+// holdoutOverWith is holdoutOver with the intent source given, so a test can fail it.
+func holdoutOverWith(t *testing.T, r *rig, i forge.Issue, rev string, intents holdout.IntentSource) (*holdout.Store, *audit.Log, holdout.Bundle) {
+	t.Helper()
 	suite := r.suite(i)
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	log, err := audit.New(audit.NewMemory(), func() time.Time { return now })
@@ -183,7 +189,7 @@ func holdoutOver(t *testing.T, r *rig, i forge.Issue, rev string) (*holdout.Stor
 		AllowNonDurable: true,
 		LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
 		Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-		Halt:            running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Issues: r.svc, Audit: log, Clock: func() time.Time { return now },
+		Halt:            running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: intents, Issues: r.svc, Audit: log, Clock: func() time.Time { return now },
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

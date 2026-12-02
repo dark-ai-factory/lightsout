@@ -1044,18 +1044,23 @@ type holdoutsFake struct {
 	status map[holdout.SuiteID]holdout.SuiteStatus
 	err    error
 	calls  int
+	// inner, when set, answers Status in place of the per-suite statuses.
+	inner intake.Holdouts
 	// after, when set, runs after the n-th call returned its answer.
 	hook func(n int)
 }
 
-func (h *holdoutsFake) Status(_ context.Context, id holdout.SuiteID) (holdout.SuiteStatus, error) {
+func (h *holdoutsFake) Status(ctx context.Context, id holdout.SuiteID) (holdout.SuiteStatus, error) {
 	h.mu.Lock()
 	h.calls++
-	n, hook, err := h.calls, h.hook, h.err
+	n, hook, err, inner := h.calls, h.hook, h.err, h.inner
 	st := h.status[id]
 	h.mu.Unlock()
 	if hook != nil {
 		defer hook(n)
+	}
+	if inner != nil {
+		return inner.Status(ctx, id) //nolint:wrapcheck // a test fake passes the inner view's answer through
 	}
 	return st, err
 }

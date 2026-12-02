@@ -57,6 +57,11 @@ func (s *Store) Review(ctx context.Context, cred Credential, req ReviewRequest) 
 	var res ReviewResult
 	err = s.run(ctx, w, op, suiteRef(req.Suite), func(st *State, _ WriteTx, buf *auditBuf, rf ref) error {
 		rec := st.Revisions[req.Revision]
+		if rec != nil {
+			if berr := checkBound(req.Suite, rec); berr != nil {
+				return berr
+			}
+		}
 		switch {
 		case rec == nil:
 			return ErrNotFound
@@ -85,7 +90,7 @@ func (s *Store) reject(ctx context.Context, w Workload, buf *auditBuf, rf ref, s
 	if len(req.Mismatched) == 0 || len(req.Mismatched) > MaxScenarios {
 		return invalidf("reject must name 1..%d mismatched scenario ids", MaxScenarios)
 	}
-	intent, err := s.cfg.Intents.Current(ctx, rec.Bundle.Suite)
+	intent, err := s.cfg.Intents.Current(ctx, req.Suite)
 	if err != nil {
 		return wrapUnavailable(err)
 	}
@@ -127,7 +132,7 @@ func (s *Store) approve(ctx context.Context, w Workload, buf *auditBuf, rf ref, 
 			return err
 		}
 	}
-	intent, err := s.intentCheck(ctx, rec)
+	intent, err := s.intentCheck(ctx, req.Suite, rec)
 	if err != nil {
 		return err
 	}

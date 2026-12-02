@@ -633,12 +633,13 @@ WI-21ka gives the owner a way out of a suite that holds its revision limit, and 
    limit older than the revisions it was compared with (`StatusLimitReadAfterSnapshot`).
 4. **The Stuck predicate.** `SuiteStatus.Stuck()` is `AtLimit && NeedsSuccessor && Status != StatusProposed`: no revision can be
    added, none awaits review and the head can't become eligible without a new revision, so only an owner's raise moves the
-   suite. `NeedsSuccessor` is false for an intent-source error, any pending edit (the production source reports no approved
+   suite. `NeedsSuccessor` is false for any pending edit (the production source reports no approved
    intent while one is unprocessed) and a missing but attestable attestation, which clear without a new revision
    (`StuckNeedsSuccessor`). It is true for a rejected, stale or superseded head, a usable head whose approved intent moved, and a
    usable head that can't be attested whatever the intent state, judged from the stored status (`st.Disclosed` is the smallest
    set an attestation may disclose); the `unattestable head` subtests `current intent`, `pending edit without approved intent`,
-   `pending edit with approved intent` and `intent source error` cover it. A frozen head at the limit is still eligible (a
+   and `pending edit with approved intent` cover it. A failing intent source is not a status at all: `Status` returns
+   `ErrIntentUnavailable` instead (WI-21i). A frozen head at the limit is still eligible (a
    retry can run), so it is not stuck; the closed Correction route is noted by receipt only (see acceptance.md).
 5. **The cap row.** The limit lives in `internal/suitecap`, in a `KindAcceptance` row with ID `cap:<64 hex>`, a SHA-256 over a
    domain string and the length-prefixed repository and issue number, so the 256-byte repository ID and any issue number fit
@@ -780,3 +781,17 @@ availability of INT-6's PG store writes, not its access clauses.
    numeric-ID entries exist. An empty node on a legacy row only makes its entries fall back to the install subject.
 8. **Scope.** This advances NFR-4's audit-every-call reading (not its edit and delete clause) and AGT-6's "with the work item
    ID" clause for holdout calls. Wiring `Config.Issues` is WI-24b's ([#158](https://github.com/dark-ai-factory/lightsout/issues/158)).
+
+## Revisions for WI-21i (2026-12-02)
+
+1. `Status` and `Read` return `ErrIntentUnavailable` (refusal code `intent-unavailable`) when the suite has a head and the intent
+   source fails. They never report that case as a stored status or as not-eligible.
+2. The lookup runs before the ok entry, so a failure leaves only the refusal. A stored record whose suite differs from the authorized suite is refused with `ErrConflict` before any lookup, and
+   every intent lookup is keyed by the authorized suite, never by the stored one.
+3. An empty suite consults no intent source.
+4. `effective` is pure: it takes the intent state as an argument, and the caller looks it up and fails the call when the lookup fails.
+5. Callers: the intake `Handoff` already returns the error, with no receipt and no record. On the Start path the acceptance scheduler
+   returns the error, so the pass fails and is retried and is not `wait suite-not-eligible`; its deferred cap-note logs record
+   the class `intent-unavailable` (`statusErrClass`). The Raiser treats it as a raise that does not stand.
+6. Tests: `StatusIntentFailureIsAnError`, `ReadIntentFailureIsAnError`, `TestHandoff_IntentSourceFailureIsAnErrorNotAWait` and
+   `TestAcceptance_SuiteStatusIntentUnavailableIsNotAWait`.

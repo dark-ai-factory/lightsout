@@ -80,7 +80,8 @@ A passed row is labelled `lightsout:acceptance-waiting` (PIP-3) when it has a wa
 ### Pins and candidate selection
 
 `Start` asks the holdout store's `Status` for the suite; not eligible (including a correction proposed and not reviewed)
-is `wait suite-not-eligible` with a receipt listing the blocking public scenario IDs. The **run ID** is
+is `wait suite-not-eligible` with a receipt listing the blocking public scenario IDs; a `Status` error (for example
+`ErrIntentUnavailable`) fails the pass and is retried, and is not `wait suite-not-eligible`. The **run ID** is
 `acc-` plus 40 hex digits of SHA-256 over a domain-prefixed, length-prefixed (node, plan revision, suite head, seq,
 SHA-256 of the sorted `contains` set). The merge set is in the hash, so a crash followed by a repair merge finds a
 different run ID and can never adopt a stale run whose candidate predates the merge (PIP-15). The run row keeps its

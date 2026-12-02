@@ -4,6 +4,9 @@
 package acceptance
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"regexp"
 	"testing"
 
@@ -57,5 +60,27 @@ func TestLiveConfirms(t *testing.T) { // INT-9, SEC-10
 		if got := liveConfirms(tc.live, tc.view); got != tc.want {
 			t.Errorf("%s: liveConfirms = %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+func TestStatusErrClass(t *testing.T) { // INT-9
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"denied", fmt.Errorf("holdout status: %w", holdout.ErrDenied), "denied"},
+		{"intent unavailable", fmt.Errorf("holdout status: %w", holdout.ErrIntentUnavailable), "intent-unavailable"},
+		{"canceled", context.Canceled, "canceled"},
+		{"deadline", context.DeadlineExceeded, "canceled"},
+		{"other", errors.New("x"), "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := statusErrClass(tc.err); got != tc.want {
+				t.Errorf("statusErrClass = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

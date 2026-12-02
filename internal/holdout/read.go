@@ -15,7 +15,9 @@ type RevisionView struct {
 	Bundle   Bundle
 }
 
-// Read returns a revision's private bundle to QE or the scenario reviewer of the suite's repo (INT-6).
+// Read returns a revision's private bundle to QE or the scenario reviewer of the suite's repo (INT-6). When the
+// intent source fails it returns [ErrIntentUnavailable] with a zero view, so no private byte leaves the store and
+// no ok entry is written (INT-9).
 func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Revision) (RevisionView, error) { // INT-6
 	const op = "read"
 	w, err := s.authorize(ctx, cred, op, &suite, RoleQE, RoleScenarioReviewer)
@@ -35,6 +37,13 @@ func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Re
 			refusal = ErrNotFound
 			return nil
 		}
+		if ierr := checkBound(suite, rec); ierr != nil {
+			return ierr
+		}
+		in, ierr := s.currentIntent(ctx, suite)
+		if ierr != nil {
+			return ierr
+		}
 		files, ierr := loadFiles(tx, rec)
 		if ierr != nil {
 			return ierr
@@ -43,7 +52,7 @@ func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Re
 		if ierr := s.commitAudit(ctx, w, op, rf, map[string]string{attrRevision: string(rev)}); ierr != nil {
 			return ierr
 		}
-		status, _, _ := s.effective(ctx, st, rec)
+		status, _, _ := effective(st, rec, in)
 		b := rec.Bundle.normalized()
 		b.Files = files
 		out = RevisionView{Revision: rec.Revision, Status: status, Author: rec.Author, Bundle: b}

@@ -195,7 +195,9 @@ replan puts the feature back to `planning`, so it is false then (INT-16).
 
 `Handoff` reads the issue row and the feature row, and the issue from the forge (it must be the node, not a pull request,
 and live where the row says). If the revision is committed already it returns it. A **feature** asks `Holdouts.Status`
-and waits unless the suite is eligible (a receipt names the blocking scenario IDs once for each change of the list).
+and waits unless the suite is eligible (a receipt names the blocking scenario IDs once for each change of the list). A `Status` error, including an
+intent-source failure (`ErrIntentUnavailable`), makes the hand-off return the error with nothing recorded and no receipt; it is
+not `Waiting` (WI-21i).
 Then:
 
 1. **Tx1** claims `publishing = {plan_revision, "spec/<node>/<rev>"}` (compare-and-swap).

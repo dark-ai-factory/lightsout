@@ -190,7 +190,7 @@ func (s *Store) AttestCoverage(ctx context.Context, cred Credential, req Coverag
 		case rec.Author.Principal == w.Principal || rec.Author.Session == w.Session:
 			return ErrNotIndependent
 		}
-		if _, ierr := s.intentCheck(ctx, rec); ierr != nil {
+		if _, ierr := s.intentCheck(ctx, req.Suite, rec); ierr != nil {
 			return ierr
 		}
 		if cerr := checkDisclosure(st, rec.Bundle, disclosed); cerr != nil {

@@ -353,6 +353,37 @@ func TestAcceptance_SuiteNotEligibleWaits(t *testing.T) { // PIP-3, INT-9
 	}
 }
 
+// A failing intent source on the Start path is a retryable error, not a wait: no grant, no wait row, no receipt.
+func TestAcceptance_SuiteStatusIntentUnavailableIsNotAWait(t *testing.T) { // INT-9, SEC-11
+	t.Parallel()
+	r := newRig(t)
+	r.mergeAll()
+	r.hc.forceStatus(nil, fmt.Errorf("holdout status: %w", holdout.ErrIntentUnavailable))
+	rowBefore, hadRow := r.rowRaw("f:" + r.issue.NodeID)
+	if err := r.reread(); !errors.Is(err, holdout.ErrIntentUnavailable) {
+		t.Fatalf("reread: %v, want ErrIntentUnavailable", err)
+	}
+	r.wantNoRun("a failing intent source")
+	rowAfter, hasRow := r.rowRaw("f:" + r.issue.NodeID)
+	if hadRow != hasRow {
+		t.Errorf("row present = %v after the outage, want %v", hasRow, hadRow)
+	}
+	if diff := cmp.Diff(rowBefore, rowAfter); diff != "" {
+		t.Errorf("the outage changed the row (-before +after):\n%s", diff)
+	}
+	if n := r.receipts("wait-suite-not-eligible"); n != 0 {
+		t.Errorf("%d suite-not-eligible receipts, want 0", n)
+	}
+	for _, c := range r.comments() {
+		if strings.Contains(c.Body, "not ready for a run") {
+			t.Errorf("a not-ready receipt was posted:\n%s", c.Body)
+		}
+	}
+	r.hc.forceStatus(nil, nil)
+	r.mustReread()
+	r.wantState("running")
+}
+
 func TestAcceptance_RereadIsIdempotent(t *testing.T) { // PIP-3
 	t.Parallel()
 	r := newRig(t)

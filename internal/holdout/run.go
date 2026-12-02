@@ -56,7 +56,7 @@ func (s *Store) IssueGrant(ctx context.Context, cred Credential, rr RunRecord) (
 		case rec.Bundle.IntentRevision != rr.IntentRevision:
 			return ErrIntentMismatch
 		}
-		if _, ierr := s.intentCheck(ctx, rec); ierr != nil {
+		if _, ierr := s.intentCheck(ctx, rr.Suite, rec); ierr != nil {
 			return ierr
 		}
 		if !attestationCovers(st, rec) {
@@ -254,7 +254,10 @@ func (s *Store) open(ctx context.Context, cred Credential, runID string, attempt
 			s.appendOK(buf, w, "released", rf, attrs)
 			return reasonError(reasonPins)
 		}
-		if _, ierr := s.intentCheck(ctx, rec); ierr != nil {
+		if _, ierr := s.intentCheck(ctx, suite, rec); ierr != nil {
+			if errors.Is(ierr, ErrConflict) { // a record bound to another suite is a corrupt backend: refuse, open nothing
+				return abort(ierr)
+			}
 			return reasonError(intentReason(ierr))
 		}
 		files, ierr := loadFiles(tx, rec)

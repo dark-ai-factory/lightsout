@@ -4,6 +4,7 @@
 package intake_test
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -548,4 +549,167 @@ func TestHandoff_TransientIneligibilityAtLimitHasNoCappedSection(t *testing.T) {
 	if f := r.feat(i); f.LastCapped != 0 {
 		t.Errorf("last capped = %d, want 0", f.LastCapped)
 	}
+}
+
+// failingIntents wraps an intent source that a test can fail and restore.
+type failingIntents struct {
+	inner holdout.IntentSource
+	mu    sync.Mutex
+	err   error
+}
+
+func (f *failingIntents) Current(ctx context.Context, suite holdout.SuiteID) (holdout.IntentState, error) {
+	f.mu.Lock()
+	err := f.err
+	f.mu.Unlock()
+	if err != nil {
+		return holdout.IntentState{}, err
+	}
+	return f.inner.Current(ctx, suite) //nolint:wrapcheck // a test wrapper passes the inner source's answer through
+}
+
+func (f *failingIntents) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
+func (f *failingIntents) clear() { f.fail(nil) }
+
+// handoffOverFailingIntents builds the store over a failing wrapper and makes the suite eligible, or, with a
+// rejection, leaves it ineligible with blocking ids.
+//
+// With a rejection, the head is a proposed successor of an approved revision after a rejected one, so the suite is
+// ineligible and Status reports the rejected ids as blocking (Status clears Blocking only for an eligible head).
+// The returned func approves that pending head; it is a no-op without a rejection.
+func handoffOverFailingIntents(t *testing.T, withRejection bool) (*rig, forge.Issue, string, *failingIntents, func()) {
+	t.Helper()
+	r := newRig(t)
+	i, rev := r.featurePlanned()
+	fi := &failingIntents{inner: r.svc}
+	store, _, bundle := holdoutOverWith(t, r, i, r.intent(i).Approved, fi)
+	r.ho.mu.Lock()
+	r.ho.inner = intake.HoldoutView{Store: store, Credential: "scheduler"}
+	r.ho.mu.Unlock()
+	suite := r.suite(i)
+	ctx := t.Context()
+	intentRev := r.intent(i).Approved
+	head, err := store.Propose(ctx, "qe", bundle)
+	if err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	if _, err = store.Review(ctx, "reviewer", holdout.ReviewRequest{Suite: suite, Revision: head, IntentRevision: intentRev, Verdict: holdout.VerdictApprove}); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	approvePending := func() {}
+	if withRejection {
+		succ := bundle
+		succ.Parent = head
+		succ.Files = []holdout.File{{Path: "tests/a_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package b")}}
+		next, perr := store.Propose(ctx, "qe", succ)
+		if perr != nil {
+			t.Fatalf("propose successor: %v", perr)
+		}
+		// Rejecting the head moves it back to the approved parent and records the rejected ids.
+		if _, err = store.Review(ctx, "reviewer", holdout.ReviewRequest{
+			Suite: suite, Revision: next, IntentRevision: intentRev, Verdict: holdout.VerdictReject,
+			Mismatched: []string{"toggle"}, Reason: "does not match",
+		}); err != nil {
+			t.Fatalf("reject: %v", err)
+		}
+		succ.Files = []holdout.File{{Path: "tests/a_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package c")}}
+		pending, perr := store.Propose(ctx, "qe", succ)
+		if perr != nil {
+			t.Fatalf("propose replacement: %v", perr)
+		}
+		approvePending = func() {
+			t.Helper()
+			if _, aerr := store.Review(ctx, "reviewer", holdout.ReviewRequest{Suite: suite, Revision: pending, IntentRevision: intentRev, Verdict: holdout.VerdictApprove}); aerr != nil {
+				t.Fatalf("approve replacement: %v", aerr)
+			}
+		}
+	}
+	return r, i, rev, fi, approvePending
+}
+
+// assertNoReceipts fails if a waiting or committed receipt was posted.
+func assertNoReceipts(t *testing.T, r *rig, i forge.Issue) {
+	t.Helper()
+	r.settleAll(i)
+	comments := r.factoryComments(i)
+	for j := range comments {
+		if body := comments[j].Body; contains(body, "waiting for the holdout suite") || contains(body, "committed the spec") {
+			t.Errorf("a receipt was posted for a failed hand-off:\n%s", body)
+		}
+	}
+}
+
+// handoffIntentFailureBeforeCommit fails the intent source on a suite that is ineligible with blocking ids.
+func handoffIntentFailureBeforeCommit(t *testing.T) {
+	t.Parallel()
+	r, i, _, fi, approve := handoffOverFailingIntents(t, true)
+	st, serr := r.ho.Status(t.Context(), r.suite(i))
+	if serr != nil || st.Eligible || len(st.Blocking) != 1 {
+		t.Fatalf("fixture status: %+v, %v; want ineligible with one blocking id", st, serr)
+	}
+	fi.fail(errors.New("intent source down"))
+	res, err := r.svc.Handoff(t.Context(), i.NodeID)
+	if !errors.Is(err, holdout.ErrIntentUnavailable) {
+		t.Fatalf("handoff: %+v, %v; want ErrIntentUnavailable", res, err)
+	}
+	if diff := cmp.Diff(intake.HandoffResult{}, res); diff != "" {
+		t.Errorf("result (-want +got):\n%s", diff)
+	}
+	if r.com.total() != 0 {
+		t.Error("a spec was committed while the intent source failed")
+	}
+	assertNoReceipts(t, r, i)
+	if got := r.feat(i).LastBlocking; len(got) != 0 {
+		t.Errorf("last blocking = %v, want none", got)
+	}
+	fi.clear()
+	approve()
+	if res, err = r.svc.Handoff(t.Context(), i.NodeID); err != nil || !res.Committed {
+		t.Fatalf("handoff after the outage: %+v, %v", res, err)
+	}
+}
+
+// A failing intent source is a retryable outage, not a holdout wait: the hand-off returns the error with no
+// receipt and no record, and a later hand-off commits the spec once (INT-5, INT-9).
+func TestHandoff_IntentSourceFailureIsAnErrorNotAWait(t *testing.T) { // INT-5, INT-9
+	t.Parallel()
+	t.Run("before the commit", handoffIntentFailureBeforeCommit)
+	t.Run("after the commit", func(t *testing.T) {
+		t.Parallel()
+		r, i, rev, fi, _ := handoffOverFailingIntents(t, false)
+		r.com.before = func(intake.SpecCommit) { fi.fail(errors.New("intent source down")) }
+		res, err := r.svc.Handoff(t.Context(), i.NodeID)
+		if !errors.Is(err, holdout.ErrIntentUnavailable) || res.Waiting {
+			t.Fatalf("handoff: %+v, %v; want ErrIntentUnavailable and no wait", res, err)
+		}
+		if r.feat(i).Committed != nil {
+			t.Error("the feature row records a commit although the hand-off failed")
+		}
+		assertNoReceipts(t, r, i)
+		fi.clear()
+		r.com.before = nil
+		res, err = r.svc.Handoff(t.Context(), i.NodeID)
+		if err != nil || !res.Committed {
+			t.Fatalf("handoff after the outage: %+v, %v", res, err)
+		}
+		ref := specplan.SpecRef("dark-mode", rev)
+		if n := len(r.com.refWrites(ref)); n != 1 {
+			t.Errorf("%d writes to %s, want 1", n, ref)
+		}
+		r.settleAll(i)
+		n := 0
+		for _, c := range r.factoryComments(i) {
+			if contains(c.Body, "committed the spec") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%d committed-the-spec receipts, want 1", n)
+		}
+	})
 }

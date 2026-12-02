@@ -476,11 +476,24 @@ func clean(s string) string {
 	return strconv.QuoteToASCII(s)
 }
 
+// checkBound refuses a stored record whose bundle names a different suite than the one the call was authorized for.
+// Propose stores a bundle under its own suite, so a mismatch means a corrupt or tampered backend: it fails closed
+// before any intent lookup, file read or state change (INT-9, SEC-1).
+func checkBound(suite SuiteID, rec *RevisionRecord) error {
+	if rec.Bundle.Suite != suite {
+		return ErrConflict
+	}
+	return nil
+}
+
 // intentCheck confirms, inside a backend transaction, that the current intent is approved, has no pending edit
 // and equals the bundle's. If the approved intent has moved on it marks an active revision stale, which the
 // caller commits by returning nil from the transaction.
-func (s *Store) intentCheck(ctx context.Context, rec *RevisionRecord) (IntentState, error) {
-	st, err := s.cfg.Intents.Current(ctx, rec.Bundle.Suite)
+func (s *Store) intentCheck(ctx context.Context, suite SuiteID, rec *RevisionRecord) (IntentState, error) {
+	if err := checkBound(suite, rec); err != nil {
+		return IntentState{}, err
+	}
+	st, err := s.cfg.Intents.Current(ctx, suite)
 	if err != nil {
 		return IntentState{}, wrapUnavailable(err)
 	}
@@ -535,6 +548,16 @@ func (s *Store) run(ctx context.Context, w Workload, op string, rf ref, fn func(
 	return refusal
 }
 
+// currentIntent reads the suite's intent state. A failing source fails the call closed with [ErrIntentUnavailable]
+// and never reads as a stored status or as not-eligible (INT-9).
+func (s *Store) currentIntent(ctx context.Context, suite SuiteID) (IntentState, error) {
+	in, err := s.cfg.Intents.Current(ctx, suite)
+	if err != nil {
+		return IntentState{}, wrapUnavailable(err)
+	}
+	return in, nil
+}
+
 // effective returns what a reader should see: an active revision whose intent was superseded is reported stale
 // even if no call has marked it yet, and eligible says whether the revision may be used for a run right now: it is
 // usable, the current approved intent equals its own with no pending edit, and it carries the attestation that
@@ -542,21 +565,17 @@ func (s *Store) run(ctx context.Context, w Workload, op string, rf ref, fn func(
 // needsSuccessor says the revision can never become eligible, so only a new revision helps: it is rejected,
 // superseded or stale; or it is usable, the intent has no pending edit and the approved intent differs from its
 // own; or it is usable and unattestable whatever the intent state (its scenarios bind only cases the suite already
-// disclosed, so every attestation fails coverage; judged from the stored status, so a pending edit or a failing
-// intent source does not hide it). A pending edit (whatever the approved intent shows, since the production
-// source reports none while an edit or close is unprocessed), a missing but attestable attestation and a failure
-// of the intent source do not otherwise need one, because reverting the edit or attesting clears them.
+// disclosed, so every attestation fails coverage; judged from the stored status, so a pending edit does not hide
+// it). A pending edit (whatever the approved intent shows, since the production source reports none while an edit
+// or close is unprocessed) and a missing but attestable attestation do not otherwise need one, because reverting
+// the edit or attesting clears them.
 // A proposed revision awaits review, so it needs none.
-// Failures of the intent source report the stored status and not-eligible.
-func (s *Store) effective(ctx context.Context, st *State, rec *RevisionRecord) (status Status, eligible, needsSuccessor bool) {
+// It is pure: the caller looks up the intent and fails the call when the lookup fails.
+func effective(st *State, rec *RevisionRecord, in IntentState) (status Status, eligible, needsSuccessor bool) {
 	// st.Disclosed is the smallest set an attestation may disclose, so if it fails coverage every one does.
 	var cv *CoverageError
 	unattestable := rec.Status.usable() && !attestationCovers(st, rec) &&
 		errors.As(checkDisclosure(st, rec.Bundle, st.Disclosed), &cv)
-	in, err := s.cfg.Intents.Current(ctx, rec.Bundle.Suite)
-	if err != nil {
-		return rec.Status, false, unattestable || rec.Status == StatusRejected || rec.Status == StatusStale || rec.Status == StatusSuperseded
-	}
 	status = rec.Status
 	if status == StatusActive && in.Approved != rec.Bundle.IntentRevision {
 		status = StatusStale
