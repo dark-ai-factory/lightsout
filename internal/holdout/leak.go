@@ -103,7 +103,7 @@ func (r LeakRequest) validate() error {
 	}
 	total := 0
 	for _, f := range r.Files {
-		if err := validFilePath(f.Path); err != nil {
+		if err := validPublicPath(f.Path); err != nil {
 			return invalidf("public file path")
 		}
 		total += len(f.Bytes)
@@ -112,7 +112,7 @@ func (r LeakRequest) validate() error {
 		return invalidf("public files larger than %d bytes", MaxBundleBytes)
 	}
 	for _, d := range r.Digests {
-		if err := validFilePath(d.Path); err != nil || !validHex(d.SHA256, 64) {
+		if err := validPublicPath(d.Path); err != nil || !validHex(d.SHA256, 64) {
 			return invalidf("public digest")
 		}
 	}

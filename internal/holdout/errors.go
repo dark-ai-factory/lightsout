@@ -50,6 +50,9 @@ var (
 	ErrAudit = errors.New("holdout: audit append failed")
 )
 
+// ErrSuccessorPending means a proposed successor of the revision is the suite's head, so the revision takes no new grant (first or replacement attempt) until the successor is reviewed (PIP-15, INT-9). It wraps ErrState.
+var ErrSuccessorPending = fmt.Errorf("%w: a proposed successor is the suite head", ErrState)
+
 // ErrNotAttested means disclosed private cases exist for the suite and the revision has no attestation that
 // covers all of them (INT-7).
 var ErrNotAttested = errors.New("holdout: revision lacks an attestation covering the disclosed cases")

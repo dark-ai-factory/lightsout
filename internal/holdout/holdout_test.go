@@ -733,19 +733,20 @@ func TestIssueGrantValidation(t *testing.T) { // INT-7
 	t.Parallel()
 	e := newEnv(t)
 	rev := e.active()
-	unreviewed := e.propose(bundle(rev, intentV1)) // proposed, not active
 	bad := runRecord(rev, "run-1", "asg-1")
 	bad.CandidateSHA = "main"
 	if _, err := e.store.IssueGrant(e.ctx(), "scheduler", bad); !errors.Is(err, holdout.ErrInvalid) {
 		t.Errorf("bad sha: %v", err)
 	}
-	if _, err := e.store.IssueGrant(e.ctx(), "scheduler", runRecord(unreviewed, "run-2", "asg-1")); !errors.Is(err, holdout.ErrState) {
-		t.Errorf("unreviewed: %v", err)
-	}
 	wrongIntent := runRecord(rev, "run-3", "asg-1")
 	wrongIntent.IntentRevision = intentV2
 	if _, err := e.store.IssueGrant(e.ctx(), "scheduler", wrongIntent); !errors.Is(err, holdout.ErrIntentMismatch) {
 		t.Errorf("wrong intent: %v", err)
+	}
+	// Proposed after the checks above: a proposed head takes no grant on its parent.
+	unreviewed := e.propose(bundle(rev, intentV1)) // proposed, not active
+	if _, err := e.store.IssueGrant(e.ctx(), "scheduler", runRecord(unreviewed, "run-2", "asg-1")); !errors.Is(err, holdout.ErrState) {
+		t.Errorf("unreviewed: %v", err)
 	}
 	// Open of a revision that was never made active is impossible: no grant exists.
 	if _, err := e.store.Open(e.ctx(), "runner-a", "run-2", 1); !errors.Is(err, holdout.ErrDenied) {

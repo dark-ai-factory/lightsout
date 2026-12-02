@@ -22,6 +22,11 @@ import (
 // runner credential cannot open a later attempt and one credential cannot open two runs. A second call for the
 // same run ID with the same pinned inputs issues a replacement attempt that fences every earlier one, but only
 // while no attempt of the run has recorded an outcome (pass or fail); a rerun after an outcome needs a new run ID.
+//
+// A revision whose proposed successor is the suite head takes no grant: [ErrSuccessorPending], which wraps
+// [ErrState]. So a live scheduler cannot keep restarting report windows and starve the successor's approval. [Store.Open]
+// is unchanged, so an attempt granted before the proposal can still open, and approval then waits at most GrantTTL +
+// MaxRunDuration.
 func (s *Store) IssueGrant(ctx context.Context, cred Credential, rr RunRecord) (Grant, error) { // INT-7
 	const op = "issue-grant"
 	w, err := s.authorize(ctx, cred, op, &rr.Suite, RoleAcceptanceScheduler)
@@ -43,6 +48,11 @@ func (s *Store) IssueGrant(ctx context.Context, cred Credential, rr RunRecord) (
 			return ErrNotFound
 		case !rec.Status.usable():
 			return ErrState
+		case st.Head != rec.Revision:
+			// Propose requires Parent == Head and refuses a child of a proposed head; Reject resets Head to the
+			// parent; approval supersedes the parent. So a usable non-head revision always has a proposed successor
+			// as the head, and refusing in any other case fails closed.
+			return ErrSuccessorPending
 		case rec.Bundle.IntentRevision != rr.IntentRevision:
 			return ErrIntentMismatch
 		}

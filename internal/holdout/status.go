@@ -12,6 +12,8 @@ import (
 type SuiteStatus struct {
 	// Head is the suite's head revision, or "" if the suite has none.
 	Head Revision
+	// Parent is the head's parent revision, or "" if the head has none (public, like Head).
+	Parent Revision
 	// Status is the head's effective state: an active revision whose intent was superseded is reported stale.
 	Status Status
 	// Eligible is true when the head may be used for a run now: it is usable, the current approved intent, with
@@ -40,6 +42,7 @@ func (s *Store) Status(ctx context.Context, cred Credential, suite SuiteID) (Sui
 		}
 		out = SuiteStatus{Head: st.Head, Blocking: slices.Clone(st.LastReject)}
 		if rec := st.Revisions[st.Head]; rec != nil {
+			out.Parent = rec.Bundle.Parent
 			out.Status, out.Eligible = s.effective(ctx, st, rec)
 		}
 		if out.Eligible {

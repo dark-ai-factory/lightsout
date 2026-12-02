@@ -15,7 +15,7 @@ import (
 
 // validFilePath validates a private file path like a repository path ([pathglob.ValidatePath]) and additionally
 // rejects wildcard characters, backslashes, control and invisible characters, non-NFC text, colons, trailing dots or
-// spaces, 8.3 short names and any ".git" component (so a bundle cannot plant repository metadata when materialized), since a file is a literal path.
+// spaces, 8.3 short names ("~" and digits before a dot or at the end of a component) and any ".git" component (so a bundle cannot plant repository metadata when materialized), since a file is a literal path.
 func validFilePath(p string) error {
 	if err := pathglob.ValidatePath(p); err != nil {
 		return err
@@ -32,8 +32,11 @@ func validFilePath(p string) error {
 		}
 	}
 	for _, r := range p {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return invalidf("path has a control character")
+		}
+		if unicode.In(r, unicode.Zl, unicode.Zp) {
+			return invalidf("path has a line separator")
 		}
 		if invisible(r) {
 			return invalidf("path has an invisible code point")
@@ -53,9 +56,47 @@ func validSegment(seg string) error {
 	case strings.Contains(seg, ":"):
 		return invalidf("path component has a colon")
 	}
-	for i := range len(seg) - 1 {
-		if seg[i] == '~' && seg[i+1] >= '0' && seg[i+1] <= '9' {
-			return invalidf("path component looks like a short name")
+	if shortName(seg) {
+		return invalidf("path component looks like a short name")
+	}
+	return nil
+}
+
+// shortName reports whether seg contains an 8.3 short-name marker: "~" and one or more ASCII digits, followed by a
+// dot or the end of seg. Anchoring keeps ordinary names such as "v~2_test.go" legal.
+func shortName(seg string) bool {
+	for i := range len(seg) {
+		if seg[i] != '~' {
+			continue
+		}
+		j := i + 1
+		for j < len(seg) && seg[j] >= '0' && seg[j] <= '9' {
+			j++
+		}
+		if j > i+1 && (j == len(seg) || seg[j] == '.') {
+			return true
+		}
+	}
+	return false
+}
+
+// validPublicPath validates a path in a public LeakCheck request. These paths name files of the managed repo's public
+// regression PR. The store never materializes them, so only the repository path rule applies, plus no control characters
+// (C0, DEL, C1), no line or paragraph separators and no bidi controls (overrides, isolates and directional marks such
+// as LRM, RLM and ALM), because the report echoes the path. Other zero-width characters (ZWSP, ZWJ, ZWNJ) stay legal. The private rules exist for files the runner writes to disk.
+func validPublicPath(p string) error {
+	if err := pathglob.ValidatePath(p); err != nil {
+		return invalidf("public path: %v", err)
+	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return invalidf("path has a control character")
+		}
+		if unicode.In(r, unicode.Zl, unicode.Zp) {
+			return invalidf("path has a line separator")
+		}
+		if unicode.Is(unicode.Bidi_Control, r) {
+			return invalidf("path has a bidi control")
 		}
 	}
 	return nil

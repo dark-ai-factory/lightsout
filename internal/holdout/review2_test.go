@@ -17,7 +17,8 @@ import (
 )
 
 // faultBackend injects storage faults: it can change the state a transaction sees and the blobs it reads.
-// View runs on a copy of the state, so a tampering hook never changes what is stored.
+// View runs on a copy of the state, so a tampering hook never changes what is stored. The Update hook changes the
+// live transaction state, which commits with the write, a refusal included.
 type faultBackend struct {
 	holdout.Backend
 	state func(*holdout.State)
@@ -523,4 +524,34 @@ func TestAbandonedAttemptNeverRecordsAfterAClockStep(t *testing.T) { // PIP-15, 
 	if rb.Status != holdout.StatusActive {
 		t.Fatalf("successor status %q, want active", rb.Status)
 	}
+}
+
+func TestIssueGrant_NonProposedHeadFailsClosed(t *testing.T) { // PIP-15, SEC-11
+	t.Parallel()
+	check := func(t *testing.T, e *env, usable, head holdout.Revision) {
+		t.Helper()
+		bad := e.storeOn(faultBackend{Backend: e.backend, state: func(st *holdout.State) { st.Head = head }})
+		_, err := bad.IssueGrant(e.ctx(), "scheduler", runRecord(usable, "run-1", "asg-1"))
+		if !errors.Is(err, holdout.ErrSuccessorPending) {
+			t.Fatalf("got %v, want ErrSuccessorPending", err)
+		}
+		if _, err := e.store.RunResult(e.ctx(), "scheduler", "run-1"); !errors.Is(err, holdout.ErrNotFound) {
+			t.Errorf("run-1 result: %v, want ErrNotFound (no grant exists)", err)
+		}
+	}
+	t.Run("a nonexistent head", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		check(t, e, e.active(), holdout.Revision("no-such-revision"))
+	})
+	t.Run("a superseded head", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		a := e.active()
+		b := e.propose(e.successor(a, "next"))
+		if err := e.review("reviewer", b, intentV1); err != nil {
+			t.Fatal(err)
+		}
+		check(t, e, b, a)
+	})
 }

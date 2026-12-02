@@ -166,7 +166,8 @@ result doesn't echo the private text.
 9. **`LeakCheck`** may be called by the scenario reviewer as well as QE, so the disclosure review is independent of the
    author.
 10. **`Status(ctx, cred, suite)`** for the scheduler, QE and the reviewer returns the head revision, its effective
-    status, whether it is eligible for the current intent, and the public scenario IDs blocking since the last
+    status, the head's parent revision (`SuiteStatus.Parent`, "" when the head has none; public, like the head), whether it
+    is eligible for the current intent, and the public scenario IDs blocking since the last
     rejection. No private bytes. Others get the uniform denial before any backend read.
 11. **Runner denials** are one `ErrDenied` to the caller, with a specific audit reason (`unknown`, `assignment`,
     `fenced`, `expired`, `reused`, `unusable`, `stale`, `pending`, `session`, `intent-unavailable`, ...). A backend
@@ -510,3 +511,32 @@ role" for the status column. Head and last_reject stay mutable (see item 5).
    a pending opened attempt and so suppress the failure it would have reported, because a later attempt's pass then makes the run
    final. A forged review can activate a revision. Both fall within this same compromised-credential residual. `CheckStorable`
    still refuses an unstorable state on the next Update.
+
+## Revisions for WI-21b (2026-12-01)
+
+1. **Head-only grants.** `IssueGrant` refuses a revision that is not the suite's head with `ErrSuccessorPending`, which wraps
+   `ErrState`; the audit reason is `successor-pending`. This covers first and replacement attempts. The invariant: `Propose`
+   requires `Parent == Head` and refuses a child of a proposed head, `Reject` resets the head to the parent, and approval
+   supersedes the parent. So a usable revision that is not the head always has a proposed successor as the head, and any other
+   case fails closed. Without this, a live scheduler could keep issuing replacement attempts and restart the report window
+   every time, so the successor's approval never found a quiet moment. `Open` is unchanged: the runner needs no new refusal
+   class, and an attempt granted before the proposal can still open. The delay stays bounded by `GrantTTL` plus
+   `MaxRunDuration` per already-issued attempt.
+2. **The scheduler waits instead of abandoning.** On `ErrSuccessorPending` the replacement-attempt branch waits with
+   `suite-not-eligible`. Approval supersedes the revision, so the next grant is `ErrState` and the run is abandoned and
+   restarted on the successor. Rejection makes the revision the head again and the run continues.
+   Before taking an admission slot, the retry branch (`successorPending` in `internal/acceptance/schedule.go`) reads `Status`
+   and waits with `suite-not-eligible` only while the head is a proposed direct child of the run's revision
+   (`Head != rev && Status == proposed && Parent == rev`). In two cases the revision is already superseded, so the grant
+   returns `ErrState` and the run is abandoned and restarted: an approved successor that is not yet eligible (for example
+   its intent edit is pending), and an unreviewed grandchild proposed on top of an approved successor. The post-grant
+   `ErrSuccessorPending` branch stays as the race backstop.
+3. **Finality (the old D5)** is resolved by WI-24 item 5 (`RunResult.Final`, `SettleRun`). Nothing changes here.
+4. **Public `LeakCheck` paths** use the repository path rule plus no control characters (C0, DEL, C1), no line or paragraph separators and no bidi
+   controls (overrides, isolates and directional marks such as LRM, RLM and ALM). Other zero-width characters (ZWSP, ZWJ, ZWNJ) stay legal. They name files of the managed
+   repo's public regression PR and are never materialized, so the private rules (NFC, colons, invisible characters, short
+   names) do not apply. The private short-name rule is now anchored: "~" and digits followed by a dot or the end of the
+   component. This replaces round 2 item 6's "(~ and a digit)", so "v~2_test.go" is legal and "GIT~1" and "LONGNA~2.go" are not.
+5. **Residual.** memholdout's `WriteTx` is not an `Auditor`, so a failed later append in the same flush can leave an earlier
+   "abandoned" entry behind and duplicate it on the next call. It is test-only; pgstore stages entries in the write's
+   transaction, so they roll back together.

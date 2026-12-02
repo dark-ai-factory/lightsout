@@ -6,6 +6,7 @@ package acceptance_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"runtime"
 	"slices"
@@ -801,6 +802,128 @@ func TestScheduler_ReleasedAttemptUnblocksSuccessorApproval(t *testing.T) { // I
 	}
 }
 
+func TestScheduler_ProposedSuccessorWaitsInsteadOfStarving(t *testing.T) { // PIP-15, INT-9, P6
+	t.Parallel()
+	// setup releases attempt 1 and proposes a successor that is not reviewed, then lets the retry backoff pass.
+	setup := func(t *testing.T) (r *rig, first rowView, next holdout.Revision) {
+		t.Helper()
+		r = newRig(t)
+		first = r.startedRun()
+		r.releaseUnavailable(1)
+		b := r.bundle(r.rev, intentV1, nil)
+		b.Files[0].Bytes = append(b.Files[0].Bytes, " successor"...)
+		next, err := r.ho.Propose(t.Context(), "qe", b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.clock.Advance(acceptance.DefaultRetryBackoff + time.Minute)
+		grants, jobs := r.hc.grants.Load(), len(r.disp.all())
+		r.mustReread()
+		v := r.wantState("running")
+		if v.Current == nil || v.Current.RunID != first.Current.RunID || v.Current.Verdict != "running" || v.WaitReason != "suite-not-eligible" {
+			t.Fatalf("row = %+v (wait %q), want the same run running and waiting on suite-not-eligible", v.Current, v.WaitReason)
+		}
+		if len(r.disp.all()) != jobs {
+			t.Errorf("%d jobs dispatched while the successor is pending", len(r.disp.all())-jobs)
+		}
+		if n := r.hc.grants.Load() - grants; n != 0 {
+			t.Errorf("%d grant calls, want none while the successor is pending", n)
+		}
+		if len(r.pager.all()) != 0 {
+			t.Errorf("%d pages", len(r.pager.all()))
+		}
+		return r, first, next
+	}
+
+	t.Run("approved", func(t *testing.T) {
+		t.Parallel()
+		r, first, next := setup(t)
+		r.review(next, intentV1)
+		r.mustReread()
+		v := r.wantState("running")
+		if v.Current.RunID == first.Current.RunID || v.Current.Basis != "suite-superseded" || v.Current.Record.SuiteRevision != string(next) {
+			t.Errorf("current = %+v, want a new run on the successor with basis suite-superseded", v.Current)
+		}
+	})
+
+	t.Run("rejected", func(t *testing.T) {
+		t.Parallel()
+		r, first, next := setup(t)
+		_, err := r.ho.Review(t.Context(), "reviewer", holdout.ReviewRequest{
+			Suite: r.suite, Revision: next, IntentRevision: intentV1, Verdict: holdout.VerdictReject,
+			Mismatched: []string{"toggle"}, Reason: "unblock",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.advanceToNextLook()
+		r.mustReread()
+		v := r.row()
+		if v.Current == nil || v.Current.RunID != first.Current.RunID || v.Current.Attempt != 2 || v.Current.Record.SuiteRevision != string(r.rev) {
+			t.Fatalf("current = %+v, want attempt 2 of the same run on the original revision", v.Current)
+		}
+		if a := r.attempts(); len(a) != 2 {
+			t.Errorf("%d attempts, want 2", len(a))
+		}
+	})
+}
+
+func TestScheduler_SuccessorPendingWaitDoesNotPageAdmission(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	r := newRig(t)
+	first := r.startedRun()
+	r.releaseUnavailable(1)
+	b := r.bundle(r.rev, intentV1, nil)
+	b.Files[0].Bytes = append(b.Files[0].Bytes, " successor"...)
+	if _, err := r.ho.Propose(t.Context(), "qe", b); err != nil {
+		t.Fatal(err)
+	}
+	r.admit.refuse.Store(true)
+	grants := r.hc.grants.Load()
+	r.clock.Advance(acceptance.DefaultRetryBackoff + acceptance.DefaultAdmissionWait + time.Minute)
+	r.mustReread()
+	v := r.wantState("running")
+	if v.Current == nil || v.Current.RunID != first.Current.RunID || v.WaitReason != "suite-not-eligible" {
+		t.Fatalf("row = %+v (wait %q), want the same run waiting on suite-not-eligible", v.Current, v.WaitReason)
+	}
+	if n := len(r.pager.all()); n != 0 {
+		t.Errorf("%d pages, want none", n)
+	}
+	if n := r.hc.grants.Load() - grants; n != 0 {
+		t.Errorf("%d grant calls, want none", n)
+	}
+}
+
+func TestScheduler_FirstGrantSuccessorPendingWaits(t *testing.T) { // PIP-15, INT-9
+	t.Parallel()
+	r := newRig(t)
+	r.mergeAll()
+	r.hc.failGrant = func(n int64) error {
+		if n == 1 {
+			return fmt.Errorf("holdout issue-grant: %w", holdout.ErrSuccessorPending)
+		}
+		return nil
+	}
+	r.mustReread()
+	v := r.wantState("waiting")
+	if v.WaitReason != "suite-not-eligible" || v.Current != nil {
+		t.Fatalf("row = %+v (wait %q), want waiting on suite-not-eligible with no run", v.Current, v.WaitReason)
+	}
+	if n := len(r.disp.all()); n != 0 {
+		t.Errorf("%d jobs dispatched", n)
+	}
+	if n := len(r.pager.all()); n != 0 {
+		t.Errorf("%d pages", n)
+	}
+	r.hc.failGrant = nil
+	r.advanceToNextLook()
+	r.mustReread()
+	v = r.wantState("running")
+	if v.Current == nil || v.Current.Attempt != 1 {
+		t.Fatalf("current = %+v, want a run at attempt 1", v.Current)
+	}
+}
+
 func TestScheduler_PinsMismatchPagesAfterBackoff(t *testing.T) { // PIP-15, SEC-10, P6
 	t.Parallel()
 	r := newRigWith(t, func(d *acceptance.Deps) { d.Dispatcher = tamperDispatcher{d.Dispatcher} })
@@ -1012,5 +1135,111 @@ func TestScheduler_ReleasedCauseSurvivesTwoFailedPasses(t *testing.T) { // PIP-1
 	}
 	if diff := cmp.Diff(map[string]string{"charged": "2", "released": "unavailable"}, r.lastRetry()); diff != "" {
 		t.Errorf("retry record (-want +got):\n%s", diff)
+	}
+}
+
+// proposeSuccessor proposes a successor of parent with distinct private bytes.
+func (r *rig) proposeSuccessor(parent holdout.Revision, tag string) holdout.Revision {
+	r.t.Helper()
+	b := r.bundle(parent, intentV1, nil)
+	b.Files[0].Bytes = append(b.Files[0].Bytes, " "+tag...)
+	rev, err := r.ho.Propose(r.t.Context(), "qe", b)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return rev
+}
+
+// abandonedCount is how many run-abandoned audit records the scheduler wrote.
+func (r *rig) abandonedCount() int {
+	r.t.Helper()
+	n := 0
+	es := r.acceptanceAudit("")
+	for i := range es {
+		if es[i].Attrs["basis"] == "run-abandoned" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestScheduler_IneligibleApprovedSuccessorAbandonsRun(t *testing.T) { // PIP-15, PIP-3, INT-9
+	t.Parallel()
+	r := newRig(t)
+	first := r.startedRun()
+	r.releaseUnavailable(1)
+	next := r.proposeSuccessor(r.rev, "successor")
+	r.review(next, intentV1)
+	// The successor is approved but not eligible: its intent edit is pending.
+	r.intents.set(holdout.IntentState{Approved: intentV1, Pending: true, ScenarioIDs: []string{"persist", "toggle"}})
+	r.clock.Advance(acceptance.DefaultRetryBackoff + time.Minute)
+	r.mustReread()
+	v := r.row()
+	if v.Current != nil && v.Current.RunID == first.Current.RunID && v.Current.Verdict == "running" {
+		t.Fatalf("run %s still running, waiting on %q: want it abandoned, its revision is superseded", v.Current.RunID, v.WaitReason)
+	}
+	if v.WaitReason != "suite-not-eligible" {
+		t.Errorf("wait reason = %q, want suite-not-eligible (the successor's intent edit is pending)", v.WaitReason)
+	}
+	if n := r.abandonedCount(); n != 1 {
+		t.Errorf("%d run-abandoned records, want 1", n)
+	}
+}
+
+func TestScheduler_UnreviewedGrandchildAbandonsRun(t *testing.T) { // PIP-15, PIP-3, INT-9
+	t.Parallel()
+	r := newRig(t)
+	first := r.startedRun()
+	r.releaseUnavailable(1)
+	b := r.proposeSuccessor(r.rev, "b")
+	r.review(b, intentV1)
+	r.proposeSuccessor(b, "c") // the head, still unreviewed
+	r.clock.Advance(acceptance.DefaultRetryBackoff + time.Minute)
+	r.mustReread()
+	v := r.row()
+	if v.Current != nil && v.Current.RunID == first.Current.RunID && v.Current.Verdict == "running" {
+		t.Fatalf("run %s still running: want it abandoned, because B superseded its revision", v.Current.RunID)
+	}
+	if v.WaitReason != "suite-not-eligible" {
+		t.Errorf("wait reason = %q, want suite-not-eligible (waiting for the head)", v.WaitReason)
+	}
+	if n := r.abandonedCount(); n != 1 {
+		t.Errorf("%d run-abandoned records, want 1", n)
+	}
+}
+
+func TestScheduler_RetryGrantSuccessorPendingWaits(t *testing.T) { // PIP-15, INT-9
+	t.Parallel()
+	r := newRig(t)
+	first := r.startedRun()
+	r.releaseUnavailable(1)
+	r.hc.failGrant = func(n int64) error {
+		if n == 2 {
+			return fmt.Errorf("holdout issue-grant: %w", holdout.ErrSuccessorPending)
+		}
+		return nil
+	}
+	jobs := len(r.disp.all())
+	r.clock.Advance(acceptance.DefaultRetryBackoff + time.Minute)
+	r.mustReread()
+	v := r.wantState("running")
+	if v.Current == nil || v.Current.RunID != first.Current.RunID || v.Current.Verdict != "running" || v.WaitReason != "suite-not-eligible" {
+		t.Fatalf("row = %+v (wait %q), want the same run running and waiting on suite-not-eligible", v.Current, v.WaitReason)
+	}
+	if n := r.abandonedCount(); n != 0 {
+		t.Errorf("%d run-abandoned records, want none", n)
+	}
+	if n := len(r.disp.all()) - jobs; n != 0 {
+		t.Errorf("%d jobs dispatched, want none", n)
+	}
+	if n := len(r.pager.all()); n != 0 {
+		t.Errorf("%d pages", n)
+	}
+	r.hc.failGrant = nil
+	r.advanceToNextLook()
+	r.mustReread()
+	v = r.row()
+	if v.Current == nil || v.Current.RunID != first.Current.RunID || v.Current.Attempt != 2 {
+		t.Fatalf("current = %+v, want attempt 2 of the same run", v.Current)
 	}
 }

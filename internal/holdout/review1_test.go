@@ -64,8 +64,15 @@ func TestFreezeBypass_PreProposedSuccessor(t *testing.T) { // INT-9, PIP-15
 	t.Parallel()
 	e := newEnv(t)
 	a := e.active()
+	// The attempt is granted and opened before the proposal (a proposed head takes no new grant), and fails after it.
+	g := e.grant(a, "run-1", "asg-1")
+	if _, err := e.store.Open(e.ctx(), "runner-a", "run-1", g.Attempt); err != nil {
+		t.Fatalf("open: %v", err)
+	}
 	b := e.propose(e.successor(a, "weakened assertion"))
-	e.failRun(a, "run-1", "asg-1", "runner-a")
+	if err := e.store.RecordOutcome(e.ctx(), "runner-a", "run-1", g.Attempt, failOut([]string{"SC-1"})); err != nil {
+		t.Fatalf("record: %v", err)
+	}
 
 	if err := e.review("reviewer", b, intentV1); !errors.Is(err, holdout.ErrFrozen) {
 		t.Fatalf("approve plain successor of frozen revision: %v, want ErrFrozen", err)
@@ -548,7 +555,7 @@ func TestStatus(t *testing.T) { // INT-9
 	}
 	rev := e.propose(bundle("", intentV1))
 	st, _ = e.store.Status(e.ctx(), "scheduler", suite)
-	if st.Head != rev || st.Status != holdout.StatusProposed || st.Eligible {
+	if st.Head != rev || st.Status != holdout.StatusProposed || st.Eligible || st.Parent != "" {
 		t.Fatalf("proposed: %+v", st)
 	}
 	e.reject(rev)
@@ -566,6 +573,13 @@ func TestStatus(t *testing.T) { // INT-9
 	if st.Head != rev2 || st.Status != holdout.StatusActive || !st.Eligible || len(st.Blocking) != 0 {
 		t.Fatalf("active: %+v", st)
 	}
+	// A proposed successor reports its parent (PIP-15).
+	succ := e.propose(e.successor(rev2, "child"))
+	st, _ = e.store.Status(e.ctx(), "scheduler", suite)
+	if st.Head != succ || st.Status != holdout.StatusProposed || st.Parent != rev2 {
+		t.Fatalf("proposed successor: %+v", st)
+	}
+	e.reject(succ)
 	// Staleness is reported at read time, without any call having marked the revision.
 	e.intents.set(approved(intentV2))
 	st, _ = e.store.Status(e.ctx(), "reviewer", suite)

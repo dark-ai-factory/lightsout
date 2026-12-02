@@ -1480,6 +1480,29 @@ func retryExtra(charged int, released holdout.ReleaseCause, haltCredited bool) m
 	return extra
 }
 
+// successorPending reports whether the suite's head is a proposed successor of rev.
+func (p *pass) successorPending(ctx context.Context, rev holdout.Revision) (holdout.SuiteStatus, bool, error) {
+	st, err := p.suiteStatus(ctx)
+	if err != nil {
+		return st, false, err
+	}
+	return st, st.Head != rev && st.Status == holdout.StatusProposed && st.Parent == rev, nil
+}
+
+// retryDue is when the next attempt is due. A release for unavailability or pins backs off exponentially; while
+// that backoff is still running, the second result is its end (and the caller waits), otherwise it is zero.
+func (p *pass) retryDue(cur holdout.AttemptResult, charged int) (due, backoff time.Time) {
+	due = dueAt(cur)
+	if cur.Released == holdout.ReleaseUnavailable || cur.Released == holdout.ReleasePins {
+		until := cur.ReleasedAt.Add(backoffAfter(p.s.cfg.RetryBackoff, charged))
+		if p.now().Before(until) {
+			return due, until
+		}
+		due = until
+	}
+	return due, time.Time{}
+}
+
 // retryOrBlock: the current attempt is dead (released early, never opened before its grant lapsed, or opened and never
 // reported before its deadline). The run gets another attempt until MaxAttempts of them are charged, and then the owner
 // is paged. The attempt count is the holdout store's, never the row's: a grant that an earlier pass made and did not
@@ -1506,16 +1529,18 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 	charged := chargedAttempts(res, run.HaltFenced, p.s.cfg.MaxFencedAttempts)
 	extra := retryExtra(charged, cur.Released, haltCredited)
 	if charged < p.s.cfg.MaxAttempts {
-		due := dueAt(cur)
-		if cur.Released == holdout.ReleaseUnavailable || cur.Released == holdout.ReleasePins {
-			until := cur.ReleasedAt.Add(backoffAfter(p.s.cfg.RetryBackoff, charged))
-			if p.now().Before(until) {
-				p.after = until
-				return p.syncLabel(ctx)
-			}
-			due = until
+		due, backoff := p.retryDue(cur, charged)
+		if !backoff.IsZero() {
+			p.after = backoff
+			return p.syncLabel(ctx)
 		}
 		next := last + 1
+		// A proposed successor is the head (PIP-15, INT-9), so wait before taking a runner slot.
+		if st, pending, err := p.successorPending(ctx, res.Record.SuiteRevision); err != nil {
+			return err
+		} else if pending {
+			return p.wait(ctx, waitSuiteNotElig, st.Blocking)
+		}
 		if err := p.admit(ctx); err != nil {
 			return p.notAdmitted(ctx, run, next, due, extra, err)
 		}
@@ -1530,8 +1555,12 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 		rr := res.Record
 		rr.Assignment = assignmentOf(run.RunID, next)
 		g, err := p.s.d.Holdouts.IssueGrant(ctx, cred, rr)
+		if errors.Is(err, holdout.ErrSuccessorPending) {
+			// A proposed successor is the suite head: wait for its review (PIP-15, INT-9). Approval supersedes this revision, so a later grant is ErrState and the run is abandoned below; rejection makes it the head again and the run continues.
+			return p.wait(ctx, waitSuiteNotElig, nil)
+		}
 		if errors.Is(err, holdout.ErrState) || errors.Is(err, holdout.ErrNotFound) {
-			// The run's pinned suite revision is no longer usable (a successor superseded it): no attempt can ever
+			// The run's pinned suite revision is no longer usable (it is superseded, or gone): no attempt can ever
 			// run it, so the run is abandoned and a new one starts on the current head (PIP-3, P6).
 			run.Verdict = verdictAbandoned
 			p.record(from, "run-abandoned", run, nil)

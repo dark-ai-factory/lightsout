@@ -241,6 +241,7 @@ func refusalCode(err error) string {
 		{ErrInvalid, "invalid"},
 		{ErrNotFound, "not-found"},
 		{ErrConflict, "conflict"},
+		{ErrSuccessorPending, "successor-pending"},
 		{ErrState, "state"},
 		{ErrFrozen, "frozen"},
 		{ErrBadCorrection, "bad-correction"},

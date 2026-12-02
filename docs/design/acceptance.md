@@ -110,6 +110,9 @@ The block holds across a renewed intent approval (owner decision, #270) and has 
 row takes when it blocks (`runner_block`: the run, the attempt, `at` = when the last attempt died, and the repairs
 charged then). A dead run whose retry cannot be admitted is not blocked; the owner is paged once after `AdmissionWait`
 (see Admission).
+A replacement attempt whose grant is refused with `ErrSuccessorPending` (a proposed successor is the suite head) waits with
+`suite-not-eligible` instead of abandoning the run: approval of the successor then abandons the run and restarts it on the
+successor, and rejection lets the run continue (`holdouts.md`, WI-21b).
 
 #### Exits from a runner-unavailable block (PIP-15, P6, SEC-10, NFR-5)
 
