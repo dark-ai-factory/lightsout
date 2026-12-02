@@ -1373,3 +1373,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A rule that restates a decision table is checked against every row (AGT-5).** When an item rewrites a normative rule that mirrors a switch or state machine, the factory has the author enumerate the code's states (here moved, absent, pending, frozen, active, per write path) and map each to the doc's wording before review, so one round covers them all.
 - **A design question found in review is routed to the owner, not filed as a nit (AGT-5).** A finding that asks whether behaviour is intended, rather than whether the code matches its spec, goes to the decision queue even when it fails closed.
 - **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 108, the factory runs the affected database suite on the final revision of a security-tagged item itself.
+
+## 110. A PRD reading was settled by the orchestrator, and the database gate was a timed-out run
+
+**What happened.** WI-24f (0db8e7f) bounds suite-correction refunds of a repair round with `Config.MaxRefunds` and publishes the suite head by its depth (`HeadNumber`) instead of its content address (PIP-15, INT-9, SEC-11; #162). It closed with no follow-ups, two wiring items on #65 and four low nits on #162.
+- **A PRD ambiguity was resolved in code, not routed.** The PRD tracer found that PIP-15 does not say whether a reviewed suite correction refunds a repair round. The orchestrator picked a separate allowance (default 3 per approved intent, so up to Repairs+MaxRefunds charged failures before the cap), citing the issue's suggested fix and P6, and listed it on #162 for the owner to confirm after the fact.
+- **The orchestrator chose a schema-free design on its own reasoning.** It keyed the public revision on Parent-chain depth rather than a stored ordinal to avoid a pgstore migration, relying on an argument that rejected revisions are leaves. No outside opinion was sought because no reviewers disagreed, although the choice is hard to reverse once run IDs hash it.
+- **The database gate did not produce evidence.** The first full `make test-postgres` run hit the 30-minute timeout with many pgstore holdout subtests stalled; a rerun passed and the stall was not reproduced, and the new `StatusBrokenParentChain` scenario was run only on memholdout (notes 98 to 109).
+
+**Product implication.**
+- **A PRD ambiguity goes to the decision queue before the code lands (AGT-5, P6).** When a tracer reports that a requirement is silent on a behaviour the item must choose, the factory opens an owner decision with the chosen reading as the default, rather than shipping the reading and asking afterwards.
+- **A hard-to-reverse choice gets an outside opinion even without a dispute (AGT-5).** A design that fixes a public identifier or a hashed domain (here the run ID) is sent for a second opinion regardless of reviewer agreement.
+- **A timed-out gate run is a failure, not a flake, until explained (SEC-11, NFR-5).** The factory records the stalled run with its subtests, files it if a rerun passes, and runs the affected database suite on the final revision itself, as in notes 98 to 109.
