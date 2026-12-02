@@ -259,6 +259,32 @@ func TestCheckStorable(t *testing.T) { // NFR-4
 			t.Errorf("CheckStorableFiles(%+v): %v", f, err)
 		}
 	}
+	big := make([]byte, holdout.MaxFileBytes+1)
+	many := make([]holdout.File, holdout.MaxBundleBytes/holdout.MaxFileBytes+1)
+	for i := range many {
+		many[i] = holdout.File{Path: "a", Kind: holdout.KindTest, Bytes: big[:holdout.MaxFileBytes]}
+	}
+	for name, f := range map[string][]holdout.File{
+		"file over MaxFileBytes":  {{Path: "a", Kind: holdout.KindTest, Bytes: big}},
+		"sum over MaxBundleBytes": many,
+		"path over MaxPathBytes":  {{Path: strings.Repeat("p", holdout.MaxPathBytes+1), Kind: holdout.KindTest}},
+		"bogus kind":              {{Path: "a", Kind: "bogus"}},
+		"empty kind":              {{Path: "a"}},
+	} {
+		err := holdout.CheckStorableFiles(f)
+		if !errors.Is(err, holdout.ErrInvalid) {
+			t.Errorf("%s: got %v, want ErrInvalid", name, err)
+		}
+	}
+	for name, f := range map[string][]holdout.File{
+		"file of exactly MaxFileBytes":  {{Path: "a", Kind: holdout.KindFixture, Bytes: big[:holdout.MaxFileBytes]}},
+		"path of exactly MaxPathBytes":  {{Path: strings.Repeat("p", holdout.MaxPathBytes), Kind: holdout.KindAssertion}},
+		"sum of exactly MaxBundleBytes": many[:holdout.MaxBundleBytes/holdout.MaxFileBytes],
+	} {
+		if err := holdout.CheckStorableFiles(f); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 	bin := []holdout.File{{Path: "a", Kind: holdout.KindTest, Bytes: []byte{0, 0xff}}}
 	if err := holdout.CheckStorableFiles(bin); err != nil {
 		t.Errorf("binary bytes: %v", err)

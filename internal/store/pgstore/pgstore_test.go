@@ -30,7 +30,7 @@ import (
 )
 
 // embeddedMigrations is how many migrations the package embeds (migrations/NNNN_*.sql).
-const embeddedMigrations = 16
+const embeddedMigrations = 17
 
 const envURL = "LIGHTSOUT_TEST_POSTGRES_URL"
 
@@ -867,8 +867,18 @@ func TestOpenRefusals_PG(t *testing.T) { // NFR-4, SEC-10: Open checks the datab
 		t.Errorf("Open as the runtime role with a disabled holdout trigger: err = %v, want ErrSchema", err)
 	}
 
-	// And of the cost ledger (COST-5, SEC-11).
+	// And of the holdout guards (INT-9, SEC-11).
 	mustExec(t, admin(t, u), `ALTER TABLE holdout_outcomes ENABLE ALWAYS TRIGGER holdout_outcomes_append_only_row`)
+	mustExec(t, admin(t, u), `ALTER TABLE holdout_revision_status DISABLE TRIGGER holdout_revision_status_guard`)
+	if _, err := pgstore.Open(t.Context(), allowed); !errors.Is(err, pgstore.ErrSchema) {
+		t.Errorf("Open with a disabled holdout guard: err = %v, want ErrSchema", err)
+	}
+	if _, err := pgstore.Open(t.Context(), cfg(roleURL(t, u, role))); !errors.Is(err, pgstore.ErrSchema) {
+		t.Errorf("Open as the runtime role with a disabled holdout guard: err = %v, want ErrSchema", err)
+	}
+
+	// And of the cost ledger (COST-5, SEC-11).
+	mustExec(t, admin(t, u), `ALTER TABLE holdout_revision_status ENABLE ALWAYS TRIGGER holdout_revision_status_guard`)
 	mustExec(t, admin(t, u), `ALTER TABLE cost_records DISABLE TRIGGER cost_records_append_only_row`)
 	if _, err := pgstore.Open(t.Context(), allowed); !errors.Is(err, pgstore.ErrSchema) {
 		t.Errorf("Open with a disabled cost trigger: err = %v, want ErrSchema", err)
@@ -1079,8 +1089,14 @@ func TestOpenRefusesReplacedProtections_PG(t *testing.T) { // NFR-4, SEC-10: the
 		"replaced trigger function": {`CREATE OR REPLACE FUNCTION forbid_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$`},
 		"replaced append function": {`CREATE OR REPLACE FUNCTION audit_lock_head(p_chain text) RETURNS TABLE (head_seq bigint, head_hash bytea)
 			LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT 0::bigint, '\x'::bytea $$`},
-		"unpinned search_path": {`ALTER FUNCTION audit_append(text, bigint, integer, timestamptz, bytea, bytea, bytea) RESET search_path`},
-		"security invoker":     {`ALTER FUNCTION audit_lock_head(text) SECURITY INVOKER`},
+		"unpinned search_path":   {`ALTER FUNCTION audit_append(text, bigint, integer, timestamptz, bytea, bytea, bytea) RESET search_path`},
+		"security invoker":       {`ALTER FUNCTION audit_lock_head(text) SECURITY INVOKER`},
+		"replaced holdout guard": {`CREATE OR REPLACE FUNCTION holdout_status_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$`},
+		"unpinned holdout guard": {`ALTER FUNCTION holdout_outcome_guard() RESET search_path`},
+		"holdout guard on another event": {
+			`DROP TRIGGER holdout_outcomes_guard ON holdout_outcomes`,
+			`CREATE TRIGGER holdout_outcomes_guard BEFORE UPDATE ON holdout_outcomes FOR EACH ROW EXECUTE FUNCTION holdout_outcome_guard()`,
+		},
 		"trigger on another event": {
 			`DROP TRIGGER audit_entries_append_only_row ON audit_entries`,
 			`CREATE TRIGGER audit_entries_append_only_row BEFORE DELETE ON audit_entries FOR EACH ROW EXECUTE FUNCTION forbid_change()`,

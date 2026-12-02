@@ -27,12 +27,14 @@ const (
 	langPlpgsql = "plpgsql"
 	tblHeads    = "audit_chain_heads"
 	fnForbid    = "forbid_change"
+	resTrigger  = "trigger"
 )
 
 // pg_trigger.tgtype bits.
 const (
 	tgRow      = 1
 	tgBefore   = 2
+	tgInsert   = 4
 	tgDelete   = 8
 	tgUpdate   = 16
 	tgTruncate = 32
@@ -46,14 +48,17 @@ type triggerSpec struct {
 
 // protectedTriggers are the triggers that make the audit tables, the consumed set, the delivery receipts and the
 // insert-only holdout tables append-only and keep chain heads advancing by one, with the table, timing, level,
-// events and function each must have. The holdout blob tables and the two mutable holdout tables have none, by
-// design (see migration 0006). Open refuses a schema in which any is missing, disabled or different.
+// events and function each must have. It also holds the two holdout guards of migration 0017 (the revision status
+// transitions and the outcome rules). The holdout blob tables and holdout_suites have none, by design (see
+// migration 0006). Open refuses a schema in which any is missing, disabled or different.
 func protectedTriggers() map[string]triggerSpec {
 	out := map[string]triggerSpec{
 		"audit_chain_heads_advance":     {tblHeads, tgRow | tgBefore | tgUpdate, "head_advance_only"},
 		"audit_chain_heads_no_delete":   {tblHeads, tgRow | tgBefore | tgDelete, fnForbid},
 		"audit_chain_heads_no_truncate": {tblHeads, tgBefore | tgTruncate, fnForbid},
 	}
+	out["holdout_revision_status_guard"] = triggerSpec{"holdout_revision_status", tgRow | tgBefore | tgInsert | tgUpdate, "holdout_status_guard"}
+	out["holdout_outcomes_guard"] = triggerSpec{"holdout_outcomes", tgRow | tgBefore | tgInsert, "holdout_outcome_guard"}
 	for _, t := range append([]string{"audit_entries", "consumed_decisions", "deliveries"}, insertOnlyTables()...) {
 		out[t+"_append_only_row"] = triggerSpec{t, tgRow | tgBefore | tgUpdate | tgDelete, fnForbid}
 		out[t+"_append_only_stmt"] = triggerSpec{t, tgBefore | tgTruncate, fnForbid}
@@ -66,6 +71,7 @@ func protectedTriggers() map[string]triggerSpec {
 type fnSpec struct {
 	lang   string // pg_language.lanname
 	secdef bool   // SECURITY DEFINER; also means search_path must be pinned (and be nothing else in proconfig)
+	pinned bool   // a non-definer function whose proconfig must be exactly the pinned search_path
 	retset bool
 	args   string // pg_get_function_identity_arguments
 	result string // pg_get_function_result
@@ -81,9 +87,12 @@ type fnSpec struct {
 // parallel safety, kind, set-returning flag, result type and argument types.
 func protectedFunctions() map[string]fnSpec {
 	return map[string]fnSpec{
-		fnForbid:            {lang: langPlpgsql, args: "", result: "trigger"},
-		"head_advance_only": {lang: langPlpgsql, args: "", result: "trigger"},
-		"audit_lock_head":   {lang: "sql", secdef: true, retset: true, args: "p_chain text", result: "TABLE(head_seq bigint, head_hash bytea)"},
+		fnForbid:            {lang: langPlpgsql, args: "", result: resTrigger},
+		"head_advance_only": {lang: langPlpgsql, args: "", result: resTrigger},
+		// The holdout guards read other tables as the caller, so they pin search_path like the definer functions do.
+		"holdout_status_guard":  {lang: langPlpgsql, args: "", result: resTrigger, pinned: true},
+		"holdout_outcome_guard": {lang: langPlpgsql, args: "", result: resTrigger, pinned: true},
+		"audit_lock_head":       {lang: "sql", secdef: true, retset: true, args: "p_chain text", result: "TABLE(head_seq bigint, head_hash bytea)"},
 		"audit_append": {
 			lang: langPlpgsql, secdef: true, result: "void",
 			args: "p_chain text, p_seq bigint, p_format integer, p_at timestamp with time zone, p_record bytea, p_prev_hash bytea, p_hash bytea",
@@ -356,13 +365,13 @@ WHERE p.pronamespace = current_schema()::regnamespace AND p.proname = ANY($1)`, 
 		}
 		seen[name]++
 		spec := want[name]
-		got.lang, got.secdef, got.retset = lang, secdef, retset
+		got.lang, got.secdef, got.retset, got.pinned = lang, secdef, retset, spec.pinned // pinning is checked below
 		switch {
 		case src != bodies[name]:
 			return fmt.Errorf("%w: function %s has been replaced", ErrSchema, name)
 		case secdef != spec.secdef:
 			return fmt.Errorf("%w: function %s has the wrong security mode", ErrSchema, name)
-		case spec.secdef && !pinned, !spec.secdef && !noConfig:
+		case (spec.secdef || spec.pinned) && !pinned, !spec.secdef && !spec.pinned && !noConfig:
 			return fmt.Errorf("%w: function %s has a changed or missing pinned search_path", ErrSchema, name)
 		case got != spec, vol != "v", strict, leakproof, par != "u", kind != "f":
 			return fmt.Errorf("%w: function %s is not what the migrations created", ErrSchema, name)

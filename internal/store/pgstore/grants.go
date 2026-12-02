@@ -33,7 +33,7 @@ func runtimeTableGrants() []tableGrant {
 		{"work_items", []string{privSelect, privInsert, privUpdate}},
 		{"subject_sched", []string{privSelect, privInsert, privUpdate}},
 		// The holdout store: two mutable tables, the rest insert-only (the blobs without triggers, so the owner may
-		// purge a spilled secret). See migration 0006.
+		// purge a spilled secret; the status table has the guard trigger of migration 0017). See migration 0006.
 		{"holdout_suites", []string{privSelect, privInsert, privUpdate}},
 		{"holdout_revision_status", []string{privSelect, privInsert, privUpdate}},
 		{"holdout_blob_sets", []string{privSelect, privInsert}},

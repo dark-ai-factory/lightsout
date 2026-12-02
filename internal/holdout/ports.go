@@ -61,8 +61,10 @@ type ReadTx interface {
 type WriteTx interface {
 	ReadTx
 	// PutFiles stores a revision's file blobs. Blobs are written once: a second write for the same revision is
-	// [ErrConflict]. Text a backend cannot store (see [CheckStorableFiles]) is [ErrInvalid]. They commit or roll back
-	// with the state.
+	// [ErrConflict]. Anything [CheckStorableFiles] refuses (more than [MaxFiles] files, a file over [MaxFileBytes],
+	// more than [MaxBundleBytes] in all, a path over [MaxPathBytes], a kind that is not [KindTest], [KindFixture] or
+	// [KindAssertion], or text a backend cannot store) is [ErrInvalid], refused before any write so the transaction
+	// can still commit. The blobs commit or roll back with the state.
 	PutFiles(rev Revision, files []File) error
 }
 

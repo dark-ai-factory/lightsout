@@ -20,6 +20,11 @@ import (
 
 const asg9 = "asg-9"
 
+const (
+	blobTestPath  = "f_test.go"
+	blobBogusKind = "bogus"
+)
+
 // mutation changes a state in place.
 type mutation struct {
 	name string
@@ -131,6 +136,12 @@ func appendOnlyRecords(t *testing.T, b holdout.Backend, reopen func() holdout.Ba
 			a := &st.Runs["run-released"].Attempts[3]
 			a.Opened, a.Session, a.ReportBy = true, "s-r4", a.ExpiresAt
 			a.Released, a.ReleasedAt = holdout.ReleaseFenced, a.ExpiresAt.Add(-time.Minute)
+		}},
+		{"pass on a fenced attempt", func(st *holdout.State) { attempt(st, 0).Outcome = &holdout.Outcome{Passed: true} }},
+		{"pass naming a failed scenario", func(st *holdout.State) {
+			a := &st.Runs["run-released"].Attempts[3]
+			a.Opened, a.Session, a.ReportBy = true, "s-r4", a.ExpiresAt
+			a.Outcome = &holdout.Outcome{Passed: true, FailedScenarios: []string{sc1}}
 		}},
 		{"outcome symptom changed", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms[sc1] = holdout.SymptomTimeout }},
 		{"outcome symptom cleared", func(st *holdout.State) { attempt(st, 1).Outcome.Symptoms = nil }},
@@ -375,8 +386,9 @@ func unstorableState(t *testing.T, b holdout.Backend, reopen func() holdout.Back
 	blobRules(t, b, reopen)
 }
 
-// blobRules checks the blob rules of CheckStorableFiles: bad text in the path or kind is ErrInvalid, the same
-// transaction can still commit afterwards, and binary bytes round-trip exactly.
+// blobRules checks the blob rules of CheckStorableFiles: more than MaxFiles files, or bad text in the path or kind, is
+// ErrInvalid (the size, sum, path-length and kind bounds are covered through blobBoundRules), the same transaction can
+// still commit afterwards, and binary bytes round-trip exactly.
 func blobRules(t *testing.T, b holdout.Backend, reopen func() holdout.Backend) {
 	t.Helper()
 	commitFullWith(t, b, func(tx holdout.WriteTx) {
@@ -392,6 +404,27 @@ func blobRules(t *testing.T, b holdout.Backend, reopen func() holdout.Backend) {
 		}
 	})
 	storedEquals(t, reopen(), fullState())
+
+	// More than MaxFiles files is ErrInvalid on every backend, and nothing is stored for the revision.
+	many := make([]holdout.File, holdout.MaxFiles+1)
+	for i := range many {
+		many[i] = holdout.File{Path: blobTestPath, Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("x")}
+	}
+	if err := b.Update(t.Context(), suiteB, func(_ *holdout.State, tx holdout.WriteTx) error {
+		return tx.PutFiles(rev("4"), many)
+	}); !errors.Is(err, holdout.ErrInvalid) {
+		t.Errorf("PutFiles with MaxFiles+1 files: got %v, want ErrInvalid", err)
+	}
+	if err := reopen().View(t.Context(), suiteB, func(_ *holdout.State, tx holdout.ReadTx) error {
+		if files, ok := tx.Files(rev("4")); ok {
+			t.Errorf("a refused PutFiles left %d files", len(files))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	blobBoundRules(t, b, reopen)
 
 	// Binary bytes round-trip exactly.
 	bin := []holdout.File{
@@ -411,6 +444,42 @@ func blobRules(t *testing.T, b holdout.Backend, reopen func() holdout.Backend) {
 			if got[i].Path != bin[i].Path || got[i].Mode != bin[i].Mode || got[i].Kind != bin[i].Kind || !bytes.Equal(got[i].Bytes, bin[i].Bytes) {
 				t.Errorf("binary file %d changed", i)
 			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// blobBoundRules checks the remaining bounds of CheckStorableFiles.
+func blobBoundRules(t *testing.T, b holdout.Backend, reopen func() holdout.Backend) {
+	t.Helper()
+	// Each bound is ErrInvalid on every backend, stores nothing for the revision and leaves the transaction able to
+	// commit: a file past MaxFileBytes, a sum past MaxBundleBytes, a path past MaxPathBytes and an undefined kind.
+	chunk := make([]byte, holdout.MaxFileBytes)
+	sum := make([]holdout.File, holdout.MaxBundleBytes/holdout.MaxFileBytes+1)
+	for i := range sum {
+		sum[i] = holdout.File{Path: blobTestPath, Mode: 0o644, Kind: holdout.KindTest, Bytes: chunk}
+	}
+	bounds := map[string][]holdout.File{
+		"a file of MaxFileBytes+1":  {{Path: blobTestPath, Mode: 0o644, Kind: holdout.KindTest, Bytes: make([]byte, holdout.MaxFileBytes+1)}},
+		"a sum over MaxBundleBytes": sum,
+		"a path of MaxPathBytes+1":  {{Path: strings.Repeat("p", holdout.MaxPathBytes+1), Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("x")}},
+		"kind bogus":                {{Path: blobTestPath, Mode: 0o644, Kind: blobBogusKind, Bytes: []byte("x")}},
+	}
+	for name, files := range bounds {
+		if err := b.Update(t.Context(), suiteB, func(_ *holdout.State, tx holdout.WriteTx) error {
+			if perr := tx.PutFiles(rev("5"), files); !errors.Is(perr, holdout.ErrInvalid) {
+				t.Errorf("PutFiles with %s: got %v, want ErrInvalid", name, perr)
+			}
+			return nil // the refusal left the transaction able to commit
+		}); err != nil {
+			t.Errorf("commit after a refused PutFiles with %s: %v", name, err)
+		}
+	}
+	if err := reopen().View(t.Context(), suiteB, func(_ *holdout.State, tx holdout.ReadTx) error {
+		if files, ok := tx.Files(rev("5")); ok {
+			t.Errorf("a refused PutFiles left %d files", len(files))
 		}
 		return nil
 	}); err != nil {

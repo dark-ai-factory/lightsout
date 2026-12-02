@@ -21,9 +21,11 @@ import (
 
 // Bounds (design: Model).
 const (
-	MaxFiles        = 1024
-	MaxFileBytes    = 4 << 20
-	MaxBundleBytes  = 64 << 20
+	MaxFiles       = 1024
+	MaxFileBytes   = 4 << 20
+	MaxBundleBytes = 64 << 20
+	// MaxPathBytes equals pathglob's maxPathLen, so every path Bundle validation accepts fits (a test pins the two).
+	MaxPathBytes    = 4096
 	MaxScenarios    = 256
 	MaxPrivateCases = 256 // per scenario
 	// MaxSwitchConfigBytes bounds the canonical switch configuration JSON a run record carries (PIP-3).

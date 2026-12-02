@@ -49,13 +49,35 @@ func CheckStorable(suite SuiteID, st *State) error {
 	return c.err
 }
 
-// CheckStorableFiles reports whether files can be stored as blobs: path and kind must be text PostgreSQL can hold.
-// The bytes are not checked. A violation wraps [ErrInvalid] and names no value.
+// CheckStorableFiles reports whether files can be stored as blobs, before any backend statement runs, so every
+// backend agrees. There are at most [MaxFiles] of them; each is at most [MaxFileBytes] and all together at most
+// [MaxBundleBytes]; each path is at most [MaxPathBytes] and, like the kind, text PostgreSQL can hold; each kind is
+// [KindTest], [KindFixture] or [KindAssertion]. A violation wraps [ErrInvalid] and names no value.
 func CheckStorableFiles(files []File) error {
+	if len(files) > MaxFiles {
+		return invalidf("unstorable files: more than %d", MaxFiles)
+	}
 	c := storableCheck{}
+	total := 0
 	for i := range files {
-		c.text(files[i].Path)
-		c.text(string(files[i].Kind))
+		f := &files[i]
+		if len(f.Bytes) > MaxFileBytes {
+			return invalidf("unstorable files: a file is larger than %d bytes", MaxFileBytes)
+		}
+		total += len(f.Bytes)
+		if total > MaxBundleBytes {
+			return invalidf("unstorable files: larger than %d bytes in all", MaxBundleBytes)
+		}
+		if len(f.Path) > MaxPathBytes {
+			return invalidf("unstorable files: a path is longer than %d bytes", MaxPathBytes)
+		}
+		switch f.Kind {
+		case KindTest, KindFixture, KindAssertion:
+		default:
+			c.fail("file kind")
+		}
+		c.text(f.Path)
+		c.text(string(f.Kind))
 	}
 	return c.err
 }

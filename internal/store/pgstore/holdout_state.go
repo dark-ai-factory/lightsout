@@ -493,6 +493,9 @@ func (w *diffWriter) execRaw(ctx context.Context, sql string, args ...any) {
 	w.n++
 }
 
+// revision writes a new revision's rows, then a new review and attestation, and only then the status change of an
+// existing revision: the status trigger (migration 0017) lets a revision leave proposed only when its review row
+// already exists, so "review and activate" in one write needs the review first.
 func (w *diffWriter) revision(ctx context.Context, rev holdout.Revision, old, cur *holdout.RevisionRecord) {
 	if w.err != nil {
 		return
@@ -512,8 +515,6 @@ func (w *diffWriter) revision(ctx context.Context, rev holdout.Revision, old, cu
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 			string(rev), bundle, files, cur.Author.Principal, cur.Author.Session, cur.ProposedAt.UTC())
 		w.exec(ctx, `INSERT INTO holdout_revision_status (repo, issue, revision, status) VALUES ($1, $2, $3, $4)`, string(rev), string(cur.Status))
-	} else if old.Status != cur.Status {
-		w.exec(ctx, `UPDATE holdout_revision_status SET status = $4 WHERE repo = $1 AND issue = $2 AND revision = $3`, string(rev), string(cur.Status))
 	}
 	if rv := cur.Review; rv != nil && (old == nil || old.Review == nil) {
 		w.exec(ctx, `INSERT INTO holdout_reviews (repo, issue, revision, reviewer_principal, reviewer_session, verdict, intent_revision, mismatched, reason, at)
@@ -524,6 +525,9 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		w.exec(ctx, `INSERT INTO holdout_attestations (repo, issue, revision, seq, reviewer_principal, reviewer_session, disclosed, at)
 SELECT $1, $2, $3, COALESCE(MAX(seq), 0) + 1, $4::text, $5::text, $6::text[], $7::timestamptz FROM holdout_attestations WHERE repo = $1 AND issue = $2 AND revision = $3`,
 			string(rev), at.Reviewer.Principal, at.Reviewer.Session, nonNil(slices.Sorted(maps.Keys(at.Disclosed))), at.At.UTC())
+	}
+	if old != nil && old.Status != cur.Status {
+		w.exec(ctx, `UPDATE holdout_revision_status SET status = $4 WHERE repo = $1 AND issue = $2 AND revision = $3`, string(rev), string(cur.Status))
 	}
 }
 

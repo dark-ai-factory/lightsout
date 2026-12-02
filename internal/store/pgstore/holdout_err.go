@@ -21,6 +21,7 @@ import (
 //
 // Context errors and the holdout sentinels pass through. A unique violation is [holdout.ErrConflict] naming only the
 // constraint, which is a schema name. Deadlocks, serialization failures and lock timeouts are [store.ErrRetry].
+// A restrict violation, which the append-only and holdout guard triggers raise, is [holdout.ErrConflict] too.
 // Values PostgreSQL cannot hold or check constraints are [holdout.ErrInvalid]. Everything else is a generic database
 // error with its SQLSTATE.
 func holdoutErr(op string, err error) error {
@@ -48,6 +49,8 @@ func holdoutErr(op string, err error) error {
 	switch pe.Code {
 	case "23505":
 		return fmt.Errorf("%s: %w (constraint %s)", op, holdout.ErrConflict, pe.ConstraintName)
+	case "23001":
+		return fmt.Errorf("%s: %w (SQLSTATE %s)", op, holdout.ErrConflict, pe.Code)
 	case sqlDeadlock, sqlSerialization, sqlLockTimeout:
 		return fmt.Errorf("%s: %w (SQLSTATE %s)", op, store.ErrRetry, pe.Code)
 	case "22021", "22P05", "22P02", "22003", "22008", "23514":

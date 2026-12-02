@@ -20,6 +20,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
+	"github.com/elliott-davis/lightsout/internal/pathglob"
 )
 
 const (
@@ -1194,5 +1195,37 @@ func TestOpen_ReaderCarriesRunPins(t *testing.T) { // PIP-3, SEC-10
 	}
 	if _, ok := reflect.TypeFor[holdout.RunPins]().FieldByName("Assignment"); ok {
 		t.Error("RunPins has an Assignment field")
+	}
+}
+
+// TestPropose_PathBoundMatchesStorable pins pathglob's path limit to holdout.MaxPathBytes: a path one byte past it is
+// refused by Bundle validation, and one of exactly MaxPathBytes passes it, so every accepted path fits a blob row. // SEC-1, INT-6
+func TestPropose_PathBoundMatchesStorable(t *testing.T) {
+	e := newEnv(t)
+	seg := strings.Repeat("a", 99) + "/"
+	long := strings.Repeat(seg, holdout.MaxPathBytes/len(seg)) + strings.Repeat("a", holdout.MaxPathBytes%len(seg)+1) // MaxPathBytes+1 bytes
+	if len(long) != holdout.MaxPathBytes+1 {
+		t.Fatalf("test path is %d bytes", len(long))
+	}
+	// Pin pathglob itself, not only Propose: CheckStorableFiles also refuses the long path, so a raised pathglob limit
+	// would otherwise go unnoticed.
+	if err := pathglob.ValidatePath(long); !errors.Is(err, pathglob.ErrInvalidPath) {
+		t.Fatalf("pathglob.ValidatePath of MaxPathBytes+1: got %v, want ErrInvalidPath", err)
+	}
+	if err := pathglob.ValidatePath(long[:holdout.MaxPathBytes]); err != nil {
+		t.Fatalf("pathglob.ValidatePath of MaxPathBytes: %v", err)
+	}
+	b := bundle("", intentV1)
+	b.Files[0].Path = long
+	if _, err := e.store.Propose(e.ctx(), "qe", b); !errors.Is(err, holdout.ErrInvalid) {
+		t.Fatalf("a path of MaxPathBytes+1: got %v, want ErrInvalid", err)
+	}
+	b = bundle("", intentV1)
+	b.Files[0].Path = long[:holdout.MaxPathBytes]
+	if len(b.Files[0].Path) != holdout.MaxPathBytes {
+		t.Fatalf("test path is %d bytes", len(b.Files[0].Path))
+	}
+	if _, err := e.store.Propose(e.ctx(), "qe", b); err != nil {
+		t.Fatalf("a path of MaxPathBytes: %v", err)
 	}
 }

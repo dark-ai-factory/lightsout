@@ -50,6 +50,7 @@ func TestHoldoutErrNoPrivateBytes(t *testing.T) { // AGT-2, INT-6
 		want error
 	}{
 		{"23505", holdout.ErrConflict},
+		{"23001", holdout.ErrConflict}, // INT-6, NFR-4: a trigger refusal is ErrConflict
 		{"23514", holdout.ErrInvalid},
 		{"22021", holdout.ErrInvalid},
 		{"55P03", store.ErrRetry},

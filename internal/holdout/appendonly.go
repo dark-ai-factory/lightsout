@@ -24,7 +24,8 @@ import (
 // cannot skip the transitions above by being created already advanced. An attempt may go from unopened to opened (and then keeps its Session and ReportBy), from not
 // abandoned to abandoned, from no outcome to an outcome that is then fixed, and from not released to released (a
 // release is fixed once set, never comes with an outcome or an abandonment in the same write, and is born only
-// after the attempt).
+// after the attempt). An outcome that appears in a write is a pass only on the run's last attempt in the new state
+// (a fenced attempt may still report a failure) and only when it names no failed scenario.
 func CheckAppendOnly(before, after *State) error {
 	for id, old := range before.Revisions {
 		cur, ok := after.Revisions[id]
@@ -137,6 +138,10 @@ func checkRunAppendOnly(old, cur *RunState) error {
 			return appendOnlyf("attempt release changed or cleared")
 		case o.Released == "" && c.Released != "" && (c.Abandoned && !o.Abandoned || c.Outcome != nil && o.Outcome == nil):
 			return appendOnlyf("attempt released and settled in one write")
+		case o.Outcome == nil && c.Outcome != nil && c.Outcome.Passed && i != len(cur.Attempts)-1:
+			return appendOnlyf("pass on a fenced attempt")
+		case o.Outcome == nil && c.Outcome != nil && c.Outcome.Passed && len(c.Outcome.FailedScenarios) > 0:
+			return appendOnlyf("pass names a failed scenario")
 		case o.Outcome != nil && (c.Outcome == nil || o.Outcome.Passed != c.Outcome.Passed ||
 			!slices.Equal(o.Outcome.FailedScenarios, c.Outcome.FailedScenarios) ||
 			!maps.Equal(o.Outcome.Symptoms, c.Outcome.Symptoms)):

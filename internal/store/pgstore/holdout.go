@@ -135,6 +135,25 @@ func (t *holdoutReadTx) Files(rev holdout.Revision) ([]holdout.File, bool) {
 		t.fail("holdout files", err)
 		return nil, false
 	}
+	// The CHECK on file_count bounds this, but a count that got past it must fail closed, not allocate (SEC-1).
+	if count < 0 || count > holdout.MaxFiles {
+		t.fail("holdout files", errBlobSet)
+		return nil, false
+	}
+	// Bound the bytes, paths and kinds before fetching any row: a set the CHECKs would refuse (the owner dropped
+	// them) must not make the read allocate by its contents (SEC-1).
+	var n, maxBytes, sumBytes, maxPath int64
+	var kindsOK bool
+	if err = t.tx.QueryRow(t.ctx, `SELECT count(*), COALESCE(max(octet_length(bytes)), 0), COALESCE(sum(octet_length(bytes)), 0)::bigint,
+COALESCE(max(octet_length(path)), 0), COALESCE(bool_and(kind IN ('test', 'fixture', 'assertion')), true)
+FROM holdout_blob_files WHERE repo = $1 AND issue = $2 AND revision = $3`, repo, issue, string(rev)).Scan(&n, &maxBytes, &sumBytes, &maxPath, &kindsOK); err != nil {
+		t.fail("holdout files", err)
+		return nil, false
+	}
+	if n != int64(count) || maxBytes > holdout.MaxFileBytes || sumBytes > holdout.MaxBundleBytes || maxPath > holdout.MaxPathBytes || !kindsOK {
+		t.fail("holdout files", errBlobSet)
+		return nil, false
+	}
 	rows, err := t.tx.Query(t.ctx, `SELECT path, mode, kind, bytes FROM holdout_blob_files
 WHERE repo = $1 AND issue = $2 AND revision = $3 ORDER BY ord`, repo, issue, string(rev))
 	if err != nil {
@@ -143,7 +162,12 @@ WHERE repo = $1 AND issue = $2 AND revision = $3 ORDER BY ord`, repo, issue, str
 	}
 	defer rows.Close()
 	files := make([]holdout.File, 0, count)
+	var total int64
 	for rows.Next() {
+		if len(files) == count {
+			t.fail("holdout files", errBlobSet)
+			return nil, false
+		}
 		var f holdout.File
 		var mode int64
 		var kind string
@@ -152,6 +176,19 @@ WHERE repo = $1 AND issue = $2 AND revision = $3 ORDER BY ord`, repo, issue, str
 			return nil, false
 		}
 		if mode < 0 || mode > 1<<32-1 {
+			t.fail("holdout files", errBlobSet)
+			return nil, false
+		}
+		// Update runs at READ COMMITTED, so a set can grow between the two queries. The loop refuses such a set; the
+		// one row that crosses a bound has already been fetched when it is refused.
+		total += int64(len(f.Bytes))
+		if len(f.Bytes) > holdout.MaxFileBytes || total > holdout.MaxBundleBytes || len(f.Path) > holdout.MaxPathBytes {
+			t.fail("holdout files", errBlobSet)
+			return nil, false
+		}
+		switch holdout.FileKind(kind) {
+		case holdout.KindTest, holdout.KindFixture, holdout.KindAssertion:
+		default:
 			t.fail("holdout files", errBlobSet)
 			return nil, false
 		}
@@ -217,8 +254,9 @@ func (r holdoutRows) GetForShare(ctx context.Context, kind store.Kind, id string
 	return row, nil
 }
 
-// PutFiles implements [holdout.WriteTx]. Unstorable text is refused before any statement runs, and an existing set
-// is a conflict found by a read, so neither aborts the transaction and the function may go on to commit.
+// PutFiles implements [holdout.WriteTx]. Unstorable text and any size, count, path or kind past the bounds are
+// refused before any statement runs, and an existing set is a conflict found by a read, so neither aborts the
+// transaction and the function may go on to commit.
 func (t *holdoutWriteTx) PutFiles(rev holdout.Revision, files []holdout.File) error {
 	if err := holdout.CheckStorableFiles(files); err != nil {
 		return err

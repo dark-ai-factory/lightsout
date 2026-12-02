@@ -805,7 +805,16 @@ func holdoutTamperQueries() []string {
 	for _, t := range slices.Sorted(maps.Keys(holdoutInsertOnly)) {
 		qs = append(qs, `ALTER TABLE `+t+` DISABLE TRIGGER USER`, `DROP TRIGGER `+t+`_append_only_row ON `+t)
 	}
-	return qs
+	return append(qs,
+		`ALTER TABLE holdout_revision_status DISABLE TRIGGER holdout_revision_status_guard`,
+		`DROP TRIGGER holdout_outcomes_guard ON holdout_outcomes`,
+		`CREATE OR REPLACE FUNCTION holdout_status_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$`,
+		`ALTER FUNCTION holdout_outcome_guard() RESET search_path`,
+		`ALTER TABLE holdout_blob_sets DROP CONSTRAINT holdout_blob_sets_file_count_max`,
+		`ALTER TABLE holdout_blob_files DROP CONSTRAINT holdout_blob_files_bytes_max`,
+		`ALTER TABLE holdout_blob_files DROP CONSTRAINT holdout_blob_files_path_max`,
+		`ALTER TABLE holdout_blob_files DROP CONSTRAINT holdout_blob_files_kind_valid`,
+	)
 }
 
 func TestHoldoutRuntimeRoleCannotRewrite_PG(t *testing.T) { // INT-6, NFR-4 negative
@@ -819,6 +828,7 @@ func TestHoldoutRuntimeRoleCannotRewrite_PG(t *testing.T) { // INT-6, NFR-4 nega
 		`DELETE FROM holdout_suites`, `TRUNCATE holdout_suites CASCADE`, `DELETE FROM holdout_revision_status`,
 		`UPDATE holdout_suites SET repo = 'other'`,
 		`UPDATE holdout_revision_status SET status = 'bogus'`, // the CHECK holds even for the one table that may change
+		`UPDATE holdout_revision_status SET status = 'stale'`, // frozen-after-failure -> stale is not a legal move (INT-9)
 		`ALTER TABLE holdout_blob_files DISABLE TRIGGER USER`,
 	)
 	for _, q := range qs {
@@ -826,9 +836,9 @@ func TestHoldoutRuntimeRoleCannotRewrite_PG(t *testing.T) { // INT-6, NFR-4 nega
 			t.Errorf("runtime role could run: %s", q)
 		}
 	}
-	// What the role may do: move a status, and a suite's head.
+	// What the role may do: make a legal status move, and move a suite's head.
 	for _, q := range []string{
-		`UPDATE holdout_revision_status SET status = 'stale'`, `UPDATE holdout_suites SET head = ''`,
+		`UPDATE holdout_revision_status SET status = 'superseded'`, `UPDATE holdout_suites SET head = ''`,
 	} {
 		if _, err := rc.Exec(t.Context(), q); err != nil {
 			t.Errorf("%s: %v", q, err)

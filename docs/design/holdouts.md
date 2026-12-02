@@ -474,3 +474,39 @@ NFR-5). SEC-6 stays partial: the merge window (WI-18u) and the session-fence wir
    release of an unopened attempt), and it would burn the attempt, so the run would need a new grant after every halt
    that happened to land on a dispatch.
 6. **Caller rule.** `Open` must not be called while the caller holds the halt row's update lock in another transaction.
+
+## Revisions for WI-21c (2026-12-01)
+WI-21c makes PostgreSQL refuse the holdout states a compromised runtime credential could otherwise write, and bounds the blob-set file
+count (INT-6, INT-9, SEC-1, SEC-11). It replaces the WI-21a residual "Status, head and last_reject are mutable for the runtime
+role" for the status column. Head and last_reject stay mutable (see item 5).
+
+1. **Migration 0017 adds two guards.** `holdout_status_guard` runs on `holdout_revision_status`: a row is born `proposed`, its
+   key never changes, and the status moves only along proposed -> active (needs an `approve` review row) or rejected (needs a
+   `reject` one; a missing review refuses), active -> stale, frozen-after-failure or superseded, and stale or
+   frozen-after-failure -> superseded. `holdout_outcome_guard` runs on `holdout_outcomes`: no outcome for a released attempt, no
+   pass that names a failed scenario, and no pass on an attempt that has a later one. Both triggers are `ENABLE ALWAYS`, the
+   functions are `SECURITY INVOKER` with a pinned `search_path`, and `Open` refuses a schema where either trigger or function is
+   missing, disabled or different. A refusal raises `restrict_violation` (SQLSTATE 23001) with a static message, which
+   `holdoutErr` maps to `ErrConflict`.
+2. **Write order.** The store inserts a new review before it updates the status of an existing revision, because the status
+   trigger reads the review row. "Review and activate" still commits in one write.
+3. **`CheckAppendOnly` mirrors the outcome guard.** An outcome that appears in a write is a pass only on the run's last attempt
+   in the new state and only with no failed scenario. A fenced attempt may still report a failure. `RecordOutcome` already refused
+   both; the rules now hold for any backend, and the shared conformance suite checks them for memory and PostgreSQL.
+4. **Blob-set bounds.** `holdout_blob_sets.file_count` has a `CHECK` of at most 1024, which equals `holdout.MaxFiles`.
+   `holdout_blob_files.bytes` has a `CHECK` of at most 4194304 bytes, which equals `holdout.MaxFileBytes`, `path` has a `CHECK` of
+   at most 4096 bytes, which equals `holdout.MaxPathBytes` (and pathglob's path limit, pinned by a test), and `kind` has a `CHECK`
+   that it is `test`, `fixture` or `assertion`. All are validated, so a store that already holds a violating set must have it
+   deleted before the upgrade. The read fails closed whatever the database holds: `Files` refuses a count outside 0..MaxFiles
+   before it allocates. Its aggregate query then refuses a set by its row count, file sizes, sum, path lengths and kinds before
+   it fetches any row contents. The scan loop applies the same bounds and refuses a row inserted between the queries (Update
+   runs at READ COMMITTED) after fetching it. `CheckStorableFiles` refuses count, size, sum, path and kind with `ErrInvalid`
+   before any statement, so every backend agrees.
+5. **New v1 residual: consistency, not authorship.** The database checks that a state is reachable, not who wrote it. A
+   compromised runtime credential can still forge a fully consistent history: an approving review under any principal followed
+   by activation, a new attempt with a redemption and a pass, a head and last_reject of its choice, and audit entries through
+   `audit_append`. Detection is the audit chain's external checkpoints. Prevention needs a definer-only write path or signed
+   decisions, which is not v1. There are no release, abandonment, review or symptom guards. A forged release or abandonment can settle
+   a pending opened attempt and so suppress the failure it would have reported, because a later attempt's pass then makes the run
+   final. A forged review can activate a revision. Both fall within this same compromised-credential residual. `CheckStorable`
+   still refuses an unstorable state on the next Update.
