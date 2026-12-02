@@ -1295,3 +1295,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 **Product implication.**
 - **Known flakes come from the tracker, not from the dispatcher's memory (AGT-5, NFR-5).** The factory builds its known-flake list from open issues it filed as flaky, each with its test and package. A gate failure that matches one gets the pinned-revision rerun rule automatically, and any other failure still stops the item.
 - **A flake that costs a run moves up the queue.** When a known flake fails a gate, the factory raises its fix item's priority instead of leaving it to dependency order.
+
+## 104. A brief that made a security assertion optional caused a regression the next round had to undo
+
+**What happened.** WI-35d (c2c7477) deflakes the anomaly-log test and tests notice mentions and the owner filter (COST-1, COST-5, SEC-1; #119). It closed after four rounds with no follow-ups and three low nits on #119.
+- **The brief made a control's assertion optional.** Round 1 replaced the flaky whole-log "no 35" check with an exact anomaly-line check. The brief said the old denylist "could be kept or dropped". The implementor dropped it, so the test no longer caught the anomalous job's values leaking through any other log line. Round 2 found the regression and restored the denylist, and round 3 found it still incomplete (it missed the completion time and duration renderings).
+- **Three reviewers reported the same gap at different severities in two rounds.** Codex rated the leak-check gap medium, and the go and security reviewers rated it low. Each split was settled by the orchestrator without an outside opinion, because the action (fix) was the same at either severity.
+- **The round cap arrived on a test-only fix.** Round 3 was the cap, and the remaining fix touched only the test. The orchestrator ran a fourth, narrow review round instead of stopping, which found one more low nit (the leak list is partly literal).
+
+**Product implication.**
+- **A brief never makes a SEC-1 negative assertion optional (SEC-11, AGT-5).** When a fix rewrites a test that guards a security control, the brief lists the denials the test must still make. Replacing a broad check with a narrow one keeps the broad one unless the brief names what replaces it.
+- **Leak tests derive their denylist from the fixture (SEC-1).** A leak check built from the fixture's own values in every rendering the logger might use doesn't go stale when the fixture changes.
+- **A severity split that doesn't change the action is recorded, not escalated (AGT-5).** The round record keeps both ratings and the reason the action is the same, and asks for an outside opinion only when the action would differ.
