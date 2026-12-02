@@ -75,7 +75,7 @@ func (i intents) Current(context.Context, holdout.SuiteID) (holdout.IntentState,
 }
 
 // newHoldoutStore is the real holdout store over the store's own backend: the in-memory one for the memstore and the
-// durable one, with RequireDurable, for PostgreSQL. Its audit log is the store's denial chain.
+// durable one, without AllowNonDurable, for PostgreSQL. Its audit log is the store's denial chain.
 func newHoldoutStore(t *testing.T, st store.Store, now func() time.Time, v holdout.Verifier, in holdout.IntentSource) *holdout.Store {
 	t.Helper()
 	log, err := audit.New(st.Denials(), now)
@@ -83,13 +83,14 @@ func newHoldoutStore(t *testing.T, st store.Store, now func() time.Time, v holdo
 		t.Fatal(err)
 	}
 	cfg := holdout.Config{
-		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
-		Limits:    holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-		Halt:      running{}, Backend: memholdout.New(), Verifier: v, Intents: in, Audit: log, Clock: now,
+		AllowNonDurable: true,
+		LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
+		Halt:            running{}, Backend: memholdout.New(), Verifier: v, Intents: in, Audit: log, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	}
 	if pg, ok := st.(*pgstore.Store); ok {
-		cfg.Backend, cfg.RequireDurable = pg.Holdouts(), true
+		cfg.Backend, cfg.AllowNonDurable = pg.Holdouts(), false
 	}
 	hs, err := holdout.New(cfg)
 	if err != nil {

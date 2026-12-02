@@ -257,7 +257,8 @@ func TestNew_WholeMicroseconds(t *testing.T) { // NFR-4
 	t.Parallel()
 	cfg := func(ttl, maxRun time.Duration) holdout.Config {
 		return holdout.Config{
-			LayerCaps: holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+			AllowNonDurable: true,
+			LayerCaps:       holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
 			Clock: time.Now, GrantTTL: ttl, MaxRunDuration: maxRun,
 		}
 	}
@@ -272,21 +273,21 @@ func TestNew_WholeMicroseconds(t *testing.T) { // NFR-4
 	}
 }
 
-func TestNew_RequireDurable(t *testing.T) { // INT-6, NFR-4
+func TestNew_RefusesNonDurableByDefault(t *testing.T) { // INT-6, NFR-4
 	t.Parallel()
-	cfg := func(b holdout.Backend, require bool) holdout.Config {
+	cfg := func(b holdout.Backend, allow bool) holdout.Config {
 		return holdout.Config{
 			LayerCaps: holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
-			Clock: time.Now, MaxRunDuration: time.Minute, RequireDurable: require,
+			Clock: time.Now, MaxRunDuration: time.Minute, AllowNonDurable: allow,
 		}
 	}
-	if _, err := holdout.New(cfg(memholdout.New(), true)); !errors.Is(err, holdout.ErrNotDurable) {
-		t.Errorf("memory backend with RequireDurable: %v, want ErrNotDurable", err)
+	if _, err := holdout.New(cfg(memholdout.New(), false)); !errors.Is(err, holdout.ErrNotDurable) {
+		t.Errorf("memory backend with the default config: %v, want ErrNotDurable", err)
 	}
-	if _, err := holdout.New(cfg(durableWrap{memholdout.New()}, true)); err != nil {
-		t.Errorf("durable backend with RequireDurable: %v", err)
+	if _, err := holdout.New(cfg(memholdout.New(), true)); err != nil {
+		t.Errorf("memory backend with AllowNonDurable: %v", err)
 	}
-	if _, err := holdout.New(cfg(memholdout.New(), false)); err != nil {
-		t.Errorf("memory backend without RequireDurable: %v", err)
+	if _, err := holdout.New(cfg(durableWrap{memholdout.New()}, false)); err != nil {
+		t.Errorf("durable backend with the default config: %v", err)
 	}
 }

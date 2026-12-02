@@ -15,7 +15,8 @@ import (
 func TestNew_RequiresHalt(t *testing.T) { // SEC-6
 	t.Parallel()
 	cfg := holdout.Config{
-		LayerCaps: holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+		AllowNonDurable: true,
+		LayerCaps:       holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
 		Clock: time.Now, MaxRunDuration: time.Minute,
 	}
 	if _, err := holdout.New(cfg); err == nil {

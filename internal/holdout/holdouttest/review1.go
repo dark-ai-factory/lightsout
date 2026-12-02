@@ -6,13 +6,18 @@ package holdouttest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/go-cmp/cmp"
+
+	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 )
 
@@ -219,7 +224,8 @@ func (s scenarios) maxRunDurationRequired(t *testing.T) { // PIP-15
 	t.Parallel()
 	e := newEnv(t, s.nb)
 	_, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		AllowNonDurable: true,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now },
 	})
 	if err == nil {
@@ -670,16 +676,69 @@ func (failingRunIndex) SuiteOfRun(context.Context, string) (holdout.SuiteID, boo
 	return holdout.SuiteID{}, false, errors.New("database down")
 }
 
-func (s scenarios) backendErrorsAreNotDenials(t *testing.T) { // SEC-11
+func (s scenarios) backendErrorsAreNotDenials(t *testing.T) { // SEC-11, NFR-4
 	t.Parallel()
 	e := newEnv(t, s.nb)
 	st := e.storeOn(e.wrap(failingRunIndex{e.backend}))
-	if _, err := st.Open(e.ctx(), credRunnerA, run1, 1); err == nil || errors.Is(err, holdout.ErrDenied) {
-		t.Errorf("open: %v", err)
+	pins := jobPinsOf(runRecord(e.active(), run1, asg1))
+	calls := []struct {
+		name, target, session string
+		call                  func() error
+	}{
+		{callOpen, targetOpen, sessionR1, func() error { _, err := st.Open(e.ctx(), credRunnerA, run1, 1); return err }},
+		{callOpenPinned, targetOpen, sessionR1, func() error { _, err := st.OpenPinned(e.ctx(), credRunnerA, run1, 1, pins); return err }},
+		{"RecordOutcome", "holdout.record-outcome", sessionR1, func() error {
+			return st.RecordOutcome(e.ctx(), credRunnerA, run1, 1, holdout.Outcome{})
+		}},
+		{"ReleaseAttempt", "holdout.release-attempt", sessionR1, func() error {
+			return st.ReleaseAttempt(e.ctx(), credRunnerA, run1, 1, holdout.ReleaseFenced)
+		}},
+		{"RunResult", targetRunResultFull, sessionSched, func() error { _, err := st.RunResult(e.ctx(), credScheduler, run1); return err }},
+		{"SettleRun", "holdout.settle-run", sessionSched, func() error { _, err := st.SettleRun(e.ctx(), credScheduler, run1); return err }},
 	}
-	if err := st.RecordOutcome(e.ctx(), credRunnerA, run1, 1, holdout.Outcome{}); err == nil || errors.Is(err, holdout.ErrDenied) {
-		t.Errorf("record: %v", err)
+	seen := map[string]int{}
+	for _, c := range calls {
+		seen[c.target]++
+		if err := c.call(); err == nil || errors.Is(err, holdout.ErrDenied) {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		// A failed lookup is audited as a denial with the install-level subject, which reveals nothing about the run.
+		// Open and OpenPinned share one target, so the count after each call is cumulative.
+		reasons := reasonsOf(e.entries(), c.target, outcomeDenied)
+		if want := slices.Repeat([]string{reasonError}, seen[c.target]); !slices.Equal(reasons, want) {
+			t.Errorf("%s denied reasons = %v, want %v", c.name, reasons, want)
+		}
+		denied := deniedFor(e.entries(), c.target)
+		for i := range denied {
+			if denied[i].Subject != (audit.Subject{Kind: audit.SubjectInstall, ID: "holdout"}) {
+				t.Errorf("%s subject = %+v, want the install subject", c.name, denied[i].Subject)
+			}
+			// The entry carries the caller's session (quoted by the store) and nothing else: no run id (an existence oracle) and no
+			// backend error text (SEC-1).
+			wantAttrs := map[string]string{"session": strconv.Quote(c.session)}
+			if diff := cmp.Diff(wantAttrs, denied[i].Attrs); diff != "" {
+				t.Errorf("%s attrs (-want +got):\n%s", c.name, diff)
+			}
+			dump := fmt.Sprintf("%+v", denied[i])
+			for _, leak := range []string{run1, "database down"} {
+				if strings.Contains(dump, leak) {
+					t.Errorf("%s entry contains %q: %s", c.name, leak, dump)
+				}
+			}
+		}
 	}
+	t.Run("cancelled caller", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, s.nb)
+		cctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := e.store.Open(cctx, credRunnerA, run1, 1); !errors.Is(err, context.Canceled) || errors.Is(err, holdout.ErrDenied) {
+			t.Fatalf("Open err = %v, want context.Canceled and not ErrDenied", err)
+		}
+		if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); len(got) != 1 {
+			t.Errorf("denied holdout.open entries = %v, want one", got)
+		}
+	})
 }
 
 func (s scenarios) runnerLookupHasNoExistenceOracle(t *testing.T) { // SEC-11, INT-6

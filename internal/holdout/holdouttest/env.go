@@ -157,7 +157,7 @@ var workloads = map[holdout.Credential]holdout.Workload{
 	credRevSamePrincipal: {Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: principalQE, Session: sessionRev},
 	credRevSameSession:   {Role: holdout.RoleScenarioReviewer, Repo: repo, Assignment: suite.Assignment(), Principal: principalReviewer, Session: sessionQE},
 	"rev-other":          {Role: holdout.RoleScenarioReviewer, Repo: otherRepo, Principal: principalReviewer, Session: "s-rev-o"},
-	credScheduler:        {Role: holdout.RoleAcceptanceScheduler, Repo: repo, Principal: "sched", Session: "s-sch"},
+	credScheduler:        {Role: holdout.RoleAcceptanceScheduler, Repo: repo, Principal: "sched", Session: sessionSched},
 	credRunnerA:          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: sessionR1, Assignment: asg1},
 	credRunnerB:          {Role: holdout.RoleAcceptanceRunner, Repo: repo, Principal: principalRunner, Session: "s-r2", Assignment: asg2},
 	"sched-other":        {Role: holdout.RoleAcceptanceScheduler, Repo: otherRepo, Principal: "sched", Session: "s-sch-o"},
@@ -225,7 +225,7 @@ func (e *env) storeWith(b holdout.Backend, tweak func(*holdout.Config)) *holdout
 	cfg := holdout.Config{
 		LayerCaps: LayerCaps(), Limits: e.limits, Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
-		RequireDurable: isDurable(b),
+		AllowNonDurable: !isDurable(b),
 	}
 	if tweak != nil {
 		tweak(&cfg)

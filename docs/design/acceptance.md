@@ -758,6 +758,6 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
   says the charged count. The halt credit can over-credit an attempt that died of its own fault before a later halt
   began; the over-credit is bounded by `MaxFencedAttempts`.
 - Owned elsewhere: **WI-24a** INT-7 (the requalification that clears `not-attested`); **WI-24b** the serve wiring
-  (`RequireDurable`, `MergeObservers`, the loop's `Acceptance` and `Task`); **WI-20b** the `Pager`; **WI-31** and **WI-20n** the repair pull requests,
+  (production must not set `AllowNonDurable`, `MergeObservers`, the loop's `Acceptance` and `Task`); **WI-20b** the `Pager`; **WI-31** and **WI-20n** the repair pull requests,
   which are attributed to the feature and are not INT-15 replans; **WI-22a** the fix skip; **WI-26** `ManifestID` (done: union.md); and the
   PIP-1 Checks display.

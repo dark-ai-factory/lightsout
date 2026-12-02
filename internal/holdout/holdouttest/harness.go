@@ -125,7 +125,7 @@ func Run(t *testing.T, newBackend NewBackend) {
 	t.Run("Propose_ShortNameRuleIsAnchored", s.proposeShortNameRuleIsAnchored)
 	t.Run("QEAndReviewerNeedThisSuitesAssignment", s.qeAndReviewerNeedThisSuitesAssignment)
 	t.Run("Reader_BindingsAreCopies", s.readerBindingsAreCopies)
-	t.Run("RecordOutcome_DurableBackendWithoutRowsTxFailsClosedWithoutFlag", s.recordOutcomeDurableBackendWithoutRowsTxFailsClosedWithoutFlag)
+	t.Run("RecordOutcome_DurableBackendWithoutRowsTxFailsClosedEvenWithAllowNonDurable", s.recordOutcomeDurableBackendWithoutRowsTxFailsClosedEvenWithAllowNonDurable)
 	t.Run("RecordOutcome_DurableWithoutRowsTxFailsClosed", s.recordOutcomeDurableWithoutRowsTxFailsClosed)
 	t.Run("RecordOutcome_HaltReadFailsClosed", s.recordOutcomeHaltReadFailsClosed)
 	t.Run("RecordOutcome_HaltReadInWriteTx", s.recordOutcomeHaltReadInWriteTx)
@@ -187,5 +187,6 @@ func Run(t *testing.T, newBackend NewBackend) {
 	t.Run("StatusRefusesAnInvalidSuite", s.statusRefusesAnInvalidSuite)
 	t.Run("StatusSuiteIssueRange", s.statusSuiteIssueRange)
 	t.Run("UpdateFailureIsAudited", s.updateFailureIsAudited)
+	t.Run("ViewFailureIsAudited", s.viewFailureIsAudited)
 	t.Run("WedgedAttemptUnblocksAfterReportDeadline", s.wedgedAttemptUnblocksAfterReportDeadline)
 }

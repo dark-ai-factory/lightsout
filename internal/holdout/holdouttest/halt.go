@@ -265,7 +265,7 @@ func (s scenarios) recordOutcomeDurableWithoutRowsTxFailsClosed(t *testing.T) { 
 	shared0, now0 := e.halt.counts() // the setup Open's reads
 	strict, err := holdout.New(holdout.Config{
 		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
-		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: true,
+		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -282,7 +282,7 @@ func (s scenarios) recordOutcomeDurableWithoutRowsTxFailsClosed(t *testing.T) { 
 	}
 }
 
-func (s scenarios) recordOutcomeDurableBackendWithoutRowsTxFailsClosedWithoutFlag(t *testing.T) { // SEC-6
+func (s scenarios) recordOutcomeDurableBackendWithoutRowsTxFailsClosedEvenWithAllowNonDurable(t *testing.T) { // SEC-6
 	t.Parallel()
 	e := newEnv(t, s.nb)
 	inner := plainBackend{Backend: e.backend}
@@ -295,7 +295,8 @@ func (s scenarios) recordOutcomeDurableBackendWithoutRowsTxFailsClosedWithoutFla
 	b := durableWrap{inner}
 	shared0, now0 := e.halt.counts() // the setup Open's reads
 	lax, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		AllowNonDurable: true,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

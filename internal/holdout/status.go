@@ -79,6 +79,7 @@ func (s *Store) Status(ctx context.Context, cred Credential, suite SuiteID) (Sui
 		return nil
 	})
 	if err != nil {
+		s.refused(ctx, w, op, suite, err)
 		return SuiteStatus{}, wrapOp(op, err)
 	}
 	return out, nil

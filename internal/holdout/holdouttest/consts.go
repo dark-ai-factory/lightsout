@@ -34,6 +34,7 @@ const (
 	sessionRev        = "s-rev"
 	sessionR1         = "s-r1"
 	sessionQE         = "s-qe"
+	sessionSched      = "s-sch"
 )
 
 // Runs, assignments and scenario bindings.
@@ -74,6 +75,8 @@ const (
 	reasonAssignment  = "assignment"
 	reasonLate        = "late"
 	reasonHaltUnknown = "halt-unknown"
+	reasonError       = "error"
+	reasonAudit       = "audit"
 )
 
 // Scenario text.
@@ -87,6 +90,7 @@ const (
 	callOpenPinned       = "OpenPinned"
 	callOpen             = "Open"
 	okFile               = "ok.go"
+	publicFile           = "a.go"
 	shortNameLong        = "tests/LONGNA~2.go"
 	shortNameGit         = "GIT~1/config"
 	shortNameTest        = "v~2_test.go"

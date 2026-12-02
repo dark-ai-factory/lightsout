@@ -15,12 +15,14 @@ import (
 )
 
 const (
-	targetPropose    = "holdout.propose"
-	targetReview     = "holdout.review"
-	targetIssueGrant = "holdout.issue-grant"
-	targetOpen       = "holdout.open"
-	targetRead       = "holdout.read"
-	targetAbandoned  = "holdout.abandoned"
+	targetPropose       = "holdout.propose"
+	targetReview        = "holdout.review"
+	targetIssueGrant    = "holdout.issue-grant"
+	targetOpen          = "holdout.open"
+	targetRead          = "holdout.read"
+	targetAbandoned     = "holdout.abandoned"
+	targetLeakCheck     = "holdout.leak-check"
+	targetRunResultFull = "holdout.run-result"
 
 	outcomeOK      = "ok"
 	outcomeRefused = "refused"

@@ -265,7 +265,7 @@ func (s scenarios) openHaltReadInWriteTx(t *testing.T) { // SEC-6, NFR-5
 
 func (s scenarios) openDurableWithoutRowsTxFailsClosed(t *testing.T) { // SEC-6
 	t.Parallel()
-	for name, requireDurable := range map[string]bool{"with RequireDurable": true, "without RequireDurable": false} {
+	for name, requireDurable := range map[string]bool{"durable required": true, "non-durable allowed": false} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t, s.nb)
@@ -276,7 +276,7 @@ func (s scenarios) openDurableWithoutRowsTxFailsClosed(t *testing.T) { // SEC-6
 			shared0, now0 := e.halt.counts()
 			st, err := holdout.New(holdout.Config{
 				LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: e.halt, Backend: durableWrap{inner}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
-				Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: requireDurable,
+				Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, AllowNonDurable: !requireDurable,
 			})
 			if err != nil {
 				t.Fatal(err)

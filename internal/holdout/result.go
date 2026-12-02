@@ -179,7 +179,8 @@ func (s *Store) SettleRun(ctx context.Context, cred Credential, runID string) (R
 
 // schedulerRun authorizes the acceptance scheduler and resolves the run's suite, before any suite is read. An
 // unknown run is [ErrNotFound] and is not audited, because every new run start asks for it first. Another repo's
-// run is also [ErrNotFound], audited as a denial with the install-level subject.
+// run is also [ErrNotFound], audited as a denial with the install-level subject. A backend failure is returned as a
+// wrapped error (not ErrDenied) and audited on the denial chain with the install-level subject.
 func (s *Store) schedulerRun(ctx context.Context, cred Credential, op, runID string) (Workload, SuiteID, error) {
 	w, err := s.authorize(ctx, cred, op, nil, RoleAcceptanceScheduler)
 	if err != nil {
@@ -187,6 +188,7 @@ func (s *Store) schedulerRun(ctx context.Context, cred Credential, op, runID str
 	}
 	suite, found, err := s.cfg.Backend.SuiteOfRun(ctx, runID)
 	if err != nil {
+		s.deny(ctx, &w, op, nil, refusalCode(err))
 		return Workload{}, SuiteID{}, wrapOp(op, err)
 	}
 	if !found {

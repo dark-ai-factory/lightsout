@@ -134,7 +134,7 @@ type Backend interface {
 }
 
 // DurableBackend marks a [Backend] that keeps suites, reviews, redemptions, outcomes and blobs across restarts.
-// [Config.RequireDurable] refuses any other. A DurableBackend's [WriteTx] implements [RowsTx], and a Rows read
+// [New] refuses any other unless [Config.AllowNonDurable] is set. A DurableBackend's [WriteTx] implements [RowsTx], and a Rows read
 // failure is a read failure like any other (sticky, fail closed).
 type DurableBackend interface {
 	Backend

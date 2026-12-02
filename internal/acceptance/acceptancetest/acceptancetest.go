@@ -83,9 +83,10 @@ func New(tb testing.TB, repo forge.RepoID, issue int, b holdout.Bundle) *Holdout
 		tb.Fatal(err)
 	}
 	h.Store, err = holdout.New(holdout.Config{
-		LayerCaps: caps,
-		Limits:    holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-		Halt:      running{}, Backend: memholdout.New(), Verifier: verifier{h}, Intents: intents{h.scenIDs}, Audit: log, Clock: h.Now,
+		AllowNonDurable: true,
+		LayerCaps:       caps,
+		Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
+		Halt:            running{}, Backend: memholdout.New(), Verifier: verifier{h}, Intents: intents{h.scenIDs}, Audit: log, Clock: h.Now,
 		GrantTTL: time.Hour, MaxRunDuration: MaxRunDuration,
 	})
 	if err != nil {

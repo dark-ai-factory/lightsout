@@ -38,7 +38,7 @@ var (
 	ErrIntentPending = errors.New("holdout: an unapproved intent edit is pending")
 	// ErrIntentUnavailable means the intent source failed; the store fails closed.
 	ErrIntentUnavailable = errors.New("holdout: intent source unavailable")
-	// ErrNotDurable means [Config.RequireDurable] is set and the backend does not store state durably.
+	// ErrNotDurable means [Config.AllowNonDurable] is not set and the backend does not store state durably.
 	ErrNotDurable = errors.New("holdout: backend is not durable")
 	// ErrHalted means the installation is halted, or its halt state could not be read, so [Store.RecordOutcome]
 	// recorded nothing, by this call or an earlier one, or [Store.Open] and [Store.OpenPinned] opened nothing, because

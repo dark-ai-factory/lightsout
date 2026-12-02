@@ -48,6 +48,7 @@ func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Re
 		return nil
 	})
 	if err != nil {
+		s.refused(ctx, w, op, suite, err)
 		return RevisionView{}, wrapOp(op, err)
 	}
 	if refusal != nil {

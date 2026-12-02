@@ -3,8 +3,8 @@
 
 // Package memholdout is the in-memory [holdout.Backend] for tests and development only.
 //
-// It loses everything on restart and is not a [holdout.DurableBackend], so a production configuration (which sets
-// [holdout.Config.RequireDurable]) cannot use it; the PostgreSQL backend in pgstore keeps suites, reviews, grant
+// It loses everything on restart and is not a [holdout.DurableBackend], so a production configuration (which never sets
+// [holdout.Config.AllowNonDurable]) cannot use it; the PostgreSQL backend in pgstore keeps suites, reviews, grant
 // redemptions, outcomes and audit across restarts. All calls are serialized by one mutex, so the global run and
 // assignment indexes are always consistent with the state a function sees. An update works on a copy of the suite's
 // state, so one that returns an error stores nothing, and it runs the same append-only and storable checks as the

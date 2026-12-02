@@ -33,7 +33,7 @@ always-deny, so the suite has both.
 Real: the store (in-memory and PostgreSQL), both audit chains, the event loop and router, authz, CODEOWNERS and its
 role source, the halt service and gate, the production verifier and its lights-on and path-exception verbs
 (`verify.Verifier.Verbs`, registered with the router), the install config, the contract compiler, the gate evaluator, the holdout
-store (over `memholdout` or the durable PostgreSQL backend, with `RequireDurable`) and the acceptance scheduler and
+store (over `memholdout` or the durable PostgreSQL backend, without `AllowNonDurable`) and the acceptance scheduler and
 runner. The forge is the fake forge, which is what every other suite uses.
 
 Faked, each for a reason:

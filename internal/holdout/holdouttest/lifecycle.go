@@ -208,7 +208,7 @@ func (s scenarios) denialsAreAudited(t *testing.T) { // SEC-11
 	_, _ = e.store.Read(e.ctx(), credCoder, suite, rev)
 	_, _ = e.store.Read(e.ctx(), "bogus", suite, rev)
 	txt := e.auditText()
-	for _, want := range []string{"holdout.read", outcomeDenied, "role", "unverified"} {
+	for _, want := range []string{targetRead, outcomeDenied, "role", "unverified"} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("audit lacks %q", want)
 		}
@@ -715,7 +715,7 @@ func (s scenarios) leakCheck(t *testing.T) { // INT-7
 	}
 	clean, err := e.store.LeakCheck(e.ctx(), "qe", holdout.LeakRequest{
 		Suite: suite, Revision: rev,
-		Files: []holdout.PublicFile{{Path: "a.go", Bytes: []byte("package a")}},
+		Files: []holdout.PublicFile{{Path: publicFile, Bytes: []byte("package a")}},
 	})
 	if err != nil || !clean.Clean() {
 		t.Fatalf("clean: %v %+v", err, clean)
@@ -796,12 +796,12 @@ func (s scenarios) auditEntriesHoldNoPrivateBytes(t *testing.T) { // AGT-2
 	rev := e.active()
 	e.grant(rev, run1, asg1)
 	_, _ = e.store.Open(e.ctx(), credRunnerA, run1, 1)
-	_, _ = e.store.LeakCheck(e.ctx(), "qe", holdout.LeakRequest{Suite: suite, Revision: rev, Files: []holdout.PublicFile{{Path: "a.go", Bytes: []byte(secret)}}})
+	_, _ = e.store.LeakCheck(e.ctx(), "qe", holdout.LeakRequest{Suite: suite, Revision: rev, Files: []holdout.PublicFile{{Path: publicFile, Bytes: []byte(secret)}}})
 	txt := e.auditText()
 	if strings.Contains(txt, secret) || strings.Contains(txt, "b_test.go") {
 		t.Fatal("audit log holds private data")
 	}
-	for _, want := range []string{"holdout.propose", "holdout.review", "holdout.issue-grant", targetOpen, "holdout.leak-check"} {
+	for _, want := range []string{"holdout.propose", "holdout.review", "holdout.issue-grant", targetOpen, targetLeakCheck} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("audit lacks %s", want)
 		}

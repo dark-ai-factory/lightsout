@@ -267,8 +267,8 @@ were added. It changes the backend contract as follows.
    and any time outside years 1..9999 or finer than a microsecond, and an issue or attempt number past `math.MaxInt32`. Neither error names a value. `CheckStorableFiles`
    covers blob paths and kinds, and `PutFiles` runs it before any statement.
 5. **The store's clock is UTC at microsecond precision** so a stored time round-trips unchanged.
-6. **`Config.RequireDurable`** makes `New` return `ErrNotDurable` unless the backend implements `DurableBackend`.
-   `memholdout` does not, and production wiring must set the flag (WI-24).
+6. **`New` refuses a non-durable backend** with `ErrNotDurable` unless `Config.AllowNonDurable` is set (tests and development
+   only). `memholdout` is not durable, and production wiring must not set the flag (WI-24).
 7. **Lookups of unrepresentable text are not-found.** `RunSuite`, `AssignmentBound`, `SuiteOfRun` and `Files` answer
    not-found, with no error and no query, for text that no record could hold. A runner sending `"a\x00b"` gets the
    uniform denial.
@@ -394,7 +394,7 @@ WI-24ck fences `RecordOutcome` on the installation's halt state inside the write
    holds its lock until the write commits or rolls back, so a halt transition (`FOR UPDATE`) waits for the write. This
    co-locates a durable holdout backend with the control plane's `state_rows` for the halt row only. It is enforced by the
    backendtest rule `DurableWriteTxReadsRows` and by a runtime fail-closed check: when the backend is durable (it
-   implements `DurableBackend`, or `RequireDurable` is set), a write
+   implements `DurableBackend`, or `AllowNonDurable` is not set), a write
    transaction that is not a `RowsTx` makes `RecordOutcome` fail with `ErrHalted` before it records anything.
 3. **pgstore serves only `KindHalt`, and only on the write transaction.** View's transaction is REPEATABLE READ and READ
    ONLY, where `FOR SHARE` errors, so its `ReadTx` is not a `RowsTx`. A read of any other kind is refused with a plain
@@ -694,3 +694,19 @@ availability of INT-6's PG store writes, not its access clauses.
    The test found that `canonicalState` did not convert `AttemptState.ReleasedAt` to UTC. The Store sets it from its clock, so
    with a clock in another zone every release write would have failed verification as `ErrInvalid`. `canonicalState` now
    converts it beside `ExpiresAt` and `ReportBy`.
+
+## Revisions for WI-21e (2026-12-02)
+
+1. **The durability default is inverted.** `Config.RequireDurable` is now `Config.AllowNonDurable`, and `New` returns
+   `ErrNotDurable` for a non-`DurableBackend` unless it is set. The default fails closed, so the in-memory backend cannot reach
+   production by omission. Tests and development set it. `haltedIn` fails closed on a write transaction without `RowsTx` for any backend unless the flag is
+   set and the backend is not a `DurableBackend`. The serve-level test that a factory built with `memholdout` fails stays with WI-24b
+   ([#158](https://github.com/dark-ai-factory/lightsout/issues/158)).
+2. **View failures on `Read`, `Status` and `LeakCheck` are audited.** A backend `View` error is now recorded as a refusal
+   (`holdout.read`, `holdout.status`, `holdout.leak-check`) before the wrapped error is returned, as `RunResult` already did.
+   A `View` failure before the success entry is written leaves no `ok` entry; an audit append that fails ambiguously (persisted, but the acknowledgement was lost) can leave both an `ok` and a refused entry.
+3. **`SuiteOfRun` failures are audited.** `runSuite` (runner calls) and `schedulerRun` (scheduler calls) record a denial with the
+   install-level subject and the refusal code of the error, so the entry reveals nothing about whether the run exists. The
+   return value is still a wrapped backend error, not `ErrDenied`. An unknown run on the scheduler path is still not audited,
+   and the runner lookup still costs the same for a known and an unknown run.
+4. **Scope.** This advances only the audit-every-call reading of NFR-4. Its edit and delete clause is untouched. This item does not advance NFR-5: the authorization checks are unchanged, and a backend failure is only kept distinct from a denial.

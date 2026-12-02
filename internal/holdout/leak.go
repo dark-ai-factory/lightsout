@@ -85,6 +85,7 @@ func (s *Store) LeakCheck(ctx context.Context, cred Credential, req LeakRequest)
 		return nil
 	})
 	if err != nil {
+		s.refused(ctx, w, op, req.Suite, err)
 		return LeakReport{}, wrapOp(op, err)
 	}
 	if refusal != nil {

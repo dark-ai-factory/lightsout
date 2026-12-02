@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -117,7 +118,8 @@ func (s scenarios) runAuditFlushedOnlyOnCommit(t *testing.T) { // NFR-4
 	rec := &recordingAudit{}
 	tb := &txAuditBackend{Backend: e.raw}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		AllowNonDurable: true,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -165,7 +167,8 @@ func (s scenarios) runCommitConflictIsAudited(t *testing.T) { // NFR-4
 	rec := &recordingAudit{}
 	tb := &txAuditBackend{Backend: e.raw}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		AllowNonDurable: true,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -198,7 +201,8 @@ func (s scenarios) runAuditFlushWithoutTxAuditor(t *testing.T) { // NFR-4
 	e := newEnv(t, s.nb)
 	rec := &recordingAudit{}
 	s2, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.raw}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		AllowNonDurable: true,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.raw}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, MaxRunDuration: time.Minute,
 	})
 	if err != nil {
@@ -254,7 +258,8 @@ func (s scenarios) approveAbandonedEntryFlushedAfterIntentLookup(t *testing.T) {
 	*e.now = e.now.Add(30 * time.Minute) // the attempt is past its report deadline
 	log := &orderLog{}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.backend}, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Audit: orderAudit{log},
+		AllowNonDurable: true,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.backend}, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Audit: orderAudit{log},
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -281,6 +286,16 @@ type failUpdateBackend struct {
 }
 
 func (b failUpdateBackend) Update(context.Context, holdout.SuiteID, func(*holdout.State, holdout.WriteTx) error) error {
+	return b.err
+}
+
+// failViewBackend fails every View with err.
+type failViewBackend struct {
+	holdout.Backend
+	err error
+}
+
+func (b failViewBackend) View(context.Context, holdout.SuiteID, func(*holdout.State, holdout.ReadTx) error) error {
 	return b.err
 }
 
@@ -321,9 +336,9 @@ func (s scenarios) updateFailureIsAudited(t *testing.T) { // NFR-4
 		reason string
 	}{
 		{"invalid", fmt.Errorf("bad: %w", holdout.ErrInvalid), "invalid"},
-		{namePlainError, errors.New("database down"), "error"},
+		{namePlainError, errors.New("database down"), reasonError},
 		{reasonRetry, fmt.Errorf("busy: %w", store.ErrRetry), reasonRetry},
-		{"audit", fmt.Errorf("append: %w", holdout.ErrAudit), "audit"},
+		{reasonAudit, fmt.Errorf("append: %w", holdout.ErrAudit), reasonAudit},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -399,7 +414,8 @@ func (s scenarios) auditSurvivesCancelledCaller(t *testing.T) { // NFR-4
 	e := newEnv(t, s.nb)
 	la := &liveCtxAudit{inner: e.audit}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: la,
+		AllowNonDurable: true,
+		LayerCaps:       LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: la,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -440,5 +456,114 @@ func (s scenarios) auditSurvivesCancelledCaller(t *testing.T) { // NFR-4
 	}
 	if after := len(read()); after != totalBefore+1 {
 		t.Fatalf("audit entries %d -> %d; want exactly one new entry", totalBefore, after)
+	}
+}
+
+func (s scenarios) viewFailureIsAudited(t *testing.T) { // NFR-4, INT-6
+	t.Parallel()
+	cases := []struct {
+		name   string
+		err    error
+		reason string
+	}{
+		{namePlainError, errors.New("database down"), reasonError},
+		{reasonRetry, fmt.Errorf("busy: %w", store.ErrRetry), reasonRetry},
+		{reasonAudit, fmt.Errorf("append: %w", holdout.ErrAudit), reasonAudit},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, s.nb)
+			rev := e.active()
+			e.grant(rev, run1, asg1)
+			st := e.storeOn(e.wrap(failViewBackend{Backend: e.backend, err: c.err}))
+			ops := []struct {
+				target string
+				call   func() error
+			}{
+				{targetRead, func() error { _, err := st.Read(e.ctx(), "qe", suite, rev); return err }},
+				{targetStatus, func() error { _, err := st.Status(e.ctx(), credScheduler, suite); return err }},
+				{targetLeakCheck, func() error {
+					_, err := st.LeakCheck(e.ctx(), "qe", holdout.LeakRequest{
+						Suite: suite, Revision: rev,
+						Files: []holdout.PublicFile{{Path: publicFile, Bytes: []byte("package a")}},
+					})
+					return err
+				}},
+				{targetRunResultFull, func() error { _, err := st.RunResult(e.ctx(), credScheduler, run1); return err }},
+			}
+			for _, op := range ops {
+				err := op.call()
+				if !errors.Is(err, c.err) || errors.Is(err, holdout.ErrDenied) {
+					t.Errorf("%s: got %v, want the backend error and not ErrDenied", op.target, err)
+				}
+				if got := reasonsOf(e.entries(), op.target, outcomeRefused); !slices.Equal(got, []string{c.reason}) {
+					t.Errorf("%s refused reasons = %v, want [%s]", op.target, got, c.reason)
+				}
+				if n := e.okCount(op.target); n != 0 {
+					t.Errorf("%s ok entries = %d, want 0", op.target, n)
+				}
+				noBackendTextInRefusals(t, e.entries(), op.target)
+			}
+		})
+	}
+	t.Run("cancelled caller", func(t *testing.T) {
+		t.Parallel()
+		cancelledViewCallsAreAudited(t, newEnv(t, s.nb))
+	})
+}
+
+// cancelledViewCallsAreAudited checks that a caller whose context is already cancelled gets context.Canceled, not a
+// denial, and that exactly one entry with a fixed outcome lands for the call: refused (reason error) for Read, Status
+// and LeakCheck, which reach View, and denied (reason error) for RunResult, whose SuiteOfRun lookup fails. The audit
+// append is detached from the caller (NFR-4).
+func cancelledViewCallsAreAudited(t *testing.T, e *env) {
+	t.Helper()
+	rev := e.active()
+	e.grant(rev, run1, asg1)
+	ops := []struct {
+		target  string
+		outcome string
+		other   string
+		call    func(ctx context.Context) error
+	}{
+		{targetRead, outcomeRefused, outcomeDenied, func(ctx context.Context) error { _, err := e.store.Read(ctx, "qe", suite, rev); return err }},
+		{targetStatus, outcomeRefused, outcomeDenied, func(ctx context.Context) error { _, err := e.store.Status(ctx, credScheduler, suite); return err }},
+		{targetLeakCheck, outcomeRefused, outcomeDenied, func(ctx context.Context) error {
+			_, err := e.store.LeakCheck(ctx, "qe", holdout.LeakRequest{
+				Suite: suite, Revision: rev,
+				Files: []holdout.PublicFile{{Path: publicFile, Bytes: []byte("package a")}},
+			})
+			return err
+		}},
+		{targetRunResultFull, outcomeDenied, outcomeRefused, func(ctx context.Context) error { _, err := e.store.RunResult(ctx, credScheduler, run1); return err }},
+	}
+	for _, op := range ops {
+		cctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := op.call(cctx); !errors.Is(err, context.Canceled) || errors.Is(err, holdout.ErrDenied) {
+			t.Errorf("%s err = %v, want context.Canceled and not ErrDenied", op.target, err)
+		}
+		// The audit append is detached from the cancelled caller, so exactly one entry lands, with the op's outcome.
+		if got := reasonsOf(e.entries(), op.target, op.outcome); !slices.Equal(got, []string{reasonError}) {
+			t.Errorf("%s %s reasons = %v, want [%s]", op.target, op.outcome, got, reasonError)
+		}
+		if got := reasonsOf(e.entries(), op.target, op.other); len(got) != 0 {
+			t.Errorf("%s %s reasons = %v, want none", op.target, op.other, got)
+		}
+		if n := e.okCount(op.target); n != 0 {
+			t.Errorf("%s ok entries = %d, want 0", op.target, n)
+		}
+	}
+}
+
+// noBackendTextInRefusals checks that the backend's error text ("database down") is not in any refused entry for
+// target: it is untrusted detail and stays out of the audit log (SEC-1).
+func noBackendTextInRefusals(t *testing.T, entries []audit.Entry, target string) {
+	t.Helper()
+	for i := range entries {
+		if entries[i].Target == target && entries[i].Outcome == outcomeRefused && strings.Contains(fmt.Sprintf("%+v", entries[i]), "database down") {
+			t.Errorf("%s refused entry contains the backend error text: %+v", target, entries[i])
+		}
 	}
 }

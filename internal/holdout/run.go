@@ -479,10 +479,12 @@ func cleanOutcome(o Outcome, b Bundle) (failed []string, symptoms map[string]Sym
 
 // runSuite resolves a run's suite after authorization with one index lookup that costs the same whether or not
 // the run exists, and checks the runner's repo before any suite is read. An unknown run and another repo's run are
-// the same denial, audited with the same subject. A backend failure is an error, not a denial.
+// the same denial, audited with the same subject. A backend failure is returned as a wrapped error (not ErrDenied) and audited on the denial chain with the
+// install-level subject.
 func (s *Store) runSuite(ctx context.Context, w Workload, op, runID string) (suite SuiteID, ok bool, err error) {
 	suite, found, err := s.cfg.Backend.SuiteOfRun(ctx, runID)
 	if err != nil {
+		s.deny(ctx, &w, op, nil, refusalCode(err))
 		return SuiteID{}, false, wrapOp(op, err)
 	}
 	if !found || suite.Repo != w.Repo {
@@ -557,14 +559,14 @@ func (s *Store) runnerStep(ctx context.Context, w Workload, op string, suite Sui
 }
 
 // haltedIn reads the halt state for a write. On a backend whose write transaction serves rows it reads in that
-// transaction under a shared lock; otherwise a durable backend (one that is a [DurableBackend], or any backend under
-// [Config.RequireDurable]) cannot fence and the call fails closed, and only a non-durable backend falls back to a
+// transaction under a shared lock; otherwise a durable backend (one that is a [DurableBackend], or any backend unless
+// [Config.AllowNonDurable] is set) cannot fence and the call fails closed, and only a non-durable backend falls back to a
 // transaction of its own (SEC-6).
 func (s *Store) haltedIn(ctx context.Context, tx WriteTx) (bool, error) {
 	if rt, ok := tx.(RowsTx); ok {
 		return s.cfg.Halt.HaltedShared(ctx, rt.Rows())
 	}
-	if _, durable := s.cfg.Backend.(DurableBackend); durable || s.cfg.RequireDurable {
+	if _, durable := s.cfg.Backend.(DurableBackend); durable || !s.cfg.AllowNonDurable {
 		return false, errors.New("holdout: backend cannot fence on halt")
 	}
 	return s.cfg.Halt.HaltedNow(ctx)

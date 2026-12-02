@@ -728,9 +728,10 @@ func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance
 		t.Fatal(err)
 	}
 	r.ho, err = holdout.New(holdout.Config{
-		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
-		Limits:    limits,
-		Halt:      r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
+		AllowNonDurable: true,
+		LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Limits:          limits,
+		Halt:            r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

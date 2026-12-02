@@ -201,8 +201,10 @@ func WriteCheckpoints(ctx, st Store, sink checkpoint.Sink, opts VerifyOptions) e
     CREATE, a session mismatch, privileges beyond the allowlist), with a warning, for tests and development. It never
     waives a structural or missing-privilege failure.
 - **Reserved pool.** It is used for denial appends only (denial reads go over the worker pool). It keeps `ReservedConns` connections open (default 2) and `Open` fails if they cannot
-  be established. The server's `max_connections` and the role's `CONNECTION LIMIT` must cover `MaxConns + ReservedConns`
-  for every process.
+  be established. The server's `max_connections` and the role's `CONNECTION LIMIT` must cover
+  `MaxConns + ReservedConns + HoldoutConns` for every process (defaults 10 + 2 + 4 = 16). The holdout pool (`Config.HoldoutConns`,
+  see holdouts.md "Pools and the connection budget") is established and held from `Open` on, even before anything uses the
+  holdout store. The worker pool is not pinned and fills lazily, so the startup check covers only `ReservedConns + HoldoutConns` (plus the connection the schema check uses). A `CONNECTION LIMIT` below the full `MaxConns + ReservedConns + HoldoutConns` shows up later, as worker-pool connection failures under load, so a clean start does not prove the budget is big enough.
 - **Startup verification and checkpoints (owned by WI-10c, which also schedules checkpoint writes).**
   - `VerifyChains` reads each chain's head first, walks the chain once up to that sequence number against its
     checkpoint using the audit package's rules, and requires the last entry's hash to equal the head's, which catches a

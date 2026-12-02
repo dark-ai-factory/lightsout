@@ -180,9 +180,10 @@ func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
 		"scheduler": {Role: holdout.RoleAcceptanceScheduler, Repo: i.Repo, Principal: "sched", Session: "s-sch"},
 	}
 	store, err := holdout.New(holdout.Config{
-		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
-		Limits:    holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-		Halt:      running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Audit: log, Clock: func() time.Time { return now },
+		AllowNonDurable: true,
+		LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
+		Halt:            running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Audit: log, Clock: func() time.Time { return now },
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

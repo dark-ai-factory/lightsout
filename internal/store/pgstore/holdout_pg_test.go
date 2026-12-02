@@ -134,7 +134,7 @@ func (e *hoEnv) buildWith(st *pgstore.Store, backend holdout.Backend, halt holdo
 		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
 		Limits:    limits,
 		Halt:      halt, Backend: backend, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
-		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: true,
+		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
 		e.t.Fatal(err)
@@ -680,6 +680,14 @@ func TestHoldoutOwnerPurgedBlobFailsClosed_PG(t *testing.T) { // INT-6
 			if _, err = e.hs.Read(t.Context(), "qe:7", hoSuite(7), rev); err == nil {
 				t.Error("Read succeeded after the blobs were purged")
 			}
+			// The failed Read is audited as a refusal and never as a success (INT-6, NFR-4).
+			denials := chain(t, e.st.Denials(), e.clock.Now)
+			if n := countEntries(denials, "holdout.read", "refused"); n != 1 {
+				t.Errorf("%d refused holdout.read entries after the failed Read, want 1", n)
+			}
+			if n := countEntries(denials, "holdout.read", "ok") + countEntries(chain(t, e.st.Decisions(), e.clock.Now), "holdout.read", "ok"); n != 0 {
+				t.Errorf("%d holdout.read ok entries for a Read that released nothing", n)
+			}
 			if n := countEntries(chain(t, e.st.Decisions(), e.clock.Now), "holdout.open", "ok"); n != 0 {
 				t.Errorf("%d open ok entries for a call that released nothing", n)
 			}
@@ -978,10 +986,11 @@ func TestIssueGrantCommitConflictAudited_PG(t *testing.T) { // NFR-4
 				t.Fatal(err)
 			}
 			liar, err := holdout.New(holdout.Config{
-				LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
-				Limits:    holdouttest.FixedLimits(holdout.BaseRevisionLimit),
-				Halt:      rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
-				GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: false,
+				AllowNonDurable: true,
+				LayerCaps:       holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+				Limits:          holdouttest.FixedLimits(holdout.BaseRevisionLimit),
+				Halt:            rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
+				GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 			})
 			if err != nil {
 				t.Fatal(err)

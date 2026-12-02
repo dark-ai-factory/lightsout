@@ -360,7 +360,7 @@ subject of each repository whose `After` has passed or that has no schedule row 
 - **Rollback to a build from before WI-26dc.** Its strict decoders reject `rejections[].detail`, so a train row that recorded an
   unsatisfiable-extreme rejection reads as damaged. Roll back only when no stored train row carries one, or expect that train to read as damaged.
 - **WI-26b**: the production adapters (`Candidates`, `Results`, `Dispatcher`, `Policies` through activation plus `UnionEffective`, `Cadence`
-  through `Policy.TrainCadence`) and the serve wiring (the loop's `Union` and `Task`, `PassObservers`, `RequireDurable`). Two port
+  through `Policy.TrainCadence`) and the serve wiring (the loop's `Union` and `Task`, `PassObservers`, production must not set `AllowNonDurable`). Two port
   contracts bind the adapters: the cadence comes from the active trusted revision's policy, the same revision as `Policies`, never from the
   candidate's tree (CON-2); and a result's gate, source and artifact come from forge-attested `JobExecution` provenance (producer app,
   workflow commit, head SHA), with the conclusion folding every job's conclusion so that any skipped, neutral or cancelled job is not

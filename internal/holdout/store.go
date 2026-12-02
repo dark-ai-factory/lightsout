@@ -33,9 +33,10 @@ type Config struct {
 	// An opened attempt blocks the approval of a successor revision until it records an outcome or this deadline
 	// passes, so a dead runner cannot wedge a suite forever, and cannot report a pass after the deadline.
 	MaxRunDuration time.Duration
-	// RequireDurable makes [New] refuse a backend that is not a [DurableBackend] with [ErrNotDurable]. Production
-	// wiring sets it, so the in-memory backend cannot be configured by mistake (INT-6, NFR-4).
-	RequireDurable bool
+	// AllowNonDurable lets New accept a backend that is not a DurableBackend. Only tests and development set it.
+	// Production wiring never does, so a factory configured with the in-memory backend fails to start with
+	// ErrNotDurable (INT-6, NFR-4).
+	AllowNonDurable bool
 	// Halt is required. It fences [Store.RecordOutcome], [Store.Open] and [Store.OpenPinned] on the installation's halt state (SEC-6).
 	Halt HaltState
 	// LayerCaps is required: the most scenarios a bundle may bind per layer. [New] validates it and keeps a copy,
@@ -85,7 +86,7 @@ func New(cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("holdout: layer caps: %w", err)
 	}
 	cfg.LayerCaps = maps.Clone(cfg.LayerCaps)
-	if cfg.RequireDurable {
+	if !cfg.AllowNonDurable {
 		if _, ok := cfg.Backend.(DurableBackend); !ok {
 			return nil, ErrNotDurable
 		}
@@ -289,7 +290,8 @@ func refusalCode(err error) string {
 type auditBuf struct{ recs []audit.Record }
 
 // commitAudit appends the success entry of a read path directly. Callers do it before returning private bytes, and
-// release nothing when it fails. Update paths use [Store.commitTx].
+// release nothing when it fails. Update paths use [Store.commitTx]. Inside a View callback it must be the last
+// fallible step, after every ReadTx read, because pgstore's View returns a sticky ReadTx error after fn.
 func (s *Store) commitAudit(ctx context.Context, w Workload, op string, suite SuiteID, attrs map[string]string) error {
 	_, err := s.cfg.Audit.Append(ctx, s.outcomeRecord(w, op, "ok", suite, attrs))
 	if err != nil {
