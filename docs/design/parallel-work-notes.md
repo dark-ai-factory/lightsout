@@ -1321,3 +1321,17 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A rejected finding is confirmed by someone other than its author (AGT-5).** Asking the author to reconsider is recorded as such, and the factory still seeks one opinion from a model or reviewer that did not raise the finding.
 - **Scope statements are recorded once and reused (P6).** A clause-scope statement decided in a round is stored with the item, and the design note, commit message and backlog notes are generated from it.
 - **Gate evidence is a recorded run (SEC-11, NFR-5).** For a security-tagged item the factory runs the affected database suite on the final revision itself.
+
+## 106. A traceability tag dropped in review still reached the commit subject
+
+**What happened.** WI-21e (d9920c7) makes `holdout.New` refuse a non-durable backend by default and audits read-path and run-lookup backend failures (INT-6, NFR-4; #85). It closed after three rounds with no follow-ups, one wiring item on #158 and two low nits on #85.
+- **A round decision did not reach the commit.** Round 1 accepted the PRD tracer's finding that the item does not advance NFR-5: the tests dropped the NFR-5 tag and `holdouts.md` item 4 says so. The commit subject still reads "(INT-6, NFR-4, NFR-5)", and the round notes had to tell the recording step, three times, to list NFR-4 as advanced and not met and to leave NFR-5 out. The commit message is fixed once written, so the backlog notes carry the correction.
+- **A rejected scope finding was carried forward by hand.** The ambiguity that the audit-every-call work maps to neither NFR-4's edit and delete clause nor NFR-5 was rejected in round 1 (`nfr4-claim-scope`). Each later round restated the rejection so it would not be reopened (note 105).
+- **The orchestrator again left the PostgreSQL suite to others.** The go reviewer ran the PG tests against postgres:16 and postgres:17; the orchestrator ran only the memory suite and left `make test-postgres` (user decision 5) to the commit step (notes 98 to 101, 105).
+- **A wiring item merged two reviewers' findings and a lint-config proposal.** The serve-level test and a depguard rule keeping memholdout, holdouttest and acceptancetest out of production went to WI-24b's checklist. The depguard rule needs a `.golangci.yml` change, so it is listed as optional, for the owner.
+
+**Product implication.**
+- **The commit message is generated from the item's traced IDs after the last round (AGT-5, P6).** The factory keeps one record of the IDs an item advances, meets and does not credit, updates it when a round accepts a traceability finding, and builds the commit subject, design-note scope and backlog notes from it at commit time.
+- **A rejected finding stays rejected without restating it (AGT-5).** The round record stores the rejection with its evidence, and later rounds' reviewers see it, so it is reopened only with new evidence.
+- **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 105, for a security-tagged item the factory runs the affected database suite on the final revision itself.
+- **A proposed lint-policy change becomes an owner decision (P6).** A finding whose fix needs a `.golangci.yml` change opens an owner decision rather than an optional checklist line, since only a human can change lint config.
