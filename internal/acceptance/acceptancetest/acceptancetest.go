@@ -20,6 +20,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
 	"github.com/elliott-davis/lightsout/internal/store"
 )
@@ -70,15 +71,20 @@ func (v verifier) Verify(_ context.Context, c holdout.Credential) (holdout.Workl
 func New(tb testing.TB, repo forge.RepoID, issue int, b holdout.Bundle) *Holdouts {
 	tb.Helper()
 	h := &Holdouts{t: tb, Suite: holdout.SuiteID{Repo: repo, Issue: issue}, now: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)}
+	caps := holdouttest.LayerCaps()
 	for _, s := range b.Scenarios {
 		h.scenIDs = append(h.scenIDs, s.ScenarioID)
+		if _, ok := caps[s.Layer]; !ok { // the suite binds this layer, so the store caps it at the most it may
+			caps[s.Layer] = holdout.MaxScenarios
+		}
 	}
 	log, err := audit.New(audit.NewMemory(), h.Now)
 	if err != nil {
 		tb.Fatal(err)
 	}
 	h.Store, err = holdout.New(holdout.Config{
-		Halt: running{}, Backend: memholdout.New(), Verifier: verifier{h}, Intents: intents{h.scenIDs}, Audit: log, Clock: h.Now,
+		LayerCaps: caps,
+		Halt:      running{}, Backend: memholdout.New(), Verifier: verifier{h}, Intents: intents{h.scenIDs}, Audit: log, Clock: h.Now,
 		GrantTTL: time.Hour, MaxRunDuration: MaxRunDuration,
 	})
 	if err != nil {

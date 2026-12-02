@@ -186,8 +186,8 @@ func bundle(parent holdout.Revision, intent string) holdout.Bundle {
 	return holdout.Bundle{
 		Suite: suite, Parent: parent, IntentRevision: intent,
 		Scenarios: []holdout.Binding{
-			{ScenarioID: sc2, Layer: "cypress", Entry: caseB, Private: []string{"case-b2"}},
-			{ScenarioID: sc1, Layer: "go-integration", Entry: caseA, Private: []string{caseA2, "case-a3"}},
+			{ScenarioID: sc2, Layer: layerCypress, Entry: caseB, Private: []string{"case-b2"}},
+			{ScenarioID: sc1, Layer: layerGoIntegration, Entry: caseA, Private: []string{caseA2, "case-a3"}},
 		},
 		Files: []holdout.File{
 			{Path: "tests/b_test.go", Mode: 0o644, Kind: holdout.KindTest, Bytes: []byte("package b // " + secret)},
@@ -206,13 +206,20 @@ func isDurable(b holdout.Backend) bool {
 func (e *env) wrap(w holdout.Backend) holdout.Backend { return wrapBackend(e.raw, w) }
 
 // storeOn returns a store over the same collaborators with another backend (a wrapper), for fault injection.
-func (e *env) storeOn(b holdout.Backend) *holdout.Store {
+func (e *env) storeOn(b holdout.Backend) *holdout.Store { return e.storeWith(b, nil) }
+
+// storeWith is storeOn with tweak applied to the configuration first, if it is not nil.
+func (e *env) storeWith(b holdout.Backend, tweak func(*holdout.Config)) *holdout.Store {
 	e.t.Helper()
-	st, err := holdout.New(holdout.Config{
-		Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+	cfg := holdout.Config{
+		LayerCaps: LayerCaps(), Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 		RequireDurable: isDurable(b),
-	})
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	st, err := holdout.New(cfg)
 	if err != nil {
 		e.t.Fatal(err)
 	}

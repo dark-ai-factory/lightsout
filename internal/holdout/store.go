@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"time"
 
@@ -37,6 +38,9 @@ type Config struct {
 	RequireDurable bool
 	// Halt is required. It fences [Store.RecordOutcome], [Store.Open] and [Store.OpenPinned] on the installation's halt state (SEC-6).
 	Halt HaltState
+	// LayerCaps is required: the most scenarios a bundle may bind per layer. [New] validates it and keeps a copy,
+	// so a caller changing its map later changes nothing (PIP-15).
+	LayerCaps LayerCaps
 }
 
 // Store is the holdout store. It is safe for concurrent use if its backend is.
@@ -72,6 +76,10 @@ func New(cfg Config) (*Store, error) {
 	case cfg.MaxRunDuration%time.Microsecond != 0:
 		return nil, errors.New("holdout: max run duration must be a whole number of microseconds")
 	}
+	if err := cfg.LayerCaps.Validate(); err != nil {
+		return nil, fmt.Errorf("holdout: layer caps: %w", err)
+	}
+	cfg.LayerCaps = maps.Clone(cfg.LayerCaps)
 	if cfg.RequireDurable {
 		if _, ok := cfg.Backend.(DurableBackend); !ok {
 			return nil, ErrNotDurable
@@ -243,6 +251,7 @@ func refusalCode(err error) string {
 		{ErrConflict, "conflict"},
 		{ErrSuccessorPending, "successor-pending"},
 		{ErrState, "state"},
+		{ErrLimit, "limit"},
 		{ErrFrozen, "frozen"},
 		{ErrBadCorrection, "bad-correction"},
 		{ErrNotIndependent, "not-independent"},

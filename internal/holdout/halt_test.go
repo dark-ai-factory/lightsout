@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
 )
 
 func TestNew_RequiresHalt(t *testing.T) { // SEC-6
 	t.Parallel()
 	cfg := holdout.Config{
-		Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+		LayerCaps: holdouttest.LayerCaps(), Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
 		Clock: time.Now, MaxRunDuration: time.Minute,
 	}
 	if _, err := holdout.New(cfg); err == nil {

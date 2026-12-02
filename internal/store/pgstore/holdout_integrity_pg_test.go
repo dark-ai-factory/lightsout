@@ -450,3 +450,43 @@ func TestHoldoutFilesPathKindBound_PG(t *testing.T) { // SEC-1, INT-6, SEC-11
 		failsClosed(t, holdout.Revision("rev-kindfile"))
 	})
 }
+
+func TestHoldoutLoadRefusesTooManyRevisions_PG(t *testing.T) { // INT-6, SEC-1
+	baseURL(t)
+	e := newHoEnv(t, nil)
+	own := admin(t, e.owner)
+	const issue = 90
+	suite := hoSuite(issue)
+	// The owner forges one more revision row than a suite may hold (a compromised credential, the WI-21c residual).
+	mustExec(t, own, `INSERT INTO holdout_suites (repo, issue) VALUES ('github:1', 90)`)
+	mustExec(t, own, `INSERT INTO holdout_revisions (repo, issue, revision, bundle, files, author_principal, author_session, proposed_at)
+		SELECT 'github:1', 90, 'rev-' || i,
+		'{"v":1,"repo":"github:1","issue":90,"parent":"","intent_revision":"intent-1","scenarios":[],"correction":null}',
+		'{"v":1,"files":[]}', 'qe', 's1', now() FROM generate_series(1, `+strconv.Itoa(holdout.MaxRevisions+1)+`) AS i`)
+	mustExec(t, own, `INSERT INTO holdout_revision_status (repo, issue, revision, status)
+		SELECT 'github:1', 90, 'rev-' || i, 'proposed' FROM generate_series(1, `+strconv.Itoa(holdout.MaxRevisions+1)+`) AS i`)
+
+	const tooMany = "too many revisions"
+	called := false
+	err := e.st.Holdouts().View(t.Context(), suite, func(*holdout.State, holdout.ReadTx) error {
+		called = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), tooMany) || called {
+		t.Errorf("View = %v (callback ran: %v), want a %q error without running the callback", err, called, tooMany)
+	}
+	err = e.st.Holdouts().Update(t.Context(), suite, func(*holdout.State, holdout.WriteTx) error {
+		called = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), tooMany) || called {
+		t.Errorf("Update = %v (callback ran: %v), want a %q error without running the callback", err, called, tooMany)
+	}
+	var n int
+	if err = own.QueryRow(t.Context(), `SELECT count(*) FROM holdout_revisions WHERE repo = 'github:1' AND issue = 90`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != holdout.MaxRevisions+1 {
+		t.Errorf("%d revision rows, want %d: the refused Update stored something", n, holdout.MaxRevisions+1)
+	}
+}

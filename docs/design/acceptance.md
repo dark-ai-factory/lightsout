@@ -676,14 +676,14 @@ the repair prompt run on the memory store only (an untracked low finding, #269).
 - **WI-24cf (done):** `teardown-voids-report` and `slow-candidate-misattributed` (#285). Residuals: (1) an
   executor-infrastructure stall after the environment is up, with at least `MinTestBudget` spent, is charged `timeout`,
   bounded by the repair cap and page (#277); (2) WI-24ci makes an oversized suite non-chargeable, sized so the candidate cannot move the verdict;
-  refusing an oversized suite statically is a follow-up on #155 (a per-layer scenario cap in holdout suite writes, which `CheckBudget` then sizes against); (3) an executor or Cleanup that ignores ctx holds the worker (WI-24ce residual 4);
+  the static refusal landed in WI-21k (`holdout.Config.LayerCaps` caps scenarios per layer in suite writes, and `CheckBudget` sizes the run against the same caps); WI-24b must wire one `LayerCaps` value to both; (3) an executor or Cleanup that ignores ctx holds the worker (WI-24ce residual 4);
   (4) the wake lands while the worker still tears down, so a retry's Admit can return `ErrBusy` once, which the backoff
   and `AdmissionWait` absorb; (5) a non-production driver that returns an empty nil-error report after the deadline
   records `not-run`. The `AdmissionWait` sizing (`MaxRunDuration` + `TeardownTimeout` + `RecordMargin`) stays correct.
 - **WI-24cg:** `picker-scheduler-integration`: the Picker is not tested through the scheduler.
 - **WI-24ch:** `driver-error-logged-thrice`: a driver error is logged at three layers.
 - **WI-24ci (done):** `recordmargin-vs-maxrunduration` (#288): `driver.Layered.CheckBudget` checks `RecordMargin`
-  against `MaxRunDuration` and the other run bounds (check (4) is a one-round-per-layer floor); an overrun is charged only when the bound suite and `MinTestBudget` both fit the window from provision start to the deadline minus `Deps.ProvisionTimeout`, so the candidate's readiness cannot move the verdict, and a `Provision` that overruns its declared bound is never charged, whatever it returns (`acceptance_provision_overran`; the adapter's readiness timeout needs headroom below the bound); wiring it at serve is on the WI-24b checklist.
+  against `MaxRunDuration` and the other run bounds (the one-round-per-layer check is a floor); an overrun is charged only when the bound suite and `MinTestBudget` both fit the window from provision start to the deadline minus `Deps.ProvisionTimeout`, so the candidate's readiness cannot move the verdict, and a `Provision` that overruns its declared bound is never charged, whatever it returns (`acceptance_provision_overran`; the adapter's readiness timeout needs headroom below the bound); wiring it at serve is on the WI-24b checklist. WI-21k added `Budget.LayerCaps`: `CheckBudget` now sizes the suite through the caps (every capped layer needs a bound, and the caps' worst case plus `ProvisionTimeout`, `MinTestBudget` and `RecordMargin` must fit `MaxRunDuration`), and WI-24b passes the same `LayerCaps` value to `holdout.Config` and `Budget`.
 - **Acceptance serves only the feature switch.** The prerequisite closure, the v3 format that carries dependencies, and
   the rule for prerequisites owned by unaccepted features land with WI-26a (#163), which first produces and authorizes
   plan dependencies.

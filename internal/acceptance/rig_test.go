@@ -697,7 +697,8 @@ func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance
 	r.halt = &fakeHalt{}
 	r.intents = &intents{st: holdout.IntentState{Approved: intentV1, ScenarioIDs: []string{"persist", "toggle"}}}
 	r.ho, err = holdout.New(holdout.Config{
-		Halt: r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
+		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Halt:      r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

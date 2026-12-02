@@ -28,6 +28,12 @@ const (
 	MaxPathBytes    = 4096
 	MaxScenarios    = 256
 	MaxPrivateCases = 256 // per scenario
+	// MaxRevisions is the most revisions one suite holds, of any status. Every write reloads the whole suite, so a
+	// prompt-injected QE agent must not grow it without limit through propose and reject cycles (INT-6, SEC-1).
+	MaxRevisions = 64
+	// MaxMetadataBytes bounds a bundle's metadata: every text field except file bytes, plus 64 bytes per file for
+	// its digest (INT-6, SEC-1).
+	MaxMetadataBytes = 512 << 10
 	// MaxSwitchConfigBytes bounds the canonical switch configuration JSON a run record carries (PIP-3).
 	MaxSwitchConfigBytes = 16 << 10
 	maxFieldBytes        = 256
@@ -120,6 +126,85 @@ type Bundle struct {
 	Scenarios      []Binding
 	Files          []File
 	Correction     *Correction
+}
+
+// LayerCaps is the most scenarios a bundle may bind per test layer. A layer not in the map takes no scenarios.
+// driver.CheckBudget sizes the run budget against the same caps, so a suite the store accepts can fit a run
+// (PIP-15, P6).
+type LayerCaps map[string]int
+
+// Validate refuses an empty map, a layer name that is not a token, and a cap outside 1..[MaxScenarios]. It names no
+// value.
+func (c LayerCaps) Validate() error {
+	if len(c) == 0 {
+		return invalidf("layer caps: none")
+	}
+	for name, n := range c {
+		if !validToken(name, 32) {
+			return invalidf("layer caps: a layer name")
+		}
+		if n < 1 || n > MaxScenarios {
+			return invalidf("layer caps: a cap must be 1..%d", MaxScenarios)
+		}
+	}
+	return nil
+}
+
+// check refuses a bundle that binds a layer with no cap or more scenarios than its cap. It names no layer.
+func (c LayerCaps) check(b Bundle) error {
+	counts := map[string]int{}
+	for _, s := range b.Scenarios {
+		counts[s.Layer]++
+	}
+	over := false
+	for layer, n := range counts {
+		limit, ok := c[layer]
+		if !ok {
+			return invalidf("a layer has no scenario cap")
+		}
+		if n > limit {
+			over = true
+		}
+	}
+	if over {
+		return invalidf("a layer is over its scenario cap")
+	}
+	return nil
+}
+
+// perFileMetaBytes is what one file costs against [MaxMetadataBytes] beyond its path and kind: room for its digest.
+const perFileMetaBytes = 64
+
+func fileMetaBytes(path string, kind FileKind) int { return len(path) + len(kind) + perFileMetaBytes }
+
+// metadataBytes measures every text field of b except file bytes, plus [perFileMetaBytes] per file.
+func (b Bundle) metadataBytes() int {
+	n := len(b.Suite.Repo) + len(b.Parent) + len(b.IntentRevision)
+	for _, s := range b.Scenarios {
+		n += len(s.ScenarioID) + len(s.Layer) + len(s.Entry)
+		for _, p := range s.Private {
+			n += len(p)
+		}
+	}
+	if c := b.Correction; c != nil {
+		n += len(c.Replaces) + len(c.FailedRun) + len(c.Reason)
+	}
+	for i := range b.Files {
+		n += fileMetaBytes(b.Files[i].Path, b.Files[i].Kind)
+	}
+	return n
+}
+
+// MetadataBytes is the measure [MaxMetadataBytes] bounds, for tests and callers that size a bundle.
+func (b Bundle) MetadataBytes() int { return b.metadataBytes() }
+
+// metadataBytes measures a stored record: its bundle (which holds no file bytes) plus its file metadata.
+func (r *RevisionRecord) metadataBytes() int {
+	n := r.Bundle.metadataBytes()
+	for _, m := range r.Files {
+		n += fileMetaBytes(m.Path, m.Kind)
+	}
+	return n
 }
 
 // Status is the state of a revision.
@@ -442,7 +527,17 @@ func (b Bundle) validate() error {
 	if err := b.validateFiles(); err != nil {
 		return err
 	}
-	return b.validateCorrection()
+	if err := b.validateCorrection(); err != nil {
+		return err
+	}
+	return b.validateMetadata()
+}
+
+func (b Bundle) validateMetadata() error {
+	if b.metadataBytes() > MaxMetadataBytes {
+		return invalidf("bundle metadata larger than %d bytes", MaxMetadataBytes)
+	}
+	return nil
 }
 
 func (b Bundle) validateScenarios() error {

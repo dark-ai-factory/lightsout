@@ -19,6 +19,10 @@ import (
 // head still awaiting review also blocks. If the head recorded a failure, only a Correction that replaces it and
 // cites a failed run recorded for the same suite and revision is accepted; a plain successor gets [ErrFrozen]
 // (INT-9, PIP-15). Either way the revision needs its own independent review before any run uses it.
+//
+// It refuses, before any backend read, a bundle whose metadata is over [MaxMetadataBytes] or that binds a layer with
+// no cap or more scenarios than its cap in [Config.LayerCaps] ([ErrInvalid]). It refuses a suite that already holds
+// [MaxRevisions] revisions with [ErrLimit] (audited as reason "limit"), storing nothing (INT-6, SEC-1, PIP-15).
 func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revision, error) { // INT-6, INT-7, INT-9
 	const op = "propose"
 	w, err := s.authorize(ctx, cred, op, &b.Suite, RoleQE)
@@ -30,6 +34,10 @@ func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revisio
 	}
 	n := b.normalized()
 	if ierr := n.validate(); ierr != nil {
+		s.refused(ctx, w, op, b.Suite, ierr)
+		return "", ierr
+	}
+	if ierr := s.cfg.LayerCaps.check(n); ierr != nil {
 		s.refused(ctx, w, op, b.Suite, ierr)
 		return "", ierr
 	}
@@ -59,6 +67,9 @@ func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revisio
 }
 
 func proposeChecks(st *State, n Bundle, rev Revision) error {
+	if len(st.Revisions) >= MaxRevisions {
+		return ErrLimit
+	}
 	if _, dup := st.Revisions[rev]; dup || n.Parent != st.Head {
 		return ErrConflict
 	}

@@ -345,7 +345,7 @@ conflicting parts of the WI-21a section.
    checks that no production file in `pgstore` imports it.
 
 Residual: a suite's own writes still reload the whole suite, so one large suite slows only its own writers. Capping
-revisions and metadata is a follow-up (WI-21k).
+revisions and metadata was a follow-up, done in WI-21k (see "Revisions for WI-21k").
 
 ## Revisions for WI-24 (2026-11-27)
 WI-24 adds what Acceptance needs of the store (PIP-3, PIP-15, SEC-11). They add to the WI-21d text.
@@ -568,3 +568,43 @@ WI-21f runs the Store-level scenarios on PostgreSQL too (INT-6, INT-9, SEC-11, N
 5. **Which NFR-4 claim.** NFR-4 is cited for the audit-pairs-with-state reading: a committed write has its success entries,
    and a refused or rolled-back one has none. The PRD's edit and delete clause is covered by the existing `audit` and
    `pgstore` append-only tests and is not advanced here.
+
+## Revisions for WI-21k (2026-12-01)
+WI-21k bounds what a prompt-injected QE agent can grow through propose and reject cycles, and sizes the run budget against the
+suite the store accepts (INT-6, SEC-1, PIP-15, P6).
+
+1. **Two caps.** A suite holds at most `MaxRevisions` (64) revisions of any status, and a bundle's metadata is at most
+   `MaxMetadataBytes` (512 KiB). The metadata measure is every text field except file bytes (repo, parent, intent revision,
+   each scenario's ID, layer, entry and private case IDs, and a correction's replaces, failed run and reason) plus, per file,
+   its path, its kind and 64 bytes for its digest. `Bundle.validate` checks the measure last, so an oversized bundle is
+   `ErrInvalid` before any backend call. The stored record measures the same: its bundle plus its `FileMeta`.
+2. **The reload bound.** Every write reloads the whole suite. With the caps, the revisions' metadata is at most
+   64 x 512 KiB, about 32 MiB per suite, plus the runs, which the next item leaves uncapped.
+3. **`ErrLimit` and the "limit" reason.** `Propose` on a suite that holds `MaxRevisions` revisions returns `ErrLimit`. It is
+   a plain refusal inside the write: nothing is stored, and the audit log gets a "refused" entry with reason "limit". The
+   count includes rejected and superseded revisions. A suite at the cap is closed to every proposal, a Correction of a frozen
+   head included, because `ErrLimit` is checked before the parent, conflict and freeze checks. The holdout tables are
+   append-only and no reset exists. The caller must treat `ErrLimit` as terminal for the suite and escalate it (block the
+   feature and page the owner; P6). The owner recovery path is follow-up WI-21ka.
+4. **`LayerCaps`.** `Config.LayerCaps` (layer name to the most scenarios it may take) is required and validated by `New`
+   (non-empty, token names, each cap 1..`MaxScenarios`), and `New` keeps a clone. `Propose` refuses a bundle that binds a layer
+   with no cap or more scenarios than its cap, as `ErrInvalid` with a fixed text that names no layer or case, after validation
+   and before any backend read. A layer not in the map takes no scenarios.
+5. **`CheckStorable`.** It refuses more than `MaxRevisions` revisions and any revision whose metadata is over
+   `MaxMetadataBytes`, so every backend agrees (`backendtest` has both cases).
+6. **The pgstore load guard.** `loadRevisions` reads at most `MaxRevisions+1` rows and fails when it sees more than
+   `MaxRevisions`, so a suite forged past the cap makes View and Update fail closed instead of loading without bound.
+7. **The driver sizes against the caps.** `driver.Budget.LayerCaps` is the same value as `holdout.Config.LayerCaps`.
+   `CheckBudget` refuses invalid caps, a capped layer with no `Deps.Bounds` entry, and caps whose worst case (per layer,
+   `ceil(cap / parallelism)` rounds of `ScenarioTimeout`, summed, saturating) plus `ProvisionTimeout`, `MinTestBudget` and
+   `RecordMargin` exceeds `MaxRunDuration`. A suite the store accepted under caps that `CheckBudget` accepted then fits, with
+   `MinTestBudget` of slack for the overhead before `Provision`. The run-time rule and `acceptance_suite_budget_short` stay as
+   the backstop for a configuration mismatch or a slow start.
+8. **WI-24b must pass one `LayerCaps` value to both** `holdout.Config` and `driver.Budget`. Two values that differ defeat the
+   sizing, and nothing in the code can tell.
+
+Residuals: a suite at the revision cap is closed for good, a frozen head's Correction included, until WI-21ka adds an owner
+recovery path, so a caller must escalate `ErrLimit`; runs per suite are not capped (the scheduler creates them and the repair cap bounds them); a cap lowered after a
+proposal is caught only at run time (the stored suite keeps its bindings, and the driver's backstop releases it unavailable);
+a forged oversized jsonb row stays within the WI-21c compromised-credential residual (the owner role can write anything, and
+the load guard refuses the revision count only).

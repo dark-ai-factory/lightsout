@@ -46,6 +46,11 @@ var (
 	// wrap [ErrDenied], but the refusal is recorded on the denial chain with reason "halted" (read as halted) or
 	// "halt-unknown" (could not be read, fail closed) (SEC-6).
 	ErrHalted = errors.New("holdout: installation halted")
+	// ErrLimit means the suite already holds [MaxRevisions] revisions, so Propose stored nothing (INT-6, SEC-1).
+	// It is terminal for the suite: the holdout tables are append-only and no reset exists, so a Correction of a frozen
+	// head is refused too. The caller must escalate it (block the feature and page the owner, P6) until the owner
+	// recovery path in WI-21ka lands.
+	ErrLimit = errors.New("holdout: the suite holds the most revisions it may")
 	// ErrAudit means the audit append failed, so nothing was released or changed.
 	ErrAudit = errors.New("holdout: audit append failed")
 )

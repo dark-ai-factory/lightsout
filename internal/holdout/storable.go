@@ -19,7 +19,7 @@ import (
 // numbers that are not positive and strictly increasing; a release that is not a defined cause, lacks its time, comes
 // with an outcome or an abandonment, or sits on an unopened attempt for any cause but pins; a Session, ReportBy, abandonment or outcome on an attempt
 // that was never opened; any string with invalid UTF-8 or a NUL byte, which PostgreSQL text cannot hold (File.Bytes
-// are exempt); any time outside years 1..9999 or with sub-microsecond precision; and an issue number or attempt number above
+// are exempt); more than [MaxRevisions] revisions; a revision whose metadata is over [MaxMetadataBytes]; any time outside years 1..9999 or with sub-microsecond precision; and an issue number or attempt number above
 // math.MaxInt32, which the integer columns cannot hold.
 func CheckStorable(suite SuiteID, st *State) error {
 	c := storableCheck{}
@@ -32,6 +32,9 @@ func CheckStorable(suite SuiteID, st *State) error {
 	c.text(string(st.Head))
 	c.texts(st.LastReject)
 	c.set(st.Disclosed)
+	if len(st.Revisions) > MaxRevisions {
+		c.fail("too many revisions")
+	}
 	for key, rec := range st.Revisions {
 		c.text(string(key))
 		if rec == nil {
@@ -134,6 +137,9 @@ func (c *storableCheck) revision(key Revision, r *RevisionRecord) {
 		c.fail("revision record does not match its key")
 	}
 	c.text(string(r.Revision))
+	if r.metadataBytes() > MaxMetadataBytes {
+		c.fail("revision metadata too large")
+	}
 	b := &r.Bundle
 	if len(b.Files) > 0 {
 		c.fail("file bytes inside a revision record")

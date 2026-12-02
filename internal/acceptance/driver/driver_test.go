@@ -1695,7 +1695,8 @@ func TestDriver_SlowReadinessCannotDodgeTheCharge(t *testing.T) { // PIP-15, P6,
 			r.envs.hook = func() { r.setClock(r.clock().Add(tc.readiness)) }
 			ctx, cancel := deadlineCtx(t)
 			d := r.driver(stallInLayerA(cancel))
-			if err := d.CheckBudget(driver.Budget{MaxRunDuration: maxRun, RecordMargin: margin, AdmissionWait: 24 * time.Hour}); err != nil {
+			caps := holdout.LayerCaps{layerA: 3, layerB: 1}
+			if err := d.CheckBudget(driver.Budget{MaxRunDuration: maxRun, RecordMargin: margin, AdmissionWait: 24 * time.Hour, LayerCaps: caps}); err != nil {
 				t.Fatalf("the budget does not fit: %v", err)
 			}
 			rep, err := r.runCtx(ctx, d)
@@ -1938,9 +1939,10 @@ func TestDriver_SlowReadinessCannotDodgeTheChargeNeedAboveSizing(t *testing.T) {
 			r.envs.hook = func() { r.setClock(r.clock().Add(readiness)) }
 			ctx, cancel := deadlineCtx(t)
 			d := r.driver(stallInLayerA(cancel))
-			if err := d.CheckBudget(driver.Budget{MaxRunDuration: maxRun, RecordMargin: margin, AdmissionWait: 24 * time.Hour}); err != nil {
-				t.Fatalf("the budget does not fit: %v", err)
-			}
+			// The caps that bind this suite no longer pass CheckBudget (WI-21k), so this is the run-time backstop for a
+			// configuration mismatch: the suite is above the sizing window.
+			caps := holdout.LayerCaps{layerA: 3, layerB: 1}
+			wantBudgetError(t, d.CheckBudget(driver.Budget{MaxRunDuration: maxRun, RecordMargin: margin, AdmissionWait: 24 * time.Hour, LayerCaps: caps}), "worst case of the layer caps")
 			rep, err := r.runCtx(ctx, d)
 			if !errors.Is(err, acceptance.ErrDriverUnavailable) || len(rep.Scenarios) != 0 {
 				t.Errorf("report = %+v, error = %v; want ErrDriverUnavailable and no report", rep, err)
@@ -2038,5 +2040,50 @@ func TestLayered_PlatformDownIsUnavailable(t *testing.T) { // PIP-15, P6
 			}
 			tc.check(t, r, rep, err)
 		})
+	}
+}
+
+func TestRun_SuiteAtCapsIsChargeable(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	const (
+		// The exact CheckBudget boundary: P 12m + worst 24m + MinTestBudget 2m + R 30s.
+		maxRun = 38*time.Minute + 30*time.Second
+		margin = 30 * time.Second
+		prov   = 12 * time.Minute
+		minTB  = 2 * time.Minute
+	)
+	// The bindings sit at the caps: layer A holds 3 scenarios at Parallelism 2 (2 rounds), layer B holds 1 (1 round),
+	// at 8m each, so the worst case is 24m.
+	r := newRigWith(t, layeredBindings())
+	r.provision = prov
+	r.minBudget = minTB
+	r.bounds = map[string]driver.LayerBound{
+		layerA: {ScenarioTimeout: 8 * time.Minute, Parallelism: 2},
+		layerB: {ScenarioTimeout: 8 * time.Minute, Parallelism: 1},
+	}
+	// The deadline is the latest one the run budget allows: provision start plus MaxRunDuration less RecordMargin,
+	// with no Provision overhead on the rig clock.
+	r.deadline = maxRun - margin
+	ctx, cancel := deadlineCtx(t)
+	d := r.driver(stallInLayerA(cancel))
+	caps := holdout.LayerCaps{layerA: 3, layerB: 1}
+	if err := d.CheckBudget(driver.Budget{MaxRunDuration: maxRun, RecordMargin: margin, AdmissionWait: 24 * time.Hour, LayerCaps: caps}); err != nil {
+		t.Fatalf("caps that fit were refused: %v", err)
+	}
+	wantBudgetError(t, d.CheckBudget(driver.Budget{MaxRunDuration: maxRun - 1, RecordMargin: margin, AdmissionWait: 24 * time.Hour, LayerCaps: caps}), "worst case of the layer caps")
+	rep, err := r.runCtx(ctx, d)
+	if err != nil {
+		t.Fatalf("error = %v, want the charged report", err)
+	}
+	want := []acceptance.ScenarioReport{
+		{ScenarioID: "s1", Symptom: holdout.SymptomTimeout},
+		{ScenarioID: "s2", Symptom: holdout.SymptomTimeout},
+		{ScenarioID: "s3", Symptom: holdout.SymptomTimeout},
+	}
+	if diff := cmp.Diff(want, rep.Scenarios); diff != "" {
+		t.Errorf("report (-want +got):\n%s", diff)
+	}
+	if strings.Contains(r.logs.String(), "acceptance_suite_budget_short") {
+		t.Errorf("the short-budget line was logged:\n%s", r.logs.String())
 	}
 }

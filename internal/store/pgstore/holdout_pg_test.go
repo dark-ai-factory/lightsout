@@ -124,7 +124,8 @@ func (e *hoEnv) buildWith(st *pgstore.Store, backend holdout.Backend, halt holdo
 		e.t.Fatal(err)
 	}
 	hs, err := holdout.New(holdout.Config{
-		Halt: halt, Backend: backend, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
+		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Halt:      halt, Backend: backend, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: true,
 	})
 	if err != nil {
@@ -969,7 +970,8 @@ func TestIssueGrantCommitConflictAudited_PG(t *testing.T) { // NFR-4
 				t.Fatal(err)
 			}
 			liar, err := holdout.New(holdout.Config{
-				Halt: rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
+				LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+				Halt:      rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
 				GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: false,
 			})
 			if err != nil {

@@ -6,6 +6,7 @@ package backendtest
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -231,6 +232,17 @@ func unstorableState(t *testing.T, b holdout.Backend, reopen func() holdout.Back
 		{"revision key mismatch", func(st *holdout.State) {
 			r := *st.Revisions[rev("1")]
 			st.Revisions[rev("9")] = &r
+		}},
+		{"more than MaxRevisions revisions", func(st *holdout.State) { // INT-6, SEC-1
+			for i := range holdout.MaxRevisions + 1 {
+				key := holdout.Revision(fmt.Sprintf("sha256:%064x", i+1000))
+				r := *st.Revisions[rev("1")]
+				r.Revision, r.Status, r.Review, r.Attestation = key, holdout.StatusProposed, nil, nil
+				st.Revisions[key] = &r
+			}
+		}},
+		{"revision metadata over MaxMetadataBytes", func(st *holdout.State) { // INT-6, SEC-1
+			st.Revisions[rev("1")].Bundle.IntentRevision = strings.Repeat("i", holdout.MaxMetadataBytes+1)
 		}},
 		{"file bytes in a record", func(st *holdout.State) { st.Revisions[rev("1")].Bundle.Files = file("x") }},
 		{"status", func(st *holdout.State) { st.Revisions[rev("1")].Status = "bogus" }},

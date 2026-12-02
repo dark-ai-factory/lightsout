@@ -264,7 +264,7 @@ func (s scenarios) recordOutcomeDurableWithoutRowsTxFailsClosed(t *testing.T) { 
 	b := durableWrap{inner}
 	shared0, now0 := e.halt.counts() // the setup Open's reads
 	strict, err := holdout.New(holdout.Config{
-		Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		LayerCaps: LayerCaps(), Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: true,
 	})
 	if err != nil {
@@ -295,7 +295,7 @@ func (s scenarios) recordOutcomeDurableBackendWithoutRowsTxFailsClosedWithoutFla
 	b := durableWrap{inner}
 	shared0, now0 := e.halt.counts() // the setup Open's reads
 	lax, err := holdout.New(holdout.Config{
-		Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		LayerCaps: LayerCaps(), Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

@@ -17,6 +17,11 @@
 // [Deps.ProvisionTimeout] is never charged (acceptance_provision_overran): the adapter broke its declared bound.
 // The candidate's readiness inside that bound therefore cannot change the verdict; a suite that cannot fit is the
 // platform's sizing fault, not the coder's (PIP-15, P6, [Layered.CheckBudget]).
+//
+// The store caps the scenarios per layer ([holdout.Config.LayerCaps]) and [Layered.CheckBudget] refuses caps whose worst
+// case cannot fit the run budget, so a suite the store accepted under caps CheckBudget accepted fits, with
+// [Deps.MinTestBudget] of slack for the overhead before Provision. The run-time rule stays as the backstop:
+// acceptance_suite_budget_short is for a configuration mismatch or a slow start (PIP-15, P6).
 package driver
 
 import (
@@ -232,7 +237,8 @@ func New(d Deps) (*Layered, error) {
 // deadline minus [Deps.ProvisionTimeout] covers both [Deps.MinTestBudget] and the suite's worst case under
 // [Deps.Bounds], so the candidate's readiness inside that bound cannot change the verdict; a Provision that overruns
 // [Deps.ProvisionTimeout] is never charged (acceptance_provision_overran). A short sizing window logs
-// acceptance_suite_budget_short when it cannot cover the suite, and the run is unavailable. Otherwise:
+// acceptance_suite_budget_short when it cannot cover the suite, and the run is unavailable. With caps that
+// [Layered.CheckBudget] accepted, that happens only for a configuration mismatch or a slow start. Otherwise:
 //   - a complete report whose last-returning layer has no error and no timeout, candidate-unavailable or unexpected-error symptom is
 //     returned whatever the budget;
 //   - an executor's partial reports returned with an error after the report deadline are kept and checked against
@@ -335,7 +341,7 @@ func (l *Layered) runLayers(ctx context.Context, in acceptance.DriverInput, rd *
 		// The deadline or a fence passed while the platform was provisioning.
 		return acceptance.Report{}, fmt.Errorf("the run was cancelled: %w", acceptance.ErrDriverUnavailable)
 	}
-	need := worstCase(names, layers, l.d.Bounds)
+	need := worstCase(layerCounts(layers), l.d.Bounds)
 	// One clock reading gives both the elapsed provision time and the window. The suite fit and the MinTestBudget
 	// floor are judged on the sizing window, which runs from the provision start to the deadline less the declared
 	// provision bound, so the candidate's readiness inside that bound cannot move either. A Provision that overran
@@ -433,14 +439,24 @@ func platformDown(err error) bool {
 		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, acceptance.ErrReportDeadline)
 }
 
-// worstCase is the longest the present layers can take under their bounds: per layer, ceil(scenarios/parallelism)
-// rounds of ScenarioTimeout. It saturates at the largest duration.
-func worstCase(names []string, layers map[string][]holdout.Binding, bounds map[string]LayerBound) time.Duration {
+// layerCounts is how many scenarios each layer holds.
+func layerCounts(layers map[string][]holdout.Binding) map[string]int {
+	counts := make(map[string]int, len(layers))
+	for name, bs := range layers {
+		counts[name] = len(bs)
+	}
+	return counts
+}
+
+// worstCase is the longest the layers can take under their bounds, given how many scenarios each holds: per layer,
+// ceil(scenarios/parallelism) rounds of ScenarioTimeout. It saturates at the largest duration. [Layered.CheckBudget]
+// sizes the layer caps with it, and a run sizes its bindings with it.
+func worstCase(counts map[string]int, bounds map[string]LayerBound) time.Duration {
 	var total time.Duration
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(counts)) {
 		b := bounds[name]
 		p := max(b.Parallelism, 1)
-		rounds := (len(layers[name]) + p - 1) / p
+		rounds := (counts[name] + p - 1) / p
 		total = satAdd(total, satMul(rounds, b.ScenarioTimeout))
 	}
 	return total

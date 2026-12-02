@@ -3,6 +3,8 @@
 
 package holdouttest
 
+import "github.com/elliott-davis/lightsout/internal/holdout"
+
 // Credentials the scenarios present, keyed to the workloads in env.go.
 const (
 	credRunnerA          = "runner-a"
@@ -45,6 +47,12 @@ const (
 	caseA  = "case-a"
 	caseA2 = "case-a2"
 	caseB  = "case-b"
+)
+
+// Layers the bundles bind.
+const (
+	layerGoIntegration = "go-integration"
+	layerCypress       = "cypress"
 )
 
 // Audit outcomes, targets and the refusal reasons the Store records.
@@ -90,3 +98,9 @@ const (
 	principalSpec = "spec"
 	roleHuman     = "human"
 )
+
+// LayerCaps returns the scenario caps per layer the scenarios use, for a [holdout.Config]: every layer a test binds
+// may take up to [holdout.MaxScenarios] scenarios (PIP-15).
+func LayerCaps() holdout.LayerCaps {
+	return holdout.LayerCaps{"go": holdout.MaxScenarios, layerGoIntegration: holdout.MaxScenarios, layerCypress: holdout.MaxScenarios}
+}

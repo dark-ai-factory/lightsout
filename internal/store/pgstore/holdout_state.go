@@ -208,12 +208,15 @@ func loadRevisions(ctx context.Context, q queryer, st *holdout.State, repo strin
 	rows, err := q.Query(ctx, `
 SELECT r.revision, r.bundle, r.files, r.author_principal, r.author_session, r.proposed_at, s.status
 FROM holdout_revisions r LEFT JOIN holdout_revision_status s USING (repo, issue, revision)
-WHERE r.repo = $1 AND r.issue = $2`, repo, issue)
+WHERE r.repo = $1 AND r.issue = $2 LIMIT $3`, repo, issue, holdout.MaxRevisions+1)
 	if err != nil {
 		return holdoutErr("holdout load revisions", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
+		if len(st.Revisions) >= holdout.MaxRevisions { // INT-6, SEC-1: one row past the cap is enough to refuse
+			return errors.New("holdout: suite holds too many revisions")
+		}
 		var rev string
 		var bundle, files []byte
 		var rec holdout.RevisionRecord

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/acceptance"
+	"github.com/elliott-davis/lightsout/internal/holdout"
 )
 
 // ErrBudget says the acceptance run budget does not fit: the configured bounds cannot all hold inside one run.
@@ -30,12 +31,19 @@ type Budget struct {
 	AdmissionWait time.Duration
 	// ExecutorGrace is how long an executor may take to return after ctx ends. Zero means [DefaultExecutorGrace].
 	ExecutorGrace time.Duration
+	// LayerCaps is holdout.Config.LayerCaps. It is required and must be the same value: the store refuses a suite past
+	// it and CheckBudget sizes the run against it. WI-24b wires one value to both (PIP-15, P6).
+	LayerCaps holdout.LayerCaps
 }
 
 // CheckBudget checks that the budget's bounds fit together with the driver's own (ProvisionTimeout, MinTestBudget,
-// TeardownTimeout and the layer bounds). It does not size the suite: check (4) is only a floor of one scenario round per
-// layer, and the run-time rule in [Layered.Run] decides whether an overrun is charged. WI-24b calls it at serve and refuses to start on an error. It reports every violation, each
-// wrapping [ErrBudget] (PIP-15, P6).
+// TeardownTimeout and the layer bounds), and sizes the suite through the layer caps: every capped layer needs a bound,
+// and ProvisionTimeout plus the worst case of the caps (per layer, ceil(cap/parallelism) rounds of ScenarioTimeout)
+// plus MinTestBudget plus RecordMargin must fit MaxRunDuration. A suite the store accepts under those caps then fits
+// the run, so one that can never fit is refused here and at write time. The run-time rule in [Layered.Run] stays as
+// the backstop for a configuration mismatch or a slow start. The one-round-per-layer floor still
+// applies. WI-24b calls it at serve and refuses to start on an error. It reports every violation, each wrapping
+// [ErrBudget] (PIP-15, P6).
 func (l *Layered) CheckBudget(b Budget) error {
 	if b.RecordMargin == 0 {
 		b.RecordMargin = acceptance.DefaultRecordMargin
@@ -64,6 +72,9 @@ func (l *Layered) CheckBudget(b Budget) error {
 	if g < 0 {
 		fail("ExecutorGrace %s must not be negative", g)
 	}
+	if err := b.LayerCaps.Validate(); err != nil {
+		fail("LayerCaps: %v", err)
+	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -73,15 +84,26 @@ func (l *Layered) CheckBudget(b Budget) error {
 	if r < satAdd(g, acceptance.MinRecordWindow) {
 		fail("RecordMargin %s must be at least ExecutorGrace %s plus the minimum record window %s", r, g, acceptance.MinRecordWindow)
 	}
-	if satAdd(satAdd(p, t), r) > m {
-		fail("ProvisionTimeout %s plus MinTestBudget %s plus RecordMargin %s must not exceed MaxRunDuration %s", p, t, r, m)
-	}
+	// ProvisionTimeout + MinTestBudget + RecordMargin <= MaxRunDuration needs no check of its own: the cap-sizing check
+	// below adds a worst case that is never negative (it is 0 when no capped layer has a bound), so it refuses every
+	// budget this one would.
 	var scenarios time.Duration
 	for _, name := range slices.Sorted(maps.Keys(l.d.Bounds)) {
 		scenarios = satAdd(scenarios, l.d.Bounds[name].ScenarioTimeout)
 	}
 	if satAdd(satAdd(p, scenarios), r) > m {
 		fail("ProvisionTimeout %s plus one scenario round of every layer (ScenarioTimeout total %s) plus RecordMargin %s must not exceed MaxRunDuration %s", p, scenarios, r, m)
+	}
+	bounded := map[string]int{}
+	for _, name := range slices.Sorted(maps.Keys(b.LayerCaps)) {
+		if _, ok := l.d.Bounds[name]; !ok {
+			fail("layer %q has a scenario cap but no layer bound", name)
+			continue
+		}
+		bounded[name] = b.LayerCaps[name]
+	}
+	if worst := worstCase(bounded, l.d.Bounds); satAdd(satAdd(satAdd(p, worst), t), r) > m {
+		fail("ProvisionTimeout %s plus the worst case of the layer caps %s plus MinTestBudget %s plus RecordMargin %s must not exceed MaxRunDuration %s", p, worst, t, r, m)
 	}
 	if a <= satAdd(satAdd(m, d), r) {
 		fail("AdmissionWait %s must exceed MaxRunDuration %s plus TeardownTimeout %s plus RecordMargin %s", a, m, d, r)
