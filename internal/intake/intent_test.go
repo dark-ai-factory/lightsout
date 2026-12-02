@@ -16,6 +16,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge/fake"
 	"github.com/elliott-davis/lightsout/internal/forge/gittree"
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
 	"github.com/elliott-davis/lightsout/internal/intake"
 	lostore "github.com/elliott-davis/lightsout/internal/store"
@@ -180,6 +181,7 @@ func TestIntentSource_WithHoldoutStore(t *testing.T) { // INT-4, INT-9
 	}
 	store, err := holdout.New(holdout.Config{
 		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Limits:    holdouttest.FixedLimits(holdout.BaseRevisionLimit),
 		Halt:      running{}, Backend: memholdout.New(), Verifier: mapVerifier(ws), Intents: r.svc, Audit: log, Clock: func() time.Time { return now },
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})

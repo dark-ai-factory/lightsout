@@ -25,9 +25,11 @@ import (
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/holdout/backendtest"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/pgstore"
 	"github.com/elliott-davis/lightsout/internal/store/storetest"
+	"github.com/elliott-davis/lightsout/internal/suitecap"
 )
 
 const (
@@ -96,6 +98,7 @@ type hoEnv struct {
 	clock   *storetest.Clock
 	intents *hoIntents
 	mod     func(*pgstore.Config)
+	limits  holdout.RevisionLimits // when set, the revision limits of the stores built; else the base limit
 	st      *pgstore.Store
 	hs      *holdout.Store
 }
@@ -123,8 +126,13 @@ func (e *hoEnv) buildWith(st *pgstore.Store, backend holdout.Backend, halt holdo
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	limits := e.limits
+	if limits == nil {
+		limits = holdouttest.FixedLimits(holdout.BaseRevisionLimit)
+	}
 	hs, err := holdout.New(holdout.Config{
 		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Limits:    limits,
 		Halt:      halt, Backend: backend, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: true,
 	})
@@ -971,6 +979,7 @@ func TestIssueGrantCommitConflictAudited_PG(t *testing.T) { // NFR-4
 			}
 			liar, err := holdout.New(holdout.Config{
 				LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+				Limits:    holdouttest.FixedLimits(holdout.BaseRevisionLimit),
 				Halt:      rowHalt{t: t, id: hoInstall}, Backend: lyingBackend{e.st.Holdouts()}, Verifier: hoVerifier{}, Intents: e.intents, Audit: log, Clock: e.clock.Now,
 				GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: false,
 			})
@@ -1627,5 +1636,61 @@ func TestHoldoutPG_ReleasesAppendOnly(t *testing.T) { // PIP-15, SEC-6
 		if _, err := oc.Exec(t.Context(), q); err == nil {
 			t.Errorf("%s was accepted for the owner", q)
 		}
+	}
+}
+
+// The suite's limit comes from the control-plane row through the main pool while the holdout pool holds the suite's
+// transaction. The pool order is always the holdout pool, then the main pool, never the reverse.
+func TestHoldoutSuiteCapLimits_PG(t *testing.T) { // PIP-15, INT-9
+	e := newHoEnv(t, nil)
+	limits, err := suitecap.NewLimits(e.st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.limits = limits
+	e.hs = e.build(e.st)
+	ctx := t.Context()
+	const issue = 7
+	suite := hoSuite(issue)
+	for i := range holdout.BaseRevisionLimit {
+		rev, perr := e.propose(issue, hoBundle(issue, "", "fill "+strconv.Itoa(i)))
+		if perr != nil {
+			t.Fatalf("propose %d: %v", i, perr)
+		}
+		if _, rerr := e.hs.Review(ctx, "reviewer:7", holdout.ReviewRequest{
+			Suite: suite, Revision: rev, IntentRevision: hoIntent, Verdict: holdout.VerdictReject, Mismatched: []string{"SC-1"}, Reason: "no",
+		}); rerr != nil {
+			t.Fatalf("reject %d: %v", i, rerr)
+		}
+	}
+	if _, err = e.propose(issue, hoBundle(issue, "", "over")); !errors.Is(err, holdout.ErrLimit) {
+		t.Fatalf("propose at the limit: %v, want ErrLimit", err)
+	}
+	st, err := e.hs.Status(ctx, "scheduler", suite)
+	if err != nil || !st.AtLimit || st.Limit != holdout.BaseRevisionLimit {
+		t.Fatalf("status = %+v, %v; want at the limit of %d", st, err, holdout.BaseRevisionLimit)
+	}
+	// Raise the cap row as the Raiser does.
+	err = e.st.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
+		cur, held, gerr := suitecap.Get(ctx, tx, suite)
+		if gerr != nil {
+			return gerr
+		}
+		next, rerr := cur.Raised("decision-1", 1, e.clock.Now())
+		if rerr != nil {
+			return rerr
+		}
+		return suitecap.Put(ctx, tx, suite, next, held)
+	})
+	if err != nil {
+		t.Fatalf("raise: %v", err)
+	}
+	if _, err = e.propose(issue, hoBundle(issue, "", "after the raise")); err != nil {
+		t.Fatalf("propose after the raise: %v", err)
+	}
+	want := holdout.BaseRevisionLimit + holdout.RevisionRaiseStep
+	st, err = e.hs.Status(ctx, "scheduler", suite)
+	if err != nil || st.Limit != want || st.AtLimit {
+		t.Fatalf("status = %+v, %v; want limit %d and below it", st, err, want)
 	}
 }

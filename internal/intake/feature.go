@@ -111,7 +111,10 @@ type featureState struct {
 	Committed              *committedSpec  `json:"committed,omitzero"`
 	Publishing             *publishing     `json:"publishing,omitzero"`
 	LastBlocking           []string        `json:"last_blocking"`
-	Escalation             *escalation     `json:"escalation,omitzero"`
+	// LastCapped is the revision limit of the suite when the last waiting receipt said it was stuck at it (PIP-15,
+	// INT-9), or 0. Old rows decode as 0.
+	LastCapped int         `json:"last_capped,omitzero"`
+	Escalation *escalation `json:"escalation,omitzero"`
 	// FixRevision is the revision of the fix record the plan of a fix is for (INT-17). It is empty for a feature or
 	// a task. The issue row holds the record; this copy is checked against it in every transaction.
 	FixRevision string `json:"fix_revision,omitzero"`

@@ -23,6 +23,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/loop"
 	"github.com/elliott-davis/lightsout/internal/specplan"
 	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/suitecap"
 )
 
 // pass is one re-read of one feature. Its external effects all come before the function it returns, and every one of
@@ -818,6 +819,27 @@ func (p *pass) startOrWait(ctx context.Context, basis string) error {
 	return p.start(ctx, basis)
 }
 
+// leaveBlocked removes a blocked feature whose plan is not ready from the open set. No correction can start, but the
+// capped note that failed() may have deferred behind a failed status read is posted first; the row stays in the open
+// set until a status read succeeds.
+func (p *pass) leaveBlocked(ctx context.Context) error {
+	r := &p.row
+	st, err := p.suiteStatus(ctx)
+	if err != nil {
+		p.s.d.Logger.WarnContext(ctx, "acceptance_suite_cap_note_deferred", "issue", p.number, "class", statusErrClass(err))
+		p.remove = false
+		p.after = p.now().Add(p.s.cfg.PollEvery)
+		return p.syncLabel(ctx)
+	}
+	if st.Head == r.Pinned && st.AtLimit {
+		if nerr := p.noteSuiteCap(ctx, st, capBlocked, false); nerr != nil {
+			return nerr
+		}
+	}
+	p.remove = true
+	return p.syncLabel(ctx)
+}
+
 // afterFailure is cases (c) and (d): a failed run, waiting for a repair that merged through Verify (repairing only) or
 // for a corrected suite (both).
 func (p *pass) afterFailure(ctx context.Context) error {
@@ -829,8 +851,7 @@ func (p *pass) afterFailure(ctx context.Context) error {
 	}
 	if !p.ready {
 		if r.State == stateBlocked {
-			p.remove = true // no correction can start: a blocked feature leaves the open set
-			return p.syncLabel(ctx)
+			return p.leaveBlocked(ctx)
 		}
 		p.after = p.now().Add(p.s.cfg.PollEvery)
 		return p.syncLabel(ctx)
@@ -838,6 +859,17 @@ func (p *pass) afterFailure(ctx context.Context) error {
 	st, err := p.suiteStatus(ctx)
 	if err != nil {
 		return err
+	}
+	if r.Pinned != "" && st.Head == r.Pinned && st.AtLimit {
+		// The correction route is closed: the pinned head failed and the suite cannot take a successor. A frozen head
+		// stays eligible for retries, so nothing waits and nobody is paged, but the owner is told (PIP-15, INT-9).
+		c := capRepairing
+		if r.State == stateBlocked {
+			c = capBlocked
+		}
+		if nerr := p.noteSuiteCap(ctx, st, c, false); nerr != nil {
+			return nerr
+		}
 	}
 	correction := r.Pinned != "" && st.Head != r.Pinned && st.Eligible && p.view.Intent.Revision == run.Record.IntentRevision
 	repair := r.State == stateRepairing && p.hasNewRepair(run)
@@ -887,7 +919,7 @@ func (p *pass) wait(ctx context.Context, reason string, blocking []string) error
 		r.State = stateWaiting
 	}
 	p.after = p.now().Add(p.s.cfg.PollEvery)
-	if announce && reason != waitNotReady {
+	if announce && reason != waitNotReady && reason != waitSuiteCapped { // the capped receipt is posted by noteSuiteCap
 		if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), "wait-"+reason, renderWait(reason, blocking, p.scope(), "wait-"+reason)); err != nil {
 			return err
 		}
@@ -896,6 +928,74 @@ func (p *pass) wait(ctx context.Context, reason string, blocking []string) error
 		p.record(from, "waiting", r.Current, map[string]string{attrWaitReason: reason})
 	}
 	return p.syncLabel(ctx)
+}
+
+// waitSuite is the wait for a suite that is not eligible after a status read. A suite stuck at its revision limit
+// pages the owner and posts the receipt that names the raise (PIP-15, INT-9, P6); any other suite waits as before.
+func (p *pass) waitSuite(ctx context.Context, st holdout.SuiteStatus) error {
+	if st.Stuck() {
+		if err := p.noteSuiteCap(ctx, st, capWait, true); err != nil {
+			return err
+		}
+		return p.wait(ctx, waitSuiteCapped, nil)
+	}
+	return p.wait(ctx, waitSuiteNotElig, st.Blocking)
+}
+
+// statusErrClass is a fixed class for a failed status read, safe to log: never the error text.
+func statusErrClass(err error) string {
+	switch {
+	case errors.Is(err, holdout.ErrDenied):
+		return "denied"
+	case errors.Is(err, holdout.ErrIntentUnavailable):
+		return "intent-unavailable"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "canceled"
+	default:
+		return "other"
+	}
+}
+
+// noteSuiteCap tells the owner a suite holds its revision limit. With page it also pages the owner once per limit
+// (one audit record with it); the receipt is posted for every path, once per limit and context, because it is idempotent by marker
+// (PIP-15, INT-9, P6). At [holdout.MaxRevisions] the receipt carries no command: no raise exists.
+func (p *pass) noteSuiteCap(ctx context.Context, st holdout.SuiteStatus, c capContext, page bool) error {
+	r := &p.row
+	level := strconv.Itoa(st.Limit)
+	rev := ""
+	if st.Limit < holdout.MaxRevisions {
+		rev = suitecap.Revision(p.node, p.suite(), st.Limit)
+	}
+	key := "acceptance-page:suite-capped:" + p.scope() + ":" + level
+	if page && !slices.Contains(r.Paged, key) {
+		if _, err := p.s.guard(ctx); err != nil {
+			return err
+		}
+		pg := Page{Key: key, Repo: p.repo, Issue: p.number, Feature: p.node, Reason: ReasonSuiteCapped}
+		if err := p.s.d.Pager.Page(ctx, pg); err != nil {
+			return fmt.Errorf("page the owner: %w", err)
+		}
+		r.Paged = append(r.Paged, key)
+		if n := len(r.Paged) - maxPaged; n > 0 {
+			r.Paged = slices.Clone(r.Paged[n:])
+		}
+		p.record(r.State, basisSuiteCapped, r.Current, map[string]string{"limit": level})
+	}
+	// The receipt is posted once per limit and context: the key is recorded in the pass that commits it, so an uncommitted pass
+	// posts again and the marker de-duplicates it, and later passes at this limit skip the forge read.
+	noted := "acceptance-note:suite-capped:" + p.scope() + ":" + level + ":" + c.String()
+	if slices.Contains(r.Paged, noted) {
+		return nil
+	}
+	event := "suite-capped-" + c.String() + "-" + level
+	if err := p.s.postReceipt(ctx, p.repo, p.number, p.scope(), event, renderSuiteCapped(c, st.Limit, rev, st.Blocking, p.scope(), event)); err != nil {
+		return err
+	}
+	r.Paged = append(r.Paged, noted)
+	if n := len(r.Paged) - maxPaged; n > 0 {
+		r.Paged = slices.Clone(r.Paged[n:])
+	}
+	return nil
 }
 
 // attrWaitReason is the audit attribute that names a wait reason.
@@ -1146,7 +1246,7 @@ func (p *pass) start(ctx context.Context, basis string) error {
 		return err
 	}
 	if !st.Eligible {
-		return p.wait(ctx, waitSuiteNotElig, st.Blocking)
+		return p.waitSuite(ctx, st)
 	}
 	cred, err := p.credential(ctx)
 	if err != nil {
@@ -1539,7 +1639,7 @@ func (p *pass) retryOrBlock(ctx context.Context, res holdout.RunResult) error {
 		if st, pending, err := p.successorPending(ctx, res.Record.SuiteRevision); err != nil {
 			return err
 		} else if pending {
-			return p.wait(ctx, waitSuiteNotElig, st.Blocking)
+			return p.waitSuite(ctx, st)
 		}
 		if err := p.admit(ctx); err != nil {
 			return p.notAdmitted(ctx, run, next, due, extra, err)
@@ -1815,7 +1915,24 @@ func (p *pass) failed(ctx context.Context, res holdout.RunResult) error {
 	}
 	attrs["repairs"] = strconv.Itoa(r.Repairs)
 	p.record(from, "blocked", run, attrs)
-	p.remove = true
+	// The blocked feature's way out is an approval of the scenarios again, which needs a revision the suite may not be
+	// able to take: say so (PIP-15, INT-9).
+	// A failed status read must not stop the block, which is already paged and receipted: the feature stays in the
+	// open set until a status read succeeds, and the note is posted then, even if the plan is no longer ready.
+	st, serr := p.suiteStatus(ctx)
+	switch {
+	case serr != nil:
+		p.s.d.Logger.WarnContext(ctx, "acceptance_suite_cap_note_deferred", "issue", p.number, "class", statusErrClass(serr))
+		p.remove = false
+		p.after = p.now().Add(p.s.cfg.PollEvery)
+	default:
+		if st.AtLimit && st.Head == run.Record.SuiteRevision {
+			if err := p.noteSuiteCap(ctx, st, capBlocked, false); err != nil {
+				return err
+			}
+		}
+		p.remove = true
+	}
 	return p.syncLabel(ctx)
 }
 
@@ -1854,7 +1971,7 @@ func (p *pass) allTimeouts(run *runRow) bool {
 // record buffers a state-transition audit record for the feature (AGT-6). It holds public data only.
 func (p *pass) record(from, basis string, run *runRow, extra map[string]string) {
 	attrs := map[string]string{
-		"from": from, "basis": basis, "plan_revision": p.view.Revision, "repairs": strconv.Itoa(p.row.Repairs),
+		"from": from, attrBasis: basis, attrPlanRevision: p.view.Revision, "repairs": strconv.Itoa(p.row.Repairs),
 	}
 	if p.view.Intent != nil {
 		attrs["intent_revision"] = p.view.Intent.Revision
@@ -1875,7 +1992,7 @@ func (p *pass) record(from, basis string, run *runRow, extra map[string]string) 
 		p.stateChanged = true
 	}
 	p.audits = append(p.audits, audit.Record{
-		Actor:           audit.Actor{Kind: audit.ActorFactory, ID: "lightsout-acceptance"},
+		Actor:           audit.Actor{Kind: audit.ActorFactory, ID: auditActorID},
 		TemplateVersion: p.s.cfg.BuildVersion,
 		Subject:         audit.Subject{Kind: audit.SubjectIssue, Repo: string(p.repo), ID: p.node},
 		Action:          audit.ActionStateTransition,

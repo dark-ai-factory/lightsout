@@ -449,6 +449,74 @@ func renderTransferred(n transferNote) string {
 	return body + " The feature stays dark.\n"
 }
 
+// capContext is where a suite-capped receipt is posted, which decides what it can honestly say about the feature.
+type capContext int
+
+const (
+	// capWait: the feature waits because the suite is stuck at its limit.
+	capWait capContext = iota
+	// capRepairing: the feature is repairing and its pinned head is at the limit, so only a suite correction is closed.
+	capRepairing
+	// capBlocked: the feature failed after the repair cap and its pinned head is at the limit.
+	capBlocked
+)
+
+// String names the context in receipt events and dedupe keys, so a feature that posted one context's text at a
+// limit still posts another's at that limit.
+func (c capContext) String() string {
+	switch c {
+	case capRepairing:
+		return "repairing"
+	case capBlocked:
+		return "blocked"
+	case capWait:
+		return "wait"
+	}
+	return "wait"
+}
+
+// renderSuiteCapped is the receipt of a suite that holds its revision limit. It is fixed text, counts and the public
+// scenario IDs in blocking (shown for the wait only). rev is the revision an installation admin names to raise the
+// limit, or "" at [holdout.MaxRevisions], where no raise exists and a suite correction needs the feature filed again.
+// A repairing feature can still pass on the pinned suite through a code repair, so only the wait speaks of waiting
+// (PIP-15, INT-9, P6). scope and event size the ID list so the receipt stays within budget.
+func renderSuiteCapped(c capContext, limit int, rev string, blocking []string, scope, event string) string {
+	var head string
+	switch c {
+	case capRepairing:
+		head = fmt.Sprintf("Acceptance is repairing: the private suite holds its limit of %d revisions, so a suite correction can't be proposed.", limit)
+		if rev != "" {
+			head += " A code repair can still pass on the current suite."
+		}
+	case capBlocked:
+		head = fmt.Sprintf("Acceptance is blocked: the private suite holds its limit of %d revisions, so a suite correction can't be proposed.", limit)
+	case capWait:
+		head = fmt.Sprintf("Acceptance is waiting: the private suite holds its limit of %d revisions, so no new revision, a correction after a failed run included, can be proposed.", limit)
+	}
+	const tail = " The feature stays dark."
+	var end string // what follows the head and the ID list
+	if rev == "" {
+		end = " This is the most revisions a suite may hold, so a suite correction needs the feature filed again as a new issue."
+		if c == capRepairing {
+			end += " A code repair can still pass on the current suite."
+		}
+		end += tail + "\n"
+	} else {
+		end = tail + fmt.Sprintf("\n\nAn installation admin can raise the limit by %d with:\n\n", holdout.RevisionRaiseStep) +
+			fenceCommand("/lightsout "+VerbRaiseSuiteCap+" "+rev)
+	}
+	if c == capWait && len(blocking) > 0 {
+		const lead = " Scenarios without approved coverage: "
+		const suffix = "."
+		ids := make([]string, len(blocking))
+		for i, id := range blocking {
+			ids[i] = markdown.Code(id, idLimit)
+		}
+		head += lead + joinFit(ids, ", ", bodyBudget(scope, event, head, lead, suffix, end)) + suffix
+	}
+	return head + end
+}
+
 // renderWait is the receipt for the marker line of scope and event.
 func renderWait(reason string, blocking []string, scope, event string) string {
 	switch reason {
@@ -472,6 +540,8 @@ func renderWait(reason string, blocking []string, scope, event string) string {
 		return "Acceptance is waiting: the approved scenarios changed or an edit awaits approval.\n"
 	case waitLedgerFull:
 		return "Acceptance is blocked: too many merges are attributed to this feature to track. The owner must look.\n"
+	case waitSuiteCapped:
+		return "Acceptance is waiting: the private suite holds its revision limit.\n" // the capped receipt has its own text, renderSuiteCapped
 	}
 	return "Acceptance is waiting.\n"
 }

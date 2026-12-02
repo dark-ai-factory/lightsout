@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 )
 
 func TestRevisionDeterminism(t *testing.T) { // INT-7
@@ -57,5 +58,42 @@ func TestNewRequiresCollaborators(t *testing.T) {
 	t.Parallel()
 	if _, err := holdout.New(holdout.Config{}); err == nil {
 		t.Fatal("empty config accepted")
+	}
+}
+
+func TestNewRequiresRevisionLimits(t *testing.T) { // PIP-15
+	t.Parallel()
+	cfg := capsConfig(holdouttest.LayerCaps())
+	cfg.Limits = nil
+	if _, err := holdout.New(cfg); err == nil || !strings.Contains(err.Error(), "nil revision limits") {
+		t.Fatalf("New without limits = %v, want a nil revision limits error", err)
+	}
+}
+
+func TestRevisionLimitConstants(t *testing.T) { // PIP-15
+	t.Parallel()
+	if (holdout.MaxRevisions-holdout.BaseRevisionLimit)%holdout.RevisionRaiseStep != 0 {
+		t.Fatalf("raising %d by %d never lands on %d", holdout.BaseRevisionLimit, holdout.RevisionRaiseStep, holdout.MaxRevisions)
+	}
+}
+
+func TestSuiteStatus_Stuck(t *testing.T) { // PIP-15, P6
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		st   holdout.SuiteStatus
+		want bool
+	}{
+		"below the limit":   {holdout.SuiteStatus{Status: holdout.StatusFrozen}, false},
+		"proposed head":     {holdout.SuiteStatus{AtLimit: true, Status: holdout.StatusProposed}, false},
+		"eligible head":     {holdout.SuiteStatus{AtLimit: true, Status: holdout.StatusActive, Eligible: true}, false},
+		"rejected, no head": {holdout.SuiteStatus{AtLimit: true, NeedsSuccessor: true}, true},
+		"stale head":        {holdout.SuiteStatus{AtLimit: true, Status: holdout.StatusStale, NeedsSuccessor: true}, true},
+		"active, ineligible, no successor needed": {holdout.SuiteStatus{AtLimit: true, Status: holdout.StatusActive}, false},
+		"frozen, no successor needed":             {holdout.SuiteStatus{AtLimit: true, Status: holdout.StatusFrozen}, false},
+		"frozen, needs a successor":               {holdout.SuiteStatus{AtLimit: true, Status: holdout.StatusFrozen, NeedsSuccessor: true}, true},
+	} {
+		if got := tc.st.Stuck(); got != tc.want {
+			t.Errorf("%s: Stuck = %v, want %v", name, got, tc.want)
+		}
 	}
 }

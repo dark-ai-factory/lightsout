@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
 )
 
@@ -46,7 +47,7 @@ func TestLayerCaps_Validate(t *testing.T) { // PIP-15
 
 func capsConfig(caps holdout.LayerCaps) holdout.Config {
 	return holdout.Config{
-		LayerCaps: caps, Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads},
+		LayerCaps: caps, Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads},
 		Intents: &fakeIntents{}, Audit: &recordingAudit{}, Clock: time.Now, MaxRunDuration: time.Minute,
 	}
 }

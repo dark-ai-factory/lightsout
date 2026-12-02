@@ -53,6 +53,7 @@ func (f fakeVerifier) Verify(_ context.Context, c holdout.Credential) (holdout.W
 type fakeIntents struct {
 	mu    sync.Mutex
 	st    holdout.IntentState
+	err   error        // when set, Current fails with it
 	calls atomic.Int64 // Current calls
 }
 
@@ -60,7 +61,16 @@ func (f *fakeIntents) Current(context.Context, holdout.SuiteID) (holdout.IntentS
 	f.calls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.err != nil {
+		return holdout.IntentState{}, f.err
+	}
 	return f.st, nil
+}
+
+func (f *fakeIntents) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
 }
 
 func (f *fakeIntents) set(st holdout.IntentState) {
@@ -136,6 +146,7 @@ type env struct {
 	b       Backend
 	now     *time.Time
 	halt    *fakeHalt
+	limits  *Limits // the store's revision limits; a test sets a suite's limit here
 }
 
 var workloads = map[holdout.Credential]holdout.Workload{
@@ -167,7 +178,7 @@ var workloads = map[holdout.Credential]holdout.Workload{
 func newEnv(t *testing.T, nb NewBackend) *env {
 	t.Helper()
 	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
-	e := &env{t: t, now: &now, halt: &fakeHalt{}, nb: nb}
+	e := &env{t: t, now: &now, halt: &fakeHalt{}, nb: nb, limits: &Limits{}}
 	e.b = nb(t, func() time.Time { return *e.now })
 	e.raw = e.b.Backend
 	e.audit = &failAudit{inner: e.b.Audit}
@@ -212,7 +223,7 @@ func (e *env) storeOn(b holdout.Backend) *holdout.Store { return e.storeWith(b, 
 func (e *env) storeWith(b holdout.Backend, tweak func(*holdout.Config)) *holdout.Store {
 	e.t.Helper()
 	cfg := holdout.Config{
-		LayerCaps: LayerCaps(), Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+		LayerCaps: LayerCaps(), Limits: e.limits, Halt: e.halt, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 		RequireDurable: isDurable(b),
 	}

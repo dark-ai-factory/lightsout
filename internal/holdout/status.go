@@ -22,7 +22,27 @@ type SuiteStatus struct {
 	// Blocking lists the approved public scenario IDs of the latest rejection while the head is not eligible. It is
 	// empty once the head is eligible, because a rejected proposal no longer blocks anything then.
 	Blocking []string
+	// NeedsSuccessor is true when the head cannot become eligible without a new revision: there is no head, or it
+	// is rejected, superseded or stale, or it is usable, no edit is pending and the current approved intent differs
+	// from the bundle's, or it is usable and unattestable whatever the intent state (its scenarios bind only
+	// cases already disclosed), which holds during a pending edit and when the intent source fails too.
+	// Otherwise it is false when the intent source fails, while an edit is pending (the production source reports
+	// an empty approved intent then), and when only an attestable attestation is missing, because those clear
+	// without a new revision.
+	NeedsSuccessor bool
+	// Limit is the suite's revision limit: [BaseRevisionLimit] plus the owner's raises. It is read after the
+	// snapshot of the suite, so AtLimit may lag a raise but never reports a limit older than the revisions it
+	// was compared with. Below the base it is read from nowhere and is the base.
+	Limit int
+	// AtLimit is true when the suite holds Limit revisions, so Propose refuses every revision, a Correction
+	// included, until the owner raises the limit (PIP-15, INT-9).
+	AtLimit bool
 }
+
+// Stuck reports whether no revision can be added, none is awaiting review and the head needs a successor, so only
+// an owner raise moves the suite (PIP-15, P6). A head that is ineligible for a transient reason (the intent source
+// failed, an intent edit is pending, an attestation is missing) is not stuck: it needs no new revision.
+func (s SuiteStatus) Stuck() bool { return s.AtLimit && s.NeedsSuccessor && s.Status != StatusProposed }
 
 // Status reports the hand-off state of a suite to the acceptance scheduler, QE and the scenario reviewer (INT-9).
 // It returns public data only. Everyone else is denied before any backend read.
@@ -37,13 +57,21 @@ func (s *Store) Status(ctx context.Context, cred Credential, suite SuiteID) (Sui
 	}
 	var out SuiteStatus
 	err = s.cfg.Backend.View(ctx, suite, func(st *State, _ ReadTx) error {
+		limit, lerr := s.revisionLimit(ctx, suite, len(st.Revisions))
+		if lerr != nil {
+			return lerr
+		}
 		if ierr := s.commitAudit(ctx, w, op, suite, nil); ierr != nil {
 			return ierr
 		}
-		out = SuiteStatus{Head: st.Head, Blocking: slices.Clone(st.LastReject)}
+		out = SuiteStatus{
+			Head: st.Head, Blocking: slices.Clone(st.LastReject), Limit: limit, AtLimit: len(st.Revisions) >= limit,
+		}
 		if rec := st.Revisions[st.Head]; rec != nil {
 			out.Parent = rec.Bundle.Parent
-			out.Status, out.Eligible = s.effective(ctx, st, rec)
+			out.Status, out.Eligible, out.NeedsSuccessor = s.effective(ctx, st, rec)
+		} else {
+			out.NeedsSuccessor = true
 		}
 		if out.Eligible {
 			out.Blocking = nil // a usable head means hand-off is not blocked, whatever an earlier proposal's rejection said

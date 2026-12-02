@@ -298,6 +298,8 @@ holding transaction waits on. Open establishes and keeps every holdout connectio
 cannot. The server's `max_connections` and the role's `CONNECTION LIMIT` must cover `MaxConns + ReservedConns +
 HoldoutConns` per process. The pool sets `log_parameter_max_length_on_error=0` (PostgreSQL lets any role set it) so a
 failed statement does not log bound private bytes.
+The revision limit is read from the control-plane row through the main pool while a holdout transaction is open, so the pool
+order is the holdout pool, then the main pool, never the reverse (`TestHoldoutSuiteCapLimits_PG`).
 
 ### Reads, errors and wiring
 - `View` is one REPEATABLE READ READ ONLY snapshot. A read that fails inside a function sets a sticky error that fails
@@ -603,8 +605,59 @@ suite the store accepts (INT-6, SEC-1, PIP-15, P6).
 8. **WI-24b must pass one `LayerCaps` value to both** `holdout.Config` and `driver.Budget`. Two values that differ defeat the
    sizing, and nothing in the code can tell.
 
-Residuals: a suite at the revision cap is closed for good, a frozen head's Correction included, until WI-21ka adds an owner
-recovery path, so a caller must escalate `ErrLimit`; runs per suite are not capped (the scheduler creates them and the repair cap bounds them); a cap lowered after a
+Residuals: a suite at the revision cap is closed for good, a frozen head's Correction included, until an owner raises its limit
+("Revisions for WI-21ka"), so a caller must escalate `ErrLimit`; runs per suite are not capped (the scheduler creates them and the repair cap bounds them); a cap lowered after a
 proposal is caught only at run time (the stored suite keeps its bindings, and the driver's backstop releases it unavailable);
 a forged oversized jsonb row stays within the WI-21c compromised-credential residual (the owner role can write anything, and
 the load guard refuses the revision count only).
+
+## Revisions for WI-21ka (2026-12-01)
+WI-21ka gives the owner a way out of a suite that holds its revision limit, and tells the owner when a suite is stuck there
+(PIP-15, INT-9, SEC-10, P6). It changes the first item of "Revisions for WI-21k": the limit is no longer one number.
+
+1. **The numbers.** `MaxRevisions` (64) stays the absolute ceiling: `CheckStorable`, the pgstore load guard and `CheckBudget`
+   size against it, and none of them change. `BaseRevisionLimit` (32) is the limit of a suite nobody raised, and
+   `RevisionRaiseStep` (16) is what one raise adds, so a suite goes 32, 48, 64 and no further. A test pins
+   `(MaxRevisions - BaseRevisionLimit) % RevisionRaiseStep == 0`. The ceiling stays 64 because the reload bound (the whole
+   suite is loaded on every write, about 32 MiB at 64 revisions) does not move with an owner's decision.
+2. **The unlocked monotonic read.** `Config.Limits` (`RevisionLimits`, required) reports the current limit. `Propose` reads it
+   only when the suite already holds `BaseRevisionLimit` revisions, and uses the base without a read below that. The read has
+   no lock and runs in a transaction of its own (`suitecap.Limits`). A raise only increases the limit, so a stale read is never
+   higher than the current one and can only refuse a revision that the current limit would take; it can never admit a revision
+   the owner did not allow. That is why the read needs no `FOR SHARE` and no `RowsTx`, and why `pgstore` does not change. A
+   read error, or a value outside `[BaseRevisionLimit, MaxRevisions]`, aborts the call as an error that is not `ErrLimit`, so
+   nothing is stored and no ok audit entry is written (`LimitOutOfRangeFailsClosed`, `LimitErrorFailsClosed`).
+3. **Status.** `SuiteStatus` gains `Limit` and `AtLimit`. `Status` reads the limit inside the same `View` as the suite, after the
+   snapshot and before the ok audit entry, with the same fail-closed rule; a denied caller never reaches the read
+   (`StatusDeniedReadsNoLimit`). Because the limit is read after the snapshot, `AtLimit` may lag a raise but never reports a
+   limit older than the revisions it was compared with (`StatusLimitReadAfterSnapshot`).
+4. **The Stuck predicate.** `SuiteStatus.Stuck()` is `AtLimit && NeedsSuccessor && Status != StatusProposed`: no revision can be
+   added, none awaits review and the head can't become eligible without a new revision, so only an owner's raise moves the
+   suite. `NeedsSuccessor` is false for an intent-source error, any pending edit (the production source reports no approved
+   intent while one is unprocessed) and a missing but attestable attestation, which clear without a new revision
+   (`StuckNeedsSuccessor`). It is true for a rejected, stale or superseded head, a usable head whose approved intent moved, and a
+   usable head that can't be attested whatever the intent state, judged from the stored status (`st.Disclosed` is the smallest
+   set an attestation may disclose); the `unattestable head` subtests `current intent`, `pending edit without approved intent`,
+   `pending edit with approved intent` and `intent source error` cover it. A frozen head at the limit is still eligible (a
+   retry can run), so it is not stuck; the closed Correction route is noted by receipt only (see acceptance.md).
+5. **The cap row.** The limit lives in `internal/suitecap`, in a `KindAcceptance` row with ID `cap:<64 hex>`, a SHA-256 over a
+   domain string and the length-prefixed repository and issue number, so the 256-byte repository ID and any issue number fit
+   `store.MaxKeyBytes`. The payload (`v`, `repo`, `issue`, `limit`, `raises[]`) is decoded strictly and validated: the limit must be
+   the base plus one step per recorded raise, at most the ceiling, each raise must run exactly one step from the previous limit,
+   and the row's repository and issue must be the suite's. A row that fails is an error, never a lower or higher limit. The
+   feature's own acceptance row gets no field and the Raiser never writes it.
+6. **Lock order.** `Propose` takes no `state_rows` lock for the limit. The Raiser's transaction takes the re-read subject, then
+   the audit chain head (the authorization), then a compare-and-swap `Put` of the cap row (insert when none exists). Two raises
+   that read the same state cannot both commit: the loser's `Put` conflicts and rolls back with its grant
+   (`TestRaise_ConcurrentFirstRaisesCommitOnce`).
+7. **The raise.** `acceptance.Raiser` (`/lightsout raise-suite-cap <revision>`, operation `raise-suite-cap`, role admin, scope
+   repo, subject issue) is authorized at execution against the current install config. The revision is a digest of the feature
+   node, the suite and the limit the suite holds now, so a raise for an earlier limit, another issue or another repository is
+   stale.
+
+Residuals: at `MaxRevisions` a suite is closed for good and the feature has to be filed again as a new issue (the receipts say
+so); intake escalates by receipt only, because a feature that is not handed off has no acceptance row to page from; the QE tool
+must treat `ErrLimit` as terminal at the ceiling and as "ask the owner" below it; the runtime role can edit `state_rows`, which
+the decoder still caps (a forged cap row cannot raise the limit past the ceiling or off the step grid); a raise rolled back
+by an authz failure after the grant is recorded leaves the denial in the audit log and no raise, so the owner retries from the
+current receipt. WI-24b wiring: `Raiser.IssueVerbs` into the router, and `suitecap.Limits` into `holdout.Config`.

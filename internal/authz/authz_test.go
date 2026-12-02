@@ -300,6 +300,7 @@ func TestOperations_Table(t *testing.T) { // SEC-10, SEC-6, INT-3, INT-4, INT-11
 		"halt":                   {Role: "admin", ScopeKind: "install", Subjects: install},
 		"resume":                 {Role: "admin", ScopeKind: "install", Subjects: install},
 		"clear-runner-block":     {Role: "admin", ScopeKind: "repo", Subjects: issue},
+		"raise-suite-cap":        {Role: "admin", ScopeKind: "repo", Subjects: issue},
 	}
 	ops := operations()
 	if diff := cmp.Diff(want, ops); diff != "" {
@@ -397,6 +398,7 @@ func TestAuthorize_GrantRecords(t *testing.T) { // SEC-6, SEC-10, CON-2, CON-7
 		"halt":                   {OpHalt, "admin", revA, false, ""},
 		"resume":                 {OpResume, "admin", revB, false, ""},
 		"clear-runner-block":     {OpClearRunnerBlock, "admin", revA, false, ""},
+		"raise-suite-cap":        {OpRaiseSuiteCap, "admin", revA, false, ""},
 		"approve-path-exception": {OpApprovePathException, "path-owner", sha1A, true, ""},
 		"activate-contract":      {OpActivateContract, "contract-owner", revA, true, ""},
 		"activate-install":       {OpActivateInstall, "policy-approver", revB, false, ""},
@@ -1484,6 +1486,9 @@ func TestOperations_ListIsComplete(t *testing.T) { // RUN-1
 	}
 	if !slices.Contains(got, OpClearRunnerBlock) {
 		t.Error("Operations() lacks clear-runner-block")
+	}
+	if !slices.Contains(got, OpRaiseSuiteCap) {
+		t.Error("Operations() lacks raise-suite-cap")
 	}
 }
 

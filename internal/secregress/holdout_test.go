@@ -14,6 +14,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/audit"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/holdout"
+	"github.com/elliott-davis/lightsout/internal/holdout/holdouttest"
 	"github.com/elliott-davis/lightsout/internal/holdout/memholdout"
 	"github.com/elliott-davis/lightsout/internal/specplan"
 	"github.com/elliott-davis/lightsout/internal/store"
@@ -83,6 +84,7 @@ func newHoldoutStore(t *testing.T, st store.Store, now func() time.Time, v holdo
 	}
 	cfg := holdout.Config{
 		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Limits:    holdouttest.FixedLimits(holdout.BaseRevisionLimit),
 		Halt:      running{}, Backend: memholdout.New(), Verifier: v, Intents: in, Audit: log, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	}

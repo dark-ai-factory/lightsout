@@ -370,3 +370,11 @@ Feature, on submit and when the policy moves.
   (`TestPlan_SplitChildrenGetDistinctSwitches`).
 - **WI-12j** (landed) supplies `forge.Issue.ContentVersion` (from the issue's edit history, text and title rename events):
   intake digests it so an edit that is reverted before the factory looks still withdraws a proposal.
+- **The capped hand-off receipt (PIP-15, INT-9, WI-21ka).** The hand-off waits while the holdout suite is not eligible and posts
+  a waiting receipt when the list of blocking scenarios changes. A suite that is **stuck** at its revision limit
+  (`SuiteStatus.Stuck()`) is told apart: the feature row keeps `last_capped` (the limit the last receipt reported, 0 for none, so
+  old rows decode unchanged), and the receipt is posted again when that number changes as well as when the list does. Below the
+  ceiling the receipt adds the `/lightsout raise-suite-cap <revision>` command with the revision of the limit the suite holds
+  (`suitecap.Revision`); at the ceiling it says the feature has to be filed again as a new issue. The text is fixed and holds
+  counts only. Intake escalates by receipt alone: a feature that is not handed off has no acceptance row to page from
+  (`TestHandoff_CappedSuiteReceiptCarriesRaiseCommand`).

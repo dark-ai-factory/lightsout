@@ -28,9 +28,16 @@ const (
 	MaxPathBytes    = 4096
 	MaxScenarios    = 256
 	MaxPrivateCases = 256 // per scenario
-	// MaxRevisions is the most revisions one suite holds, of any status. Every write reloads the whole suite, so a
-	// prompt-injected QE agent must not grow it without limit through propose and reject cycles (INT-6, SEC-1).
+	// MaxRevisions is the absolute ceiling on the revisions one suite holds, of any status, whatever an owner raises
+	// the suite's limit to. Every write reloads the whole suite, so a prompt-injected QE agent must not grow it
+	// without limit through propose and reject cycles (INT-6, SEC-1). [CheckStorable], the PostgreSQL load guard and
+	// [CheckBudget] size against it.
 	MaxRevisions = 64
+	// BaseRevisionLimit is the revision limit of a suite before any owner raise (PIP-15, INT-9).
+	BaseRevisionLimit = 32
+	// RevisionRaiseStep is what one owner raise adds to a suite's limit. A test pins that the steps from
+	// [BaseRevisionLimit] land exactly on [MaxRevisions].
+	RevisionRaiseStep = 16
 	// MaxMetadataBytes bounds a bundle's metadata: every text field except file bytes, plus 64 bytes per file for
 	// its digest (INT-6, SEC-1).
 	MaxMetadataBytes = 512 << 10

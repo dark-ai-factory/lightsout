@@ -16,6 +16,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/markdown"
 	"github.com/elliott-davis/lightsout/internal/specplan"
 	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/suitecap"
 )
 
 // HandoffResult is the outcome of [Service.Handoff].
@@ -166,8 +167,12 @@ func (s *Service) holdoutGate(ctx context.Context, f *featureState, node string)
 	}
 	blocking := slices.Clone(st.Blocking)
 	slices.Sort(blocking)
-	if !slices.Equal(blocking, f.LastBlocking) {
-		if rerr := s.recordBlocking(ctx, f, node, f.PlanRevision, blocking); rerr != nil {
+	capped := 0 // a suite stuck at its revision limit is told apart: only an owner raise moves it (PIP-15, INT-9)
+	if st.Stuck() {
+		capped = st.Limit
+	}
+	if !slices.Equal(blocking, f.LastBlocking) || capped != f.LastCapped {
+		if rerr := s.recordBlocking(ctx, f, node, f.PlanRevision, blocking, capped); rerr != nil {
 			return "", nil, rerr
 		}
 	}
@@ -277,8 +282,8 @@ func (s *Service) recordCommitted(ctx context.Context, f *featureState, node str
 }
 
 // recordBlocking records the scenarios that block the hand-off and posts a receipt that names them, once for each
-// change of the list.
-func (s *Service) recordBlocking(ctx context.Context, f *featureState, node, rev string, blocking []string) error {
+// change of the list or of the limit a stuck suite holds (capped, 0 if it is not stuck).
+func (s *Service) recordBlocking(ctx context.Context, f *featureState, node, rev string, blocking []string, capped int) error {
 	return s.featureTx(ctx, forge.RepoID(f.Repo), f.Number, node, "", func(ctx context.Context, tx store.Txn, c *featureCtx) ([]audit.Record, error) {
 		if c.feat.State != featPlanned || c.feat.PlanRevision != rev {
 			return nil, ErrStaleDraft
@@ -286,14 +291,14 @@ func (s *Service) recordBlocking(ctx context.Context, f *featureState, node, rev
 		if serr := standing(&c.issue, c.issueRow.ApprovedRevision, &c.feat); serr != nil {
 			return nil, serr
 		}
-		if slices.Equal(c.feat.LastBlocking, blocking) {
+		if slices.Equal(c.feat.LastBlocking, blocking) && c.feat.LastCapped == capped {
 			return nil, nil
 		}
 		nf := c.feat.clone()
-		nf.LastBlocking = slices.Clone(blocking)
+		nf.LastBlocking, nf.LastCapped = slices.Clone(blocking), capped
 		ns := c.issue.clone()
 		ns.Seq++
-		addReceipt(&ns, newReceipt(c.node, ns.Seq, receiptWaiting, renderWaiting(rev, blocking)))
+		addReceipt(&ns, newReceipt(c.node, ns.Seq, receiptWaiting, renderWaiting(rev, blocking, capped, suitecap.Revision(c.node, holdout.SuiteID{Repo: forge.RepoID(c.feat.Repo), Issue: c.feat.Number}, capped))))
 		if err := s.putBoth(ctx, tx, c, &ns, &nf); err != nil {
 			return nil, err
 		}
@@ -301,7 +306,14 @@ func (s *Service) recordBlocking(ctx context.Context, f *featureState, node, rev
 	})
 }
 
-func renderWaiting(rev string, blocking []string) string {
+// raiseSuiteCapVerb is the issue verb of an installation admin's raise of a suite's revision limit
+// (acceptance.VerbRaiseSuiteCap; a test pins the two).
+const raiseSuiteCapVerb = "raise-suite-cap"
+
+// renderWaiting is the waiting receipt. capped is the revision limit a stuck suite holds, or 0; below
+// [holdout.MaxRevisions] the receipt names the command that raises it (raiseRev is the revision it takes), and at the
+// ceiling it says the feature has to be filed again. It is fixed text and counts.
+func renderWaiting(rev string, blocking []string, capped int, raiseRev string) string {
 	var b strings.Builder
 	b.WriteString("**Lightsout is waiting for the holdout suite.**\n\n")
 	fmt.Fprintf(&b, "The spec of plan revision %s is committed once the suite is eligible.\n", markdown.Code(rev, 64))
@@ -314,6 +326,14 @@ func renderWaiting(rev string, blocking []string) string {
 			}
 			fmt.Fprintf(&b, "- %s\n", markdown.Code(id, 64))
 		}
+	}
+	switch {
+	case capped == 0:
+	case capped >= holdout.MaxRevisions:
+		fmt.Fprintf(&b, "\nThe suite holds the most revisions it may (%d), so no new revision can be proposed. The feature has to be filed again as a new issue.\n", capped)
+	default:
+		fmt.Fprintf(&b, "\nThe suite holds its limit of %d revisions, so no new revision can be proposed. An installation admin can raise the limit by %d with:\n\n```\n/lightsout %s %s\n```\n",
+			capped, holdout.RevisionRaiseStep, raiseSuiteCapVerb, raiseRev)
 	}
 	return b.String()
 }

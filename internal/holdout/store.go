@@ -41,6 +41,9 @@ type Config struct {
 	// LayerCaps is required: the most scenarios a bundle may bind per layer. [New] validates it and keeps a copy,
 	// so a caller changing its map later changes nothing (PIP-15).
 	LayerCaps LayerCaps
+	// Limits is required: it reports a suite's current revision limit once the suite holds [BaseRevisionLimit]
+	// revisions (PIP-15, INT-9).
+	Limits RevisionLimits
 }
 
 // Store is the holdout store. It is safe for concurrent use if its backend is.
@@ -67,6 +70,8 @@ func New(cfg Config) (*Store, error) {
 		return nil, errors.New("holdout: nil clock")
 	case cfg.Halt == nil:
 		return nil, errors.New("holdout: nil halt")
+	case cfg.Limits == nil:
+		return nil, errors.New("holdout: nil revision limits")
 	case cfg.GrantTTL < 0:
 		return nil, errors.New("holdout: negative grant ttl")
 	case cfg.MaxRunDuration <= 0:
@@ -336,6 +341,30 @@ func (s *Store) flush(ctx context.Context, tx WriteTx, buf *auditBuf) error {
 	return nil
 }
 
+// checkLimit refuses a limit outside [BaseRevisionLimit, MaxRevisions], so a corrupt or lying source fails closed.
+func checkLimit(n int) error {
+	if n < BaseRevisionLimit || n > MaxRevisions {
+		return fmt.Errorf("holdout: revision limit %d is outside [%d, %d]", n, BaseRevisionLimit, MaxRevisions)
+	}
+	return nil
+}
+
+// revisionLimit returns the suite's current limit for a suite holding n revisions. Below the base it reads
+// nothing: the limit is never lower than the base.
+func (s *Store) revisionLimit(ctx context.Context, suite SuiteID, n int) (int, error) {
+	if n < BaseRevisionLimit {
+		return BaseRevisionLimit, nil
+	}
+	limit, err := s.cfg.Limits.Limit(ctx, suite)
+	if err != nil {
+		return 0, fmt.Errorf("holdout: read revision limit: %w", err)
+	}
+	if cerr := checkLimit(limit); cerr != nil {
+		return 0, cerr
+	}
+	return limit, nil
+}
+
 // clean makes caller-supplied text safe and short for the audit log.
 func clean(s string) string {
 	const limit = 128
@@ -407,18 +436,39 @@ func (s *Store) run(ctx context.Context, w Workload, op string, suite SuiteID, f
 // even if no call has marked it yet, and eligible says whether the revision may be used for a run right now: it is
 // usable, the current approved intent equals its own with no pending edit, and it carries the attestation that
 // the suite's disclosures require.
+// needsSuccessor says the revision can never become eligible, so only a new revision helps: it is rejected,
+// superseded or stale; or it is usable, the intent has no pending edit and the approved intent differs from its
+// own; or it is usable and unattestable whatever the intent state (its scenarios bind only cases the suite already
+// disclosed, so every attestation fails coverage; judged from the stored status, so a pending edit or a failing
+// intent source does not hide it). A pending edit (whatever the approved intent shows, since the production
+// source reports none while an edit or close is unprocessed), a missing but attestable attestation and a failure
+// of the intent source do not otherwise need one, because reverting the edit or attesting clears them.
+// A proposed revision awaits review, so it needs none.
 // Failures of the intent source report the stored status and not-eligible.
-func (s *Store) effective(ctx context.Context, st *State, rec *RevisionRecord) (status Status, eligible bool) {
+func (s *Store) effective(ctx context.Context, st *State, rec *RevisionRecord) (status Status, eligible, needsSuccessor bool) {
+	// st.Disclosed is the smallest set an attestation may disclose, so if it fails coverage every one does.
+	var cv *CoverageError
+	unattestable := rec.Status.usable() && !attestationCovers(st, rec) &&
+		errors.As(checkDisclosure(st, rec.Bundle, st.Disclosed), &cv)
 	in, err := s.cfg.Intents.Current(ctx, rec.Bundle.Suite)
 	if err != nil {
-		return rec.Status, false
+		return rec.Status, false, unattestable || rec.Status == StatusRejected || rec.Status == StatusStale || rec.Status == StatusSuperseded
 	}
 	status = rec.Status
 	if status == StatusActive && in.Approved != rec.Bundle.IntentRevision {
 		status = StatusStale
 	}
-	current := !in.Pending && in.Approved == rec.Bundle.IntentRevision
-	return status, status.usable() && current && attestationCovers(st, rec)
+	moved := in.Approved != rec.Bundle.IntentRevision
+	current := !in.Pending && !moved
+	if in.Pending {
+		// The displayed status may read stale only because the source reports no approved intent during an edit;
+		// reverting the edit makes the head eligible, so only the stored status counts.
+		needsSuccessor = unattestable || rec.Status == StatusRejected || rec.Status == StatusStale || rec.Status == StatusSuperseded
+	} else {
+		needsSuccessor = unattestable || status == StatusRejected || status == StatusStale || status == StatusSuperseded ||
+			(status.usable() && moved)
+	}
+	return status, status.usable() && current && attestationCovers(st, rec), needsSuccessor
 }
 
 func wrapUnavailable(err error) error { return fmt.Errorf("%w: %w", ErrIntentUnavailable, err) }

@@ -101,9 +101,11 @@ const (
 	// the candidate SHA as CurrentRevision. The repository row has ID "<repo>/repo" and the digest of the branch
 	// rules as CurrentRevision. Repo is the repository.
 	KindVerify Kind = "verify"
-	// KindAcceptance is the acceptance scheduler's state (WI-24, PIP-3). Repo is the repository for all three ID
+	// KindAcceptance is the acceptance scheduler's state (WI-24, PIP-3). Repo is the repository for every ID
 	// shapes: "f:<issue node ID>" is a feature's acceptance state, "m:<issue node ID>@<repo>#<issue number>" is the
-	// feature's merge ledger at one place and "open:<repo>" is the repository's open set.
+	// feature's merge ledger at one place and "open:<repo>" is the repository's open set. A fourth shape, "cap:<64
+	// hex>" (a digest of the repository and the issue number), is a holdout suite's revision limit (internal/suitecap,
+	// WI-21ka).
 	KindAcceptance Kind = "acceptance"
 	// KindRecipe is a repository's inner-loop recipe (WI-31, AGT-8): how a coder builds and tests the repository
 	// before it pushes. Its ID equals its Repo, the forge repository ID, so there is one recipe row per repository.

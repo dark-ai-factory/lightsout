@@ -30,6 +30,7 @@ type Scope struct { Kind ScopeKind /* repo | install */; ID string }
 //   activate-contract      (CON-2)                                                    role contract-owner  scope repo
 //   halt, resume           (SEC-6)                                                    role admin           scope install
 //   clear-runner-block     (PIP-15, P6: lifts a runner-unavailable block on a feature) role admin           scope repo
+//   raise-suite-cap        (PIP-15, INT-9, P6: raises a stuck holdout suite's revision limit) role admin    scope repo
 
 // Decision is what a forge or API adapter extracts from one authenticated event.
 type Decision struct {

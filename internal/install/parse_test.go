@@ -226,6 +226,11 @@ func TestParse_DecisionsAndTeams(t *testing.T) { // SEC-10
 	if got := withClear.AuthzConfig().Expiry[authz.OpClearRunnerBlock]; got != time.Minute {
 		t.Errorf("clear-runner-block expiry = %v, want 1m", got)
 	}
+	// PIP-15, INT-9, P6: the suite-limit raise takes an expiry too.
+	withRaise := mustParse(t, replaceOnce(t, validYAML(t), "expiry: { halt: 3600 }", "expiry: { raise-suite-cap: 60 }"))
+	if got := withRaise.AuthzConfig().Expiry[authz.OpRaiseSuiteCap]; got != time.Minute {
+		t.Errorf("raise-suite-cap expiry = %v, want 1m", got)
+	}
 	// Authz accepts every expiry the install can produce.
 	for _, op := range authz.Operations() {
 		doc := replaceOnce(t, validYAML(t), "expiry: { halt: 3600 }", fmt.Sprintf("expiry: { %s: 60 }", op))

@@ -257,7 +257,7 @@ func TestNew_WholeMicroseconds(t *testing.T) { // NFR-4
 	t.Parallel()
 	cfg := func(ttl, maxRun time.Duration) holdout.Config {
 		return holdout.Config{
-			LayerCaps: holdouttest.LayerCaps(), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+			LayerCaps: holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: memholdout.New(), Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
 			Clock: time.Now, GrantTTL: ttl, MaxRunDuration: maxRun,
 		}
 	}
@@ -276,7 +276,7 @@ func TestNew_RequireDurable(t *testing.T) { // INT-6, NFR-4
 	t.Parallel()
 	cfg := func(b holdout.Backend, require bool) holdout.Config {
 		return holdout.Config{
-			LayerCaps: holdouttest.LayerCaps(), Halt: running{}, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
+			LayerCaps: holdouttest.LayerCaps(), Limits: holdouttest.FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: b, Verifier: fakeVerifier{m: workloads}, Intents: &fakeIntents{}, Audit: &recordingAudit{},
 			Clock: time.Now, MaxRunDuration: time.Minute, RequireDurable: require,
 		}
 	}

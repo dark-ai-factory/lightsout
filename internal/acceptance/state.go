@@ -64,6 +64,11 @@ const (
 	basisAdmissionWedged = "admission-wedged"
 	// basisRunnerLifted is the basis of the transition that lifts a runner-unavailable block (PIP-15, P6).
 	basisRunnerLifted = "runner-lifted"
+	// basisSuiteCapped is the basis of the record that notes the owner was paged because the holdout suite holds its
+	// revision limit (PIP-15, INT-9, P6).
+	basisSuiteCapped = "suite-capped"
+	// basisSuiteCapRaised is the basis of the record of an installation admin's raise of a suite's revision limit.
+	basisSuiteCapRaised = "suite-cap-raised"
 )
 
 // Kinds of a lift of a runner-unavailable block.
@@ -86,6 +91,13 @@ const eventCandidatePagedPrefix = "candidate-paged-"
 // nanoseconds follows, so each episode has its own receipt.
 const eventAdmissionPagedPrefix = "admission-paged-"
 
+// Audit names shared by the records the scheduler, the Clearer and the Raiser write.
+const (
+	auditActorID     = "lightsout-acceptance"
+	attrBasis        = "basis"
+	attrPlanRevision = "plan_revision"
+)
+
 // Run verdicts.
 const (
 	verdictRunning = "running"
@@ -97,8 +109,11 @@ const (
 
 // Wait reasons: fixed codes, never text from a run.
 const (
-	waitNotReady       = "plan-not-ready"
-	waitSuiteNotElig   = "suite-not-eligible"
+	waitNotReady     = "plan-not-ready"
+	waitSuiteNotElig = "suite-not-eligible"
+	// waitSuiteCapped: no revision can be added and none awaits review, because the suite holds its revision limit;
+	// only an installation admin's raise moves it (PIP-15, INT-9).
+	waitSuiteCapped    = "suite-capped"
 	waitCandidate      = "candidate-unavailable"
 	waitNotAttested    = "not-attested"
 	waitIntent         = "intent-not-approved"

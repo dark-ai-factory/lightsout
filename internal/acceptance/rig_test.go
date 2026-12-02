@@ -34,6 +34,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/store"
 	"github.com/elliott-davis/lightsout/internal/store/memstore"
 	"github.com/elliott-davis/lightsout/internal/store/storetest"
+	"github.com/elliott-davis/lightsout/internal/suitecap"
 	"github.com/elliott-davis/lightsout/internal/verify"
 )
 
@@ -479,7 +480,10 @@ type countingHoldouts struct {
 	grantedMu sync.Mutex
 	granted   []holdout.RunRecord
 	// afterGrant, when set, runs after each IssueGrant (a halt that flips between the grant and the dispatch).
-	afterGrant func()
+	afterGrant   func()
+	statusMu     sync.Mutex
+	statusTamper func(*holdout.SuiteStatus)
+	statusErr    error
 	// tamper, when set, edits each RunResult the store returns, as a store that answered for another run would.
 	tamper func(*holdout.RunResult)
 	// failGrant, when set, is asked with the 1-based call number before each IssueGrant; a non-nil answer is the
@@ -502,6 +506,29 @@ func (c *countingHoldouts) IssueGrant(ctx context.Context, cred holdout.Credenti
 		c.afterGrant()
 	}
 	return g, err
+}
+
+// Status forwards to the real store and then lets a test edit the answer (a suite that holds its revision limit is
+// otherwise 32 real revisions away) or fail it.
+func (c *countingHoldouts) Status(ctx context.Context, cred holdout.Credential, suite holdout.SuiteID) (holdout.SuiteStatus, error) {
+	st, err := c.Holdouts.Status(ctx, cred, suite)
+	c.statusMu.Lock()
+	tamper, fail := c.statusTamper, c.statusErr
+	c.statusMu.Unlock()
+	if fail != nil {
+		return holdout.SuiteStatus{}, fail
+	}
+	if err == nil && tamper != nil {
+		tamper(&st)
+	}
+	return st, err
+}
+
+// forceStatus sets the edit every later Status answer gets, and the error it fails with (nil for none).
+func (c *countingHoldouts) forceStatus(tamper func(*holdout.SuiteStatus), fail error) {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
+	c.statusTamper, c.statusErr = tamper, fail
 }
 
 func (c *countingHoldouts) SettleRun(ctx context.Context, cred holdout.Credential, id string) (holdout.RunResult, error) {
@@ -696,8 +723,13 @@ func newRigCfg(t *testing.T, mut func(*acceptance.Deps), cfgMut func(*acceptance
 	}
 	r.halt = &fakeHalt{}
 	r.intents = &intents{st: holdout.IntentState{Approved: intentV1, ScenarioIDs: []string{"persist", "toggle"}}}
+	limits, err := suitecap.NewLimits(r.st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r.ho, err = holdout.New(holdout.Config{
 		LayerCaps: holdout.LayerCaps{"go": holdout.MaxScenarios, "go-integration": holdout.MaxScenarios, "cypress": holdout.MaxScenarios},
+		Limits:    limits,
 		Halt:      r.halt, Backend: memholdout.New(), Verifier: qeVerifier{verifier{r.pl}}, Intents: r.intents, Audit: r.audit, Clock: now,
 		GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})

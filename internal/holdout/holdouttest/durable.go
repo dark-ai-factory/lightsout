@@ -117,7 +117,7 @@ func (s scenarios) runAuditFlushedOnlyOnCommit(t *testing.T) { // NFR-4
 	rec := &recordingAudit{}
 	tb := &txAuditBackend{Backend: e.raw}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -165,7 +165,7 @@ func (s scenarios) runCommitConflictIsAudited(t *testing.T) { // NFR-4
 	rec := &recordingAudit{}
 	tb := &txAuditBackend{Backend: e.raw}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: tb, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -198,7 +198,7 @@ func (s scenarios) runAuditFlushWithoutTxAuditor(t *testing.T) { // NFR-4
 	e := newEnv(t, s.nb)
 	rec := &recordingAudit{}
 	s2, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Halt: running{}, Backend: plainBackend{Backend: e.raw}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
+		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.raw}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: rec,
 		Clock: func() time.Time { return *e.now }, MaxRunDuration: time.Minute,
 	})
 	if err != nil {
@@ -254,7 +254,7 @@ func (s scenarios) approveAbandonedEntryFlushedAfterIntentLookup(t *testing.T) {
 	*e.now = e.now.Add(30 * time.Minute) // the attempt is past its report deadline
 	log := &orderLog{}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Halt: running{}, Backend: plainBackend{Backend: e.backend}, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Audit: orderAudit{log},
+		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: plainBackend{Backend: e.backend}, Verifier: fakeVerifier{m: workloads}, Intents: orderIntents{e.intents, log}, Audit: orderAudit{log},
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {
@@ -399,7 +399,7 @@ func (s scenarios) auditSurvivesCancelledCaller(t *testing.T) { // NFR-4
 	e := newEnv(t, s.nb)
 	la := &liveCtxAudit{inner: e.audit}
 	st, err := holdout.New(holdout.Config{
-		LayerCaps: LayerCaps(), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: la,
+		LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: running{}, Backend: e.backend, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: la,
 		Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute,
 	})
 	if err != nil {

@@ -275,7 +275,7 @@ func (s scenarios) openDurableWithoutRowsTxFailsClosed(t *testing.T) { // SEC-6
 			e.grant(rev, run1, asg1)
 			shared0, now0 := e.halt.counts()
 			st, err := holdout.New(holdout.Config{
-				LayerCaps: LayerCaps(), Halt: e.halt, Backend: durableWrap{inner}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
+				LayerCaps: LayerCaps(), Limits: FixedLimits(holdout.BaseRevisionLimit), Halt: e.halt, Backend: durableWrap{inner}, Verifier: fakeVerifier{m: workloads}, Intents: e.intents, Audit: e.audit,
 				Clock: func() time.Time { return *e.now }, GrantTTL: time.Hour, MaxRunDuration: 30 * time.Minute, RequireDurable: requireDurable,
 			})
 			if err != nil {

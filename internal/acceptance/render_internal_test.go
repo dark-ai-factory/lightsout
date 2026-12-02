@@ -466,3 +466,82 @@ func TestDecodeFeature_MalformedAdmissionWait(t *testing.T) { // PIP-15, P6 (AC9
 		t.Errorf("decode = %+v, %v; want a row with no wait to decode as before", f.AdmissionWait, err)
 	}
 }
+
+func TestRenderSuiteCapped(t *testing.T) { // PIP-15, INT-9, P6
+	t.Parallel()
+	rev := strings.Repeat("a", 64)
+	opens := map[capContext]string{capWait: "Acceptance is waiting:", capRepairing: "Acceptance is repairing:", capBlocked: "Acceptance is blocked:"}
+	for c, open := range opens {
+		for _, limit := range []int{holdout.BaseRevisionLimit, holdout.BaseRevisionLimit + holdout.RevisionRaiseStep} {
+			got := renderSuiteCapped(c, limit, rev, nil, "scope", "ev")
+			for _, want := range []string{
+				open,
+				"the private suite holds its limit of " + strconv.Itoa(limit) + " revisions",
+				"The feature stays dark.",
+				"An installation admin can raise the limit by 16 with:\n\n```\n/lightsout raise-suite-cap " + rev + "\n```\n",
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("context %d, limit %d: receipt lacks %q:\n%s", c, limit, want, got)
+				}
+			}
+		}
+		top := renderSuiteCapped(c, holdout.MaxRevisions, "", nil, "scope", "ev")
+		if strings.Contains(top, "/lightsout") || strings.Contains(top, "```") || !strings.Contains(top, open) ||
+			!strings.Contains(top, "a suite correction needs the feature filed again as a new issue") || !strings.Contains(top, "The feature stays dark.") {
+			t.Errorf("context %d: receipt at the ceiling:\n%s", c, top)
+		}
+	}
+	if got := renderSuiteCapped(capWait, 32, rev, nil, "scope", "ev"); !strings.Contains(got, "a correction after a failed run included") {
+		t.Errorf("wait receipt:\n%s", got)
+	}
+	for _, c := range []capContext{capRepairing, capBlocked} {
+		if got := renderSuiteCapped(c, 32, rev, nil, "scope", "ev"); !strings.Contains(got, "a suite correction can't be proposed") || strings.Contains(got, "waiting") {
+			t.Errorf("context %d receipt:\n%s", c, got)
+		}
+	}
+	for _, limit := range []int{32, holdout.MaxRevisions} {
+		r := rev
+		if limit == holdout.MaxRevisions {
+			r = ""
+		}
+		got := renderSuiteCapped(capRepairing, limit, r, nil, "scope", "ev")
+		if !strings.Contains(got, "A code repair can still pass on the current suite.") {
+			t.Errorf("repairing receipt at %d lacks the code repair sentence:\n%s", limit, got)
+		}
+	}
+	// A repairing feature at the ceiling is not told to file the feature again: only a suite correction is closed.
+	top := renderSuiteCapped(capRepairing, holdout.MaxRevisions, "", nil, "scope", "ev")
+	for _, bad := range []string{"has to be filed again", "must be filed", "the feature needs"} {
+		if strings.Contains(top, bad) {
+			t.Errorf("repairing receipt at the ceiling says %q:\n%s", bad, top)
+		}
+	}
+	if VerbRaiseSuiteCap != "raise-suite-cap" {
+		t.Errorf("verb = %q", VerbRaiseSuiteCap)
+	}
+}
+
+func TestRenderSuiteCapped_Blocking(t *testing.T) { // PIP-15, INT-9
+	t.Parallel()
+	rev := strings.Repeat("a", 64)
+	got := renderSuiteCapped(capWait, 32, rev, []string{"S1", "S2"}, "scope", "ev")
+	if !strings.Contains(got, "Scenarios without approved coverage: `S1`, `S2`.") {
+		t.Errorf("receipt lacks the IDs:\n%s", got)
+	}
+	if got := renderSuiteCapped(capRepairing, 32, rev, []string{"S1"}, "scope", "ev"); strings.Contains(got, "S1") {
+		t.Errorf("a repairing receipt lists scenario IDs:\n%s", got)
+	}
+	ids := make([]string, 5000)
+	for i := range ids {
+		ids[i] = "scenario-" + strconv.Itoa(i)
+	}
+	for _, r := range []string{rev, ""} {
+		over := renderSuiteCapped(capWait, 32, r, ids, "scope", "suite-capped-32")
+		if n := len(markerLine("scope", "suite-capped-32")) + 1 + len(over); n > maxReceiptBytes {
+			t.Errorf("receipt is %d bytes, over %d", n, maxReceiptBytes)
+		}
+		if !strings.Contains(over, " more.") || !strings.Contains(over, "The feature stays dark.") {
+			t.Errorf("over-long list was not truncated with a count:\n%.300s", over)
+		}
+	}
+}

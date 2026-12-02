@@ -113,7 +113,10 @@ const (
 	ReasonRunnerUnavailable = "acceptance-runner-unavailable"
 	ReasonMergedWithoutPass = "acceptance-merged-without-pass"
 	ReasonLedgerFull        = "acceptance-ledger-full"
-	ReasonAdmissionWedged   = "acceptance-admission-wedged"
+	// ReasonSuiteCapped: the holdout suite holds its revision limit, no revision awaits review, and the head cannot
+	// run, so only an installation admin's raise moves the feature (PIP-15, INT-9, P6).
+	ReasonSuiteCapped     = "acceptance-suite-capped"
+	ReasonAdmissionWedged = "acceptance-admission-wedged"
 	// ReasonCandidateUnavailable: the feature has waited Config.CandidateWait for a candidate. The page does not block
 	// the feature (PIP-15, P6).
 	ReasonCandidateUnavailable = "acceptance-candidate-unavailable"

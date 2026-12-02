@@ -96,14 +96,31 @@ func (c *Clearer) IssueVerbs() []loop.IssueVerb {
 // currentConfig reads the install config and fails closed unless it is this installation's: not nil, with a revision,
 // and with the same install ID and forge (the rules of the halt service).
 func (c *Clearer) currentConfig(ctx context.Context) (*install.Config, error) {
-	cfg, err := c.d.Install.Current(ctx)
+	return currentInstallConfig(ctx, c.d.Install, c.cfg.InstallID, c.cfg.Forge)
+}
+
+// currentInstallConfig reads the install config from src and fails closed unless it is this installation's (the
+// Clearer's and the Raiser's shared rule).
+func currentInstallConfig(ctx context.Context, src InstallSource, installID, forgeName string) (*install.Config, error) {
+	cfg, err := src.Current(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read install config: %w", err)
 	}
-	if cfg == nil || cfg.Revision() == "" || cfg.Installation().ID != c.cfg.InstallID || cfg.Installation().Forge != c.cfg.Forge {
+	if cfg == nil || cfg.Revision() == "" || cfg.Installation().ID != installID || cfg.Installation().Forge != forgeName {
 		return nil, errors.New("acceptance: install config is not this installation's")
 	}
 	return cfg, nil
+}
+
+// operatorAuthorizer builds the authorizer of an operator command from the install config just read, so the admin list
+// is the current one (SEC-10).
+func operatorAuthorizer(icfg *install.Config, repos RepoSource, forgeName string, denials authz.Auditor, clock func() time.Time) (*authz.Authorizer, error) {
+	roles := operatorRoles{admins: icfg.Admins(), repos: slices.Clone(repos.Repositories()), forge: forgeName}
+	az, err := authz.New(icfg.AuthzConfig(), roles, denials, clock)
+	if err != nil {
+		return nil, fmt.Errorf("build authorizer: %w", err)
+	}
+	return az, nil
 }
 
 // operatorRoles grants the admin role to the install config's admins, in the managed repositories only. It does no I/O
@@ -139,11 +156,9 @@ func (c *Clearer) HandleIssueCommand(ctx context.Context, cmd loop.IssueCommand)
 	if err != nil {
 		return nil, err
 	}
-	repos := slices.Clone(c.d.Repos.Repositories())
-	admins := icfg.Admins()
-	az, err := authz.New(icfg.AuthzConfig(), operatorRoles{admins: admins, repos: repos, forge: c.cfg.Forge}, c.d.Denials, c.d.Clock)
+	az, err := operatorAuthorizer(icfg, c.d.Repos, c.cfg.Forge, c.d.Denials, c.d.Clock)
 	if err != nil {
-		return nil, fmt.Errorf("build authorizer: %w", err)
+		return nil, err
 	}
 	issue := cmd.Issue
 	view, verr := c.d.Plans.Plan(ctx, issue.NodeID)
@@ -216,18 +231,18 @@ func (c *Clearer) clear(ctx context.Context, tx store.Txn, az *authz.Authorizer,
 		return perr
 	}
 	_, err = tx.Append(ctx, audit.Record{
-		Actor:           audit.Actor{Kind: audit.ActorFactory, ID: "lightsout-acceptance"},
+		Actor:           audit.Actor{Kind: audit.ActorFactory, ID: auditActorID},
 		TemplateVersion: c.cfg.BuildVersion,
 		Subject:         audit.Subject{Kind: audit.SubjectIssue, Repo: string(issue.Repo), ID: node},
 		Action:          audit.ActionStateTransition,
 		Target:          row.State,
 		Outcome:         "ok",
 		Attrs: map[string]string{
-			"from": from, "basis": basisRunnerLifted, "lift": liftOperatorClear, "blocked_run": note.BlockRun,
+			"from": from, attrBasis: basisRunnerLifted, "lift": liftOperatorClear, "blocked_run": note.BlockRun,
 			"decision_id": grant.DecisionID, "grant_seq": strconv.FormatUint(grant.Seq, 10),
 			"repairs": strconv.Itoa(row.Repairs), "repairs_attempted": strconv.Itoa(note.Attempted),
 			"intent_revision": view.Intent.Revision, "runner_lifts": strconv.Itoa(row.RunnerLifts),
-			"plan_revision": view.Revision,
+			attrPlanRevision: view.Revision,
 		},
 	})
 	if err != nil {

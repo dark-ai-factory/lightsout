@@ -41,13 +41,13 @@ func (e *env) proposeEntries(outcome string) int {
 func (s scenarios) revisionCapAtAndPastLimit(t *testing.T) { // INT-6, SEC-1
 	t.Parallel()
 	e := newEnv(t, s.nb)
-	for i := range holdout.MaxRevisions {
+	for i := range holdout.BaseRevisionLimit {
 		rev := e.propose(e.successor("", "content-"+strconv.Itoa(i)))
 		e.reject(rev)
 	}
 	n, head := e.revisionCount()
-	if n != holdout.MaxRevisions {
-		t.Fatalf("suite holds %d revisions, want %d", n, holdout.MaxRevisions)
+	if n != holdout.BaseRevisionLimit {
+		t.Fatalf("suite holds %d revisions, want %d", n, holdout.BaseRevisionLimit)
 	}
 	okBefore := e.proposeEntries(outcomeOK)
 	refusedBefore := e.proposeEntries(outcomeRefused)
@@ -77,15 +77,15 @@ func (s scenarios) revisionCapRefusesCorrection(t *testing.T) { // INT-6, INT-9,
 	t.Run("at the cap", func(t *testing.T) {
 		t.Parallel()
 		e := newEnv(t, s.nb)
-		for i := range holdout.MaxRevisions - 1 {
+		for i := range holdout.BaseRevisionLimit - 1 {
 			rev := e.propose(e.successor("", "content-"+strconv.Itoa(i)))
 			e.reject(rev)
 		}
 		rev := e.active()
 		e.failRun(rev, run1, asg1, credRunnerA)
 		n, head := e.revisionCount()
-		if n != holdout.MaxRevisions || head != rev {
-			t.Fatalf("setup: %d revisions, head %q; want %d, %q", n, head, holdout.MaxRevisions, rev)
+		if n != holdout.BaseRevisionLimit || head != rev {
+			t.Fatalf("setup: %d revisions, head %q; want %d, %q", n, head, holdout.BaseRevisionLimit, rev)
 		}
 		if got, err := e.store.Read(e.ctx(), "qe", suite, rev); err != nil || got.Status != holdout.StatusFrozen {
 			t.Fatalf("setup: head status %q, err %v; want frozen", got.Status, err)

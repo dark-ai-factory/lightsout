@@ -16,6 +16,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/holdout"
 	"github.com/elliott-davis/lightsout/internal/intake"
 	"github.com/elliott-davis/lightsout/internal/specplan"
+	"github.com/elliott-davis/lightsout/internal/suitecap"
 )
 
 func head(c byte) string { return strings.Repeat(string(c), 64) }
@@ -463,5 +464,88 @@ func TestHandoff_ConcurrentHandoffsRecordOnce(t *testing.T) { // INT-5, NFR-4
 	}
 	if receipts != 1 || records != 1 {
 		t.Errorf("%d receipts, %d audit records, want 1 each", receipts, records)
+	}
+}
+
+func TestHandoff_CappedSuiteReceiptCarriesRaiseCommand(t *testing.T) { // PIP-15, INT-9
+	t.Parallel()
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	stuck := func(limit int) holdout.SuiteStatus {
+		return holdout.SuiteStatus{Status: holdout.StatusFrozen, Limit: limit, AtLimit: true, NeedsSuccessor: true, Blocking: []string{"toggle"}}
+	}
+	receipts := func() []string {
+		var out []string
+		for _, c := range r.factoryComments(i) {
+			if contains(c.Body, "waiting for the holdout suite") {
+				out = append(out, c.Body)
+			}
+		}
+		return out
+	}
+	handoff := func() {
+		t.Helper()
+		if res, err := r.svc.Handoff(t.Context(), i.NodeID); err != nil || !res.Waiting {
+			t.Fatalf("handoff = %+v, %v", res, err)
+		}
+		r.settleAll(i)
+	}
+	r.ho.set(r.suite(i), stuck(holdout.BaseRevisionLimit))
+	handoff()
+	got := receipts()
+	if len(got) != 1 {
+		t.Fatalf("%d receipts", len(got))
+	}
+	want := "/lightsout raise-suite-cap " + suitecap.Revision(i.NodeID, r.suite(i), holdout.BaseRevisionLimit)
+	if !contains(got[0], want) || !contains(got[0], "can raise the limit by 16") {
+		t.Errorf("the receipt lacks the raise command %q:\n%s", want, got[0])
+	}
+	handoff() // the same limit and list again: nothing new
+	if n := len(receipts()); n != 1 {
+		t.Errorf("%d receipts after a repeat", n)
+	}
+	r.ho.set(r.suite(i), stuck(48)) // a raise: the same blocking list, another limit
+	handoff()
+	got = receipts()
+	if len(got) != 2 || !contains(got[1], suitecap.Revision(i.NodeID, r.suite(i), 48)) {
+		t.Fatalf("receipts after a raise: %d\n%v", len(got), got)
+	}
+	r.ho.set(r.suite(i), stuck(holdout.MaxRevisions)) // the ceiling: no command, a re-file sentence
+	handoff()
+	got = receipts()
+	if len(got) != 3 || contains(got[2], "/lightsout") || !contains(got[2], "filed again as a new issue") {
+		t.Fatalf("receipt at the ceiling:\n%v", got)
+	}
+	if f := r.feat(i); f.LastCapped != holdout.MaxRevisions {
+		t.Errorf("last capped = %d", f.LastCapped)
+	}
+}
+
+func TestHandoff_TransientIneligibilityAtLimitHasNoCappedSection(t *testing.T) { // PIP-15, INT-9
+	t.Parallel()
+	r := newRig(t)
+	i, _ := r.featurePlanned()
+	// At the limit and ineligible, but only for a reason that clears without a new revision (a pending intent edit).
+	r.ho.set(r.suite(i), holdout.SuiteStatus{
+		Status: holdout.StatusActive, Limit: holdout.BaseRevisionLimit, AtLimit: true, Blocking: []string{"toggle"},
+	})
+	if res, err := r.svc.Handoff(t.Context(), i.NodeID); err != nil || !res.Waiting {
+		t.Fatalf("handoff = %+v, %v", res, err)
+	}
+	r.settleAll(i)
+	var got []string
+	for _, c := range r.factoryComments(i) {
+		if contains(c.Body, "waiting for the holdout suite") {
+			got = append(got, c.Body)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("%d waiting receipts, want 1", len(got))
+	}
+	if contains(got[0], "raise-suite-cap") || contains(got[0], "holds the most revisions") || contains(got[0], "raise the limit") {
+		t.Errorf("the receipt has a capped section:\n%s", got[0])
+	}
+	if f := r.feat(i); f.LastCapped != 0 {
+		t.Errorf("last capped = %d, want 0", f.LastCapped)
 	}
 }

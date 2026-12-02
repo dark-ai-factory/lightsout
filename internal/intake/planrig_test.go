@@ -238,6 +238,7 @@ type featRowState struct {
 		Key          string `json:"key"`
 	} `json:"publishing"`
 	LastBlocking []string `json:"last_blocking"`
+	LastCapped   int      `json:"last_capped"`
 	Escalation   *struct {
 		Cap int `json:"cap"`
 	} `json:"escalation"`

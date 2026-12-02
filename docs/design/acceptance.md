@@ -166,6 +166,34 @@ same transaction as the consume and the audit record, wakes the feature, and has
 receipt and starts the run. The clear restores the lift allowance (`TestClear_AdminClearsRunnerBlock`, `TestClear_Denials`,
 `TestClear_RacesPassCommitsOnce`, `TestClear_ThroughRouter`). It is not a control verb, so a halted installation fences it.
 
+**A suite that holds its revision limit** (PIP-15, INT-9, P6; "Revisions for WI-21ka" in holdouts.md). `Propose` refuses every
+revision, a Correction included, once the suite holds its limit (32, raised by an admin to 48 and 64). The scheduler reads
+`SuiteStatus.Limit/AtLimit` and tells the owner in two ways. A **stuck** suite (`Stuck()`: at the limit, head needs a successor,
+nothing awaiting review) takes the wait reason `suite-capped`: the owner is paged once per limit (`acceptance-suite-capped`,
+one audit record with basis `suite-capped`) and one receipt per limit and context (events `suite-capped-wait-<limit>`,
+`suite-capped-repairing-<limit>` and `suite-capped-blocked-<limit>`) carries the raise command with
+the revision of the limit the suite holds, or, at the ceiling, says the feature has to be filed again. The generic wait receipt is
+not posted for it. A suite with a proposed head at the limit waits as before and pages nobody. A **frozen pinned head** at the
+limit is still eligible, so nothing waits and nobody is paged, but the same receipt is posted (the Correction route is closed),
+and so is one when a feature blocks at the repair cap on a head at the limit. After a failed status read a blocked feature
+stays in the open set until a status read succeeds and then posts the blocked note, even if the plan is no longer ready. Tests: `TestSuiteCap_StuckWaitPagesOnce`,
+`TestSuiteCap_ProposedHeadAtLimitDoesNotPage`, `TestSuiteCap_LevelsHaveDistinctReceipts`,
+`TestSuiteCap_RepairingFrozenHeadReceiptNoPage`, `TestSuiteCap_RepairCapBlockGetsReceipt`,
+`TestSuiteCap_RepairingThenBlockedPostsBlockedReceipt`, `TestSuiteCap_PendingEditWithNoApprovedIntentDoesNotPage`,
+`TestSuiteCap_RepairCapBlockSurvivesStatusError`, `TestSuiteCap_RepairCapBlockSurvivesStatusErrorAndNotReadyPlan`,
+`TestRenderSuiteCapped`.
+
+**An installation admin raises it** (`Raiser`, `/lightsout raise-suite-cap <revision>`, authz operation `raise-suite-cap`, role
+admin, scope repo, subject issue). The handler reads the install config, the plan view and the suite's live status with the
+scheduler credential (a failed read makes the raise not stand, and the denial is audited). The transaction reads the cap row with
+no lock; the raise **stands** only for an open issue whose plan view is a feature here, with a suite at its limit that is the cap
+row's limit and below the ceiling. Otherwise authz is aimed at a revision no limit has and the command is denied as stale and
+audited. A grant adds one step with a compare-and-swap `Put` of the cap row and an audit record (basis `suite-cap-raised`,
+`from_limit`, `to_limit`, `decision_id`, `grant_seq`). It never reads or writes the feature row, so it works before hand-off.
+It is not a control verb, so a halt fences it. Tests: `TestRaise_AdminRaisesSuiteCap`, `TestRaise_Denials`,
+`TestRaise_ConcurrentFirstRaisesCommitOnce`, `TestRaise_ThroughRouter`, `TestNewRaiser_RequiresItsDeps`,
+`TestSuiteCap_RaiseReopensCorrection`.
+
 ### The repair loop, the cap and the INT-9 refund
 
 A failed final run pins the failing **suite revision**: `Pinned` is frozen across repairs (the holdout store refuses a

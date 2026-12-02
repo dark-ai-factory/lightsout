@@ -41,7 +41,7 @@ func (s *Store) Read(ctx context.Context, cred Credential, suite SuiteID, rev Re
 		if ierr := s.commitAudit(ctx, w, op, suite, map[string]string{attrRevision: string(rev)}); ierr != nil {
 			return ierr
 		}
-		status, _ := s.effective(ctx, st, rec)
+		status, _, _ := s.effective(ctx, st, rec)
 		b := rec.Bundle.normalized()
 		b.Files = files
 		out = RevisionView{Revision: rec.Revision, Status: status, Author: rec.Author, Bundle: b}

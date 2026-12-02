@@ -37,6 +37,15 @@ type IntentSource interface {
 	Current(ctx context.Context, suite SuiteID) (IntentState, error)
 }
 
+// RevisionLimits reports how many revisions a suite may hold (PIP-15, INT-9).
+//
+// Limit returns [BaseRevisionLimit] plus the owner's raises, never more than [MaxRevisions]. It is read without a
+// lock, in a transaction of its own. A stale value is never higher than the current one, because raises only
+// increase it, so a stale read can only refuse a revision, never admit one too many.
+type RevisionLimits interface {
+	Limit(ctx context.Context, suite SuiteID) (int, error)
+}
+
 // Auditor appends to the audit log. *audit.Log implements it.
 type Auditor interface {
 	Append(ctx context.Context, r audit.Record) (audit.Entry, error)

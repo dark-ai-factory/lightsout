@@ -20,9 +20,14 @@ import (
 // cites a failed run recorded for the same suite and revision is accepted; a plain successor gets [ErrFrozen]
 // (INT-9, PIP-15). Either way the revision needs its own independent review before any run uses it.
 //
+// The suite's revision limit starts at [BaseRevisionLimit] and an installation admin raises it, at most to
+// [MaxRevisions] (PIP-15). The limit is read, without a lock, only once the suite holds [BaseRevisionLimit]
+// revisions; a failed read, or a value outside [BaseRevisionLimit, MaxRevisions], fails closed as an error that is
+// not [ErrLimit], storing nothing.
+//
 // It refuses, before any backend read, a bundle whose metadata is over [MaxMetadataBytes] or that binds a layer with
 // no cap or more scenarios than its cap in [Config.LayerCaps] ([ErrInvalid]). It refuses a suite that already holds
-// [MaxRevisions] revisions with [ErrLimit] (audited as reason "limit"), storing nothing (INT-6, SEC-1, PIP-15).
+// its current limit of revisions with [ErrLimit] (audited as reason "limit"), storing nothing (INT-6, SEC-1, PIP-15).
 func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revision, error) { // INT-6, INT-7, INT-9
 	const op = "propose"
 	w, err := s.authorize(ctx, cred, op, &b.Suite, RoleQE)
@@ -43,7 +48,11 @@ func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revisio
 	}
 	rev := n.Revision()
 	err = s.run(ctx, w, op, n.Suite, func(st *State, tx WriteTx, buf *auditBuf) error {
-		if refusal := proposeChecks(st, n, rev); refusal != nil {
+		limit, lerr := s.revisionLimit(ctx, n.Suite, len(st.Revisions))
+		if lerr != nil {
+			return abort(lerr) // a failed or absurd limit read is an error, not ErrLimit: nothing is stored or audited ok
+		}
+		if refusal := proposeChecks(st, n, rev, limit); refusal != nil {
 			return refusal
 		}
 		// The blobs go first; the "ok" entry is buffered and flushed only when the transaction is about to commit.
@@ -66,8 +75,8 @@ func (s *Store) Propose(ctx context.Context, cred Credential, b Bundle) (Revisio
 	return rev, nil
 }
 
-func proposeChecks(st *State, n Bundle, rev Revision) error {
-	if len(st.Revisions) >= MaxRevisions {
+func proposeChecks(st *State, n Bundle, rev Revision, limit int) error {
+	if len(st.Revisions) >= limit {
 		return ErrLimit
 	}
 	if _, dup := st.Revisions[rev]; dup || n.Parent != st.Head {
