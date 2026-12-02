@@ -1307,3 +1307,17 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A brief never makes a SEC-1 negative assertion optional (SEC-11, AGT-5).** When a fix rewrites a test that guards a security control, the brief lists the denials the test must still make. Replacing a broad check with a narrow one keeps the broad one unless the brief names what replaces it.
 - **Leak tests derive their denylist from the fixture (SEC-1).** A leak check built from the fixture's own values in every rendering the logger might use doesn't go stale when the fixture changes.
 - **A severity split that doesn't change the action is recorded, not escalated (AGT-5).** The round record keeps both ratings and the reason the action is the same, and asks for an outside opinion only when the action would differ.
+
+## 105. A fix's test assertion was vacuous until round 4, and Codex was asked to reconsider its own finding
+
+**What happened.** WI-21da (052d180) validates staged audit records at `Append` and guards the PostgreSQL staged write path (NFR-4, INT-6; #156). It closed after four rounds with no follow-ups.
+- **Fix-round tests kept passing without the behaviour they guard.** Round 1 found that the unstorable-state scenario never checked for no state change (`staged-unstorable-no-state-check`). The assertion added in round 2 was vacuous, and only round 3 added a real check (`hoRunCount == 0`). Round 3's review then found that the sticky read-then-append test would still pass if `Append` succeeded and made no positive identity check; round 4 made it an exact `errors.Is(err, readErr)`, confirmed by reading the production path. Round-2 test-strength fixes also needed a `wantFn` marker before the sticky-result table could catch a regression.
+- **The author of a disputed finding settled it.** The orchestrator disagreed with Codex's medium redaction finding and asked Codex again, with the counter-evidence. Codex agreed to reject it. Note 102 says a tie-breaker comes from a party outside the dispute; here the finding's author reversed itself, which is weaker evidence than an independent opinion.
+- **A scope statement had to be repeated at commit time.** The PRD tracer noted that NFR-4's acceptance text covers only edit and delete. Following WI-21f, the item stated the clause scope in `holdouts.md`, and the round notes asked that the commit message and backlog notes repeat it, so the wording was carried by hand across three stages.
+- **The orchestrator again ran no PostgreSQL tests.** The go reviewer ran the PG tests against postgres:16 in every round; the other reviewers could not, because the tests skip without `LIGHTSOUT_TEST_POSTGRES_URL` (notes 98 to 100).
+
+**Product implication.**
+- **A fix round's new assertion is shown to fail without the fix (AGT-5, SEC-11).** Before a finding about test strength is marked fixed, the factory reverts or mutates the guarded behaviour and requires the new assertion to fail.
+- **A rejected finding is confirmed by someone other than its author (AGT-5).** Asking the author to reconsider is recorded as such, and the factory still seeks one opinion from a model or reviewer that did not raise the finding.
+- **Scope statements are recorded once and reused (P6).** A clause-scope statement decided in a round is stored with the item, and the design note, commit message and backlog notes are generated from it.
+- **Gate evidence is a recorded run (SEC-11, NFR-5).** For a security-tagged item the factory runs the affected database suite on the final revision itself.
