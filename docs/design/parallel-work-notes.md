@@ -1349,3 +1349,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A severity split is recorded, not averaged (AGT-5).** The round record keeps each reviewer's rating and the evidence for the one chosen, so a later audit can see that the chosen severity matched no reviewer.
 - **A fix round may not loosen an assertion an earlier round added (AGT-5, SEC-11).** The factory diffs the assertions of tests touched by a fix and flags any check that was removed or widened, before review.
 - **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 106, for a security-tagged item that adds a migration or trigger, the factory runs the affected database suite on the final revision itself.
+
+## 108. An item closed at the round cap with its own new invariant documented wider than the code enforces
+
+**What happened.** WI-21i (9b9764e) makes holdout `Status` and `Read` fail with `ErrIntentUnavailable` on an intent-source error instead of reporting not-eligible (INT-9, INT-5; #93). Round 2 added `checkBound`, which refuses a stored record bound to another suite with `ErrConflict`. It closed after three rounds with no follow-ups and six low nits on #93.
+- **The item's own invariant was still false at close.** `checkBound`'s doc and the scenario comment in `holdouttest/intentfail.go` say every operation that acts on a mismatched record refuses before any state change. Rounds 3 and 4 found that `OpenPinned` releases the attempt and commits an ok entry first, that `RecordOutcome`, `ReleaseAttempt` and `approve`'s parent skip the check, and that `IssueGrant` and `AttestCoverage` classify the record before it. All were confirmed and marked fix, but the round cap left them as untracked nits, so the shipped comments claim a guarantee the code does not give.
+- **Codex was again asked to re-rate its own findings.** Codex rated four findings medium and the other reviewers rated the overlapping ones low; the orchestrator asked Codex again, and it lowered all four. As in note 107, the tie-breaker was a party to the split.
+- **The PostgreSQL suite was again unrun.** The new scenarios passed with `-race` on memholdout only (notes 98 to 107).
+
+**Product implication.**
+- **A round-cap nit may not leave a stated invariant false (AGT-5, SEC-11).** When an unresolved finding contradicts a doc comment or design note the item itself added, the factory either narrows the statement to what the code enforces before closing or files the gap as a tracked follow-up; it never ships the wider claim as an untracked nit.
+- **A tie-breaker is chosen from outside the dispute (AGT-5).** As in note 107, a severity split goes to a model or reviewer that raised neither rating.
+- **Gate evidence is a recorded run (SEC-11, NFR-5).** As in notes 98 to 107, the factory runs the affected database suite on the final revision of a security-tagged item itself.
