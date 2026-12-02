@@ -1217,6 +1217,124 @@ func TestHoldoutOpenAuditFailureReleasesNothing_PG(t *testing.T) { // INT-6, NFR
 	}
 }
 
+// holdDecisionChain holds the decision-chain lock until the returned func is called, which waits for the holder.
+// A cleanup also releases and waits, so a subtest that fails before unlock cannot leak the pooled connection, and a
+// holder that fails before it holds the lock fails the test at once instead of hanging the cleanup.
+func holdDecisionChain(t *testing.T, e *hoEnv) (unlock func()) {
+	t.Helper()
+	held, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- e.st.Tx(t.Context(), func(ctx context.Context, tx store.Txn) error {
+			if _, err := tx.Append(ctx, hoRecord("holdout.test-holder")); err != nil {
+				return err
+			}
+			close(held)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+	}()
+	var once sync.Once
+	var herr error
+	finish := func() error {
+		once.Do(func() {
+			close(release)
+			herr = <-done
+		})
+		return herr
+	}
+	t.Cleanup(func() { _ = finish() })
+	select {
+	case <-held:
+	case err := <-done:
+		// The select drained done, so mark the result consumed before failing: the cleanup's finish must not
+		// wait for a second value that never comes.
+		once.Do(func() { herr = err; close(release) })
+		t.Fatalf("holder ended before it held the lock: %v", err)
+	}
+	return func() {
+		t.Helper()
+		if err := finish(); err != nil {
+			t.Fatalf("holder: %v", err)
+		}
+	}
+}
+
+// TestHoldoutProposeReviewAuditFailureStoresNothing_PG is the commit-time append failure for the two writes that
+// store state: the transaction's success entry cannot commit while another writer holds the decision-chain lock,
+// so the write fails and leaves neither state nor a success entry. The shared suite only covers a failed Append
+// that stages, which is all PostgreSQL's transaction auditor does before commit.
+func TestHoldoutProposeReviewAuditFailureStoresNothing_PG(t *testing.T) { // INT-6, NFR-4
+	baseURL(t)
+	e := newHoEnv(t, func(c *pgstore.Config) { c.LockTimeout = 300 * time.Millisecond })
+	state := func(t *testing.T) (head holdout.Revision, revisions int, status holdout.Status) {
+		t.Helper()
+		err := e.st.Holdouts().View(t.Context(), hoSuite(7), func(st *holdout.State, _ holdout.ReadTx) error {
+			head, revisions = st.Head, len(st.Revisions)
+			if r := st.Revisions[st.Head]; r != nil {
+				status = r.Status
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return head, revisions, status
+	}
+	okEntries := func(t *testing.T, target string) int {
+		t.Helper()
+		return countEntries(chain(t, e.st.Decisions(), e.clock.Now), target, "ok")
+	}
+
+	t.Run("Propose", func(t *testing.T) {
+		unlock := holdDecisionChain(t, e)
+		rev, err := e.propose(7, hoBundle(7, "", privMarker))
+		if !errors.Is(err, holdout.ErrAudit) || !errors.Is(err, store.ErrRetry) || rev != "" {
+			t.Errorf("Propose while the decision chain is locked: %q, %v; want ErrAudit and ErrRetry and no revision", rev, err)
+		}
+		head, revisions, _ := state(t)
+		unlock()
+		if head != "" || revisions != 0 {
+			t.Errorf("the suite holds head %q and %d revisions after a failed Propose, want none", head, revisions)
+		}
+		if n := okEntries(t, "holdout.propose"); n != 0 {
+			t.Errorf("%d propose ok entries for a call that stored nothing", n)
+		}
+	})
+
+	// Propose now succeeds, and Review fails under the same lock.
+	rev, err := e.propose(7, hoBundle(7, "", privMarker))
+	if err != nil {
+		t.Fatalf("Propose after the holder released: %v", err)
+	}
+	if n := okEntries(t, "holdout.propose"); n != 1 {
+		t.Fatalf("%d propose ok entries after the retry, want 1", n)
+	}
+	t.Run("Review", func(t *testing.T) {
+		unlock := holdDecisionChain(t, e)
+		if rerr := e.approve(7, rev); !errors.Is(rerr, holdout.ErrAudit) || !errors.Is(rerr, store.ErrRetry) {
+			t.Errorf("Review while the decision chain is locked: %v; want ErrAudit and ErrRetry", rerr)
+		}
+		head, _, status := state(t)
+		unlock()
+		if head != rev || status != holdout.StatusProposed {
+			t.Errorf("after a failed Review the head is %q with status %q, want %q proposed", head, status, rev)
+		}
+		if n := okEntries(t, "holdout.review"); n != 0 {
+			t.Errorf("%d review ok entries for a call that stored nothing", n)
+		}
+	})
+	if err = e.approve(7, rev); err != nil {
+		t.Fatalf("Review after the holder released: %v", err)
+	}
+	if _, _, status := state(t); status != holdout.StatusActive {
+		t.Errorf("status after the retried Review is %q, want active", status)
+	}
+}
+
 func TestHoldoutSuiteIssueRange_PG(t *testing.T) { // NFR-4, INT-6
 	baseURL(t)
 	e := newHoEnv(t, nil)

@@ -1,10 +1,11 @@
 // Copyright 2026 The Lightsout Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package holdout_test
+package holdouttest
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -13,16 +14,16 @@ import (
 	"github.com/elliott-davis/lightsout/internal/holdout"
 )
 
-func TestLeakCheck_PublicPathsUseRepoRule(t *testing.T) { // INT-7
+func (s scenarios) leakCheckPublicPathsUseRepoRule(t *testing.T) { // INT-7
 	t.Parallel()
-	e := newEnv(t)
+	e := newEnv(t, s.nb)
 	rev := e.active()
 	zeroWidth := "x" + string(rune(0x200b)) + "y.go"
 	nfd := "é.go"
 	if !strings.ContainsRune(nfd, 0x301) || !strings.ContainsRune(zeroWidth, 0x200b) {
 		t.Fatal("the test paths lost their code points")
 	}
-	accepted := []string{"v~2_test.go", "tests/LONGNA~2.go", "GIT~1/config", "a:b_test.go", "trailing.", nfd, zeroWidth}
+	accepted := []string{shortNameTest, shortNameLong, shortNameGit, "a:b_test.go", "trailing.", nfd, zeroWidth}
 	for _, p := range accepted {
 		if _, err := e.store.LeakCheck(e.ctx(), "qe", holdout.LeakRequest{
 			Suite: suite, Revision: rev, Files: []holdout.PublicFile{{Path: p, Bytes: []byte("public")}},
@@ -41,12 +42,12 @@ func TestLeakCheck_PublicPathsUseRepoRule(t *testing.T) { // INT-7
 		t.Fatal(err)
 	}
 	rep, err := e.store.LeakCheck(e.ctx(), "qe", holdout.LeakRequest{
-		Suite: suite, Revision: rev, Files: []holdout.PublicFile{{Path: "v~2_test.go", Bytes: got.Bundle.Files[0].Bytes}},
+		Suite: suite, Revision: rev, Files: []holdout.PublicFile{{Path: shortNameTest, Bytes: got.Bundle.Files[0].Bytes}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []holdout.LeakFinding{{Path: "v~2_test.go", Kind: holdout.LeakFileCopy}}
+	want := []holdout.LeakFinding{{Path: shortNameTest, Kind: holdout.LeakFileCopy}}
 	if diff := cmp.Diff(want, rep.Findings); diff != "" {
 		t.Errorf("findings (-want +got):\n%s", diff)
 	}
@@ -65,12 +66,12 @@ func TestLeakCheck_PublicPathsUseRepoRule(t *testing.T) { // INT-7
 	}
 }
 
-func TestPropose_ShortNameRuleIsAnchored(t *testing.T) { // INT-6
+func (s scenarios) proposeShortNameRuleIsAnchored(t *testing.T) { // INT-6
 	t.Parallel()
 	for _, p := range []string{"tests/v~2_test.go", "tests/x~1y.go", "tests/a~b.go"} {
 		t.Run("accept "+p, func(t *testing.T) {
 			t.Parallel()
-			e := newEnv(t)
+			e := newEnv(t, s.nb)
 			b := bundle("", intentV1)
 			b.Files[0].Path = p
 			if _, err := e.store.Propose(e.ctx(), "qe", b); err != nil {
@@ -78,10 +79,10 @@ func TestPropose_ShortNameRuleIsAnchored(t *testing.T) { // INT-6
 			}
 		})
 	}
-	for _, p := range []string{"GIT~1/config", "tests/LONGNA~2.go", "tests/AB~12", "tests/A~1.B.C"} {
+	for _, p := range []string{shortNameGit, shortNameLong, "tests/AB~12", "tests/A~1.B.C"} {
 		t.Run("refuse "+p, func(t *testing.T) {
 			t.Parallel()
-			e := newEnv(t)
+			e := newEnv(t, s.nb)
 			b := bundle("", intentV1)
 			b.Files[0].Path = p
 			if _, err := e.store.Propose(e.ctx(), "qe", b); !errors.Is(err, holdout.ErrInvalid) {
@@ -91,9 +92,9 @@ func TestPropose_ShortNameRuleIsAnchored(t *testing.T) { // INT-6
 	}
 }
 
-func TestPropose_RefusesC1Controls(t *testing.T) { // INT-6, SEC-1
+func (s scenarios) proposeRefusesC1Controls(t *testing.T) { // INT-6, SEC-1
 	t.Parallel()
-	e := newEnv(t)
+	e := newEnv(t, s.nb)
 	b := bundle("", intentV1)
 	b.Files[0].Path = "tests/a\u0085b.go"
 	if _, err := e.store.Propose(e.ctx(), "qe", b); !errors.Is(err, holdout.ErrInvalid) {
@@ -101,14 +102,16 @@ func TestPropose_RefusesC1Controls(t *testing.T) { // INT-6, SEC-1
 	}
 }
 
-func TestPropose_RefusesLineSeparators(t *testing.T) { // INT-6, SEC-1
+func (s scenarios) proposeRefusesLineSeparators(t *testing.T) { // INT-6, SEC-1
 	t.Parallel()
 	for _, p := range []string{"tests/a\u2028b.go", "tests/a\u2029b.go"} {
-		e := newEnv(t)
-		b := bundle("", intentV1)
-		b.Files[0].Path = p
-		if _, err := e.store.Propose(e.ctx(), "qe", b); !errors.Is(err, holdout.ErrInvalid) {
-			t.Errorf("path %q: got %v, want ErrInvalid", p, err)
-		}
+		t.Run(fmt.Sprintf("%q", p), func(t *testing.T) {
+			e := newEnv(t, s.nb)
+			b := bundle("", intentV1)
+			b.Files[0].Path = p
+			if _, err := e.store.Propose(e.ctx(), "qe", b); !errors.Is(err, holdout.ErrInvalid) {
+				t.Errorf("path %q: got %v, want ErrInvalid", p, err)
+			}
+		})
 	}
 }

@@ -1,7 +1,7 @@
 // Copyright 2026 The Lightsout Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package holdout_test
+package holdouttest
 
 import (
 	"errors"
@@ -25,13 +25,13 @@ func jobPinsOf(rr holdout.RunRecord) holdout.JobPins {
 	}
 }
 
-func TestOpenPinned_MatchingPinsOpens(t *testing.T) { // PIP-15, SEC-10
+func (s scenarios) openPinnedMatchingPinsOpens(t *testing.T) { // PIP-15, SEC-10
 	t.Parallel()
-	e := newEnv(t)
+	e := newEnv(t, s.nb)
 	rev := e.active()
-	rr := runRecord(rev, "run-1", "asg-1")
-	e.grant(rev, "run-1", "asg-1")
-	rd, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr))
+	rr := runRecord(rev, run1, asg1)
+	e.grant(rev, run1, asg1)
+	rd, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, jobPinsOf(rr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,15 +46,15 @@ func TestOpenPinned_MatchingPinsOpens(t *testing.T) { // PIP-15, SEC-10
 	if res := e.result(t); !res.Attempts[0].Opened {
 		t.Errorf("attempt not opened: %+v", res.Attempts[0])
 	}
-	if got := reasonsOf(e.entries(), "holdout.open", "denied"); len(got) != 0 {
+	if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); len(got) != 0 {
 		t.Errorf("denials = %v, want none", got)
 	}
-	if !slices.ContainsFunc(e.entries(), func(en audit.Entry) bool { return en.Target == "holdout.open" && en.Outcome != "denied" }) {
+	if !slices.ContainsFunc(e.entries(), func(en audit.Entry) bool { return en.Target == targetOpen && en.Outcome != outcomeDenied }) {
 		t.Error("no successful holdout.open in the audit")
 	}
 }
 
-func TestOpenPinned_MismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-10, P6
+func (s scenarios) openPinnedMismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-10, P6
 	t.Parallel()
 	cases := map[string]func(p *holdout.JobPins){
 		"repo":                 func(p *holdout.JobPins) { p.Repo = forge.RepoID("other/repo") },
@@ -68,14 +68,14 @@ func TestOpenPinned_MismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			e := newEnv(t)
+			e := newEnv(t, s.nb)
 			rev := e.active()
-			rr := runRecord(rev, "run-1", "asg-1")
-			e.grant(rev, "run-1", "asg-1")
+			rr := runRecord(rev, run1, asg1)
+			e.grant(rev, run1, asg1)
 			bad := jobPinsOf(rr)
 			mutate(&bad)
 			filesBefore := e.backend.files.Load()
-			rd, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad)
+			rd, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, bad)
 			if err != holdout.ErrDenied { //nolint:errorlint // identity is the point: the bare sentinel
 				t.Fatalf("error = %v, want the bare ErrDenied", err)
 			}
@@ -86,7 +86,7 @@ func TestOpenPinned_MismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-
 			if at.Opened || !at.ReportBy.IsZero() {
 				t.Errorf("attempt = %+v, want unopened with no ReportBy", at)
 			}
-			if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"pins"}) {
+			if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonPins}) {
 				t.Errorf("denied reasons = %v, want [pins]", got)
 			}
 			if n := e.backend.files.Load(); n != filesBefore {
@@ -97,16 +97,16 @@ func TestOpenPinned_MismatchDeniedWithoutOpening(t *testing.T) { // PIP-15, SEC-
 	}
 }
 
-func TestOpenPinned_SwappedSwitchKeyRefusedUnopened(t *testing.T) { // WI-24cj, SEC-10, PIP-15
+func (s scenarios) openPinnedSwappedSwitchKeyRefusedUnopened(t *testing.T) { // WI-24cj, SEC-10, PIP-15
 	t.Parallel()
-	e := newEnv(t)
+	e := newEnv(t, s.nb)
 	rev := e.active()
-	rr := runRecord(rev, "run-1", "asg-1")
-	e.grant(rev, "run-1", "asg-1")
+	rr := runRecord(rev, run1, asg1)
+	e.grant(rev, run1, asg1)
 	bad := jobPinsOf(rr)
 	bad.SwitchKey = "swapped-feature"
 	filesBefore := e.backend.files.Load()
-	rd, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad)
+	rd, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, bad)
 	if err != holdout.ErrDenied { //nolint:errorlint // identity is the point: the bare sentinel
 		t.Fatalf("error = %v, want the bare ErrDenied", err)
 	}
@@ -116,114 +116,114 @@ func TestOpenPinned_SwappedSwitchKeyRefusedUnopened(t *testing.T) { // WI-24cj, 
 	if at := e.result(t).Attempts[0]; at.Opened {
 		t.Errorf("attempt = %+v, want unopened", at)
 	}
-	if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"pins"}) {
+	if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonPins}) {
 		t.Errorf("denied reasons = %v, want [pins]", got)
 	}
 	wantPinsReleased(t, e, rr, filesBefore)
 }
 
-func TestOpenPinned_OtherRefusalsTakePrecedenceOverPins(t *testing.T) { // SEC-10, NFR-4
+func (s scenarios) openPinnedOtherRefusalsTakePrecedenceOverPins(t *testing.T) { // SEC-10, NFR-4
 	t.Parallel()
-	t.Run("reused", func(t *testing.T) {
+	t.Run(reasonReused, func(t *testing.T) {
 		t.Parallel()
-		e := newEnv(t)
+		e := newEnv(t, s.nb)
 		rev := e.active()
-		rr := runRecord(rev, "run-1", "asg-1")
-		e.grant(rev, "run-1", "asg-1")
+		rr := runRecord(rev, run1, asg1)
+		e.grant(rev, run1, asg1)
 		good := jobPinsOf(rr)
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, good); err != nil {
+		if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, good); err != nil {
 			t.Fatal(err)
 		}
 		bad := good
 		bad.CandidateSHA = "e" + bad.CandidateSHA[1:]
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad); !errors.Is(err, holdout.ErrDenied) {
+		if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, bad); !errors.Is(err, holdout.ErrDenied) {
 			t.Fatalf("mismatched pins on an opened attempt: %v", err)
 		}
-		if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"reused"}) {
+		if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonReused}) {
 			t.Errorf("denied reasons = %v, want [reused]", got)
 		}
 	})
-	t.Run("expired", func(t *testing.T) {
+	t.Run(reasonExpired, func(t *testing.T) {
 		t.Parallel()
-		e := newEnv(t)
+		e := newEnv(t, s.nb)
 		rev := e.active()
-		rr := runRecord(rev, "run-1", "asg-1")
-		e.grant(rev, "run-1", "asg-1")
+		rr := runRecord(rev, run1, asg1)
+		e.grant(rev, run1, asg1)
 		*e.now = e.now.Add(time.Hour + time.Minute)
 		bad := jobPinsOf(rr)
 		bad.Issue++
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad); !errors.Is(err, holdout.ErrDenied) {
+		if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, bad); !errors.Is(err, holdout.ErrDenied) {
 			t.Fatalf("mismatched pins on an expired attempt: %v", err)
 		}
-		if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"expired"}) {
+		if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonExpired}) {
 			t.Errorf("denied reasons = %v, want [expired]", got)
 		}
 		if at := e.result(t).Attempts[0]; at.Released != "" {
 			t.Errorf("an expired attempt with bad pins was released %q", at.Released)
 		}
 	})
-	t.Run("unusable", func(t *testing.T) {
+	t.Run(reasonUnusable, func(t *testing.T) {
 		t.Parallel()
-		e := newEnv(t)
+		e := newEnv(t, s.nb)
 		rev := e.active()
-		rr := runRecord(rev, "run-1", "asg-1")
-		e.grant(rev, "run-1", "asg-1")
+		rr := runRecord(rev, run1, asg1)
+		e.grant(rev, run1, asg1)
 		next := e.propose(e.successor(rev, "next"))
-		if err := e.review("reviewer", next, intentV1); err != nil {
+		if err := e.review(credReviewer, next, intentV1); err != nil {
 			t.Fatal(err)
 		}
 		bad := jobPinsOf(rr)
 		bad.Issue++
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad); !errors.Is(err, holdout.ErrDenied) {
+		if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, bad); !errors.Is(err, holdout.ErrDenied) {
 			t.Fatalf("mismatched pins on a superseded revision: %v", err)
 		}
-		if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"unusable"}) {
+		if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonUnusable}) {
 			t.Errorf("denied reasons = %v, want [unusable]", got)
 		}
 	})
-	t.Run("session", func(t *testing.T) {
+	t.Run(reasonSession, func(t *testing.T) {
 		t.Parallel()
-		e := newEnv(t)
+		e := newEnv(t, s.nb)
 		rev := e.active()
-		rr := runRecord(rev, "run-1", "asg-1")
-		e.grant(rev, "run-1", "asg-1")
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); err != nil {
+		rr := runRecord(rev, run1, asg1)
+		e.grant(rev, run1, asg1)
+		if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, jobPinsOf(rr)); err != nil {
 			t.Fatal(err)
 		}
-		g2 := e.grant(rev, "run-1", "asg-2")
+		g2 := e.grant(rev, run1, asg2)
 		bad := jobPinsOf(rr)
 		bad.Issue++
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-s1", "run-1", g2.Attempt, bad); !errors.Is(err, holdout.ErrDenied) {
+		if _, err := e.store.OpenPinned(e.ctx(), "runner-s1", run1, g2.Attempt, bad); !errors.Is(err, holdout.ErrDenied) {
 			t.Fatalf("mismatched pins from the session that opened attempt 1: %v", err)
 		}
-		if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"session"}) {
+		if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonSession}) {
 			t.Errorf("denied reasons = %v, want [session]", got)
 		}
 	})
 }
 
-func TestOpenPinned_PinsCheckedBeforeIntentCheck(t *testing.T) { // PIP-15, SEC-10, P6
+func (s scenarios) openPinnedPinsCheckedBeforeIntentCheck(t *testing.T) { // PIP-15, SEC-10, P6
 	t.Parallel()
 	cases := map[string]holdout.IntentState{
-		"moved on": approved(intentV2),
-		"pending":  {Approved: intentV1, Pending: true, ScenarioIDs: []string{"SC-1", "SC-2"}},
+		"moved on":    approved(intentV2),
+		reasonPending: {Approved: intentV1, Pending: true, ScenarioIDs: []string{sc1, sc2}},
 	}
 	for name, st := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			e := newEnv(t)
+			e := newEnv(t, s.nb)
 			rev := e.active()
-			rr := runRecord(rev, "run-1", "asg-1")
-			e.grant(rev, "run-1", "asg-1")
+			rr := runRecord(rev, run1, asg1)
+			e.grant(rev, run1, asg1)
 			e.intents.set(st)
 			bad := jobPinsOf(rr)
 			bad.CandidateSHA = "e" + bad.CandidateSHA[1:]
 			before := e.intents.calls.Load()
-			_, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad)
+			_, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, bad)
 			if err != holdout.ErrDenied { //nolint:errorlint // identity is the point: the bare sentinel
 				t.Fatalf("error = %v, want the bare ErrDenied", err)
 			}
-			if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"pins"}) {
+			if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonPins}) {
 				t.Errorf("denied reasons = %v, want [pins]", got)
 			}
 			if n := e.intents.calls.Load(); n != before {
@@ -235,64 +235,64 @@ func TestOpenPinned_PinsCheckedBeforeIntentCheck(t *testing.T) { // PIP-15, SEC-
 			// The refusal must not have marked the revision stale. The attempt is released, so even with the intent
 			// back a faithful job is refused as released, not stale.
 			e.intents.set(approved(intentV1))
-			if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); !errors.Is(err, holdout.ErrDenied) {
+			if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, jobPinsOf(rr)); !errors.Is(err, holdout.ErrDenied) {
 				t.Fatalf("OpenPinned with the right pins after a pins release = %v, want ErrDenied", err)
 			}
-			if got := reasonsOf(e.entries(), "holdout.open", "denied"); slices.Contains(got, "stale") || !slices.Contains(got, "released") {
+			if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); slices.Contains(got, "stale") || !slices.Contains(got, reasonReleased) {
 				t.Errorf("denied reasons = %v, want no stale", got)
 			}
 		})
 	}
 }
 
-func TestOpenPinned_MismatchDoesNotBlockSuccessor(t *testing.T) { // PIP-15, INT-9
+func (s scenarios) openPinnedMismatchDoesNotBlockSuccessor(t *testing.T) { // PIP-15, INT-9
 	t.Parallel()
 	t.Run("pins refusal", func(t *testing.T) {
 		t.Parallel()
-		e := newEnv(t)
+		e := newEnv(t, s.nb)
 		a := e.active()
-		rr := runRecord(a, "run-1", "asg-1")
-		e.grant(a, "run-1", "asg-1")
+		rr := runRecord(a, run1, asg1)
+		e.grant(a, run1, asg1)
 		bad := jobPinsOf(rr)
 		bad.Issue++
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, bad); !errors.Is(err, holdout.ErrDenied) {
+		if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, bad); !errors.Is(err, holdout.ErrDenied) {
 			t.Fatalf("got %v", err)
 		}
 		next := e.propose(e.successor(a, "next"))
-		if err := e.review("reviewer", next, intentV1); err != nil {
+		if err := e.review(credReviewer, next, intentV1); err != nil {
 			t.Fatalf("a refused job blocks nothing: %v", err)
 		}
 	})
 	t.Run("matching open blocks until ReportBy", func(t *testing.T) {
 		t.Parallel()
-		e := newEnv(t)
+		e := newEnv(t, s.nb)
 		a := e.active()
-		rr := runRecord(a, "run-1", "asg-1")
-		e.grant(a, "run-1", "asg-1")
-		if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); err != nil {
+		rr := runRecord(a, run1, asg1)
+		e.grant(a, run1, asg1)
+		if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, jobPinsOf(rr)); err != nil {
 			t.Fatal(err)
 		}
 		next := e.propose(e.successor(a, "next"))
-		if err := e.review("reviewer", next, intentV1); !errors.Is(err, holdout.ErrState) {
+		if err := e.review(credReviewer, next, intentV1); !errors.Is(err, holdout.ErrState) {
 			t.Fatalf("an opened attempt with no outcome: %v, want ErrState", err)
 		}
 		*e.now = e.now.Add(30 * time.Minute)
-		if err := e.review("reviewer", next, intentV1); err != nil {
+		if err := e.review(credReviewer, next, intentV1); err != nil {
 			t.Fatalf("after ReportBy: %v", err)
 		}
 	})
 }
 
-func TestOpenPinned_DeniedBeforeRead(t *testing.T) { // SEC-10, SEC-11
+func (s scenarios) openPinnedDeniedBeforeRead(t *testing.T) { // SEC-10, SEC-11
 	t.Parallel()
-	e := newEnv(t)
+	e := newEnv(t, s.nb)
 	rev := e.active()
-	rr := runRecord(rev, "run-1", "asg-1")
-	e.grant(rev, "run-1", "asg-1")
+	rr := runRecord(rev, run1, asg1)
+	e.grant(rev, run1, asg1)
 	pins := jobPinsOf(rr)
-	for _, cred := range []holdout.Credential{"coder", "pr-review", "qe", "reviewer", "scheduler", "unknown-credential", ""} {
+	for _, cred := range []holdout.Credential{credCoder, credPRReviewer, "qe", credReviewer, credScheduler, credUnknown, ""} {
 		before := e.backend.calls.Load()
-		_, errExisting := e.store.OpenPinned(e.ctx(), cred, "run-1", 1, pins)
+		_, errExisting := e.store.OpenPinned(e.ctx(), cred, run1, 1, pins)
 		_, errMissing := e.store.OpenPinned(e.ctx(), cred, "run-missing", 1, pins)
 		if errExisting != holdout.ErrDenied || errMissing != holdout.ErrDenied { //nolint:errorlint // identity is the point: the very same sentinel
 			t.Errorf("%q: errors %v and %v, want the same bare ErrDenied", cred, errExisting, errMissing)
@@ -313,14 +313,14 @@ func wantPinsReleased(t *testing.T, e *env, rr holdout.RunRecord, filesBefore in
 		t.Errorf("attempt = %+v, want released pins at the store clock", at)
 	}
 	if !slices.ContainsFunc(e.entries(), func(en audit.Entry) bool {
-		return en.Target == "holdout.released" && en.Attrs["cause"] == "pins"
+		return en.Target == "holdout.released" && en.Attrs["cause"] == reasonPins
 	}) {
 		t.Error("no released audit entry with cause pins")
 	}
-	if _, err := e.store.OpenPinned(e.ctx(), "runner-a", "run-1", 1, jobPinsOf(rr)); err != holdout.ErrDenied { //nolint:errorlint // identity is the point: the bare sentinel
+	if _, err := e.store.OpenPinned(e.ctx(), credRunnerA, run1, 1, jobPinsOf(rr)); err != holdout.ErrDenied { //nolint:errorlint // identity is the point: the bare sentinel
 		t.Fatalf("OpenPinned with the right pins after a release = %v, want the bare ErrDenied", err)
 	}
-	if got := reasonsOf(e.entries(), "holdout.open", "denied"); !slices.Equal(got, []string{"pins", "released"}) {
+	if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); !slices.Equal(got, []string{reasonPins, reasonReleased}) {
 		t.Errorf("denied reasons = %v, want [pins released]", got)
 	}
 	if n := e.backend.files.Load(); n != filesBefore {

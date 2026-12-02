@@ -185,8 +185,8 @@ result doesn't echo the private text.
 16. **Blobs.** File bytes live in immutable blobs keyed by revision, written once at `Propose` in the same `Update`
     (`WriteTx.PutFiles`) and read by `Read` and `Open` (`ReadTx.Files`). The transaction state holds file metadata
     (path, mode, kind, size, SHA-256), and every blob read is checked against its digest. `LeakCheck` uses the digests
-    and reads no blobs. The conformance suite in `internal/holdout/backendtest` (run against `memholdout`) is what
-    WI-21a must pass.
+    and reads no blobs. The conformance suite in `internal/holdout/backendtest` (run against `memholdout` and, in
+    `pgstore`, the PostgreSQL backend) is what WI-21a must pass.
 
 ## Revisions after review round 2 (2026-11-22; they replace the conflicting parts above, including round 1 item 1)
 1. **Report deadline instead of fencing as the unblock.** `Config.MaxRunDuration` is required and positive. `Open` sets
@@ -540,3 +540,31 @@ role" for the status column. Head and last_reject stay mutable (see item 5).
 5. **Residual.** memholdout's `WriteTx` is not an `Auditor`, so a failed later append in the same flush can leave an earlier
    "abandoned" entry behind and duplicate it on the next call. It is test-only; pgstore stages entries in the write's
    transaction, so they roll back together.
+
+## Revisions for WI-21f (2026-12-01)
+WI-21f runs the Store-level scenarios on PostgreSQL too (INT-6, INT-9, SEC-11, NFR-4).
+
+1. **One suite, two backends.** The scenarios that build a `holdout.Store` over a backend live in
+   `internal/holdout/holdouttest`, parameterized by a `NewBackend` factory that returns the backend, the configured auditor
+   and an `Entries` reader. They run on `memholdout` (`TestStoreSuite` in `internal/holdout`) and on PostgreSQL under the
+   runtime role (`TestHoldoutStoreSuite_PG` in `pgstore`). `Entries` is ordered within each audit chain only: on PostgreSQL it
+   concatenates the denial chain (denials, refusals, read-path entries) and the decision chain (success entries of updates), and a
+   scenario filters by target instead of indexing across chains.
+   Tests that need only functions and constructors stay in `internal/holdout`.
+2. **Wrappers keep the backend's capabilities.** Fault, counting and gating wrappers rebuild the transaction through
+   `wrapTx`, which exposes `Auditor` and `RowsTx` exactly when the inner transaction does, and `wrapBackend`, which keeps
+   `DurableBackend`. A scenario that needs a plain transaction or its own auditor says so with a dedicated fake
+   (`plainBackend`, `rowsBackend`, `txAuditBackend`), so each routing assertion holds on any backend.
+3. **Audit-failure injection covers both auditors.** Arming the failing auditor fails the configured one and, through a hook on
+   the wrapped transaction, the transaction's own `Append`, so a scenario cannot pass on one backend because its entries took
+   the other path. On PostgreSQL that `Append` only stages, so the suite covers how the Store handles a failed append. The
+   backend's commit-time append failure is covered by `TestHoldoutOpenAuditFailureReleasesNothing_PG` and
+   `TestHoldoutProposeReviewAuditFailureStoresNothing_PG` in `pgstore`, which hold the decision-chain lock so the commit-time
+   append fails.
+4. **`StagedAuditPairsWithState`** checks that a committed write has exactly its success entries and a refused or failed write
+   has none: a refused review, an audit failure, a backend read fault during `Open`, and a commit-time `ErrConflict`. The last
+   case runs only when the backend's `WriteTx` is an `Auditor`, because memholdout flushes its success entries before its own
+   checks (the residual in WI-21b item 5). A test over a deliberately leaky transaction auditor proves the check can fail.
+5. **Which NFR-4 claim.** NFR-4 is cited for the audit-pairs-with-state reading: a committed write has its success entries,
+   and a refused or rolled-back one has none. The PRD's edit and delete clause is covered by the existing `audit` and
+   `pgstore` append-only tests and is not advanced here.

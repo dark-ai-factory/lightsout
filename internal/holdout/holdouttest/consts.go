@@ -1,0 +1,92 @@
+// Copyright 2026 The Lightsout Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package holdouttest
+
+// Credentials the scenarios present, keyed to the workloads in env.go.
+const (
+	credRunnerA          = "runner-a"
+	credRunnerB          = "runner-b"
+	credRunnerOther      = "runner-o"
+	credReviewer         = "reviewer"
+	credReviewer8        = "reviewer-8"
+	credScheduler        = "scheduler"
+	credQE8              = "qe-8"
+	credQESibling        = "qe-sibling"
+	credQEOther          = "qe-other"
+	credQE2              = "qe2"
+	credCoder            = "coder"
+	credPRReviewer       = "pr-review"
+	credHuman            = "human"
+	credSpec             = "spec"
+	credRevSameSession   = "rev-sameS"
+	credRevSamePrincipal = "rev-sameP"
+	credUnknown          = "unknown-credential"
+)
+
+// Principals and sessions of the workloads.
+const (
+	principalRunner   = "runner"
+	principalQE       = "qe-agent"
+	principalReviewer = "rev-agent"
+	sessionRev        = "s-rev"
+	sessionR1         = "s-r1"
+	sessionQE         = "s-qe"
+)
+
+// Runs, assignments and scenario bindings.
+const (
+	run1   = "run-1"
+	run2   = "run-2"
+	asg1   = "asg-1"
+	asg2   = "asg-2"
+	sc1    = "SC-1"
+	sc2    = "SC-2"
+	caseA  = "case-a"
+	caseA2 = "case-a2"
+	caseB  = "case-b"
+)
+
+// Audit outcomes, targets and the refusal reasons the Store records.
+const (
+	outcomeDenied     = "denied"
+	targetSettleRun   = "settle-run"
+	targetRunResult   = "run-result"
+	reasonSession     = "session"
+	reasonUnusable    = "unusable"
+	reasonUnknown     = "unknown"
+	reasonReused      = "reused"
+	reasonRetry       = "retry"
+	reasonReleased    = "released"
+	reasonPins        = "pins"
+	reasonPending     = "pending"
+	reasonHalted      = "halted"
+	reasonFenced      = "fenced"
+	reasonExpired     = "expired"
+	reasonAssignment  = "assignment"
+	reasonLate        = "late"
+	reasonHaltUnknown = "halt-unknown"
+)
+
+// Scenario text.
+const (
+	nameUnknownRun       = "unknown run"
+	namePlainError       = "plain error"
+	namePass             = "pass"
+	correctionReason     = "fix"
+	reasonInvalid        = "invalid"
+	reasonAssertionWrong = "assertion was wrong"
+	callOpenPinned       = "OpenPinned"
+	callOpen             = "Open"
+	okFile               = "ok.go"
+	shortNameLong        = "tests/LONGNA~2.go"
+	shortNameGit         = "GIT~1/config"
+	shortNameTest        = "v~2_test.go"
+)
+
+// Roles the verifier maps to workloads outside the holdout roles.
+const (
+	roleCoder     = "coder"
+	principalSpec = "spec"
+	roleHuman     = "human"
+)
