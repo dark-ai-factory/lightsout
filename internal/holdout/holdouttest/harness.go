@@ -194,6 +194,7 @@ func Run(t *testing.T, newBackend NewBackend) {
 	t.Run("SchedulerRun_UnknownRunIsNotADenial", s.schedulerRunUnknownRunIsNotADenial)
 	t.Run("SettleRun_LateFailureRefusedAfterSettle", s.settleRunLateFailureRefusedAfterSettle)
 	t.Run("StagedAuditPairsWithState", s.stagedAuditPairsWithState)
+	t.Run("StaleMarkIsPermanentOnReapproval", s.staleMarkIsPermanentOnReapproval)
 	t.Run("StaleAndPendingIntentBlock", s.staleAndPendingIntentBlock)
 	t.Run("Status", s.status)
 	t.Run("StatusDeniedUniformly", s.statusDeniedUniformly)

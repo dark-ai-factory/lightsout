@@ -55,8 +55,14 @@ Bounds: ≤ 1024 files, ≤ 4 MiB per file, ≤ 64 MiB per bundle, ≤ 256 scena
    before the intent check, any file read and any state change. A
    mismatch is a bare `ErrDenied` with audit reason `pins`; nothing is opened or read. A job that is not the grant must
    not spend the one-shot attempt or block a successor. Open's other rules apply unchanged.
-4. **Intent changes.** When the approved intent revision changes, every active revision bound to the old one becomes
-   `stale` and can't be opened for a run until QE proposes and the reviewer approves a revision for the new intent.
+4. **Intent changes.** While the approved intent differs from the revision's intent revision, or is absent (no approved
+   intent and no pending edit), an active revision is reported stale and a frozen-after-failure revision is reported not
+   eligible; both are refused for grants, runs and attestation. The first write path (IssueGrant, Open/OpenPinned,
+   AttestCoverage) that sees this commits a permanent `stale` mark on an active revision; after that only a new proposal
+   and review restore progress. A pending edit never marks: IssueGrant and AttestCoverage
+   refuse with ErrIntentPending (code `intent-pending`), and Open/OpenPinned deny with audit reason `pending`. While a
+   pending edit has no approved intent, as the production source reports it, Status and Read may still display an active
+   revision as stale, but nothing is stored and reverting the edit restores it. See the residual bullets.
 
 ## Access policy
 | Role (WI-30 workload identity) | Read private | Propose | Review | Open for a run |
@@ -218,9 +224,20 @@ result doesn't echo the private text.
 - **Same-repo wrong-assignment runner oracle (low).** A runner of the right repo with the wrong assignment is denied
   after the run's suite is resolved, so a runner can tell "a run of my repo exists" from "no such run". Runner-only,
   and the caller still learns nothing about suites or revisions.
-- **Re-approval of an identical intent revision revives a revision bound to it.** A revision marked stale stays
-  stale in storage, but if the same intent revision ID is approved again, a new `effective` view and a new grant check
-  treat it as current. That is intended: the intent revision ID is the exact text approved.
+- **A marked-stale revision never revives.** A write-path intent check (IssueGrant, Open/OpenPinned, AttestCoverage) that
+  finds the approved intent moved or absent (no approved intent and no pending edit) marks an active revision `stale` and
+  commits the mark even though it refuses the call. Absent covers a forge not-found, a transfer or a PR, a missing or
+  mismatched row, and a non-feature classification. The mark is permanent: stale moves only to superseded, and a stale
+  revision is refused for grants, runs and attestation even if the intent source later reports the revision's intent
+  revision again. A re-approved proposal always carries a new intent revision ID, because `ScenarioRevision` binds a
+  monotonic seq. Only a new proposal and review restore progress.
+- **An unmarked active or frozen revision becomes eligible again if the intent returns.** A revision still stored as
+  `active` that no write path marked while the intent had moved, and a `frozen-after-failure` revision (never marked
+  stale), become eligible again if it is otherwise eligible (for example, it carries any disclosure attestation the suite
+  requires) and the intent source reports their exact intent revision ID again (for example, an absent state clears).
+  While the intent differs, Status reports an unmarked active revision stale and a frozen one not eligible. Read reports
+  the active one stale and the frozen one frozen-after-failure and carries no eligibility, so callers decide eligibility
+  from Status. Neither call marks. That is intended: the intent revision ID names the exact text approved.
 - **Disclosure is tracked by case ID.** A reviewer attesting renamed cases is making a judgement the store cannot
   check; WI-24's disclosure review owns it.
 - **Regression PR to disclosure linkage** is WI-24's: the store records what the reviewer attests, not which PR
@@ -795,3 +812,13 @@ availability of INT-6's PG store writes, not its access clauses.
    the class `intent-unavailable` (`statusErrClass`). The Raiser treats it as a raise that does not stand.
 6. Tests: `StatusIntentFailureIsAnError`, `ReadIntentFailureIsAnError`, `TestHandoff_IntentSourceFailureIsAnErrorNotAWait` and
    `TestAcceptance_SuiteStatusIntentUnavailableIsNotAWait`.
+
+## Revisions for WI-21j (2026-12-02)
+
+1. The residual "Re-approval of an identical intent revision revives a revision bound to it" was wrong for a revision marked
+   stale. It is rewritten under "Residuals accepted for v1" (two bullets, [#95](https://github.com/dark-ai-factory/lightsout/issues/95)).
+   The design does not change: the doc now matches the code.
+2. The rule: IssueGrant, Open/OpenPinned and AttestCoverage mark a revision stale when the approved intent moved or is
+   absent (no approved intent and no pending edit), and only if it is stored as `active`. Status, Read and LeakCheck never mark. A `frozen-after-failure` revision is never marked.
+   The mark is permanent: stale moves only to superseded.
+3. Test: `StaleMarkIsPermanentOnReapproval` in the holdouttest conformance suite.
