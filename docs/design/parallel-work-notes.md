@@ -1287,3 +1287,11 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **An outside opinion comes from a party that isn't in the dispute (AGT-5).** When the factory asks for a tie-breaking opinion, it picks a model or reviewer that did not raise either side of the dispute, and it records who raised what.
 - **A policy change goes to the owner as a decision, not a note (P6).** When an item changes a default that the PRD leaves open, the factory opens an owner decision with a testbed when it first sees the change, and doesn't close the item as settled until the owner rules or accepts the default.
 - **Every wiring item has an addressable checklist (AGT-5).** A work item that receives wiring checklists gets an issue when it receives its first one, so checklists don't live only in prose.
+
+## 103. A tracked flake cost a full commit stage because known flakes are passed by hand
+
+**What happened.** WI-21ka's commit step failed `make check` on `TestRecordCIJobs_EveryAttemptCounted` in `internal/cost`, a package the item doesn't touch. #119 (WI-35d) has tracked this test since WI-35: it asserts that the anomaly log doesn't contain "35", and the log's wall-clock `time=` value (`23:46:57.935`) did. The dispatcher hadn't passed it in `knownFlakes`, so the commit agent stopped, as it should. The dispatcher matched the failure to #119 and resumed the run with the flake listed. Only the commit stage reran.
+
+**Product implication.**
+- **Known flakes come from the tracker, not from the dispatcher's memory (AGT-5, NFR-5).** The factory builds its known-flake list from open issues it filed as flaky, each with its test and package. A gate failure that matches one gets the pinned-revision rerun rule automatically, and any other failure still stops the item.
+- **A flake that costs a run moves up the queue.** When a known flake fails a gate, the factory raises its fix item's priority instead of leaving it to dependency order.
