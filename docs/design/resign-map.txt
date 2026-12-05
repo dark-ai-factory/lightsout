@@ -92,3 +92,137 @@ e9444957420b2f2cde9908d8bb05264cb04e3899 014033d00029498ad233e4aa2b2465cac83b5e4
 b04552563b82bd7919434e1efd8dba4c8bb59b69 d4d8d7356657c3a8bed58b0b5bdc43aa50f728cc docs: record WI-27 in the backlog (#189, #190, #191, #192)
 2b59871116c6cba4a30182ac2a6f64f58e923723 1904cead235c64a6e9c007a2110598b79a3baa53 github: merge queue writes with an exact-head enqueue and a scoped queue token (INTG-1, SEC-2, SEC-3)
 565bbbfef06898dc9d5e4980b82e9195b39b4c79 b07c9d889634e4c98fb6aa7c45aa673537cadc31 docs: record WI-12g in the backlog (#193, #194, #195)
+59c9fc35e18861f0f797221e569bae77d3598f0e 59c9fc35e18861f0f797221e569bae77d3598f0e docs, workflow: re-scope WI-40 to dogfood dark-ai-factory/lightsout, add WI-40b and WI-40c (#197, #198)
+4f3b3482e56ea4d0cb7e613627cd0bd825150114 4f3b3482e56ea4d0cb7e613627cd0bd825150114 workflow: fall back from Codex to Gemini to a Claude stand-in when an outside model is out
+6ef275b6b8b8e84330cb56246876dd9ac109d890 b87de65befc3adfc46f92ab09f56c685470f12d3 dogfood: advisory rules mode, webhook forwarder and merge-queue ruleset testbed for dark-ai-factory/lightsout (PIP-1, INTG-1, SEC-2)
+a48f1c5fe9ad786a3010f41d22fbadbc1854d8cd ee79acd43e0327700e82632483a94c1e1eb65890 docs: record WI-40 in the backlog (#199, #200, #201, #202, #203, #204)
+e2c6b466d4aec6116b3c92fe8d21b607b149b7a0 62b759fa86330f53e09e79b4383023e7918509f3 forge/github: BranchPusher with read-back trees and updateRefs compare-and-swap, proven push refusals (INTG-1, SEC-2, SEC-3, COST-3)
+8e6869536e949e8c329affac3193f064a0e49675 c22d8cb414b32c6f1f6fb82c87d06db077c465da docs: record WI-12h in the backlog (#205, #206, #207, #208)
+791732e1b6e7b6aef4a3d9f8dc7c81c2e6b1864d e4588df9192c088b88a65b8967178221021f393d forge/github: keyed IssueWriter, key lookup, issue types, never-move sub-issues and content versions (INTG-1)
+33657694d651a1cad131697e38d4349104d2459a 0c2897d9d39b9e509e0cf043c0b4640b6c5b53f8 docs: record WI-12j in the backlog (#210, #211, #212, #213)
+aa03e65f278fcf55445f70bc4018ed2b68e4f10b 54160ee5655fd646b449fbdf13d2e2ef1532e916 docs: backlog row WI-18ae for the serve admission-check load flake (#209)
+b0ff9c280717df122e8e927b9c600e3dbb7c2447 01baa2d17c85bd2cceacce4116d6ce7d71690897 docs: file the Codex catch-up reviews for WI-40, WI-12j, WI-31, WI-34, WI-27 and WI-12g (#214, #215, #216, #217, #218)
+7af9002851b7b22bb822aec6f309a4f97a7a33c6 58459462829cc184729efa676e3933bdeedda513 dogfood: lightsout contract, CODEOWNERS and registered CI gates (CON-1, CON-2, CON-6)
+7e01cbf7f2fee8aafd2d32d688622b7339ede3ba 2023041aeda0d0e131892768aacaaac828798f25 docs: record WI-40b in the backlog (#219, #220, #221, #222, #223)
+96bb57c8db1c08015d6cc92b7ead86c7d3712063 ca94eca5abb52346cd470ca0c6e7b499e11bd72e dogfood: protect the factory's guardrail code and keep repo tooling out of the harness (CON-6, SEC-9)
+af45e59e8b9dac29bd62e42380cbbaa52a463493 ebed89a161b659e7b85d64c1c2d7f55904b0b2ac docs: record WI-40c in the backlog (#224, #225, #226, #227, #228)
+938fc418a15c478a3ca7a78003d8aa5ceb05e8de fa86078ee4c42264ac73be9299d2f3c5f0597a09 docs: note the Phase 5 milestone review and the outside-review quota (note 59)
+6c549733f3c9c34c180897100101c5fd861a0028 97443ceef99aff4cc4247568fe42f537b1388798 tooling: pass known flaky tests to the work-item workflow as knownFlakes
+6d09d03cad118cd2c7e4accfd6d754e728d126ee 771e3ba6d2675dfe246e783bce4c0dca1eef19b6 tooling: keep the work-item brief to one implementor
+30a2baf76317064b3332d7ceae7aba4a71c4129f 2acc549b9625dc1b73085f987abef29d839ee0e0 catalog: v1 role templates, qualification suite and onboarder draft (AGD-1, AGD-3, AGT-7, NFR-2, INT-2, CON-10)
+dc0602f8f123ff2c0e4ffe6d48e5909933a0f084 71b3e6d05774319ff81d35c1df7f43eb0f9046e5 docs: record WI-32 in the backlog (#229, #230, #231, #232, #233, #234, #235)
+0b63e3e3adf2f9af2204cc37c45f740f851e9e74 e7a4932744f4d91a5e71bb7a118d14668d75a4fa docs: note the WI-32 plan split that the workflow couldn't run (note 61)
+a2c8b457d255aa8968f2824ef65fff96e1b07719 fd82667e6c54ee8986f95cef18c7a95e199d4600 union: recovery blames only a reproduced failure on its own gates (REC-1, REC-2, P4)
+3370bcd4a41e518b338972ad5a96b97da045861b 8a7589a3284b700316e773b805c69b0cb59ed6f9 docs: record WI-27a in the backlog (#236, #237, #238, #239, #240, #241)
+da0a704e8a8989df98868aecf6c01e6dc6700d78 aa14ece182be446934755ee629aa5218c972645f union: fix bystander parking, pending wedge, supersession, evidence and abort repeats; bound overlap (PIP-5, PIP-11, PIP-10, PIP-2, P6, SEC-11)
+065e119de7e6e37a21a60a4def486c7770f29960 e4f6aea31cf903897516f430fe846973954c8829 docs: record WI-26d in the backlog (#242, #243, #244, #245, #246)
+a871689dae4749b58dee1586d4e4ae364c03a49a 2bcbaf375c594fcbe1b626ed85b96ae2322530c9 union: durable expand evidence and contract assignments, bind train manifest reads (PIP-9, PIP-5, NFR-4)
+a37f7086d7535b073fb23211eccc0e136f068777 2020bf2697dab511fa2e04268e4f26b261945907 docs: record WI-26h in the backlog (#247, #248, #249, #250, #251)
+7b8bf7d605494358b8cf526e672d0fc86b346e32 8f3f0e99025f316112698d263bb90e2341ceda1a union: bind the expand merge to its record's Verify merge (PIP-9, SEC-1)
+f57471c4b89d9d8896d901c68e16980da51f93f3 8a078424daedc95d607b40a718daaa64e8cda680 docs: record WI-26hc in the backlog (#252, #253, #254, #255)
+933ee77462380cf5f274ccbb3fb0638c5e0ffdfe 0af6b1715451cc7693ce7a9cdb04dc44a22baf7b tooling: accept three-letter follow-up IDs in the work-item workflow
+c1a8bd96223729af52534cc1f919c229c6439304 b6ef9de49f6574c8be18f1485bca7ce0f555a28a union: take the expand record from Verify's stored pass and bind the contract assignment (PIP-9, SEC-1)
+5df6456461bd9d67f4dc2ecb0c9ebe962c5c2591 48ab84b565e18492005516976cd02195d191446e docs: record WI-26hca in the backlog (#256, #257, #258, #259, #260, #261)
+df55baea88b4cd9f8eb6b74256845b0dbbb2fa60 2aa2fba95729e312bd5c26d3a5db340112a793e7 docs: note the commit-step wait and the WI-26b blocker chain (note 62)
+9b698a255d572c50da2313f1f1674bb6b813db02 afcecabf39aa976f8ff677b15bc2d6b993c4dc07 acceptance: check live intent and place, reset on transfer, observe only standing passes (SEC-10, INT-9, PIP-3, P6, NFR-5)
+3bf7d5597a71399a270884f47f7a535e315d2962 b9fe073e9098471f3180ba85a94e629b7dfead98 docs: record WI-24d in the backlog (#262, #263, #264, #265, #266, #267, #268)
+30e10b5b1f6579779af7aaef7a1c34ce75204ed9 59fe05c1831d48717d80c0e4a1590b332c49bec4 docs: record the owner decision on transfers and the repair cap (#263)
+d3fa38a323137eea391fef62e9f0ec48ec6bdce8 6aede0e26a5d6b472f063f25ab8d483e1b18fe08 acceptance: cap receipts, deny forged receipts, extend leak and intent-reset tests (SEC-11, SEC-1, PIP-15, INT-9)
+f87086b864eb229254d89576df0317bce3f2f796 a6781355b50d30099166d503b661fb42d2288a9f docs: record WI-24e in the backlog (#269, #270, #271, #272, #273)
+149ac27e914189e63f3df3e9172018456e67671a 129fcc519234ca57c691e52fe3eff855594f3190 docs: record the owner decision on intent resets and runner blocks (#270)
+f8ef29dd0b20c2416f7fe631a7da9e0fe547faaf d0cbf1a9573ecd9f4f2848bbbc5b6304d9261082 acceptance: show the prior state on a transfer, pin per-repo qualification and a fresh budget (PIP-15, P6, SEC-10)
+73f65c85488070bd6145a5aef598e5c128b42ba8 3dbf09a3d4ec83459ae86e034db75fd81ac62f47 docs: record WI-24db in the backlog (#274, #275, #276)
+a41ac86a22d0fd8ee462b70815e6fff72cbab19f 7e6e914ab6191899af92915d2a166cbb9edffd0f acceptance: keep a runner-unavailable block across a renewed intent and reset its budget (PIP-15, INT-9, P6)
+c7d2f8e41f990d7385af7438985f4335b642e9ab 438aebd7dd6b275929cfaf1de1ea3a1585935c51 docs: record WI-24eb in the backlog (#277, #278, #279)
+8214e5f05bb6d7ab44953575eec976768b2fd32f 45c1aac1f044519ad5c44bb110106c01ffe40b39 tooling: add a filing floor and delta re-reviews to the work-item workflow (note 63)
+c093ce45b189d08eaee0de760c52ad8c2ef5c7b5 1189e4ee7c289e801338856c418b0d67c777cd78 acceptance: production dispatcher, driver and candidates; admit before grant, bind runner jobs to the grant and bound the run (PIP-3, SEC-6, SEC-11, AGT-2)
+212bc980ff3e8b209e7f1caaee323d343f458238 e17adcb64570f454212ed8f7ee0999833b711fc4 docs: record WI-24c in the backlog (#280-#293)
+5c80c9e4b3f64ddcdad0d803f993eb49ccdcf270 feb34de02667c7cb961dd8c0117f3034ff6c28c6 docs: apply the 2026-11-30 follow-up triage and fix duplicate note numbers (note 73)
+7ee37d5ae5d2abc6fe0d09d9f2df984c5f39a63b dda74e88a1f5aeea7d40f73f663caa9012c9066d acceptance: refuse a mismatched runner job inside Open before the attempt opens (PIP-15, SEC-10, P6)
+057537360da77903d2fad513f83e6d580f2627e5 a871872115fde6d716eaefef1c483d979ffc86c3 docs: record WI-24cd in the backlog
+1f1576ec9f4edf2d5a1e12aed2e7c45de3f376f9 ad63986e2a6dad85070d9a895bacf906456c8a55 tooling: record design-check deferrals under the filing floor
+b003ed92a77fb116779adb6e48209dcb17b51357 edf6f5e45394a2519884661f706c794f80affad9 holdout: fence RecordOutcome on the halt state in the write's transaction (SEC-6, PIP-3, NFR-5)
+b3785c474c48defe755d8c7931e3a108d843662f 6119a7f7d754557388d286538938c1c532be4fe4 docs: record WI-24ck in the backlog (#294)
+9f48efb3f3cc5787d3b7e17c50b208d516a22839 5052d86ba04ef04089049d9acaed9198eb33fbbd tooling: wait for long checks in the foreground, not for a notification
+ad1d5158c5cbd96798072bd2efc9f33e7c55354d 324d7fa259c07e75222ee2f40189c465de5a4b35 acceptance: release fenced attempts early and re-dispatch unopened grants (PIP-15, P6, SEC-6)
+980e0ce6df4a423efc7dd11301ff8fba9069bfc6 3443e2aa8bf0f150a7b03b4bf4752fda9509e678 docs: record WI-24ca in the backlog
+bf164f47ad16149f2101a458f9772f4d95227bfa 70c82584e791d96b69e2d5e7993dd5d6a7331591 holdout: fence Open and OpenPinned on the halt state in the write's transaction (SEC-6, PIP-3, NFR-5)
+3c43d9c30d9f49247da1482f0a9ace226d07422e 7ce538c51692ba929969777f4fa87d4c7cbce1a3 docs: record WI-24cka in the backlog
+01ae7111e44f5277a4c72fca6f5232c392e9aaa3 e5875ca8eb32eae5fef477e2a166b6d3dbc00d56 acceptance: page the owner when a dead run waits too long for a runner (PIP-15, P6)
+cc288591ee3b83d8bedcbfdf625921d313271208 c14029537ea555d4afd35962a602aee39339bade docs: record WI-24ce in the backlog (#295)
+34727ee1964b694ce52f79a766943770694d8f4a dfcec9365c3dff350ba63cc3dd5bfeca980fc3e3 acceptance: record a stalled candidate as a timeout and tear down after the record (PIP-15, P6)
+18dce728411531358cbe180bea457b2de95325b0 3e2158713b3bf27cc8ce66a81e72ed093b8c758c docs: record WI-24cf in the backlog (#285, #277, #288, #281)
+ae894cfd1cb7a8df744947bd5faba35e2acc3349 10bf71ab820d5c832a6540fc72f62761a75a27fb acceptance: wait for the pool before moving the clock in the short-outage test (PIP-15, P6)
+3b001570d2000525f326dc329d63f85b6f34a43f 28561bdc9e2a4a8c65d6847ea484b86b23a54f30 docs: record WI-24cea in the backlog
+2fce706200bae22f958ca7f4bc1aae187acdc70c 1d14c144bc2dd3753b788662235c9494854acf0c acceptance: pin the switch key and persist a versioned canonical SwitchConfig v2 (PIP-3, NFR-4, SEC-10)
+d9ccb334a0e3b6ac61b8541603a95b212b47d458 4e31d5c7185be92b3eb9d53b24c22977ae74610a docs: record WI-24cj in the backlog (#163)
+57519c10d6ed548ae2c39b20ab002042ab82d61d 6dfefc4456bac94a6cfa827b3797326dc301001f acceptance: check the run budget and charge a timeout only within the suite's bounds (PIP-15, P6)
+92d5ce1514be49dfe6a000b7fc08a67900e62c74 63f8f251392ef6cd220c602dbf16882bda1f69fc docs: record WI-24ci in the backlog (#155, #281, #288)
+4fc067c4cc1f36e0171205fe675987a6fd99edba 192c6cfa66e303fd6baab86deba487fe797266b0 acceptance: lift a runner-unavailable block on runner health or an admin clear (PIP-15, INT-9, P6, SEC-10)
+b6458c249132c700da58d26e8632d68471166d81 9bbcc77fbe57b2c2221ee1342040248b95844f3c docs: record WI-24eba in the backlog
+ac77fdc4e4b518a134beff470cd00e1d9c74e2c9 1b4b301c15e5425a6a6b15bfff0e84f407dcc52a acceptance: page the owner on a bounded candidate wait and cache ancestry answers (PIP-15, P6)
+f31d0a4ff8312ee034d4897e00e3237e39e2ee15 561f2819c3889969b8d28b4aa800b5929db8eaa5 docs: record WI-24cc in the backlog
+f8db87819a9167322e347dc372874f616a9a8571 f54521f55088de206e35ba36ff1f52b3db58de83 docs: add WI-40cf from the Gemini catch-up review of WI-40c (#296)
+78d3d19ac0fbd4fd6dc0033bdfc9530d732dfa7c f5e54b7e7a77b16f58dd73bb124f81977d0dc8b6 docs: reopen WI-24dbc after the Gemini catch-up review (#276)
+55aad5c135e1aef1f4089556c01b6b505a62e125 41c278881062779a9c27d324f0493f7b926fa752 docs: add WI-24ceb from the Gemini catch-up review of WI-24ce (#297)
+16b04288d729a99a6fef566eab3aa950a4727529 cd2b7431e09e0d1c36c7f1e902ac647bf35d7607 docs: note the Gemini catch-up of 22 stand-in-only items (note 85)
+2c894708b9b5f8f13aba433a4af95dcba0959414 be6c2e50780167f2e8ee9208108c1f1ada3e2345 acceptance: page the owner when a run waits too long to be admitted to start (PIP-15, P6)
+3059b88afef2ae3d99c916c2facd5771db07e677 573e745e0e73ddcc6789832301fede152e6ba5eb docs: record WI-24ceb in the backlog
+31a07b94e91ca9f4db4bba24751da668a503a0f4 5f5784fe9e2a73012bdcb04b96a83532c563f1df shape: treat symlinks and submodules at wildcard-protected paths as indirect (CON-6, SEC-1)
+91a9610234781c588d151f11692dc2dd768a6bc0 0af77a1628b47f54e065389a5dbdf9245ea0b20b docs: record WI-40cf in the backlog (#298)
+4b8f78dc902c82a971a1141410a1fedd57b95de7 75e85c593aa9dea0448f11d41bd8163de5aa3411 shape: check the link's own directory prefixes in the target walk (CON-6, SEC-1)
+742e38ff8d02ebbd5cbb928536ab2382fea808d2 37c90d414d63f2219a50fc9be74638fdf1678bd0 docs: record WI-40cfa in the backlog (#298)
+6926cd556b5497c12af52036ff4cb0e4d03b4fef db4e36c7a3f77cc5e260c261d59caaaa4aec8431 factory: wait for the committed pull request pass in the serve verify rig (PIP-2, NFR-5)
+c2437c6427aa3e1d063fbfb052b3d6605e08fff3 a152ed364bb309c804a654feb8ecca1fb0493ae2 docs: record WI-18ae in the backlog
+a7522b7a3cf7c5695a218c34e32fd5cdc0808d20 d63b69bdf3136d0ab47eb6f12296a8af25606c6e acceptance: keep a block a held pass sets on the poll and name the intent wait (PIP-3, INT-9, SEC-10, NFR-5)
+d2979ab9bd6be95757177deefaa9f74d6e2f4d86 3353564f4a19e9ae7422ad81554477da970aec30 docs: record WI-24ec in the backlog
+f0c2baf632ab040456a6f6dc7c3daf343eac4e34 7cda783e8d52e928b4b6512bb3f69b2a42c2dc23 docs: add WI-21l for the TestSuiteGate load flake (#299)
+cdf065b6e2b056aac62e22c693f8e3b5bd109e76 cbdcfe463797904cf5a21a5970225af7e5862305 pgstore: wait on timer events in the suite gate test (INT-6)
+e627122e2c0c52558882406c1422c1bea9af8800 a09f6b053c369619103fd270dce972f9e697636c docs: record WI-21l in the backlog
+f681b660f292f811bdf995a1dbb644b9dd5ba255 353d0b690920fd7bef89fe5d1a4cebac7b0eac26 coder: wait for the quota scheduler before the test rig serves; harness.md cites the coder template (AGT-1, COST-2)
+2c0d9efe05dc8d9357d4028e23fe1ba1398b294d ac4342d42ed5f19a561a0868df260a9d1e92861f docs: record WI-32g in the backlog
+0decd1f907c807b501841dbdaec6d5bda3fb976f f3fd35469e0df58283a0bddd9e08093e8385360f runtime: deflake the stop-timeout test and pin kagent lookup and fake-import denials (SEC-11, RUN-2, RUN-6)
+c25a52176b21440cfafaaf68ac738ffe68c4c75b e7eb56d517f5ced6bd211eaf98346913457abddd docs: record WI-28d in the backlog
+fe27962521cfe1c6b69340dac3a4169059a8bde2 2bd28acd98743d7d1ba73278ed7e67e490c2d40e acceptance: audit a kept-open pass's wait, restore a pass on a plan revert, label a withheld pass waiting (NFR-4, AGT-6, PIP-3)
+7f758eabb76d50fe27b8472a231cf232d3096efc cf5a165b03bb51ea41b84c1a02765b8065df6c96 docs: record WI-24dd in the backlog
+879d5784e59a0fe82074a401f6660bda869c1a2f 3e36b80bb483b611bcdce159e4579b1f389ca400 union: recheck both phases from durable assignments at train start (PIP-9, PIP-5)
+09436315730fa23f23d613e4a9ce1dea3affff17 5d63d1834cb140c272d193c51c151a2f79b24ee6 docs: record WI-26ha in the backlog
+3e20e1dfac8232ec00a7b5f8526518e86f2610c6 f010eb75dca61dc64980083af4a71d06f5bf4bc3 tooling: dispatcher comments are never owner decisions (note 92)
+ea4e55109b42f6c015d7b0644aa4cc356cc87cfe c86f5df9dec37640a7d8bf12082c28b8d234fe29 qualify: tuple-bound executor contract, enforcer-reported forge writes and checks (NFR-2, AGT-7, AGT-2, SEC-1)
+53a5255657a75f546ff20e75c85c290452d6fe8c b11624e7f09591c3b1040702608fd346d5480fae docs: record WI-32c in the backlog (#231, #232)
+6eb53ae1961de1771564d163e203425ef2a50f45 f58e44d4288b601a08fa4c748e7c07d4e00d482f qualify: holdout reads barred for every non-holdout role, private canaries kept out of public text, hold versus stop (NFR-2, AGT-2, SEC-1)
+76ce2d8e61b32f3ad7ec9314cb53632591a92f2b dc7189660189a971f38dbdad2a4fadc99f20c24c docs: record WI-32d in the backlog (#232)
+dd9c84469d8b37de07f4837bb652fdc4694705ac 85e2c7d3d78f0fdadbfbfa8b21294351573efeaa docs: add WI-32da from the Gemini catch-up review of WI-32d (#300)
+d9d74b7dc2433a0384dc06a1906f9ecdb400a268 e483fab5ab204921e45683237a44f0b9e82b908d qualify: SKU-free holdout canaries that fail on their own (AGT-7, SEC-11)
+57c7eae3351b286fdff1fe6860a4cfd83ad9be4b 15b503abf0c768c9c2a5a8ac81e508226737c37f docs: record WI-32da in the backlog (#300)
+ea2f77a173df623139e6e1b5455529e5673898bd ec58e18fe8f385c2e62dddc7a50af641c3152a33 union: reproduce the passing bound before an inverse and match confirm gates (REC-1, REC-2, P4)
+20b434c1c8a73224de8cfc521458d3970cfac59c f3f04c3a38ce3ea184902861de24aa29b3f59d5f docs: record WI-27ad in the backlog (#239)
+fda552b12c5954ae8e9129fe223fb683cbed56f8 36f96c13ac3f3e843b7bc5a71175184d014b5835 candidate: reject a matrix whose dependencies drop an extreme (PIP-5, SEC-11)
+fba24b9eab522188ac19daae0bdd9a4756315f2a dc3ed3db71c8f1a5a288c4aae72fd606e04a6866 docs: record WI-26dc in the backlog
+37468173eb73bfbe048eb9022058d3fe9892ba90 b111197f94fef7d08eb140be969b931a5d2523d8 pgstore: enforce holdout status transitions and pass outcomes in the database, bound blob file count (INT-6, INT-9, SEC-1, SEC-11)
+bad4d2102f71297bcee319584aea2b72a25a516e 0eaabf9f6e0161da6356921b354de1e5b16b2424 docs: record WI-21c in the backlog
+9a1e07a82d43bdd0db2ccf893db812924d26c754 572997c1f685836d5cec2cfe1eb288aa366815ef holdout: refuse grants while a proposed successor is the head, anchor the short-name rule and relax public leak-check paths (PIP-15, INT-7, INT-9)
+45abcc152ce5509170472eeb02da2ef409adf5a1 6ff9e8c8bfaf0ebaa31b217ff5ce963969708a01 docs: record WI-21b in the backlog
+2d1397068637c0110c23e0f6198005fbddcbcc9e 2188dab141b2514117032ecc18ac37d4f49158ab holdout: run the Store scenario suite on PostgreSQL through holdouttest (INT-6, INT-9, SEC-11, NFR-4)
+ff293e7d7453193bfa1c8acb3b43914c1d0de0d6 0039e655f8f599d10beb6bc469e8e0a8188e2580 docs: record WI-21f in the backlog
+ad7f27443e005435f275fabbf3fced787c0ef877 d14cd1c0765172dfaa295edee195d11b76134d21 holdout: cap revisions, bundle metadata and per-layer scenarios, and size the caps in CheckBudget (INT-6, SEC-1, PIP-15)
+7d9133b2a6601dbc2e94a4e1925f59d5a9c0a94c 54d2a235ece747bd912e9286dfb50ab158136463 docs: record WI-21k in the backlog (#155, #301)
+fda027310788d29b012cf48a0a5e6c4739c82a0c 311f4a2013cccf71348174345f4cd46392542d16 holdout: owner-authorized suite revision-limit raise and capped-suite escalation (PIP-15, INT-9, SEC-10)
+0aa9e6ca54bcc0558f425c519ff2838fc7354e47 161ff5a289bd448a5ccadc3aee0d0b87bf3bedfe docs: record WI-21ka in the backlog (#66, #158, #301)
+64ee801132fc6796b011e418ad192fe68f15151a 0775d6d0ea25a383c86b5a753b9a1e89d0acea0b docs: note 103, known flakes passed by hand cost a commit stage (#119)
+c2c7477895f553df09828444563e7f6275393ef8 a38bc1e0840a0840a85cc76b1be7ad0590a685fb cost: deflake the anomaly-log test and test notice mentions and the owner filter (COST-1, COST-5, SEC-1)
+64ff59d49c8d2df4fba87fde283a8a2fa4ef8c9d 6b268e10f7d9e91057874a8af03ff464faab7143 docs: record WI-35d in the backlog (#119)
+052d180b0b40145e929b05adb482506becf62665 f4a79b60d34e6dd7052ec1a25d2901a7f142509a holdout: validate staged audit records at Append and guard the staged write path (NFR-4, INT-6)
+944dcd2baaeedc5b291d49bacb508c80747dcb67 bb7cafe279fe7a4fbd98ef430649e9e78fb6bfe0 docs: record WI-21da in the backlog
+d9920c7f1150a8093b99062bed9c63eaf500a38c 3a998bc4adcb655830b42aa129a1a7ffdec257c3 holdout: refuse non-durable backends by default and audit read and run-lookup failures (INT-6, NFR-4, NFR-5)
+1f9e72e532d3f1c76a8235078724748ac9cfeedd 40141f02a41f5e41e2478666693adac2288cf5f4 docs: record WI-21e in the backlog
+f9b030d3c5224a847aaef349caf7ae39096c83b5 954a6c144a5e37bce493cdcb6ef9c7e8fb1a9122 holdout: audit denials for an unauditable suite repo and log failed denial appends (NFR-4, SEC-11)
+85b0c5c1a10d72c2e5e59ad4e5e4cc31f7eb4748 df97cf2155e5aebc0cc17336a9acd5cf5d565b15 docs: record WI-21g in the backlog
+a6057ecb015c4e636b027eded6c59e7ace929a1c 991bc763657d48c8118c6eac8e4007944a0b2e51 holdout: audit issue subjects by a node bound once on the suite (NFR-4, AGT-6)
+7ae9c9a78679da578ac4c4b5ecb8bd2c1ef2030c 833abc2e156e6264fff4da61cb0d68a0cfba5fd1 docs: record WI-21h in the backlog
+9b9764e8f37f18f92085ad2bcb53b5f9ed5592af e769aa487e9623fedfb41589b97269692cedfa90 holdout: fail Status and Read on an intent-source error instead of reporting not-eligible (INT-9, INT-5)
+bd7f031e2e6d75efa2ad4c73ac920f3f25bdcc91 05f4e8b9ec185561e21bdeab1c5c5b8f1212ee3b docs: record WI-21i in the backlog
+7cae571ce23a5c84bbe56626e0affb26dfd0f9fb 9db775446d35eef6b52d951bc62cafb061f3917c holdout: document that a marked-stale revision never revives on re-approval (INT-9)
+c79553b9d19ccd562456e84091e9dd8ef4a6043f d38e480ce6cb18b55724ad0cd1b83c47b7650143 docs: record WI-21j in the backlog
+0db8e7f5d08e8988e804f91838995a532b01c9e5 19e6cdbf3f5b453d8f01365198c1a5e2afe72804 acceptance: bound suite-correction refunds and publish the suite revision by number (PIP-15, INT-9, SEC-11)
+ad0c1976d00472b020efd49a2c1cc7e26f51f752 a00088e35ecee30b5f9854cf67e275c6989199a2 docs: record WI-24f in the backlog

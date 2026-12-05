@@ -31,14 +31,14 @@ baseline:
       name: secret-scan
       producerId: "github-app:15368"
       workflowId: "1467020095/.github/workflows/ci.yml"
-      workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890"
+      workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3"
       checkId: "secret-scan"
       mandatory: true
     - purpose: dependency-scan
       name: vuln
       producerId: "github-app:15368"
       workflowId: "1467020095/.github/workflows/ci.yml"
-      workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890"
+      workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3"
       checkId: "vuln"
       mandatory: true
   union: []
@@ -134,13 +134,13 @@ baseline:
     - "LICENSE"
     - "NOTICE"
 gateRegistry:
-  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "secret-scan" }
-  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "vuln" }
-  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "lint" }
-  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "test" }
-  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "postgres" }
-  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "actionlint" }
-  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "6ef275b6b8b8e84330cb56246876dd9ac109d890", checkId: "dco" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3", checkId: "secret-scan" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3", checkId: "vuln" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3", checkId: "lint" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3", checkId: "test" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3", checkId: "postgres" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3", checkId: "actionlint" }
+  - { producerId: "github-app:15368", workflowId: "1467020095/.github/workflows/ci.yml", workflowRevision: "b87de65befc3adfc46f92ab09f56c685470f12d3", checkId: "dco" }
 # Role profiles, qualifier keys and digests are placeholders: no agent runs in a dogfood run (WI-40b and later wire the
 # real ones). They parse, they pin nothing real.
 qualifierKeys:

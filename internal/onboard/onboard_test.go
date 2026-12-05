@@ -259,7 +259,7 @@ jobs:
 
 func TestPrepare_InRepoJobReportedNotDrafted(t *testing.T) { // CON-10
 	t.Parallel()
-	const rev = "6ef275b6b8b8e84330cb56246876dd9ac109d890"
+	const rev = "b87de65befc3adfc46f92ab09f56c685470f12d3"
 	var gates []contract.GateRef
 	for _, c := range []string{"lint", "test", "postgres", "actionlint"} {
 		gates = append(gates, contract.GateRef{ProducerID: producer, WorkflowID: "1467020095/.github/workflows/ci.yml", WorkflowRevision: rev, CheckID: c})

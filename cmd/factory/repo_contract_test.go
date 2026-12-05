@@ -48,7 +48,7 @@ const (
 	repoID   = "1467020095"
 	producer = "github-app:15368"
 	workflow = repoID + "/.github/workflows/ci.yml"
-	pin      = "6ef275b6b8b8e84330cb56246876dd9ac109d890"
+	pin      = "b87de65befc3adfc46f92ab09f56c685470f12d3"
 
 	ownerLogin = "elliott-davis"
 
