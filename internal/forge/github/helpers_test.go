@@ -153,8 +153,11 @@ func (f *fixtureServer) graphql(nodes string) {
 
 func (f *fixtureServer) client(opts ...func(*github.Config)) *github.Client {
 	f.t.Helper()
+	// Each fixture gets its own server's transport. On the shared http.DefaultTransport, a parallel test's
+	// srv.Close closes idle connections under a POST that just picked one up, and a POST is not retried.
 	cfg := github.Config{
 		BaseURL: f.srv.URL + "/", Tokens: staticToken("tok"), Clock: func() time.Time { return testNow },
+		HTTPClient: f.srv.Client(),
 	}
 	for _, o := range opts {
 		o(&cfg)
