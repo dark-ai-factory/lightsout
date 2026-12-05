@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	fgh "github.com/elliott-davis/lightsout/internal/forge/github"
 )
 
 // maxRead caps every read of a GitHub answer.
@@ -84,6 +86,34 @@ type InstallationInfo struct {
 	TargetType          string            `json:"target_type"`
 	RepositorySelection string            `json:"repository_selection"`
 	Permissions         map[string]string `json:"permissions"`
+	Events              []string          `json:"events"`
+	SuspendedAt         *string           `json:"suspended_at"`
+}
+
+// toForge is the installation as the product's startup check reads it. An active installation has no suspended_at.
+func (i InstallationInfo) toForge() fgh.Installation {
+	inst := fgh.Installation{
+		ID: i.ID, AppID: i.AppID, Permissions: i.Permissions, RepositorySelection: i.RepositorySelection,
+		Events: i.Events,
+	}
+	if i.SuspendedAt != nil {
+		inst.SuspendedAt = *i.SuspendedAt
+	}
+	return inst
+}
+
+// AppView is the permissions and events one source (an App's settings or its installation) grants.
+type AppView struct {
+	Permissions map[string]string `json:"permissions"`
+	Events      []string          `json:"events"`
+}
+
+func appView(a AppInfo) AppView {
+	return AppView{Permissions: a.Permissions, Events: a.Events}
+}
+
+func installationView(i InstallationInfo) AppView {
+	return AppView{Permissions: i.Permissions, Events: i.Events}
 }
 
 // DeliverySummary is one row of the App's webhook delivery list.

@@ -262,11 +262,19 @@ go test ./... && go vet ./...                  # no network
 State (ledger, snapshot, forwarder state, the built `factory`, `serve.log`) is in `~/.config/lightsout/dogfood/` (`-state`,
 mode 0700). Keys are in `~/.config/lightsout/` (`-keys`): `factory.pem`, `auditor.pem`, `webhook-secret`.
 
-`preflight` stops, before any change, when the factory App does not subscribe to `pull_request` or `merge_group`, when
-a ruleset or branch protection other than the tool's own already targets `main`, when merge commits are off, or when the
-factory App cannot read the merge queue (the owner action is "grant the factory App Merge queues: read": `factory serve`'s
-repository pass would otherwise refuse the whole install). A stop is reported with the owner action; the tool never
-changes App permissions or settings.
+`preflight` stops, before any change, when a ruleset or branch protection other than the tool's own already targets
+`main`, when merge commits are off, or when the factory App's installation (not only the App's settings) falls short. It
+runs the same check `factory serve` runs at startup: the permissions, including `pull_requests: write` and
+`merge_queues: read`, the seven events, no write on `contents` or `administration`, and no `workflows`. It also stops
+with "accept the pending permission request on the installation" when an App's settings and its installation differ, for
+the factory and the auditor, because GitHub applies a permission change to an installation only after the owner accepts
+it. The factory App must also be able to read the merge queue (the owner action is "grant the factory App Merge queues:
+read and accept the pending permission request on the installation": `factory serve`'s repository pass would otherwise
+refuse the whole install). When an App's settings grant more than it needs (the factory: any permission beyond what
+`factory serve` needs, or above its level; the auditor: anything beyond Administration and Metadata), the stop says to
+lower the settings first and never to accept the pending request. Preflight also stops when either installation is
+suspended. A stop is reported with the owner action; the tool never changes App permissions or settings.
+`snapshot.json` records both views (`factory_app`, `factory_installation`, `auditor_app`, `auditor_installation`).
 
 ## Boundaries
 

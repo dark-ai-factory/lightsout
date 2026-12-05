@@ -372,7 +372,7 @@ labels are therefore written with a token of their own, so `pull_requests: write
   counts them with the offline failures. The API host must be one the install config names as a forge host, checked before any
   request.
 - **What a green result covers.** The grants and the subscriptions. Not that GitHub delivers the webhooks (that needs a
-  delivery probe), and not the cluster preflight. WI-40l can reuse `CheckInstallation`.
+  delivery probe), and not the cluster preflight. The dogfood preflight (WI-40l) now runs `CheckInstallation(FactoryNeeds())` on the factory installation and also stops when an App's settings and its installation differ.
 
 ### BranchPusher (WI-12h, SEC-2, SEC-3, INTG-1)
 

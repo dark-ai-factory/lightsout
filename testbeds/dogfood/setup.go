@@ -18,6 +18,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	fgh "github.com/elliott-davis/lightsout/internal/forge/github"
 )
 
 // SnapshotFile is the setup snapshot inside the state directory.
@@ -69,7 +71,7 @@ func joinStops(stops []*StopError) error {
 	var reasons, actions []string
 	for _, s := range stops {
 		reasons = append(reasons, s.Reason)
-		if s.OwnerAction != "" {
+		if s.OwnerAction != "" && !slices.Contains(actions, s.OwnerAction) {
 			actions = append(actions, s.OwnerAction)
 		}
 	}
@@ -99,7 +101,10 @@ type Snapshot struct {
 	MainHead            string    `json:"main_head"`
 	Labels              []string  `json:"labels"`
 	RulesetIDs          []int64   `json:"ruleset_ids"`
-	FactoryEvents       []string  `json:"factory_events"`
+	FactoryApp          AppView   `json:"factory_app"`
+	FactoryInstallation AppView   `json:"factory_installation"`
+	AuditorApp          AppView   `json:"auditor_app"`
+	AuditorInstallation AppView   `json:"auditor_installation"`
 	CIHasProbeGuard     bool      `json:"ci_has_probe_guard"`
 	Warnings            []string  `json:"warnings,omitempty"`
 	MergeQueueReadError string    `json:"merge_queue_read_error,omitempty"`
@@ -127,7 +132,9 @@ func (e *Env) get(ctx context.Context, rel string, into any) error {
 }
 
 // Preflight reads everything and changes nothing. It stops with a [StopError] when the repository is not as the tool
-// expects, the factory App cannot do what `factory serve` needs, or the merge queue cannot be read.
+// expects, the factory App's installation cannot do what `factory serve` needs (the same check serve runs at startup),
+// an App's settings and its installation differ, or the merge queue cannot be read. The installation is what counts:
+// GitHub applies a permission change to it only after the owner accepts the request.
 func (e *Env) Preflight(ctx context.Context) (*Snapshot, error) {
 	snap := &Snapshot{At: e.Now().UTC(), Repo: e.Target.Slug(), RepoID: e.Target.ID}
 	var repo struct {
@@ -178,7 +185,8 @@ func (e *Env) Preflight(ctx context.Context) (*Snapshot, error) {
 		}
 	}
 	var stops []*StopError
-	if err := e.checkApps(ctx, snap, &stops); err != nil {
+	factoryAppTooHigh, err := e.checkApps(ctx, snap, &stops)
+	if err != nil {
 		return nil, err
 	}
 	// serve's repository pass reads the merge queue with the factory App's token. If that fails the whole install is
@@ -188,6 +196,10 @@ func (e *Env) Preflight(ctx context.Context) (*Snapshot, error) {
 		var se *StopError
 		if !errors.As(err, &se) {
 			return nil, err
+		}
+		if factoryAppTooHigh {
+			// Accepting the pending request would also raise the installation past what the factory needs (SEC-2).
+			se.OwnerAction = "lower the factory App's settings first, then run again" + settingsReminder
 		}
 		stops = append(stops, se)
 	}
@@ -273,76 +285,213 @@ func targetsMain(include []string) bool {
 	return false
 }
 
-func (e *Env) checkApps(ctx context.Context, snap *Snapshot, stops *[]*StopError) error {
+// checkApps reads both Apps and both installations. The installation is what grants access, so it is what is checked:
+// the factory's with [fgh.CheckInstallation], the same check `factory serve` runs at startup. Each App's settings must
+// also equal its installation, because a change to the settings reaches the installation only when the owner accepts
+// it. Identity mismatches return a hard stop at once; every other shortfall is added to stops.
+func (e *Env) checkApps(ctx context.Context, snap *Snapshot, stops *[]*StopError) (factoryAppTooHigh bool, err error) {
 	app, err := e.Factory.App(ctx)
 	if err != nil {
-		return fmt.Errorf("read the factory App: %w", err)
+		return false, fmt.Errorf("read the factory App: %w", err)
 	}
 	if app.ID != e.FactoryAppID {
-		return &StopError{Reason: fmt.Sprintf("the factory key belongs to App %d, not %d", app.ID, e.FactoryAppID)}
+		return false, &StopError{Reason: fmt.Sprintf("the factory key belongs to App %d, not %d", app.ID, e.FactoryAppID)}
 	}
-	snap.FactoryEvents = app.Events
-	// The factory App reads the repository and writes checks and issues. A write permission on contents, administration
-	// or workflows is more than that, and the dogfood run holds the App's installation token.
-	for _, perm := range []string{"contents", "administration", "workflows"} {
-		if app.Permissions[perm] == "write" {
-			*stops = append(*stops, &StopError{
-				Reason:      fmt.Sprintf("the factory App has %s: write, which the factory must not hold", perm),
-				OwnerAction: fmt.Sprintf("lower the factory App's %s permission to read (the tool never changes App settings)", perm),
-			})
+	in, err := e.readInstallation(ctx, e.Factory, "factory", e.FactoryInstallation, e.FactoryAppID)
+	if err != nil {
+		return false, err
+	}
+	snap.FactoryApp, snap.FactoryInstallation = appView(app), installationView(in)
+	// The App's own settings are an allowlist: a permission the factory does not need, or one above its level, would
+	// reach the installation when the owner accepts the pending request (SEC-2). An unknown level fails closed. Names
+	// and levels come from the GET /app answer, so they are quoted (SEC-1). This runs first so its stops lead.
+	needs := fgh.FactoryNeeds().Permissions
+	appTooHigh := false
+	for _, name := range slices.Sorted(maps.Keys(app.Permissions)) {
+		have, want := app.Permissions[name], needs[name]
+		if want != "" && permRank(have) <= permRank(want) {
+			continue
+		}
+		appTooHigh = true
+		*stops = append(*stops, &StopError{
+			Reason:      fmt.Sprintf("the factory App's settings have %q (%q), more than the factory needs", name, have),
+			OwnerAction: fmt.Sprintf("lower the factory App's %q permission to %s%s", name, levelName(want), settingsReminder),
+		})
+	}
+	if cerr := fgh.CheckInstallation(in.toForge(), fgh.FactoryNeeds()); cerr != nil {
+		var ie *fgh.InstallationError
+		if !errors.As(cerr, &ie) {
+			return false, cerr
+		}
+		for _, p := range ie.Problems {
+			reason := fmt.Sprintf("the factory installation %d: %s %s", e.FactoryInstallation, p.Kind, p.Name)
+			switch p.Kind {
+			case fgh.ProblemPermissionMissing, fgh.ProblemPermissionTooLow, fgh.ProblemPermissionTooHigh:
+				reason += fmt.Sprintf(" (has %s, needs %s)", levelName(p.Have), levelName(p.Want))
+			}
+			action := p.OwnerAction() + settingsReminder
+			if p.Kind == fgh.ProblemPermissionTooHigh {
+				// The same quoted form as the App-allowlist stop, so joinStops collapses the two.
+				action = fmt.Sprintf("lower the factory App's %q permission to %s%s", p.Name, levelName(p.Want), settingsReminder)
+			}
+			switch p.Kind {
+			case fgh.ProblemPermissionMissing, fgh.ProblemPermissionTooLow, fgh.ProblemEventMissing:
+				if appTooHigh {
+					// Accepting the pending request would also raise the installation past what the factory needs.
+					action = "lower the factory App's settings first, then run again" + settingsReminder
+				}
+			}
+			*stops = append(*stops, &StopError{Reason: reason, OwnerAction: action})
 		}
 	}
-	for _, ev := range []string{"pull_request", "merge_group"} {
-		if !slices.Contains(app.Events, ev) {
-			*stops = append(*stops, &StopError{
-				Reason:      fmt.Sprintf("the factory App does not subscribe to %s (it subscribes to %v)", ev, app.Events),
-				OwnerAction: "subscribe the factory App to " + ev + " (the tool never changes App settings)",
-			})
-		}
-	}
-	for _, ev := range []string{"check_run", "issue_comment"} {
-		if !slices.Contains(app.Events, ev) {
-			snap.Warnings = append(snap.Warnings, "the factory App does not subscribe to "+ev)
-		}
-	}
+	e.stopOnDiffer(stops, "factory", e.FactoryInstallation, snap.FactoryApp, snap.FactoryInstallation, appTooHigh)
+
 	// The auditor App holds Administration for the ruleset reads. Anything beyond Administration and Metadata is more
-	// than the testbed needs (SEC-2).
-	aud, aerr := e.Auditor.App(ctx)
-	if aerr != nil {
-		return fmt.Errorf("read the auditor App: %w", aerr)
+	// than the testbed needs (SEC-2), on the App and on its installation.
+	aud, err := e.Auditor.App(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read the auditor App: %w", err)
 	}
 	if aud.ID != e.AuditorAppID {
-		return &StopError{Reason: fmt.Sprintf("the auditor key belongs to App %d, not %d", aud.ID, e.AuditorAppID)}
+		return false, &StopError{Reason: fmt.Sprintf("the auditor key belongs to App %d, not %d", aud.ID, e.AuditorAppID)}
 	}
-	for _, perm := range slices.Sorted(maps.Keys(aud.Permissions)) {
-		if perm != "administration" && perm != "metadata" {
-			*stops = append(*stops, &StopError{
-				Reason:      fmt.Sprintf("the auditor App has the %s permission (%s), which the ruleset auditor must not hold", perm, aud.Permissions[perm]),
-				OwnerAction: "lower the auditor App to Administration and Metadata only (the tool never changes App settings)",
-			})
+	ain, err := e.readInstallation(ctx, e.Auditor, "auditor", e.AuditorInstallation, e.AuditorAppID)
+	if err != nil {
+		return false, err
+	}
+	snap.AuditorApp, snap.AuditorInstallation = appView(aud), installationView(ain)
+	if ain.SuspendedAt != nil {
+		*stops = append(*stops, &StopError{
+			Reason:      fmt.Sprintf("the auditor installation %d is suspended", e.AuditorInstallation),
+			OwnerAction: "unsuspend the auditor App's installation",
+		})
+	}
+	appForbidden := false
+	for _, v := range []struct {
+		what  string
+		perms map[string]string
+	}{{"App", aud.Permissions}, {"installation", ain.Permissions}} {
+		for _, perm := range slices.Sorted(maps.Keys(v.perms)) {
+			if perm != "administration" && perm != "metadata" {
+				if v.what == "App" {
+					appForbidden = true
+				}
+				*stops = append(*stops, &StopError{
+					Reason:      fmt.Sprintf("the auditor %s has the %q permission (%q), which the ruleset auditor must not hold", v.what, perm, v.perms[perm]),
+					OwnerAction: "lower the auditor App to Administration and Metadata only (the tool never changes App settings)",
+				})
+			}
 		}
 	}
-	for _, c := range []struct {
-		api   AppAPI
-		inst  int64
-		appID int64
-		name  string
-	}{{e.Factory, e.FactoryInstallation, e.FactoryAppID, "factory"}, {e.Auditor, e.AuditorInstallation, e.AuditorAppID, "auditor"}} {
-		in, ierr := c.api.Installation(ctx, c.inst)
-		if ierr != nil {
-			return &StopError{Reason: fmt.Sprintf("the %s installation %d cannot be read: %v", c.name, c.inst, ierr)}
-		}
-		if in.AppID != c.appID {
-			return &StopError{Reason: fmt.Sprintf("installation %d belongs to App %d, not the %s App %d", c.inst, in.AppID, c.name, c.appID)}
+	e.stopOnDiffer(stops, "auditor", e.AuditorInstallation, snap.AuditorApp, snap.AuditorInstallation, appForbidden)
+	return appTooHigh, nil
+}
+
+// readInstallation reads one installation and refuses an answer that is for another installation or another App.
+func (e *Env) readInstallation(ctx context.Context, api AppAPI, name string, id, appID int64) (InstallationInfo, error) {
+	in, err := api.Installation(ctx, id)
+	if err != nil {
+		return in, &StopError{Reason: fmt.Sprintf("the %s installation %d cannot be read: %v", name, id, err)}
+	}
+	if in.ID != id {
+		return in, &StopError{Reason: fmt.Sprintf("the answer for the %s installation %d is for installation %d", name, id, in.ID)}
+	}
+	if in.AppID != appID {
+		return in, &StopError{Reason: fmt.Sprintf("installation %d belongs to App %d, not the %s App %d", id, in.AppID, name, appID)}
+	}
+	return in, nil
+}
+
+// settingsReminder ends every owner action that points at App settings: the tool only reads them.
+const settingsReminder = " (the tool never changes App settings)"
+
+// stopOnDiffer adds a stop when an App's settings and its installation grant different things, in either direction.
+// When the App's settings are themselves forbidden (settingsForbidden), accepting the pending request would raise the
+// installation, so the owner is told to lower the settings first. Names come from API answers and are quoted.
+func (e *Env) stopOnDiffer(stops *[]*StopError, name string, inst int64, app, in AppView, settingsForbidden bool) {
+	perms, events := diffViews(app, in)
+	if len(perms) == 0 && len(events) == 0 {
+		return
+	}
+	action := fmt.Sprintf("accept the pending permission request on the %s App's installation%s", name, settingsReminder)
+	if settingsForbidden {
+		action = fmt.Sprintf("lower the %s App's settings first, then run again%s", name, settingsReminder)
+	}
+	*stops = append(*stops, &StopError{
+		Reason:      fmt.Sprintf("the %s App's settings and its installation %d differ: permissions [%s], events [%s]", name, inst, quoteAll(perms), quoteAll(events)),
+		OwnerAction: action,
+	})
+}
+
+func quoteAll(names []string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = strconv.Quote(n)
+	}
+	return strings.Join(q, " ")
+}
+
+// diffViews returns the sorted permission names whose level differs between the two views (a name on one side only
+// counts) and the sorted, de-duplicated events that only one view lists.
+func diffViews(a, b AppView) (perms, events []string) {
+	for name, level := range a.Permissions {
+		if other, ok := b.Permissions[name]; !ok || other != level {
+			perms = append(perms, name)
 		}
 	}
-	return nil
+	for name := range b.Permissions {
+		if _, ok := a.Permissions[name]; !ok {
+			perms = append(perms, name)
+		}
+	}
+	as, bs := eventSet(a.Events), eventSet(b.Events)
+	for ev := range as {
+		if _, ok := bs[ev]; !ok {
+			events = append(events, ev)
+		}
+	}
+	for ev := range bs {
+		if _, ok := as[ev]; !ok {
+			events = append(events, ev)
+		}
+	}
+	slices.Sort(perms)
+	slices.Sort(events)
+	return slices.Compact(perms), slices.Compact(events)
+}
+
+func eventSet(events []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(events))
+	for _, ev := range events {
+		m[ev] = struct{}{}
+	}
+	return m
+}
+
+// permRank orders permission levels; any level the tool does not know ranks above admin, so it fails closed.
+func permRank(level string) int {
+	switch level {
+	case "read":
+		return 1
+	case "write":
+		return 2
+	case "admin":
+		return 3
+	}
+	return 4
+}
+
+func levelName(level string) string {
+	if level == "" {
+		return "none"
+	}
+	return level
 }
 
 // readMergeQueue runs serve's two merge-queue reads with the factory App's installation token. A non-200 or a GraphQL
 // error on either one stops the setup.
 func (e *Env) readMergeQueue(ctx context.Context) error {
-	owner := "grant the factory App Merge queues: read"
+	owner := "grant the factory App Merge queues: read and accept the pending permission request on the installation"
 	for _, q := range []struct{ name, text string }{{"merge queue", mergeGroupsRead}, {"merged pull requests", observedMergesRead}} {
 		status, body, err := e.Factory.GraphQL(ctx, e.FactoryInstallation, q.text, map[string]any{"o": e.Target.Owner, "n": e.Target.Name, "b": queueBranch})
 		if err != nil {
