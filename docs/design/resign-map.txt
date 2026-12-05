@@ -226,3 +226,13 @@ bd7f031e2e6d75efa2ad4c73ac920f3f25bdcc91 05f4e8b9ec185561e21bdeab1c5c5b8f1212ee3
 c79553b9d19ccd562456e84091e9dd8ef4a6043f d38e480ce6cb18b55724ad0cd1b83c47b7650143 docs: record WI-21j in the backlog
 0db8e7f5d08e8988e804f91838995a532b01c9e5 19e6cdbf3f5b453d8f01365198c1a5e2afe72804 acceptance: bound suite-correction refunds and publish the suite revision by number (PIP-15, INT-9, SEC-11)
 ad0c1976d00472b020efd49a2c1cc7e26f51f752 a00088e35ecee30b5f9854cf67e275c6989199a2 docs: record WI-24f in the backlog
+
+# 2026-12-05 (second re-sign): commits after 7d20281, made unsigned while the 1Password SSH signer failed.
+bbf4cb33d1f783a37f063f1d8104432bd47e6382 e71dacc815203efc63e62e3a693b1e2efaf23da8 docs: record WI-40l in the backlog
+191f031630798e6c5243a33f8c4997b9c7920f04 00cbc9b960fe9eeb9f156e4690f95440a0b99aee dogfood: preflight checks the installation's permissions and events, not the App's (WI-40l)
+2d063a71f13e7bffc8713594e514d71e4f295e97 4f2116b9edac1a5e7efd0f2e23a046c69c71580a docs: parallel-work note 113 on dispatcher run ownership and gate triage
+544ac7024219337f556f9417ab15a105153d2e29 4defb93362d474e5a7c9886b276758fbd6905bcb docs: record WI-40k in the backlog (#306)
+dbf70ebb68d57a75739ba9ca7f319ef12408f064 1ec163a3557c7a92308972de3b1d6925f44a7a51 verify: forge refusals dead-letter at once, labels never block the verdict, departed candidates are cancelled, installation check at startup (WI-40k, PIP-2, SEC-3, INTG-1)
+bb25653493737b5dd8ff93479169c1abdfb5c837 487820171ca522bf19151edbbd71c41c3daf44c6 docs: record WI-21fa in the backlog (#308)
+4b9267cd759d8d1c9c3fca7769a8d423beda7c81 e94ce032b8d5afba2cb1a9326777266e06b2c9df holdouttest: no backend holder waits on another test, so the PG suite cannot deadlock (WI-21fa, INT-6, SEC-11)
+d649b154f0d908d261a89b7ce0813d672d00b8a9 cf4c77f93b1f85700ced431685b2bf9d3ed5f452 docs: record WI-21fa in the backlog (#308)
