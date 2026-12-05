@@ -1385,3 +1385,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **A PRD ambiguity goes to the decision queue before the code lands (AGT-5, P6).** When a tracer reports that a requirement is silent on a behaviour the item must choose, the factory opens an owner decision with the chosen reading as the default, rather than shipping the reading and asking afterwards.
 - **A hard-to-reverse choice gets an outside opinion even without a dispute (AGT-5).** A design that fixes a public identifier or a hashed domain (here the run ID) is sent for a second opinion regardless of reviewer agreement.
 - **A timed-out gate run is a failure, not a flake, until explained (SEC-11, NFR-5).** The factory records the stalled run with its subtests, files it if a rerun passes, and runs the affected database suite on the final revision itself, as in notes 98 to 109.
+
+## 111. A fix for a database deadlock closed without a database run, and the last round's fix left its own regression
+
+**What happened.** WI-21fa (4b9267c) restructures the holdouttest scenarios so no test that holds a Backend waits on another test, and adds a runtime guard and a source check, so `TestHoldoutStoreSuite_PG` cannot deadlock between its 3-store cap and `-parallel` (INT-6, SEC-11; #308). It closed after four rounds with no follow-ups and five low nits on #308.
+- **The item's own symptom was never re-run.** Every round noted that `LIGHTSOUT_TEST_POSTGRES_URL` was unset and asked the work-item workflow to run `make test-postgres` before closing #308. No step did, so the deadlock fix is verified only on memholdout and by the syntactic check, not on the backend that hung (notes 98 to 110).
+- **The final round's fix opened a gap that the cap then shipped.** Round 4's `tParams` set, added to close a round-3 finding, made one non-`t` `*testing.T` parameter name exempt that receiver everywhere in the package. All three reviewers found it, but the cap left it as an untracked nit, and the design note's list of blind spots does not name it.
+- **Codex was again asked to re-rate its own finding.** Codex rated the regression medium and the others low; the orchestrator asked Codex, which lowered it to low. In earlier rounds the orchestrator chose low over Codex's medium itself. Because medium findings become tracked follow-ups, the rating decided whether the gap is tracked (notes 107 and 108).
+
+**Product implication.**
+- **An item that fixes a gate's own failure is closed by that gate (SEC-11, NFR-5).** When the work item's subject is a hang or failure in a database suite, the factory runs that suite on the final revision and refuses to mark the item done without the run, rather than carrying "run before closing" forward as a note.
+- **A regression introduced by the last allowed round is tracked (AGT-5).** A finding caused by the capped round's own fix is filed as a follow-up whatever its severity, since no later round can see it.
+- **A tie-breaker is chosen from outside the dispute (AGT-5).** As in notes 107 and 108, a severity split that decides tracking goes to a model or reviewer that raised neither rating.
