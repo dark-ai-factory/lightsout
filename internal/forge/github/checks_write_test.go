@@ -270,7 +270,7 @@ func TestUpdateCheckRun_AnswerStateMismatchIncomplete(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, runAnswer("5", "77", "x", sha1a, "queued", ""))
 	})
-	_, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionSuccess)
+	_, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionSuccess, nil)
 	if !errors.Is(err, forge.ErrIncomplete) {
 		t.Errorf("completed asked, in_progress answered: err = %v", err)
 	}
@@ -373,7 +373,7 @@ func TestUpdateCheckRun_ForeignRunForbiddenNoPatch_SEC11(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, runAnswer("5", "99", "x", sha1a, "queued", ""))
 	})
-	_, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionSuccess)
+	_, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionSuccess, nil)
 	if !errors.Is(err, forge.ErrForbidden) {
 		t.Errorf("err = %v", err)
 	}
@@ -393,7 +393,7 @@ func TestUpdateCheckRun_OwnRunAndInputs(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, runAnswer("5", "77", "x", sha1a, "queued", ""))
 	})
-	run, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionFailure)
+	run, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionFailure, nil)
 	if err != nil || run.Conclusion != forge.ConclusionFailure || run.ProducerAppID != "77" {
 		t.Fatalf("run = %+v, %v", run, err)
 	}
@@ -401,20 +401,33 @@ func TestUpdateCheckRun_OwnRunAndInputs(t *testing.T) {
 		t.Errorf("patch (-want +got):\n%s", diff)
 	}
 	n := len(f.requests())
-	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionNone); !errors.Is(err, forge.ErrInvalid) {
+	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionNone, nil); !errors.Is(err, forge.ErrInvalid) {
 		t.Errorf("completed without conclusion: %v", err)
 	}
-	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckInProgress, forge.ConclusionFailure); !errors.Is(err, forge.ErrInvalid) {
+	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckInProgress, forge.ConclusionFailure, nil); !errors.Is(err, forge.ErrInvalid) {
 		t.Errorf("conclusion while in progress: %v", err)
 	}
-	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "x/y", forge.CheckQueued, forge.ConclusionNone); !errors.Is(err, forge.ErrNotFound) {
+	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "x/y", forge.CheckQueued, forge.ConclusionNone, nil); !errors.Is(err, forge.ErrNotFound) {
 		t.Errorf("non-numeric ID: %v", err)
 	}
 	if len(f.requests()) != n {
 		t.Error("invalid updates sent requests")
 	}
-	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "6", forge.CheckQueued, forge.ConclusionNone); !errors.Is(err, forge.ErrNotFound) {
+	if _, err = f.writer().UpdateCheckRun(t.Context(), repoID, "6", forge.CheckQueued, forge.ConclusionNone, nil); !errors.Is(err, forge.ErrNotFound) {
 		t.Errorf("unknown run: %v", err)
+	}
+}
+
+func TestUpdateCheckRun_EmptyOutputInvalidNoRequest(t *testing.T) { // PIP-2
+	t.Parallel()
+	f := newFixtureServer(t)
+	n := len(f.requests())
+	_, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionCancelled, &forge.CheckOutput{})
+	if !errors.Is(err, forge.ErrInvalid) {
+		t.Errorf("err = %v, want ErrInvalid", err)
+	}
+	if len(f.requests()) != n {
+		t.Error("an empty output sent a request")
 	}
 }
 
@@ -436,10 +449,42 @@ func TestUpdateCheckRun_AnswerForOtherRunIDRejected(t *testing.T) {
 				}
 				_, _ = io.WriteString(w, runAnswer("5", "77", "x", sha1a, "queued", ""))
 			})
-			_, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionSuccess)
+			_, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionSuccess, nil)
 			if !errors.Is(err, forge.ErrIncomplete) {
 				t.Errorf("err = %v, want ErrIncomplete", err)
 			}
 		})
+	}
+}
+
+func TestUpdateCheckRun_OutputSentAndBounded(t *testing.T) { // PIP-2
+	t.Parallel()
+	f := newFixtureServer(t)
+	var patches capture
+	f.on(repoAPI+"/check-runs/5", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			patches.handler(http.StatusOK, runAnswer("5", "77", "x", sha1a, "completed", "cancelled"))(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, runAnswer("5", "77", "x", sha1a, "in_progress", ""))
+	})
+	out := forge.CheckOutput{Title: "t", Summary: "s"}
+	if _, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionCancelled, &out); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"status": "completed", "conclusion": "cancelled", "completed_at": "2026-06-01T12:00:00Z",
+		"output": map[string]any{"title": "t", "summary": "s"},
+	}
+	if diff := cmp.Diff(want, patches.bodies[0]); diff != "" {
+		t.Errorf("patch (-want +got):\n%s", diff)
+	}
+	n := len(f.requests())
+	huge := forge.CheckOutput{Title: "t", Summary: strings.Repeat("x", forge.MaxCheckOutputChars+1)}
+	if _, err := f.writer().UpdateCheckRun(t.Context(), repoID, "5", forge.CheckCompleted, forge.ConclusionCancelled, &huge); !errors.Is(err, forge.ErrTooLarge) {
+		t.Errorf("over-limit output: %v", err)
+	}
+	if len(f.requests()) != n {
+		t.Error("an over-limit output sent a request")
 	}
 }

@@ -118,7 +118,7 @@ func planFor(event string) (plan, bool) {
 		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
 			return forge.EventSubject{ID: e.Comment.ID.String(), Number: e.Issue.Number.String()}, e.Comment.ID != 0
 		}}, true
-	case "pull_request":
+	case eventPullRequest:
 		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
 			return forge.EventSubject{ID: e.PullRequest.ID.String(), Number: e.PullRequest.Number.String()},
 				e.PullRequest.ID != 0 || e.PullRequest.Number != 0
@@ -135,7 +135,7 @@ func planFor(event string) (plan, bool) {
 		return plan{subject: sha(func(e *envelope) shaObj { return e.WorkflowJob })}, true
 	case "workflow_run":
 		return plan{subject: sha(func(e *envelope) shaObj { return e.WorkflowRun })}, true
-	case "merge_group":
+	case eventMergeGroup:
 		return plan{subject: func(e *envelope) (forge.EventSubject, bool) {
 			return forge.EventSubject{SHA: e.MergeGroup.HeadSHA, Ref: e.MergeGroup.HeadRef}, e.MergeGroup.HeadSHA != ""
 		}}, true

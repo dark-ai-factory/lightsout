@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -61,6 +62,12 @@ type fakeGitHub struct {
 	seen        []seenRequest
 	// issues are the issues of repository 7 that GET /repositories/7/issues/{n} knows. Issue 5 is the control issue.
 	issues map[int]fakeIssue
+
+	// factoryPerms, factoryEvents and factorySuspended are the answer of GET /app/installations/42, the factory's
+	// installation. They default to exactly what the factory needs.
+	factoryPerms     map[string]string
+	factoryEvents    []string
+	factorySuspended string
 
 	// auditorApp is the ID of the ruleset-auditor App the fake knows: a JWT issued by it gets auditorReports from
 	// GET /app, and its installation answers installPerms. rules is the answer of the branch rules route.
@@ -110,6 +117,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	f := &fakeGitHub{
 		appID: serveAppID, issues: map[int]fakeIssue{5: {}}, rules: `[]`, labels: map[int][]string{},
 		installPerms: map[string]string{"metadata": "read", "administration": "write"},
+		factoryPerms: github.FactoryNeeds().Permissions, factoryEvents: github.FactoryNeeds().Events,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repositories/7/issues/{number}", func(w http.ResponseWriter, r *http.Request) {
@@ -597,10 +605,10 @@ func TestServe_WriteTokenRequestPermissionsExact_SEC3(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = app.close() })
 	reqs := r.gh.tokenRequests()
-	if len(reqs) != 2 {
-		t.Fatalf("%d token requests, want a read and a write one", len(reqs))
+	if len(reqs) != 3 {
+		t.Fatalf("%d token requests, want a read, a write and a label one", len(reqs))
 	}
-	var sawWrite, sawRead bool
+	var sawWrite, sawRead, sawLabel bool
 	for _, q := range reqs {
 		if diff := cmp.Diff([]int64{7, 8}, q.RepositoryIDs); diff != "" {
 			t.Errorf("repositories (-want +got):\n%s", diff)
@@ -615,18 +623,91 @@ func TestServe_WriteTokenRequestPermissionsExact_SEC3(t *testing.T) {
 			}
 		case cmp.Equal(q.Permissions, github.ReadPermissions()):
 			sawRead = true
+		case cmp.Equal(q.Permissions, github.LabelPermissions()):
+			sawLabel = true
 		default:
 			t.Errorf("unexpected token request %v", q.Permissions)
 		}
 	}
-	if !sawRead || !sawWrite {
-		t.Errorf("read %v, write %v", sawRead, sawWrite)
+	if !sawRead || !sawWrite || !sawLabel {
+		t.Errorf("read %v, write %v, label %v", sawRead, sawWrite, sawLabel)
 	}
+}
+
+func TestServe_LabelTokenRequestPermissionsExact_SEC3(t *testing.T) {
+	t.Parallel()
+	r := newServeRig(t)
+	app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.close() })
+	var labels []tokenBody
+	for _, q := range r.gh.tokenRequests() {
+		if q.Permissions["pull_requests"] == "write" {
+			labels = append(labels, q)
+		}
+	}
+	if len(labels) != 1 {
+		t.Fatalf("%d token requests ask for pull_requests:write, want exactly the label token", len(labels))
+	}
+	if diff := cmp.Diff(github.LabelPermissions(), labels[0].Permissions); diff != "" {
+		t.Errorf("the label token's permissions (-want +got):\n%s", diff)
+	}
+	for _, never := range []string{"workflows", "contents", "checks", "merge_queues", "administration"} {
+		if _, ok := labels[0].Permissions[never]; ok {
+			t.Errorf("the label token asks for %s", never)
+		}
+	}
+	if diff := cmp.Diff([]int64{7, 8}, labels[0].RepositoryIDs); diff != "" {
+		t.Errorf("the label token's repositories (-want +got):\n%s", diff)
+	}
+}
+
+func TestServe_RefusesInstallationMissingGrantOrEvent_SEC3(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mutate func(*fakeGitHub)
+		want   string
+	}{
+		{"no merge_queues", func(f *fakeGitHub) { delete(f.factoryPerms, "merge_queues") }, "merge_queues"},
+		{"pull_requests read", func(f *fakeGitHub) { f.factoryPerms["pull_requests"] = "read" }, "pull_requests"},
+		{"no merge_group", func(f *fakeGitHub) { f.factoryEvents = without(f.factoryEvents, "merge_group") }, "merge_group"},
+		{"no check_run", func(f *fakeGitHub) { f.factoryEvents = without(f.factoryEvents, "check_run") }, "check_run"},
+		{"contents write", func(f *fakeGitHub) { f.factoryPerms["contents"] = "write" }, "contents"},
+		{"workflows write", func(f *fakeGitHub) { f.factoryPerms["workflows"] = "write" }, "workflows"},
+		{"suspended", func(f *fakeGitHub) { f.factorySuspended = "2026-12-05T10:00:00Z" }, "installation-suspended"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newServeRig(t)
+			r.gh.factoryPerms = maps.Clone(github.FactoryNeeds().Permissions)
+			r.gh.factoryEvents = slices.Clone(github.FactoryNeeds().Events)
+			tc.mutate(r.gh)
+			app, err := buildServe(t.Context(), r.opts, r.env(listen(t)))
+			if err == nil {
+				_ = app.close()
+				t.Fatal("buildServe started with an installation that does not grant what the factory needs")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want it to name %q", err, tc.want)
+			}
+			if n := len(r.gh.tokenRequests()); n != 0 {
+				t.Errorf("%d token requests were made before the installation was refused", n)
+			}
+		})
+	}
+}
+
+// without returns events less the one named.
+func without(events []string, name string) []string {
+	return slices.DeleteFunc(slices.Clone(events), func(e string) bool { return e == name })
 }
 
 // forge is the forge verify sees, built from the app's clients.
 func (a *serveApp) forge() verifyForge {
-	return verifyForge{Client: a.reader, writer: a.writer, queue: a.queue}
+	return verifyForge{Client: a.reader, writer: a.writer, labels: a.labels, queue: a.queue}
 }
 
 func TestServe_QueueTokenMintedOnFirstEnqueue_SEC3(t *testing.T) {
@@ -637,26 +718,26 @@ func TestServe_QueueTokenMintedOnFirstEnqueue_SEC3(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = app.close() })
-	if n := len(r.gh.tokenRequests()); n != 2 {
-		t.Fatalf("%d token requests at start, want the read and write ones only", n)
+	if n := len(r.gh.tokenRequests()); n != 3 {
+		t.Fatalf("%d token requests at start, want the read, write and label ones only", n)
 	}
 	if _, err = app.forge().Enqueue(t.Context(), "7", 9, prHeadSHA); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	reqs := r.gh.tokenRequests()
-	if len(reqs) != 3 {
+	if len(reqs) != 4 {
 		t.Fatalf("%d token requests after the first Enqueue, want exactly one more", len(reqs))
 	}
-	if diff := cmp.Diff(github.QueuePermissions(), reqs[2].Permissions); diff != "" {
+	if diff := cmp.Diff(github.QueuePermissions(), reqs[3].Permissions); diff != "" {
 		t.Errorf("the queue token's permissions (-want +got):\n%s", diff)
 	}
-	if diff := cmp.Diff([]int64{7, 8}, reqs[2].RepositoryIDs); diff != "" {
+	if diff := cmp.Diff([]int64{7, 8}, reqs[3].RepositoryIDs); diff != "" {
 		t.Errorf("the queue token's repositories (-want +got):\n%s", diff)
 	}
 	if _, err = app.forge().Enqueue(t.Context(), "7", 9, prHeadSHA); err != nil {
 		t.Fatalf("second Enqueue: %v", err)
 	}
-	if n := len(r.gh.tokenRequests()); n != 3 {
+	if n := len(r.gh.tokenRequests()); n != 4 {
 		t.Errorf("%d token requests after the second Enqueue, want the queue token reused", n)
 	}
 }
@@ -699,8 +780,8 @@ func TestServe_VerifyEnqueueUsesQueueWriter_INTG1(t *testing.T) {
 	if len(entries) != 0 {
 		t.Errorf("QueueEntries = %v, want none", entries)
 	}
-	if n := len(r.gh.tokenRequests()); n != 2 {
-		t.Errorf("QueueEntries minted a token: %d requests, want the 2 of the start", n)
+	if n := len(r.gh.tokenRequests()); n != 3 {
+		t.Errorf("QueueEntries minted a token: %d requests, want the 3 of the start", n)
 	}
 	entry, err := vf.Enqueue(t.Context(), "7", 9, prHeadSHA)
 	if err != nil {

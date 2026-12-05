@@ -12,6 +12,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/authz"
 	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/yamlsafe"
 )
 
 type dispositionKind int
@@ -59,8 +60,16 @@ func (l *Loop) classify(err error) disposition {
 	case errors.Is(err, store.ErrInvalid):
 		return disposition{kind: dispDead, reason: ReasonInvalid}
 	}
+	if reason, ok := ForgeRefusal(err); ok {
+		if reason != ReasonForgeNotFound {
+			return disposition{kind: dispDead, reason: reason}
+		}
+		// A not-found may be replication lag, so it is retried on the ordinary schedule; dispose names the reason
+		// when the attempts run out.
+	}
 	// ErrIncomplete, ErrRetry, ErrConflict (a CAS race), a deadline, and any error this loop has no type for are
-	// transient: back off with jitter, and let MaxAttempts stop a failure that never clears.
+	// transient: back off with jitter, and let MaxAttempts stop a failure that never clears. A forge refusal
+	// (forbidden, invalid, unsupported) is permanent; a not-found is retried like any transient error.
 	return disposition{kind: dispRetry}
 }
 
@@ -108,6 +117,16 @@ func (l *Loop) dispose(ctx context.Context, log *slog.Logger, ls store.Lease, ca
 	d := l.classify(cause)
 	if d.kind == dispRetry && !d.deferred && ls.Attempts+1 >= l.cfg.MaxAttempts {
 		d = disposition{kind: dispDead, reason: ReasonMaxAttempts}
+		if reason, ok := ForgeRefusal(cause); ok && reason == ReasonForgeNotFound {
+			d.reason = ReasonForgeNotFound // a not-found that outlasted every attempt is named for what it was
+		}
+	}
+	if log.Enabled(ctx, slog.LevelDebug) {
+		if d.kind == dispDead {
+			log.DebugContext(ctx, "work_failure_detail", "reason", d.reason, "error", yamlsafe.Escape(cause.Error(), 2048))
+		} else {
+			log.DebugContext(ctx, "work_failure_detail", "error", yamlsafe.Escape(cause.Error(), 2048))
+		}
 	}
 	tctx, cancel, ok := l.txContext(ctx, ls)
 	if !ok {

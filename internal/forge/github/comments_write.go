@@ -130,7 +130,13 @@ func (c *Client) AddLabels(ctx context.Context, repo forge.RepoID, number int, l
 // error (a label still on the issue after a 404 is ErrIncomplete), but an issue that does not exist is ErrNotFound: GitHub answers 404 for both, so a 404 is followed by a
 // read of the issue.
 func (c *Client) RemoveLabel(ctx context.Context, repo forge.RepoID, number int, label string) error {
-	if err := c.requireFactory(); err != nil {
+	return removeLabel(ctx, c, c, repo, number, label)
+}
+
+// removeLabel is [Client.RemoveLabel] with the DELETE sent through write and the read-back of the issue after a 404
+// made through read, so a writer that holds a narrow token never reads with it.
+func removeLabel(ctx context.Context, write, read *Client, repo forge.RepoID, number int, label string) error {
+	if err := write.requireFactory(); err != nil {
 		return err
 	}
 	if !validLabel(label) {
@@ -144,12 +150,12 @@ func (c *Client) RemoveLabel(ctx context.Context, repo forge.RepoID, number int,
 	if err != nil {
 		return err
 	}
-	err = c.send(ctx, "remove label", http.MethodDelete, path+"/labels/"+lp, nil, nil)
+	err = write.send(ctx, "remove label", http.MethodDelete, path+"/labels/"+lp, nil, nil)
 	if !isNotFound(err) {
 		return err
 	}
 	var d issueDTO
-	if _, gerr := c.get(ctx, "get issue", path, nil, &d); gerr != nil {
+	if _, gerr := read.get(ctx, "get issue", path, nil, &d); gerr != nil {
 		return gerr
 	}
 	if d.Number != number {

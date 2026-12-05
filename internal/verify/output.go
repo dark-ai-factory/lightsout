@@ -93,6 +93,16 @@ func AdmissionOutput(title string, reasons []string) forge.CheckOutput {
 	return forge.CheckOutput{Title: markdown.Escape(title, titleLimit), Summary: fit(lines, summaryLimit, "reasons")}
 }
 
+// LeftQueueOutput is the output of an in-progress run the repository pass completes as cancelled, on a candidate that
+// left every active merge group. Like the Retrying output it carries the advisory note in an advisory repository.
+func LeftQueueOutput(rs *repoState) forge.CheckOutput {
+	out := AdmissionOutput("Candidate left the queue", []string{ReasonCandidateLeftQueue})
+	if rs.RulesMode == string(RulesAdvisory) {
+		out.Summary += advisoryNote
+	}
+	return out
+}
+
 // RevokedOutput is the output of a failure that supersedes a pass the factory published and can no longer stand
 // behind (a drift, or a halt).
 func RevokedOutput(reason string) forge.CheckOutput {

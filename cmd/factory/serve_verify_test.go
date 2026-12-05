@@ -38,13 +38,15 @@ import (
 )
 
 const (
-	auditorAppID    = "777"
-	auditorInstall  = "55"
-	prHeadSHA       = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	prBaseSHA       = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	verifyCheckName = "lightsout/verify"
-	merge77Rules    = `[{"type":"merge_queue","ruleset_id":77,"parameters":{"merge_method":"MERGE","grouping_strategy":"ALLGREEN"}}]`
-	goodRules       = `[{"type":"merge_queue","ruleset_id":77,"parameters":{"merge_method":"MERGE","grouping_strategy":"ALLGREEN"}},` +
+	auditorAppID   = "777"
+	auditorInstall = "55"
+	// factoryInstallationID is the installation the serve rig's install config names.
+	factoryInstallationID = "42"
+	prHeadSHA             = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	prBaseSHA             = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	verifyCheckName       = "lightsout/verify"
+	merge77Rules          = `[{"type":"merge_queue","ruleset_id":77,"parameters":{"merge_method":"MERGE","grouping_strategy":"ALLGREEN"}}]`
+	goodRules             = `[{"type":"merge_queue","ruleset_id":77,"parameters":{"merge_method":"MERGE","grouping_strategy":"ALLGREEN"}},` +
 		`{"type":"required_status_checks","ruleset_id":77,"parameters":{"required_status_checks":[{"context":"lightsout/verify","integration_id":12345}]}}]`
 	queuedCandidate  = "cccccccccccccccccccccccccccccccccccccccc"
 	deliveryTemplate = "00000000-0000-0000-0000-%012d"
@@ -119,8 +121,18 @@ func (f *fakeGitHub) verifyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /app/installations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		perms, app := f.installPerms, f.auditorApp
+		if r.PathValue("id") == factoryInstallationID {
+			perms, app = f.factoryPerms, f.appID
+		}
+		events, suspended := f.factoryEvents, f.factorySuspended
 		f.mu.Unlock()
 		doc := map[string]any{"id": json.Number(r.PathValue("id")), "app_id": json.Number(app), "permissions": perms, "repository_selection": "selected"}
+		if r.PathValue("id") == factoryInstallationID {
+			doc["events"] = events
+			if suspended != "" {
+				doc["suspended_at"] = suspended
+			}
+		}
 		_ = json.NewEncoder(w).Encode(doc)
 	})
 	mux.HandleFunc("GET /repositories/7/commits/{sha}/check-runs", func(w http.ResponseWriter, r *http.Request) {
@@ -312,21 +324,24 @@ func TestServe_VerifyWritesAdmissionCheckWithWriterToken_PIP2(t *testing.T) { //
 		t.Errorf("check = %v, want a failure naming the refused install rules", runs[0])
 	}
 	writeTok := "Bearer " + installationToken(github.WritePermissions())
+	labelTok := "Bearer " + installationToken(github.LabelPermissions())
 	checkWrites, labelWrites := 0, 0
 	for _, q := range r.gh.allSeen() {
 		if q.Method != http.MethodPost {
 			continue
 		}
+		want := writeTok
 		switch q.Path {
 		case "/repositories/7/check-runs":
 			checkWrites++
 		case "/repositories/7/issues/9/labels":
 			labelWrites++
+			want = labelTok // pull_requests:write lives on the label token only (SEC-3)
 		default:
 			continue
 		}
-		if q.Auth != writeTok {
-			t.Errorf("%s %s carried %q, want the write token", q.Method, q.Path, q.Auth)
+		if q.Auth != want {
+			t.Errorf("%s %s carried %q, want %q", q.Method, q.Path, q.Auth, want)
 		}
 	}
 	if got := r.gh.unexpectedRequests(); len(got) > 0 {

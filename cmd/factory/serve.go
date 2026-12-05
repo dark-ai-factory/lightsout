@@ -38,6 +38,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/store/checkpoint"
 	"github.com/elliott-davis/lightsout/internal/store/memstore"
 	"github.com/elliott-davis/lightsout/internal/store/pgstore"
+	"github.com/elliott-davis/lightsout/internal/verify"
 	"github.com/elliott-davis/lightsout/internal/version"
 )
 
@@ -99,8 +100,10 @@ type serveEnv struct {
 // serveApp is a built, not yet running control plane.
 type serveApp struct {
 	srv *server.Server
-	// writer posts to GitHub with the least-privilege write token: the halt service and verify's checks and labels.
+	// writer posts to GitHub with the least-privilege write token: the halt service and verify's checks.
 	writer *github.Client
+	// labels adds and removes the verify labels with the label token, which alone holds pull_requests:write.
+	labels *github.LabelWriter
 	// reader holds the read token. Its write methods fail before any request (SEC-3).
 	reader *github.Client
 	// queue is the merge queue: reads through the reader and Enqueue and Dequeue with the queue token.
@@ -245,7 +248,7 @@ func loopbackListen(addr string) bool {
 // readSecretFile reads a file the operator named, at most [maxSecretFile] bytes. An error names the file, never its
 // contents.
 func readSecretFile(name string) ([]byte, error) {
-	f, err := os.Open(name)
+	f, err := os.Open(name) //nolint:gosec // the operator names the secret file on the command line; this CLI reads whichever file it is told to
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", name, errors.Unwrap(err))
 	}
@@ -336,8 +339,10 @@ func redact(err error, secrets ...string) error {
 }
 
 // buildServe builds the control plane, in an order that opens the listener last: configuration, store, GitHub
-// credentials (the read and write tokens are minted now, so a bad key, a missing grant or a wrong App ID stops the
-// start; the merge-queue token is minted on its first use), then the loop and the HTTP surface. server.Run then verifies the audit chains before it listens.
+// credentials (the installation's permissions and events are checked first, then the read, write and label tokens are
+// minted now, so a bad key, a missing grant, a missing event subscription or a wrong App ID stops the start; the
+// merge-queue token is minted on its first use), then the loop and the HTTP surface. server.Run then verifies the audit
+// chains before it listens.
 func buildServe(ctx context.Context, o serveOptions, env serveEnv) (*serveApp, error) {
 	startedAt := env.Now()
 	// (a) the install config, the secrets and the store.
@@ -469,19 +474,23 @@ type wiring struct {
 	startedAt time.Time
 }
 
-// githubClients are the GitHub clients: the reader holds the read token, the writer the write token and the queue
-// writer the merge-queue token (it reads through the reader).
+// githubClients are the GitHub clients: the reader holds the read token, the writer the write token, the label writer
+// the label token (pull_requests:write, behind a route allowlist) and the queue writer the merge-queue token (both
+// read through the reader).
 type githubClients struct {
 	reader, writer *github.Client
+	labels         *github.LabelWriter
 	queue          *github.QueueWriter
 	appID          string
 	// botID is the forge ID of the App's bot account: the author of every comment the factory posts.
 	botID string
 }
 
-// connectGitHub proves the credentials and builds the clients. It mints the read and write tokens, so a bad key, a
-// missing or downgraded grant, a revoked installation or a wrong App ID stops the start here, before anything
-// listens. The merge-queue token is not minted here (see below).
+// connectGitHub proves the credentials and builds the clients. It reads the installation and refuses it unless it
+// grants every permission and subscribes to every event the factory needs, and none of the permissions that could write
+// code (SEC-3), then it mints the read, write and label tokens, so a bad key, a missing or downgraded grant, a revoked
+// or suspended installation or a wrong App ID stops the start here, before anything listens. The merge-queue token is
+// not minted here (see below), but the installation must already grant merge_queues at read.
 func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*githubClients, error) {
 	ts, err := github.NewTokenSources(github.TokenConfig{
 		AppID: o.appID, Key: w.key, BaseURL: o.apiURL, HTTPClient: env.HTTPClient, Clock: env.Now, Logger: env.Logger,
@@ -496,6 +505,14 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	if strconv.FormatInt(app.ID, 10) != o.appID {
 		return nil, fmt.Errorf("the credentials belong to GitHub App %d, not %s", app.ID, o.appID)
 	}
+	inst, err := ts.Installation(ctx, w.installationID)
+	if err != nil {
+		return nil, fmt.Errorf("read the factory installation: %w", err)
+	}
+	if err = github.CheckInstallation(inst, github.FactoryNeeds()); err != nil {
+		return nil, fmt.Errorf("the factory installation: %w", err)
+	}
+	env.Logger.InfoContext(ctx, "github_installation_checked", "installation_id", inst.ID)
 	read, err := ts.Source(github.TokenSpec{InstallationID: w.installationID, RepoIDs: w.repos, Permissions: github.ReadPermissions()})
 	if err != nil {
 		return nil, err
@@ -504,14 +521,19 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	if err != nil {
 		return nil, err
 	}
+	label, err := ts.Source(github.TokenSpec{InstallationID: w.installationID, RepoIDs: w.repos, Permissions: github.LabelPermissions()})
+	if err != nil {
+		return nil, err
+	}
 	queue, err := ts.Source(github.TokenSpec{InstallationID: w.installationID, RepoIDs: w.repos, Permissions: github.QueuePermissions()})
 	if err != nil {
 		return nil, err
 	}
-	// The queue token is minted on first use, not here: Enqueue has no reachable caller until WI-19a, and the grant
-	// set (merge_queues) awaits live confirmation in WI-40, so a startup mint would stop a start that nothing needs.
-	// Add "queue" to this loop when WI-19a wires Enqueue.
-	for name, src := range map[string]*github.TokenSource{permRead: read, "write": write} {
+	// The queue token is minted on first use, not here: Enqueue has no reachable caller until WI-19a, so a startup mint
+	// would stop a start that nothing needs. The installation check above requires merge_queues only at read (for the
+	// merge_group subscription), so a missing write grant is not caught at startup. WI-19a must add QueuePermissions
+	// to FactoryNeeds and "queue" to this loop when it wires Enqueue.
+	for name, src := range map[string]*github.TokenSource{permRead: read, "write": write, "label": label} {
 		if _, err = src.Token(ctx); err != nil {
 			return nil, fmt.Errorf("mint the %s token: %w", name, err)
 		}
@@ -536,6 +558,12 @@ func connectGitHub(ctx context.Context, o *serveOptions, env serveEnv, w *wiring
 	c := &githubClients{appID: appIDText, reader: reader, botID: bot.ID}
 	// The write token has no contents grant, so the reader answers "does this commit exist" for a 422 on a check run.
 	if c.writer, err = mk(write, github.Factory{AppID: appIDText, BotID: bot.ID, BotLogin: bot.Login}, reader); err != nil {
+		return nil, err
+	}
+	if c.labels, err = github.NewLabelWriter(github.LabelWriterConfig{
+		BaseURL: o.apiURL, Tokens: label, Reader: reader, HTTPClient: env.HTTPClient, Clock: env.Now, Logger: env.Logger,
+		Factory: github.Factory{AppID: appIDText, BotID: bot.ID, BotLogin: bot.Login}, Prefix: verify.LabelPrefix,
+	}); err != nil {
 		return nil, err
 	}
 	if c.queue, err = github.NewQueueWriter(github.QueueWriterConfig{
@@ -631,7 +659,7 @@ func wire(ctx context.Context, o *serveOptions, env serveEnv, w *wiring) (*serve
 	if err != nil {
 		return nil, err
 	}
-	return &serveApp{srv: srv, writer: gc.writer, reader: gc.reader, queue: gc.queue, st: w.st, tasks: tasks}, nil
+	return &serveApp{srv: srv, writer: gc.writer, labels: gc.labels, reader: gc.reader, queue: gc.queue, st: w.st, tasks: tasks}, nil
 }
 
 // staticInstall serves the install config loaded at startup, as the halt service's source of the current config.

@@ -24,3 +24,8 @@ const (
 func MutationOnlyTransport(inner http.RoundTripper, path string) http.RoundTripper {
 	return mutationOnly{inner: inner, path: path}
 }
+
+// LabelsOnlyTransport exposes the label writer's transport to tests.
+func LabelsOnlyTransport(inner http.RoundTripper, basePath, prefix string) http.RoundTripper {
+	return newLabelsOnly(inner, basePath, prefix)
+}

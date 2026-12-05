@@ -4,11 +4,16 @@
 package loop
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"time"
 
 	"github.com/elliott-davis/lightsout/internal/authz"
+	"github.com/elliott-davis/lightsout/internal/forge"
+	"github.com/elliott-davis/lightsout/internal/store"
 )
 
 // Dead-letter reason codes. They are short, fixed and never contain error text, because they are stored and shown
@@ -25,6 +30,11 @@ const (
 	ReasonNoSubject   = "no-subject"    // a re-read names a subject with no scheduling state
 	ReasonWrongForge  = "wrong-forge"   // the work item is for a forge this install does not serve
 	ReasonDuplicate   = "duplicate-key" // a work key that must be fresh was taken
+
+	ReasonForgeForbidden   = "forge-forbidden"   // the forge refused the call: the App lacks a permission
+	ReasonForgeNotFound    = "forge-not-found"   // the forge does not know the object, after the not-found grace
+	ReasonForgeInvalid     = "forge-invalid"     // the forge rejected the input as malformed
+	ReasonForgeUnsupported = "forge-unsupported" // the forge does not support the operation
 )
 
 // ErrRefused marks an Apply failure that is final for this work item but not a failure of the loop: a command
@@ -113,4 +123,93 @@ func leaves(err error) []error {
 		}
 	}
 	return []error{err}
+}
+
+// ForgeRefusal reports whether err is a permanent refusal by the forge and gives the dead-letter reason for it. A
+// forge that answers forbidden, invalid, unsupported or not found has decided; retrying the same call cannot change
+// the answer (a missing App permission is the usual cause), and retrying it as transient hid that for ten attempts
+// and then dead-lettered the item as max-attempts (SEC-3). The caller also uses it to avoid publishing a "retrying"
+// status for a failure that will not be retried. A 401 maps to ErrForbidden, so it is a forbidden refusal here, and
+// forbidden and not-found dead letters keep their subject dirty for the repair scan ([keepsDirty]).
+//
+// It is deliberately conservative. It returns false when any transient marker is anywhere in the tree (incomplete,
+// rate limited, a conflict, a retry, a lost lease, a cancelled or expired context) or a [RetryError] is present,
+// and when a join holds a child that is neither a refusal nor a bare detail: a lookup that failed for an unknown
+// reason must not be read as the forge's final word.
+func ForgeRefusal(err error) (string, bool) {
+	if err == nil || hasTransientMarker(err) {
+		return "", false
+	}
+	var retry *RetryError
+	if errors.As(err, &retry) {
+		return "", false
+	}
+	if !refusalTree(err) {
+		return "", false
+	}
+	switch {
+	case errors.Is(err, forge.ErrForbidden):
+		return ReasonForgeForbidden, true
+	case errors.Is(err, forge.ErrUnsupported):
+		return ReasonForgeUnsupported, true
+	case errors.Is(err, forge.ErrInvalid):
+		return ReasonForgeInvalid, true
+	case errors.Is(err, forge.ErrNotFound):
+		return ReasonForgeNotFound, true
+	}
+	return "", false
+}
+
+func hasTransientMarker(err error) bool {
+	for _, m := range []error{
+		forge.ErrIncomplete, forge.ErrRateLimited, forge.ErrConflict,
+		store.ErrRetry, store.ErrConflict, store.ErrLeaseLost,
+		context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF,
+	} {
+		if errors.Is(err, m) {
+			return true
+		}
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+func isForgeRefusalSentinel(err error) bool {
+	return errors.Is(err, forge.ErrForbidden) || errors.Is(err, forge.ErrUnsupported) ||
+		errors.Is(err, forge.ErrInvalid) || errors.Is(err, forge.ErrNotFound)
+}
+
+// refusalTree reports whether err's tree is a forge refusal: a refusal sentinel somewhere, and under every join each
+// child is a refusal itself or a bare detail.
+func refusalTree(err error) bool {
+	switch e := err.(type) { //nolint:errorlint // the unwrap tree is walked by hand, one node at a time
+	case interface{ Unwrap() []error }:
+		refused := false
+		for _, c := range e.Unwrap() {
+			switch {
+			case c == nil:
+			case refusalTree(c):
+				refused = true
+			case isBareDetail(c):
+			default:
+				return false
+			}
+		}
+		return refused
+	case interface{ Unwrap() error }:
+		if c := e.Unwrap(); c != nil {
+			return refusalTree(c)
+		}
+		return false
+	}
+	return isForgeRefusalSentinel(err)
+}
+
+// isBareDetail reports whether err is a plain error with no wrapped cause that is not any sentinel the loop knows.
+func isBareDetail(err error) bool {
+	switch err.(type) { //nolint:errorlint // only the shape of this very node matters
+	case interface{ Unwrap() []error }, interface{ Unwrap() error }:
+		return false
+	}
+	return !isForgeRefusalSentinel(err) && !hasTransientMarker(err)
 }

@@ -21,7 +21,7 @@ import (
 // Only the install-check component holds the auditor's key. The permission is write only because GitHub ties the
 // list to it: RulesAuditor never writes, and refuses to.
 func AuditorPermissions() map[string]string {
-	return map[string]string{permMetadata: levelRead, "administration": levelWrite}
+	return map[string]string{permMetadata: levelRead, permAdministration: levelWrite}
 }
 
 // ErrAuditorReadOnly is returned, before anything is sent, when a request that is not a GET reaches the auditor's

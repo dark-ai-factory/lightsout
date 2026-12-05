@@ -50,7 +50,13 @@ type EventsConfig struct {
 	RepairEvery time.Duration
 	// FenceRecheck is how long a re-read deferred by a halt waits before it looks again. Default 30 seconds.
 	FenceRecheck time.Duration
+	// RefusalRepairPasses is how many repair passes skip a subject after its re-read was dead-lettered
+	// forge-forbidden or forge-not-found. Default 10, about 5 minutes at the default RepairEvery.
+	RefusalRepairPasses int
 }
+
+// maxCooling bounds the repair cooldown map. When it is full a new refusal records no cooldown.
+const maxCooling = 4096
 
 // EventsDeps are [Events]' dependencies. All are required.
 type EventsDeps struct {
@@ -94,6 +100,9 @@ type Events struct {
 
 	mu     sync.Mutex
 	cursor store.SubjectKey // where the repair scan resumes, so it rotates through every dirty subject
+	// cooling holds the repair passes still to skip for a subject whose re-read was refused. It lives in memory and
+	// is best effort: a restart forgets it, which only brings the next re-read forward.
+	cooling map[store.SubjectKey]int
 }
 
 // NewEvents returns the event handlers.
@@ -111,7 +120,7 @@ func NewEvents(d EventsDeps, cfg EventsConfig) (*Events, error) {
 		return nil, errors.New("loop: nil logger")
 	case cfg.Forge == "" || cfg.InstallationID == "":
 		return nil, errors.New("loop: events need a forge and an installation ID")
-	case cfg.RepairBatch < 0 || cfg.RepairEvery < 0 || cfg.FenceRecheck < 0:
+	case cfg.RepairBatch < 0 || cfg.RepairEvery < 0 || cfg.FenceRecheck < 0 || cfg.RefusalRepairPasses < 0:
 		return nil, errors.New("loop: negative events configuration")
 	}
 	if cfg.RepairBatch == 0 {
@@ -123,7 +132,10 @@ func NewEvents(d EventsDeps, cfg EventsConfig) (*Events, error) {
 	if cfg.FenceRecheck == 0 {
 		cfg.FenceRecheck = defaultFenceRecheck
 	}
-	return &Events{cfg: cfg, d: d}, nil
+	if cfg.RefusalRepairPasses == 0 {
+		cfg.RefusalRepairPasses = 10
+	}
+	return &Events{cfg: cfg, d: d, cooling: make(map[store.SubjectKey]int)}, nil
 }
 
 // Handlers returns the handlers to register with the loop.
@@ -595,6 +607,7 @@ func (e *Events) settle(ctx context.Context, tx store.Txn, itemKey string, key s
 		return fmt.Errorf("get subject: %w", err)
 	}
 	s.Done = max(s.Done, min(snap, s.Wanted))
+	e.clearCooling(key) // a re-read that settled the subject ends any refusal cooldown
 	if s.Outstanding == itemKey {
 		s.Outstanding = ""
 	}
@@ -611,11 +624,20 @@ func (e *Events) settle(ctx context.Context, tx store.Txn, itemKey string, key s
 
 // deadReread clears the outstanding re-read of a dead-lettered item, atomically with the dead letter. Whether the
 // subject stays dirty depends on why. After a transient failure that used every attempt ([ReasonMaxAttempts]) it
-// stays dirty, so the repair scan allocates a fresh re-read without another webhook. After a permanent one (out of
+// stays dirty, so the repair scan allocates a fresh re-read without another webhook. So it does after a forbidden
+// or not-found refusal ([keepsDirty]): a 401 maps to ErrForbidden, the auth transport returns 401s without a fresh
+// mint for 30 s after a double refusal, and an owner may accept a pending permission grant without restarting the
+// factory, so the same re-read can succeed later. After a permanent one (out of
 // scope, malformed, a panic) re-reading cannot help until something changes, so the subject is settled, but only up
 // to the failing run's snapshot of wanted: a delivery that was coalesced into the run after that snapshot is still
 // owed a re-read, and its successor is enqueued here. A run whose snapshot is unknown settles everything, since a
 // successor could only fail the same way.
+//
+// A [keepsDirty] dead letter normally leaves the repair scan to retry, but a delivery that was coalesced into the
+// failing run (its snapshot is below wanted) is owed a re-read just like a webhook that arrives after the dead
+// letter, so its successor is allocated at once, in this transaction, with no cooldown. Otherwise a forbidden or
+// not-found refusal starts a cooldown of [EventsConfig.RefusalRepairPasses] repair passes, so a refused subject is
+// not re-read on every pass; a webhook still wakes it at once.
 func (e *Events) deadReread(ctx context.Context, tx store.Txn, item store.WorkItem, reason string, cause error) error {
 	p, ok := parseReread(item.Payload)
 	if !ok {
@@ -633,8 +655,28 @@ func (e *Events) deadReread(ctx context.Context, tx store.Txn, item store.WorkIt
 	}
 	s.Outstanding = ""
 	var w *store.WorkItem
-	if reason != ReasonMaxAttempts {
-		var rf *rereadError
+	var rf *rereadError
+	if reason != ReasonForgeForbidden && reason != ReasonForgeNotFound {
+		e.clearCooling(p.Subject) // only a refusal starts or keeps a cooldown
+	}
+	switch {
+	case keepsDirty(reason) && errors.As(cause, &rf) && rf.Snapshot < s.Wanted:
+		it, nerr := next(&s)
+		if nerr != nil {
+			return nerr
+		}
+		w = &it
+	case keepsDirty(reason):
+		if reason == ReasonForgeForbidden || reason == ReasonForgeNotFound {
+			// If this transaction rolls back, the dead letter is retried and the cooldown only delays repair a
+			// little. The cooldown is in memory and best effort.
+			e.mu.Lock()
+			if _, has := e.cooling[p.Subject]; has || len(e.cooling) < maxCooling {
+				e.cooling[p.Subject] = e.cfg.RefusalRepairPasses
+			}
+			e.mu.Unlock()
+		}
+	default:
 		if errors.As(cause, &rf) {
 			s.Done = max(s.Done, min(rf.Snapshot, s.Wanted))
 		} else {
@@ -651,6 +693,22 @@ func (e *Events) deadReread(ctx context.Context, tx store.Txn, item store.WorkIt
 	return commit(ctx, tx, s, w)
 }
 
+// clearCooling drops a subject's refusal cooldown. It is in memory and best effort, like the cooldown.
+func (e *Events) clearCooling(key store.SubjectKey) {
+	e.mu.Lock()
+	delete(e.cooling, key)
+	e.mu.Unlock()
+}
+
+// keepsDirty reports whether a dead letter for this reason leaves its subject dirty, for the repair scan to re-read.
+func keepsDirty(reason string) bool {
+	switch reason {
+	case ReasonMaxAttempts, ReasonForgeForbidden, ReasonForgeNotFound:
+		return true
+	}
+	return false
+}
+
 // Repair finds subjects that need a re-read but have none that can run (none outstanding, or the outstanding item
 // is dead) and allocates a fresh one for each, without needing another webhook. It returns how many it scheduled.
 // Each subject is repaired in its own transaction, and one subject's failure is logged and skipped: it never stops
@@ -659,9 +717,23 @@ func (e *Events) deadReread(ctx context.Context, tx store.Txn, item store.WorkIt
 // The scan pages through the subjects in key order with a cursor that persists between passes (when it reaches the
 // end it starts over), so a subject behind a full batch of ones that keep failing is still reached in a bounded
 // number of passes: the failing ones cannot hold the front of the line.
+//
+// A subject whose re-read was just refused (forbidden or not found) is skipped for [EventsConfig.RefusalRepairPasses]
+// passes. Each pass counts the cooldowns down, including the pass that skips them.
 func (e *Events) Repair(ctx context.Context) (int, error) {
 	e.mu.Lock()
 	after := e.cursor
+	skip := make(map[store.SubjectKey]struct{}, len(e.cooling))
+	for k, n := range e.cooling {
+		if n > 0 {
+			skip[k] = struct{}{}
+		}
+		if n <= 1 {
+			delete(e.cooling, k)
+		} else {
+			e.cooling[k] = n - 1
+		}
+	}
 	e.mu.Unlock()
 	var dirty []store.Subject
 	if err := e.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
@@ -680,6 +752,9 @@ func (e *Events) Repair(ctx context.Context) (int, error) {
 	e.mu.Unlock()
 	n := 0
 	for _, d := range dirty {
+		if _, cooling := skip[d.Key]; cooling {
+			continue
+		}
 		repaired := false
 		err := e.d.Store.Tx(ctx, func(ctx context.Context, tx store.Txn) error {
 			repaired = false

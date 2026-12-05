@@ -54,6 +54,7 @@ const (
 	ReasonCandidateLimit      = "candidate-limit"
 	ReasonCandidateRevoked    = "candidate-revoked"
 	ReasonCandidateEjected    = "candidate-ejected"
+	ReasonCandidateLeftQueue  = "candidate-left-queue"
 	ReasonLightsOnApproval    = "lights-on-approval-missing"
 	ReasonPlanItemInvalid     = "plan-item-invalid"
 	ReasonRulesRefused        = "rules-refused"

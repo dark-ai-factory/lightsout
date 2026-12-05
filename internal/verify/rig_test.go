@@ -279,6 +279,86 @@ type flakyForge struct {
 	// groupCalls counts MergeGroups per repository and runCalls the ListCheckRuns calls.
 	groupCalls map[forge.RepoID]int
 	runCalls   int
+	// addLabelsErr and removeLabelErr, when set, are what AddLabels and RemoveLabel answer. labelCalls counts the
+	// calls that reached the forge, by "add" and "remove".
+	addLabelsErr, removeLabelErr error
+	labelCalls                   map[string]int
+	// listRunsErr, when set, is what ListCheckRuns answers. updateErrs are what the next UpdateCheckRun calls answer,
+	// one each, and updateErr what every one answers once they are used. updateCalls counts the calls. beforeUpdate,
+	// when set, runs before each update is made, as a racing writer would.
+	listRunsErr  error
+	updateErrs   []error
+	updateErr    error
+	updateCalls  int
+	beforeUpdate func()
+	// mergesErr, when set, is what ObservedMerges answers.
+	mergesErr error
+}
+
+func (f *flakyForge) AddLabels(ctx context.Context, repo forge.RepoID, number int, labels ...string) error {
+	f.mu.Lock()
+	err := f.addLabelsErr
+	f.countLabelCall("add")
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return f.Forge.AddLabels(ctx, repo, number, labels...)
+}
+
+func (f *flakyForge) RemoveLabel(ctx context.Context, repo forge.RepoID, number int, label string) error {
+	f.mu.Lock()
+	err := f.removeLabelErr
+	f.countLabelCall("remove")
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return f.Forge.RemoveLabel(ctx, repo, number, label)
+}
+
+func (f *flakyForge) countLabelCall(kind string) {
+	if f.labelCalls == nil {
+		f.labelCalls = map[string]int{}
+	}
+	f.labelCalls[kind]++
+}
+
+// labelCallCount is how many AddLabels ("add") or RemoveLabel ("remove") calls reached the forge.
+func (f *flakyForge) labelCallCount(kind string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.labelCalls[kind]
+}
+
+func (f *flakyForge) setLabelErrors(add, remove error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addLabelsErr, f.removeLabelErr = add, remove
+}
+
+func (f *flakyForge) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string, status forge.CheckStatus, conclusion forge.CheckConclusion, out *forge.CheckOutput) (forge.CheckRun, error) {
+	f.mu.Lock()
+	f.updateCalls++
+	hook := f.beforeUpdate
+	err := f.updateErr
+	if len(f.updateErrs) > 0 {
+		err, f.updateErrs = f.updateErrs[0], f.updateErrs[1:]
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if err != nil {
+		return forge.CheckRun{}, err
+	}
+	return f.Forge.UpdateCheckRun(ctx, repo, id, status, conclusion, out)
+}
+
+func (f *flakyForge) updateCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.updateCalls
 }
 
 // flakyRules reads the branch rules from the forge fake, and fails them on demand: err, when set, is what every read
@@ -336,14 +416,21 @@ func (f *flakyForge) groupCallsOf(repo forge.RepoID) int {
 func (f *flakyForge) ListCheckRuns(ctx context.Context, repo forge.RepoID, sha string) ([]forge.CheckRun, error) {
 	f.mu.Lock()
 	f.runCalls++
+	err := f.listRunsErr
 	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return f.Forge.ListCheckRuns(ctx, repo, sha)
 }
 
 func (f *flakyForge) ObservedMerges(ctx context.Context, repo forge.RepoID) ([]forge.ObservedMerge, error) {
 	f.mu.Lock()
-	hide := f.hideMerges
+	hide, err := f.hideMerges, f.mergesErr
 	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	if hide {
 		return nil, nil
 	}
@@ -576,6 +663,7 @@ type rigOpts struct {
 	watchFrom   bool     // the factory started at the rig's first instant
 	extraRepos  []string // repositories the revocation task sweeps after the rig's own
 	advisory    []string // verify.advisoryRepos: "self" is the rig's own repository
+	logger      *slog.Logger
 }
 
 func goodRulesFor(appID string) forge.BranchRules {
@@ -630,6 +718,10 @@ func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {
 	if o.rules != nil {
 		o.rules(&rules)
 	}
+	logger := o.logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	var advisory []forge.RepoID
 	for _, a := range o.advisory {
 		if a == "self" {
@@ -658,7 +750,7 @@ func newRig(t *testing.T, mk storeMaker, mod ...func(*rigOpts)) *rig {
 	r.v, err = verify.New(verify.Deps{
 		Store: r.st, Forge: r.flaky, Rules: r.rules, Policy: r.pol, Install: r.inst, Plans: r.plans, Proposals: r.props, Reviews: r.reviews,
 		Identities: r.fg, Denials: r.denials, Halt: r.halt, Repos: repoList(r.repo, o.extraRepos), MergeObservers: []verify.MergeObserver{r.rec},
-		RunObservers: []verify.RunObserver{r.rec}, Clock: now, Logger: slog.New(slog.DiscardHandler),
+		RunObservers: []verify.RunObserver{r.rec}, Clock: now, Logger: logger,
 	}, verify.Config{
 		Forge: forgeName, FactoryAppID: r.fg.FactoryAppID(), FactoryActorID: "wl-factory", TemplateVersion: buildVer,
 		RulesAudited: !o.unaudited, AdvisoryRepos: advisory, WatchFrom: watchFrom, Authz: authz.Config{Forge: forgeName, InstallID: installID},

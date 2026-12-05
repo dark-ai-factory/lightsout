@@ -273,8 +273,10 @@ here.
   set is confirmed in WI-40.
 - **Lazy mint.** `connectGitHub` builds the queue token source but does not mint it at startup: `Enqueue` has no
   reachable caller until WI-19a and the grant set awaits WI-40, so a startup mint would stop a start that nothing needs.
-  When WI-19a wires `Enqueue`, add `"queue"` to the startup mint loop. A missing `merge_queues` grant then fails the
-  first `Enqueue`, not the start.
+  When WI-19a wires `Enqueue`, add `"queue"` to the startup mint loop and `QueuePermissions` to `FactoryNeeds`.
+  `merge_queues` is required of the installation at read only (see "Installation check (WI-40k)"), so a missing write
+  grant does not stop the start until then. The token is still
+  minted on first use, and a token answer that omits the grant still fails the first `Enqueue`, not the start.
 - **Mutation-only transport.** The writer's HTTP client sends a request only if it is a POST to the GraphQL path whose
   body (at most 64 KiB) is the enqueue or the dequeue document, with variables exactly `{id, h}` (`h` a
   full lowercase SHA) or `{id}`, all strings. The body is scanned token by token: a duplicate key, a key that differs
@@ -328,6 +330,49 @@ here.
   alike, and a merge is proved by the pull request's state and `ObservedMerges`, never by the list. It shares
   `MergeGroups`'s chain checks (two entries sharing a merge commit, or an entry based on a non-previous candidate, are
   `ErrIncomplete`).
+
+### Label writer (WI-40k, SEC-3, INTG-1)
+
+The 2026-12-05 live run refused a pull request label write (403) while the token held `issues: write`. Verify's
+labels are therefore written with a token of their own, so `pull_requests: write` never reaches the general write token.
+
+- **Token.** `LabelPermissions()` is `metadata: read`, `issues: write`, `pull_requests: write`. It is minted at
+  startup with the read and write tokens. `workflows` and `contents` are never granted.
+- **Route allowlist.** `LabelWriter` (`label_write.go`) builds its own client whose transport sends only two requests
+  (anything else is `ErrLabelWriterScope`, with nothing sent and the token never attached to a request that left):
+  a POST to `repositories/<id>/issues/<n>/labels` whose body is exactly `{"labels": [...]}` with one to ten strings,
+  each starting with the verify prefix, scanned token by token (an unknown or duplicate key or trailing data is refused)
+  and re-encoded, and a DELETE of `.../labels/<name>` with no body whose unescaped name starts with the prefix. This guards
+  against a mistake in this package's code, not against a compromised process.
+- **Reader read-back.** After a 404 on the DELETE, the issue is read to tell a label that is already gone from an issue
+  that does not exist. That read goes through the Reader (the read token), never the label token.
+- **Startup mint.** `connectGitHub` mints the label token with the read and write ones, so a missing grant stops the start.
+
+### Installation check (WI-40k, SEC-3, INTG-1)
+
+`CheckInstallation(inst, FactoryNeeds())` (`installcheck.go`) compares the installation, as the App itself reads it
+(`TokenSources.Installation`, which now decodes `events` and `suspended_at`), with what the factory needs.
+
+- **Needs.** `FactoryNeeds().Permissions` is the union of the read, write and label sets, at the highest level any of
+  them asks for, plus `merge_queues: read` (the `merge_group` subscription needs it). The queue token's `merge_queues:
+  write` is not checked until WI-19a wires `Enqueue` and adds `QueuePermissions` to the union, so until then the
+  installation check requires `merge_queues` at read, and a write grant also passes. The events are `branch_protection_configuration`, `branch_protection_rule` and `repository_ruleset`
+  (this document requires them for the rules), `check_run` (wakes a pending verdict when CI finishes), `issue_comment`
+  (halt and resume, SEC-6), `merge_group` (the queue's candidates) and `pull_request` (wakes verify).
+- **Problems.** `permission-missing`, `permission-too-low`, `permission-too-high`, `event-missing` and
+  `installation-suspended`, sorted by kind and name, in an `InstallationError`. Every name is the factory's own string, a level the
+  answer spells any other way is `unknown`, and each problem has a fixed owner action sentence, so nothing GitHub said is
+  echoed.
+- **Too high.** For `contents`, `administration` and `workflows` only: a level above the factory's need (an absent need
+  is none). The rule is scoped to the union of the token sets, so `contents: write` becomes allowed when WI-12ha wires the
+  push token and `PushPermissions` joins the union.
+- **Where it runs.** At startup, in `connectGitHub`, after the App ID check and before any token is requested: an
+  installation that fails refuses to start. And in `factory install verify --github-app-id ... --github-private-key-file ...
+  [--github-api-url ...]`, which prints `ok github-installation` or one `fail github-installation:` line per problem and
+  counts them with the offline failures. The API host must be one the install config names as a forge host, checked before any
+  request.
+- **What a green result covers.** The grants and the subscriptions. Not that GitHub delivers the webhooks (that needs a
+  delivery probe), and not the cluster preflight. WI-40l can reuse `CheckInstallation`.
 
 ### BranchPusher (WI-12h, SEC-2, SEC-3, INTG-1)
 
@@ -629,8 +674,9 @@ through an app.
 - Check-run output limits: GitHub documents 65535 characters for summary and text. Whether it counts characters or
   bytes (and UTF-16 units) has to be confirmed with a multi-byte fixture. The contract counts runes, and the fitter
   (`markdown.FitGroups`) measures bytes, which is never less than either, so what it produces fits whichever GitHub uses.
-- Whether `issues: write` alone is enough to comment on and label a pull request's conversation, or GitHub also wants
-  `pull_requests: write`. Until a live App says so, `pull_requests` stays out of `WritePermissions`.
+- Settled by the 2026-12-05 live run: `issues: write` alone is not enough to label a pull request. GitHub refused the
+  label write with a 403 while the token held `issues: write`. The verify labels now use their own token with
+  `pull_requests: write` (see "Label writer (WI-40k)"), and `pull_requests` stays out of `WritePermissions`.
 - WI-12j live probes:
   - `creator=<slug>[bot]` against App-created issues, and with a wrong login (does it list nothing, or everything?).
   - `GET /users/<slug>[bot]`: the id and the type.
@@ -670,7 +716,9 @@ through an app.
   original error, never discarded. With no lookup the 422 stays `ErrInvalid`. `completed_at`
   comes from the injected clock. The answer must name the factory's App (`app.id` equals `Factory.AppID`), the request's
   name and the request's head SHA, and its status and conclusion must be the ones requested, else `ErrIncomplete`. `UpdateCheckRun` reads the run first and refuses another
-  app's run with `ErrForbidden` before any PATCH (SEC-11), then checks the answer is the same run.
+  app's run with `ErrForbidden` before any PATCH (SEC-11), then checks the answer is the same run. A nil output leaves the
+  run's output unchanged. A non-nil output equal to the zero `CheckOutput` is `ErrInvalid` with no request, so a caller
+  cannot blank a run's output by accident.
 - **Comments and labels** on the `Client` (`comments_write.go`), with the signatures of `forge.IssueWriter`:
   `CreateComment`, `AddLabels`, `RemoveLabel`. Bodies and labels are validated before any request. A comment's author is
   accepted only if its numeric account ID is the factory bot's (SEC-10): a comment by a same-login, different-ID

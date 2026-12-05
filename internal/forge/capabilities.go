@@ -146,8 +146,10 @@ type CheckWriter interface {
 	// CreateCheckRun publishes a check run. An Output field over [MaxCheckOutputChars] characters is ErrTooLarge:
 	// the caller truncates (with an "N more" line, as switches.Render does) and the writer never truncates silently.
 	CreateCheckRun(ctx context.Context, repo RepoID, in CheckRunInput) (CheckRun, error)
-	// UpdateCheckRun changes a check run the factory created. Another app's run is ErrForbidden.
-	UpdateCheckRun(ctx context.Context, repo RepoID, id string, status CheckStatus, conclusion CheckConclusion) (CheckRun, error)
+	// UpdateCheckRun changes a check run the factory created. Another app's run is ErrForbidden. A nil out leaves
+	// the run's output unchanged; a non-nil out replaces it, under the same limits as CreateCheckRun. A non-nil out
+	// equal to the zero [CheckOutput] is ErrInvalid and changes nothing: it would blank the output by accident.
+	UpdateCheckRun(ctx context.Context, repo RepoID, id string, status CheckStatus, conclusion CheckConclusion, out *CheckOutput) (CheckRun, error)
 }
 
 // MergeQueue reads and feeds the merge queue. Enqueue alone never starts any stage.

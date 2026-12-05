@@ -157,6 +157,33 @@ Every step runs and reports everything, so the Manifest is returned whenever it 
 preflight's cluster checks need it). `Verified` is non-nil only with no problems, and has unexported fields, so nothing can
 make one by hand.
 
+### The GitHub installation check (WI-40k, SEC-3)
+
+`factory install verify` also checks the factory's GitHub installation when it is given the App's credentials:
+
+```
+factory install verify --mirror DIR --install-revision SHA \
+    --github-app-id ID --github-private-key-file FILE [--github-api-url URL] <file>
+```
+
+`--github-app-id` and `--github-private-key-file` go together (one alone, or an ID that is not a positive number, is a
+usage error), and `--github-api-url` defaults to `https://api.github.com/`. The API host must be a public GitHub host or one
+listed in `installation.forgeHosts`, as for `factory serve`, and is checked before any request. The command reads the
+installation the install config names, as the App, and checks it against `github.FactoryNeeds()`. It prints `ok github-installation`
+or one `fail github-installation: <kind> <name>: <what the owner does>` line per problem, which counts with the offline
+failures. Without the flags the output is unchanged. With them, the last line is `ok (offline checks and GitHub installation
+grants and subscriptions; webhook delivery and cluster preflight not checked)`. A green result is not a webhook delivery probe.
+`factory serve` runs the same check at startup and refuses to start on a problem.
+
+What the App's installation must have:
+
+- Permissions: `metadata: read`, `contents: read`, `issues: write`, `pull_requests: write` (for the verify labels),
+  `checks: write`, `actions: read`, `administration: read`, `members: read` and `merge_queues: read` (until WI-19a wires the merge-queue token, which needs `write`). `contents`,
+  `administration` and `workflows` are refused above these levels (`workflows` at any level).
+- Events: `branch_protection_configuration`, `branch_protection_rule`, `check_run`, `issue_comment`, `merge_group`,
+  `pull_request` and `repository_ruleset`.
+- Not suspended. After changing the App's permissions or events, the owner must accept the pending request on the installation.
+
 ## The bill of materials (NFR-8)
 
 `Verified.BOM(factoryVersion)` returns `install.ErrNoRevision` for a config without an install revision, and refuses a

@@ -116,18 +116,28 @@ type TokenSpec struct {
 // administration is read-only here: it is what GitHub requires to read rulesets and branch protection.
 func ReadPermissions() map[string]string {
 	return map[string]string{
-		permMetadata: levelRead, "contents": levelRead, permIssues: levelRead, "pull_requests": levelRead, "checks": levelRead,
-		"actions": levelRead, "administration": levelRead, "members": levelRead,
+		permMetadata: levelRead, permContents: levelRead, permIssues: levelRead, permPullRequests: levelRead, "checks": levelRead,
+		"actions": levelRead, permAdministration: levelRead, "members": levelRead,
 	}
 }
 
 // WritePermissions are the permissions of the write token, and nothing else. metadata is read-only and always
-// present. issues:write covers issue and pull request conversation comments and labels, and checks:write covers
-// check runs. pull_requests is absent until an operation needs it, contents is absent because the push token
+// present. issues:write covers issue and pull request conversation comments and issue labels, and checks:write covers
+// check runs. A label on a pull request needs pull_requests:write as well, so the verify labels use their own token
+// ([LabelPermissions]) and pull_requests stays off this one. contents is absent because the push token
 // ([PushPermissions], WI-12h) is its own, the merge queue has its own token ([QueuePermissions]), and workflows is never
 // granted (SEC-3).
 func WritePermissions() map[string]string {
 	return map[string]string{permMetadata: levelRead, permIssues: levelWrite, "checks": levelWrite}
+}
+
+// LabelPermissions are the permissions of the label token: metadata:read, issues:write and pull_requests:write. The
+// 2026-12-05 live run refused a pull request label write (403) while the token held issues:write, so the verify labels
+// need pull_requests:write too. The token is used only for the verify labels, behind the [LabelWriter]'s route
+// allowlist, so that pull_requests:write never reaches the general write token. workflows and contents are never
+// granted (SEC-3).
+func LabelPermissions() map[string]string {
+	return map[string]string{permMetadata: levelRead, permIssues: levelWrite, permPullRequests: levelWrite}
 }
 
 // PushPermissions are the permissions of the push token (WI-12h), and nothing else: metadata:read and contents:write.
@@ -136,7 +146,7 @@ func WritePermissions() map[string]string {
 // through REST, so SEC-2 relies on the token never leaving the control plane and on the Pusher having no merge method. workflows is never
 // granted, so GitHub itself refuses a change under .github/workflows (SEC-2, SEC-3).
 func PushPermissions() map[string]string {
-	return map[string]string{permMetadata: levelRead, "contents": levelWrite}
+	return map[string]string{permMetadata: levelRead, permContents: levelWrite}
 }
 
 // QueuePermissions are the permissions of the merge-queue token (WI-12g): metadata:read, pull_requests:read and
@@ -144,7 +154,7 @@ func PushPermissions() map[string]string {
 // is absent because it would let the token push to every branch the rules leave unprotected (SEC-2, SEC-3).
 // workflows is never granted. The exact set is confirmed in WI-40.
 func QueuePermissions() map[string]string {
-	return map[string]string{permMetadata: levelRead, "pull_requests": levelRead, "merge_queues": levelWrite}
+	return map[string]string{permMetadata: levelRead, permPullRequests: levelRead, "merge_queues": levelWrite}
 }
 
 const (
@@ -152,6 +162,10 @@ const (
 	levelWrite   = "write"
 	permIssues   = "issues"
 	permMetadata = "metadata"
+
+	permAdministration = "administration"
+	permContents       = "contents"
+	permPullRequests   = "pull_requests"
 )
 
 // levelRank orders the permission levels. An unknown level is 0, which is never valid.
@@ -531,6 +545,10 @@ type Installation struct {
 	AppID               int64
 	Permissions         map[string]string
 	RepositorySelection string
+	// Events are the webhook events the App subscribes to. It is empty, never nil, when the answer names none.
+	Events []string
+	// SuspendedAt is the time the installation was suspended, as GitHub wrote it, or empty when it is active.
+	SuspendedAt string
 }
 
 // Installation reads one installation of the App, authenticating with the App JWT. The answer's ID must equal id,
@@ -558,6 +576,8 @@ func (ts *TokenSources) Installation(ctx context.Context, id int64) (Installatio
 		AppID               int64             `json:"app_id"`
 		Permissions         map[string]string `json:"permissions"`
 		RepositorySelection string            `json:"repository_selection"`
+		Events              []string          `json:"events"`
+		SuspendedAt         *string           `json:"suspended_at"`
 	}
 	if _, err := ts.gh.Do(req, &out); err != nil {
 		return Installation{}, fmt.Errorf("github installation: %w", ts.tokenError(err))
@@ -571,5 +591,12 @@ func (ts *TokenSources) Installation(ctx context.Context, id int64) (Installatio
 	if out.AppID <= 0 {
 		return Installation{}, errors.New("github installation: the answer has no app ID")
 	}
-	return Installation{ID: out.ID, AppID: out.AppID, Permissions: out.Permissions, RepositorySelection: out.RepositorySelection}, nil
+	inst := Installation{
+		ID: out.ID, AppID: out.AppID, Permissions: out.Permissions, RepositorySelection: out.RepositorySelection,
+		Events: append([]string{}, out.Events...),
+	}
+	if out.SuspendedAt != nil {
+		inst.SuspendedAt = *out.SuspendedAt
+	}
+	return inst, nil
 }

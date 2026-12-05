@@ -259,6 +259,7 @@ type rigOpts struct {
 	second   bool // a second repository, with an issue, that is also in scope
 	fence    loop.Fence
 	recheck  time.Duration                 // the fence recheck of the router and the events
+	refusal  int                           // the events' RefusalRepairPasses; 0 keeps the default
 	wrap     func(store.Store) store.Store // wraps the store the events and the loop use
 }
 
@@ -342,7 +343,7 @@ func newRig(t *testing.T, mk storeMaker, mod func(*rigOpts)) *rig {
 		loopStore = o.wrap(r.st)
 	}
 	r.events, err = loop.NewEvents(loop.EventsDeps{Store: loopStore, Scope: r.scope, Reader: reader, Commands: r.router, Logger: log, Issues: o.issues, Verify: o.verify, Acceptance: o.accept, Union: o.union, Fence: o.fence},
-		loop.EventsConfig{Forge: forgeName, InstallationID: installation, FenceRecheck: o.recheck})
+		loop.EventsConfig{Forge: forgeName, InstallationID: installation, FenceRecheck: o.recheck, RefusalRepairPasses: o.refusal})
 	if err != nil {
 		t.Fatal(err)
 	}

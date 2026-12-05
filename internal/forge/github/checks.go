@@ -159,7 +159,7 @@ type jobsDTO struct {
 
 // commitRunEvents are the events whose workflow file is read at the run's head commit, so the run's head SHA is
 // the executed workflow's commit. A pull_request run executes the merge commit, which no run field names.
-func commitRunEvents(event string) bool { return event == "merge_group" || event == "push" }
+func commitRunEvents(event string) bool { return event == eventMergeGroup || event == "push" }
 
 // ListJobExecutions implements [forge.CheckReader]: the GitHub Actions jobs of every run at the commit, all
 // attempts. It lists Actions jobs only, and fills a field only from the API for that very job:

@@ -91,6 +91,8 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		{"CON-4_created_check_run_producer_is_factory_app", testCreateCheckRunProducer},
 		{"CON-4_check_run_needs_real_commit_and_conclusion", testCheckRunInputs},
 		{"CON-4_cannot_update_foreign_check_run", testUpdateForeignCheckRun},
+		{"PIP-2_update_check_run_output", testUpdateCheckRunOutput},
+		{"PIP-2_update_check_run_empty_output_is_invalid", testUpdateCheckRunEmptyOutput},
 		{"INTG-1_enqueue_stale_head_conflicts", testEnqueueStale},
 		{"INTG-1_enqueue_refuses_merged_pull_request", testEnqueueMerged},
 		{"INTG-1_enqueue_already_queued_returns_its_entry", testEnqueueAlreadyQueued},
@@ -1635,7 +1637,7 @@ func testCreateCheckRunProducer(e *env) {
 	if cr.ProducerAppID != e.h.FactoryAppID() || cr.ProducerAppID == e.h.FactoryActor().ID {
 		t.Fatalf("producer = %q, want the factory app ID %q, not the bot account ID %q", cr.ProducerAppID, e.h.FactoryAppID(), e.h.FactoryActor().ID)
 	}
-	done := try(e.h.UpdateCheckRun(e.ctx(), e.repo, cr.ID, forge.CheckCompleted, forge.ConclusionSuccess)).get(t)
+	done := try(e.h.UpdateCheckRun(e.ctx(), e.repo, cr.ID, forge.CheckCompleted, forge.ConclusionSuccess, nil)).get(t)
 	if done.ProducerAppID != cr.ProducerAppID || done.Conclusion != forge.ConclusionSuccess || done.Status != forge.CheckCompleted {
 		t.Fatalf("updated run = %+v", done)
 	}
@@ -1650,14 +1652,56 @@ func testCheckRunInputs(e *env) {
 	_, err := e.h.CreateCheckRun(e.ctx(), e.repo, forge.CheckRunInput{HeadSHA: e.base, Name: "x", Status: forge.CheckCompleted})
 	wantErr(t, err, forge.ErrInvalid)
 	run := try(e.h.CreateCheckRun(e.ctx(), e.repo, forge.CheckRunInput{HeadSHA: e.base, Name: "x", Status: forge.CheckQueued})).get(t)
-	_, err = e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckCompleted, forge.ConclusionNone)
+	_, err = e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckCompleted, forge.ConclusionNone, nil)
 	wantErr(t, err, forge.ErrInvalid)
+}
+
+func testUpdateCheckRunOutput(e *env) {
+	t := e.t
+	first := forge.CheckOutput{Title: "title-a", Summary: "body-a"}
+	second := forge.CheckOutput{Title: "title-b", Summary: "body-b"}
+	run := try(e.h.CreateCheckRun(e.ctx(), e.repo, forge.CheckRunInput{
+		HeadSHA: e.base, Name: "factory/output-update", Status: forge.CheckInProgress, Output: first,
+	})).get(t)
+	kept := try(e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckInProgress, forge.ConclusionNone, nil)).get(t)
+	if kept.Output != first {
+		t.Fatalf("a nil output changed the run's output: %+v", kept.Output)
+	}
+	done := try(e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckCompleted, forge.ConclusionCancelled, &second)).get(t)
+	if done.ID != run.ID || done.Output != second || done.Conclusion != forge.ConclusionCancelled {
+		t.Fatalf("updated run = %+v, want the same run completed cancelled with the new output", done)
+	}
+	runs := try(e.h.ListCheckRuns(e.ctx(), e.repo, e.base)).get(t)
+	if len(runs) != 1 || runs[0].Output != second {
+		t.Fatalf("listed runs = %+v, want the one run with the new output", runs)
+	}
+	huge := forge.CheckOutput{Title: "t", Summary: strings.Repeat("x", forge.MaxCheckOutputChars+1)}
+	_, err := e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckCompleted, forge.ConclusionCancelled, &huge)
+	wantErr(t, err, forge.ErrTooLarge)
+}
+
+func testUpdateCheckRunEmptyOutput(e *env) {
+	t := e.t
+	first := forge.CheckOutput{Title: "title-a", Summary: "body-a"}
+	run := try(e.h.CreateCheckRun(e.ctx(), e.repo, forge.CheckRunInput{
+		HeadSHA: e.base, Name: "factory/empty-output", Status: forge.CheckInProgress, Output: first,
+	})).get(t)
+	kept := try(e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckInProgress, forge.ConclusionNone, nil)).get(t)
+	if kept.Output != first {
+		t.Fatalf("a nil output changed the run's output: %+v", kept.Output)
+	}
+	_, err := e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckCompleted, forge.ConclusionCancelled, &forge.CheckOutput{})
+	wantErr(t, err, forge.ErrInvalid)
+	runs := try(e.h.ListCheckRuns(e.ctx(), e.repo, e.base)).get(t)
+	if len(runs) != 1 || runs[0].Output != first || runs[0].Status != forge.CheckInProgress {
+		t.Fatalf("listed runs = %+v, want the run unchanged after an empty output", runs)
+	}
 }
 
 func testUpdateForeignCheckRun(e *env) {
 	t := e.t
 	foreign := try(e.h.AddCheckRun(e.ctx(), forge.CheckRun{Repo: e.repo, HeadSHA: e.base, Name: "x", ProducerAppID: evilApp, Status: forge.CheckQueued})).get(t)
-	_, err := e.h.UpdateCheckRun(e.ctx(), e.repo, foreign.ID, forge.CheckCompleted, forge.ConclusionSuccess)
+	_, err := e.h.UpdateCheckRun(e.ctx(), e.repo, foreign.ID, forge.CheckCompleted, forge.ConclusionSuccess, nil)
 	wantErr(t, err, forge.ErrForbidden)
 	runs := try(e.h.ListCheckRuns(e.ctx(), e.repo, e.base)).get(t)
 	if len(runs) != 1 || runs[0].Status != forge.CheckQueued || runs[0].Conclusion != forge.ConclusionNone {
@@ -2334,7 +2378,7 @@ func testCheckRunConclusionNeedsCompletion(e *env) {
 	_, err := e.h.CreateCheckRun(e.ctx(), e.repo, forge.CheckRunInput{HeadSHA: e.base, Name: "x", Status: forge.CheckInProgress, Conclusion: forge.ConclusionSuccess})
 	wantErr(t, err, forge.ErrInvalid)
 	run := try(e.h.CreateCheckRun(e.ctx(), e.repo, forge.CheckRunInput{HeadSHA: e.base, Name: "x", Status: forge.CheckQueued})).get(t)
-	_, err = e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckInProgress, forge.ConclusionFailure)
+	_, err = e.h.UpdateCheckRun(e.ctx(), e.repo, run.ID, forge.CheckInProgress, forge.ConclusionFailure, nil)
 	wantErr(t, err, forge.ErrInvalid)
 }
 

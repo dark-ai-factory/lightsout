@@ -844,13 +844,39 @@ func TestTokenSourcesApp_JWTNeverInLogsOrErrors(t *testing.T) {
 	}
 }
 
+func TestTokenSourcesInstallation_EventsAndSuspension(t *testing.T) { // SEC-3, INTG-1
+	t.Parallel()
+	clock := &fakeClock{t: testNow}
+	ts := newTokenServer(t, clock)
+	ts.json("/app/installations/42", `{"id":42,"app_id":12345,"repository_selection":"selected","permissions":{"metadata":"read"},`+
+		`"events":["pull_request","merge_group"],"suspended_at":"2026-12-05T10:00:00Z"}`)
+	got, err := ts.sources(t, clock).Installation(t.Context(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"pull_request", "merge_group"}, got.Events); diff != "" {
+		t.Errorf("Events (-want +got):\n%s", diff)
+	}
+	if got.SuspendedAt != "2026-12-05T10:00:00Z" {
+		t.Errorf("SuspendedAt = %q", got.SuspendedAt)
+	}
+	ts.json("/app/installations/42", `{"id":42,"app_id":12345,"suspended_at":null}`)
+	got, err = ts.sources(t, clock).Installation(t.Context(), 42)
+	if err != nil || got.SuspendedAt != "" || got.Events == nil || len(got.Events) != 0 {
+		t.Errorf("an active installation = %+v, %v, want no suspension and empty (not nil) events", got, err)
+	}
+}
+
 func TestTokenSourcesInstallation(t *testing.T) { // SEC-2 #25
 	t.Parallel()
 	clock := &fakeClock{t: testNow}
 	ts := newTokenServer(t, clock)
 	ts.json("/app/installations/42", `{"id":42,"app_id":12345,"repository_selection":"selected","permissions":{"metadata":"read","administration":"write"}}`)
 	got, err := ts.sources(t, clock).Installation(t.Context(), 42)
-	want := github.Installation{ID: 42, AppID: 12345, RepositorySelection: "selected", Permissions: map[string]string{"metadata": "read", "administration": "write"}}
+	want := github.Installation{
+		ID: 42, AppID: 12345, RepositorySelection: "selected", Permissions: map[string]string{"metadata": "read", "administration": "write"},
+		Events: []string{},
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

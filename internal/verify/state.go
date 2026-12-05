@@ -156,6 +156,14 @@ type repoState struct {
 	Left []int `json:"left,omitempty"`
 	// Checks are the branch's required checks, from the rules read.
 	Checks []checkRef `json:"checks"`
+	// Departed are candidates that left every active group whose factory run may still be in progress; each pass
+	// re-checks them until settled.
+	Departed []departedCandidate `json:"departed,omitempty"`
+}
+
+type departedCandidate struct {
+	SHA   string `json:"sha"`
+	Tries int    `json:"tries"`
 }
 
 type checkRef struct {

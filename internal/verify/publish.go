@@ -41,6 +41,26 @@ func (v *Verifier) publishSuccess(ctx context.Context, repo forge.RepoID, sha st
 	return run, nil
 }
 
+// cancelRun completes an in-progress run of the factory's own verify check as cancelled, in place, with out. It is the
+// only caller of UpdateCheckRun in this package, and cancelled is used only here: a neutral or skipped conclusion is
+// never written, because GitHub counts neutral as passing. writeCheck stays None or Failure and publishSuccess stays
+// the only success writer. A run of another App, one with another name and one already completed are refused
+// without a request (SEC-2, SEC-11): only the factory's own unfinished verdict is ever changed.
+func (v *Verifier) cancelRun(ctx context.Context, repo forge.RepoID, run forge.CheckRun, out forge.CheckOutput) error {
+	switch {
+	case run.ProducerAppID != v.cfg.FactoryAppID:
+		return errors.New("verify: refusing to cancel a check run of another app")
+	case run.Name != CheckName:
+		return errors.New("verify: refusing to cancel a check run that is not the verify check")
+	case run.Status == forge.CheckCompleted:
+		return errors.New("verify: refusing to cancel a check run that is completed")
+	}
+	if _, err := v.d.Forge.UpdateCheckRun(ctx, repo, run.ID, forge.CheckCompleted, forge.ConclusionCancelled, &out); err != nil {
+		return fmt.Errorf("cancel check run %s: %w", run.ID, err)
+	}
+	return nil
+}
+
 // Approval verbs.
 const (
 	VerbApproveLightsOn      = "approve-lights-on"

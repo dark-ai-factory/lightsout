@@ -258,7 +258,7 @@ func TestWrites_NoFactoryIdentityFailBeforeRequest(t *testing.T) {
 			e2 := c.AddLabels(ctx, repoID, 7, "x")
 			e3 := c.RemoveLabel(ctx, repoID, 7, "x")
 			_, e4 := c.CreateCheckRun(ctx, repoID, forge.CheckRunInput{HeadSHA: sha1a, Name: "x", Status: forge.CheckQueued})
-			_, e5 := c.UpdateCheckRun(ctx, repoID, "5", forge.CheckQueued, forge.ConclusionNone)
+			_, e5 := c.UpdateCheckRun(ctx, repoID, "5", forge.CheckQueued, forge.ConclusionNone, nil)
 			for i, err := range []error{e1, e2, e3, e4, e5} {
 				if err == nil {
 					t.Errorf("write %d succeeded without a factory identity", i)

@@ -28,13 +28,20 @@ const permRead = "read"
 // errProposalGatesUnwired is what the proposal gate evidence answers until WI-11b.
 var errProposalGatesUnwired = errors.New("the contract proposal gate evidence is not wired (WI-11b)")
 
-// verifyForge is the forge verify sees: every read (QueueEntries included) goes to the read client, the three writes
-// verify makes go to the write client and Enqueue goes to the queue writer, with its own token. Dequeue is not
-// exposed (decision #145). Verify reaches Enqueue only for a factory pull request of a plan, which needs WI-19a.
+// verifyForge is the forge verify sees: every read (QueueEntries included) goes to the read client, the check run
+// writes (create, and the update that completes a stale run as cancelled) go to the write client, the label writes go
+// to the label writer with its own token and route allowlist (pull_requests:write never reaches the write client), and
+// Enqueue goes to the queue writer, with its own token. Dequeue is not exposed (decision #145). Verify reaches Enqueue
+// only for a factory pull request of a plan, which needs WI-19a.
 type verifyForge struct {
 	*github.Client
 	writer *github.Client
+	labels *github.LabelWriter
 	queue  *github.QueueWriter
+}
+
+func (f verifyForge) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string, status forge.CheckStatus, conclusion forge.CheckConclusion, out *forge.CheckOutput) (forge.CheckRun, error) {
+	return f.writer.UpdateCheckRun(ctx, repo, id, status, conclusion, out)
 }
 
 func (f verifyForge) CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge.CheckRunInput) (forge.CheckRun, error) {
@@ -42,11 +49,11 @@ func (f verifyForge) CreateCheckRun(ctx context.Context, repo forge.RepoID, in f
 }
 
 func (f verifyForge) AddLabels(ctx context.Context, repo forge.RepoID, number int, labels ...string) error {
-	return f.writer.AddLabels(ctx, repo, number, labels...)
+	return f.labels.AddLabels(ctx, repo, number, labels...)
 }
 
 func (f verifyForge) RemoveLabel(ctx context.Context, repo forge.RepoID, number int, label string) error {
-	return f.writer.RemoveLabel(ctx, repo, number, label)
+	return f.labels.RemoveLabel(ctx, repo, number, label)
 }
 
 func (f verifyForge) Enqueue(ctx context.Context, repo forge.RepoID, pr int, expectedHeadSHA string) (forge.QueueEntry, error) {
@@ -217,7 +224,7 @@ func newVerifier(ctx context.Context, o *serveOptions, env serveEnv, w *wiring, 
 		advisory = append(advisory, forge.RepoID(id))
 	}
 	v, err := verify.New(verify.Deps{
-		Store: w.st, Forge: verifyForge{Client: gc.reader, writer: gc.writer, queue: gc.queue}, Rules: rules, Policy: act, Proposals: act,
+		Store: w.st, Forge: verifyForge{Client: gc.reader, writer: gc.writer, labels: gc.labels, queue: gc.queue}, Rules: rules, Policy: act, Proposals: act,
 		Install: staticInstall{cfg: w.cfg}, Plans: noPlans{}, Reviews: noReviews{}, Identities: gc.reader, Denials: parts.audit,
 		Halt: parts.gate, Repos: parts.scope, Clock: env.Now, Logger: env.Logger,
 	}, verify.Config{
@@ -237,8 +244,8 @@ type verifyParts struct {
 	scope *loop.StaticScope
 }
 
-// serveTasks are the loop's periodic tasks: the event repair scan, the halt service's two, and verify's halt
-// revocation (SEC-6).
+// serveTasks are the loop's periodic tasks: the event repair scan, the halt service's two, verify's halt
+// revocation (SEC-6) and verify's departed-candidate drain (PIP-2).
 func serveTasks(events *loop.Events, svc *halt.Service, v *verify.Verifier) []loop.Task {
-	return []loop.Task{events.Task(), svc.Task(), svc.FenceTask(), v.Task()}
+	return []loop.Task{events.Task(), svc.Task(), svc.FenceTask(), v.Task(), v.DepartedTask()}
 }

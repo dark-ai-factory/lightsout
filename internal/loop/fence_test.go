@@ -236,6 +236,16 @@ func TestEvents_NilFenceUnchanged(t *testing.T) {
 	}
 }
 
+func TestNewEvents_NegativeRefusalRepairPassesRejected(t *testing.T) { // PIP-2
+	t.Parallel()
+	r := newRig(t, memOnly, nil)
+	log, _ := newLogger()
+	if _, err := loop.NewEvents(loop.EventsDeps{Store: r.st, Scope: r.scope, Reader: r.fg, Commands: r.router, Logger: log},
+		loop.EventsConfig{Forge: forgeName, InstallationID: installation, RefusalRepairPasses: -1}); err == nil {
+		t.Error("a negative RefusalRepairPasses was accepted")
+	}
+}
+
 // haltRig is a rig whose router has a non-control issue verb "confirm", a change verb "activate" and a control
 // issue verb "pause", all with recording handlers.
 type haltRig struct {

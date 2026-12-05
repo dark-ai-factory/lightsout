@@ -191,8 +191,12 @@ func (f *Forge) CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge.
 }
 
 // UpdateCheckRun implements [forge.CheckWriter]. A run another app produced is ErrForbidden, and a completed run
-// needs a conclusion.
-func (f *Forge) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string, status forge.CheckStatus, conclusion forge.CheckConclusion) (forge.CheckRun, error) {
+// needs a conclusion. A nil out keeps the output; otherwise it replaces it, under CreateCheckRun's size limit. The run
+// keeps its start time.
+func (f *Forge) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string, status forge.CheckStatus, conclusion forge.CheckConclusion, out *forge.CheckOutput) (forge.CheckRun, error) {
+	if out != nil && *out == (forge.CheckOutput{}) {
+		return forge.CheckRun{}, fmt.Errorf("update check run %q: an empty output would blank the run's output: %w", id, forge.ErrInvalid)
+	}
 	release, err := f.acquire(ctx)
 	if err != nil {
 		return forge.CheckRun{}, err
@@ -212,6 +216,12 @@ func (f *Forge) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string
 		err = checkConclusion(status, conclusion)
 		if err != nil {
 			return forge.CheckRun{}, err
+		}
+		if out != nil {
+			if oerr := checkOutput(*out); oerr != nil {
+				return forge.CheckRun{}, oerr
+			}
+			c.Output = *out
 		}
 		c.Status, c.Conclusion = status, conclusion
 		if status == forge.CheckCompleted {

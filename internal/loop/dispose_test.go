@@ -4,14 +4,20 @@
 package loop_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/elliott-davis/lightsout/internal/forge"
 	"github.com/elliott-davis/lightsout/internal/loop"
 	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/store/storetest"
 )
 
 // scripted is a handler that returns its errors in order, then succeeds.
@@ -133,5 +139,152 @@ func TestLoop_TransientErrorStillCountsAttempt(t *testing.T) {
 	b.clock.Advance(time.Hour)
 	if got := attemptsOf(t, b, "k1"); got != 1 {
 		t.Fatalf("attempts after one transient error = %d, want 1", got)
+	}
+}
+
+// runToEnd steps the loop, advancing the clock past any backoff, until the handler has stopped running or n steps pass.
+func runToEnd(b *bare, n int) {
+	for range n {
+		b.step()
+		b.clock.Advance(time.Hour)
+	}
+}
+
+func TestLoop_ForgeForbiddenDeadLettersOnFirstAttempt(t *testing.T) { // SEC-3
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		h := &scripted{errs: []error{fmt.Errorf("add label: %w", forge.ErrForbidden)}}
+		b := newBare(t, mk, loop.Config{BackoffBase: time.Second, BackoffMax: time.Second}, h.handler())
+		enqueue(t, b.st, item("k1"))
+		runToEnd(b, 4)
+		if runs, reason := h.snapshot(); runs != 1 || reason != loop.ReasonForgeForbidden {
+			t.Fatalf("runs %d, reason %q, want 1 run and %q", runs, reason, loop.ReasonForgeForbidden)
+		}
+	})
+}
+
+func TestLoop_ForgeInvalidAndUnsupportedAreDeadOnFirstAttempt(t *testing.T) { // SEC-3
+	t.Parallel()
+	for _, tc := range []struct {
+		err    error
+		reason string
+	}{
+		{forge.ErrInvalid, loop.ReasonForgeInvalid},
+		{forge.ErrUnsupported, loop.ReasonForgeUnsupported},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			t.Parallel()
+			forEachStore(t, func(t *testing.T, mk storeMaker) {
+				t.Helper()
+				h := &scripted{errs: []error{fmt.Errorf("op: %w", tc.err)}}
+				b := newBare(t, mk, loop.Config{BackoffBase: time.Second, BackoffMax: time.Second}, h.handler())
+				enqueue(t, b.st, item("k1"))
+				runToEnd(b, 4)
+				if runs, reason := h.snapshot(); runs != 1 || reason != tc.reason {
+					t.Fatalf("runs %d, reason %q, want 1 run and %q", runs, reason, tc.reason)
+				}
+			})
+		})
+	}
+}
+
+func TestLoop_ForgeNotFoundRetriesUntilMaxAttemptsWithReason(t *testing.T) { // PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		const maxAttempts = 5
+		var errs []error
+		for range 10 {
+			errs = append(errs, fmt.Errorf("get: %w", forge.ErrNotFound))
+		}
+		h := &scripted{errs: errs}
+		b := newBare(t, mk, loop.Config{MaxAttempts: maxAttempts, BackoffBase: time.Second, BackoffMax: time.Second}, h.handler())
+		enqueue(t, b.st, item("k1"))
+		runToEnd(b, 10)
+		if runs, reason := h.snapshot(); runs != maxAttempts || reason != loop.ReasonForgeNotFound {
+			t.Fatalf("runs %d, reason %q, want %d runs and %q", runs, reason, maxAttempts, loop.ReasonForgeNotFound)
+		}
+	})
+}
+
+func TestLoop_ForgeConflictStaysTransient(t *testing.T) { // SEC-3
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		h := &scripted{errs: []error{fmt.Errorf("x: %w", forge.ErrConflict), fmt.Errorf("x: %w", forge.ErrConflict)}}
+		b := newBare(t, mk, loop.Config{BackoffBase: time.Second, BackoffMax: time.Second}, h.handler())
+		enqueue(t, b.st, item("k1"))
+		runToEnd(b, 5)
+		if runs, reason := h.snapshot(); runs != 3 || reason != "" {
+			t.Fatalf("runs %d, reason %q, want 3 runs and no dead letter", runs, reason)
+		}
+	})
+}
+
+func TestLoop_JoinedTransientIsNotPermanent(t *testing.T) { // SEC-3
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		h := &scripted{errs: []error{errors.Join(forge.ErrForbidden, forge.ErrIncomplete)}}
+		b := newBare(t, mk, loop.Config{BackoffBase: time.Second, BackoffMax: time.Second}, h.handler())
+		enqueue(t, b.st, item("k1"))
+		runToEnd(b, 4)
+		if runs, reason := h.snapshot(); runs != 2 || reason != "" {
+			t.Fatalf("runs %d, reason %q, want 2 runs and no dead letter", runs, reason)
+		}
+	})
+}
+
+type levelBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *levelBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *levelBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func TestLoop_FailureDetailLoggedAtDebugEscaped(t *testing.T) { // SEC-1
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		level slog.Level
+		want  bool
+	}{{"debug", slog.LevelDebug, true}, {"info", slog.LevelInfo, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := storetest.NewClock()
+			st := memOnly(t, clock.Now)
+			buf := &levelBuf{}
+			h := &scripted{errs: []error{errors.New("boom\nline2\x1b[31mred")}}
+			lp, err := loop.New(loop.Deps{
+				Store: st, Now: utc(clock), Sleep: newSleeper().Sleep, Jitter: (&jitter{}).Next,
+				Logger:   slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: tc.level})),
+				Handlers: map[string]loop.Handler{"t": h.handler()},
+			}, loop.Config{Owner: "w1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			enqueue(t, st, item("k1"))
+			if _, err := lp.Step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			out := buf.String()
+			if got := strings.Contains(out, "work_failure_detail"); got != tc.want {
+				t.Fatalf("work_failure_detail present = %v, want %v:\n%s", got, tc.want, out)
+			}
+			if strings.ContainsAny(out, "\x1b") || strings.Count(out, "\n") != strings.Count(out, "time=") {
+				t.Fatalf("log output holds a raw control byte or a split line:\n%q", out)
+			}
+		})
 	}
 }

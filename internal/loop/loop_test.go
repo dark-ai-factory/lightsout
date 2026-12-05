@@ -255,8 +255,10 @@ func TestDispositions_MaxAttemptsDeadLettersWithFixedReason_NFR5(t *testing.T) {
 	if runs != 3 || reason != loop.ReasonMaxAttempts {
 		t.Fatalf("runs = %d, reason = %q, want 3 runs then %q", runs, reason, loop.ReasonMaxAttempts)
 	}
-	if strings.Contains(b.logs.String(), "secret-token-123") {
-		t.Fatalf("log carries the error text:\n%s", b.logs)
+	for line := range strings.SplitSeq(b.logs.String(), "\n") { // the debug detail line is allowed to carry it
+		if !strings.Contains(line, "level=DEBUG") && strings.Contains(line, "secret-token-123") {
+			t.Fatalf("log carries the error text above debug: %s", line)
+		}
 	}
 }
 

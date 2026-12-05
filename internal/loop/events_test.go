@@ -25,11 +25,13 @@ type gatedReader struct {
 	gate    chan struct{} // if non-nil, GetComment waits for it to close
 	entered chan struct{}
 	err     error
+	calls   int
 	rewrite func(forge.Comment) forge.Comment
 }
 
 func (g *gatedReader) GetComment(ctx context.Context, repo forge.RepoID, id string) (forge.Comment, error) {
 	g.mu.Lock()
+	g.calls++
 	gate, entered, err, rewrite := g.gate, g.entered, g.err, g.rewrite
 	g.mu.Unlock()
 	if entered != nil {
@@ -383,4 +385,264 @@ func (r *rig) drainOne() int {
 		r.t.Error(err)
 	}
 	return n
+}
+
+func TestEvents_ForgeForbiddenDeadLetterKeepsSubjectDirty(t *testing.T) { // SEC-3, PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		var rd *gatedReader
+		r := newRig(t, mk, func(o *rigOpts) { gated(&rd)(o); o.refusal = 2 })
+		c := r.comment(r.alice, "hello")
+		r.deliver("d1", c)
+		rd.set(func(g *gatedReader) { g.err = fmt.Errorf("get comment: %w", forge.ErrForbidden) })
+		for range 3 {
+			r.drain()
+			r.clock.Advance(time.Hour)
+		}
+		rd.set(func(g *gatedReader) {
+			if g.calls != 1 {
+				t.Errorf("re-read attempts = %d, want 1", g.calls)
+			}
+		})
+		var reasons []string
+		for _, reason := range r.deadLetters() {
+			reasons = append(reasons, reason)
+		}
+		if diff := cmp.Diff([]string{loop.ReasonForgeForbidden}, reasons); diff != "" {
+			t.Fatalf("dead letters (-want +got):\n%s", diff)
+		}
+		s := r.subject(c.ID)
+		if s.Outstanding != "" || !s.Dirty() {
+			t.Fatalf("subject = %+v, want nothing outstanding but still dirty", s)
+		}
+		for i, want := range []int{0, 0, 1} { // two passes of cooldown, then the fresh re-read with no new webhook
+			if n, err := r.events.Repair(t.Context()); err != nil || n != want {
+				t.Fatalf("Repair pass %d = %d, %v, want %d", i+1, n, err, want)
+			}
+		}
+		rd.set(func(g *gatedReader) { g.err = nil }) // the owner accepted the grant
+		r.drain()
+		if s = r.subject(c.ID); s.Dirty() || s.Outstanding != "" {
+			t.Fatalf("after the fake stopped refusing: %+v, want settled", s)
+		}
+	})
+}
+
+func TestEvents_ForgeForbiddenCooldownDoesNotDelayWebhook(t *testing.T) { // SEC-3, PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		var rd *gatedReader
+		r := newRig(t, mk, gated(&rd))
+		c := r.comment(r.alice, "hello")
+		r.deliver("d1", c)
+		rd.set(func(g *gatedReader) { g.err = fmt.Errorf("get comment: %w", forge.ErrForbidden) })
+		for range 3 {
+			r.drain()
+			r.clock.Advance(time.Hour)
+		}
+		if s := r.subject(c.ID); s.Outstanding != "" || !s.Dirty() {
+			t.Fatalf("subject = %+v, want dirty with nothing outstanding", s)
+		}
+		r.deliver("d2", c)
+		r.drainOne() // the delivery enqueues a re-read at once, with no Repair call
+		s := r.subject(c.ID)
+		if s.Outstanding == "" || s.Allocated != 2 {
+			t.Fatalf("after a new webhook: %+v, want a fresh re-read outstanding", s)
+		}
+	})
+}
+
+func TestEvents_DeliveryCoalescedIntoForbiddenRereadRunsAtOnce(t *testing.T) { // PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		var rd *gatedReader
+		r := newRig(t, mk, gated(&rd))
+		c := r.comment(r.alice, "hello")
+		r.deliver("d1", c)
+		if n := r.drainOne(); n != 1 { // the delivery: wanted 1, reread /1 outstanding
+			t.Fatalf("ran %d", n)
+		}
+		gate, entered := make(chan struct{}), make(chan struct{}, 1)
+		rd.set(func(g *gatedReader) {
+			g.gate, g.entered = gate, entered
+			g.err = fmt.Errorf("get comment: %w", forge.ErrForbidden)
+		})
+		done := make(chan int, 1)
+		go func() { done <- r.drainOne() }() // the re-read: snapshot wanted=1, then blocks before it is refused
+		<-entered
+		r.deliver("d2", c)
+		rd.set(func(g *gatedReader) { g.gate = nil })
+		if n, err := r.lp.Step(t.Context()); err != nil || n != 1 {
+			t.Fatalf("second delivery: ran %d (%v)", n, err)
+		}
+		if mid := r.subject(c.ID); mid.Wanted != 2 || mid.Allocated != 1 {
+			t.Fatalf("the second delivery was not coalesced: %+v", mid)
+		}
+		close(gate)
+		<-done
+		s := r.subject(c.ID)
+		key2 := "reread/fake/" + string(r.repo) + "/comment/" + c.ID + "/2"
+		if s.Allocated != 2 || s.Outstanding != key2 {
+			t.Fatalf("after the dead letter: %+v, want successor %q outstanding with no Repair call", s, key2)
+		}
+		// No cooldown was recorded, and the successor settles the subject once the forge answers.
+		rd.set(func(g *gatedReader) { g.err = nil })
+		r.drain()
+		if s = r.subject(c.ID); s.Dirty() {
+			t.Fatalf("after recovery: %+v, want settled", s)
+		}
+	})
+}
+
+func TestEvents_ForgeNotFoundDeadLetterCoolsDown(t *testing.T) { // PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		// A comment that is not found counts as deleted, so the re-read of an issue carries the refusal.
+		fr := &issueReader{err: fmt.Errorf("get issue: %w", forge.ErrNotFound)}
+		r := newRig(t, mk, func(o *rigOpts) {
+			withIssues(fr, nil)(o)
+			o.refusal = 2
+			o.cfg = loop.Config{MaxAttempts: 2, BackoffBase: time.Second, BackoffMax: time.Second}
+		})
+		r.deliverHint("d1", r.issuesHint(forge.EventSubject{ID: "9", Number: "5"}))
+		for range 6 {
+			r.drain()
+			r.clock.Advance(time.Hour)
+		}
+		var reasons []string
+		for _, reason := range r.deadLetters() {
+			reasons = append(reasons, reason)
+		}
+		if diff := cmp.Diff([]string{loop.ReasonForgeNotFound}, reasons); diff != "" {
+			t.Fatalf("dead letters (-want +got):\n%s", diff)
+		}
+		for i, want := range []int{0, 0, 1} {
+			if n, err := r.events.Repair(t.Context()); err != nil || n != want {
+				t.Fatalf("Repair pass %d = %d, %v, want %d", i+1, n, err, want)
+			}
+		}
+	})
+}
+
+func TestEvents_MaxAttemptsDeadLetterHasNoCooldown(t *testing.T) { // PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		var rd *gatedReader
+		r := newRig(t, mk, func(o *rigOpts) {
+			gated(&rd)(o)
+			o.refusal = 5
+			o.cfg = loop.Config{MaxAttempts: 2, BackoffBase: time.Second, BackoffMax: time.Second}
+		})
+		c := r.comment(r.alice, "hello")
+		r.deliver("d1", c)
+		rd.set(func(g *gatedReader) { g.err = fmt.Errorf("list: %w", forge.ErrIncomplete) })
+		for range 6 {
+			r.drain()
+			r.clock.Advance(time.Hour)
+		}
+		if n, err := r.events.Repair(t.Context()); err != nil || n != 1 {
+			t.Fatalf("first Repair = %d, %v, want 1: a transient failure is not cooled down", n, err)
+		}
+	})
+}
+
+// refusalCoolingRig dead-letters a comment's subject as forge-forbidden, which starts a five-pass repair cooldown.
+func refusalCoolingRig(t *testing.T, mk storeMaker) (*rig, *gatedReader, forge.Comment) {
+	t.Helper()
+	var rd *gatedReader
+	r := newRig(t, mk, func(o *rigOpts) {
+		gated(&rd)(o)
+		o.refusal = 5
+		o.cfg = loop.Config{MaxAttempts: 2, BackoffBase: time.Second, BackoffMax: time.Second}
+	})
+	c := r.comment(r.alice, "hello")
+	r.deliver("d1", c)
+	rd.set(func(g *gatedReader) { g.err = fmt.Errorf("get comment: %w", forge.ErrForbidden) })
+	for range 4 {
+		r.drain()
+		r.clock.Advance(time.Hour)
+	}
+	if s := r.subject(c.ID); s.Outstanding != "" || !s.Dirty() {
+		t.Fatalf("subject = %+v, want dirty with nothing outstanding after the forbidden dead letter", s)
+	}
+	return r, rd, c
+}
+
+// failTransiently delivers the comment again and fails its re-reads until it dead-letters as max-attempts.
+func failTransiently(r *rig, rd *gatedReader, c forge.Comment, delivery string) {
+	r.t.Helper()
+	rd.set(func(g *gatedReader) { g.err = fmt.Errorf("list: %w", forge.ErrIncomplete) })
+	r.deliver(delivery, c)
+	for range 6 {
+		r.drain()
+		r.clock.Advance(time.Hour)
+	}
+	if s := r.subject(c.ID); s.Outstanding != "" || !s.Dirty() {
+		r.t.Fatalf("subject = %+v, want dirty with nothing outstanding after the max-attempts dead letter", s)
+	}
+}
+
+func TestEvents_SuccessfulRereadEndsRefusalCooldown(t *testing.T) { // PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r, rd, c := refusalCoolingRig(t, mk)
+		key := r.key(c.ID)
+		if !loop.Cooling(r.events, key) {
+			t.Fatal("no cooldown after the forbidden dead letter")
+		}
+		rd.set(func(g *gatedReader) { g.err = nil })
+		r.deliver("d2", c)
+		r.drain()
+		if s := r.subject(c.ID); s.Outstanding != "" || s.Dirty() {
+			t.Fatalf("subject = %+v, want the successful re-read to settle it", s)
+		}
+		if loop.Cooling(r.events, key) {
+			t.Fatal("cooldown survived the successful re-read")
+		}
+		failTransiently(r, rd, c, "d3")
+		if n, err := r.events.Repair(t.Context()); err != nil || n != 1 {
+			t.Fatalf("Repair = %d, %v, want 1: no stale cooldown skip", n, err)
+		}
+	})
+}
+
+func TestEvents_MaxAttemptsAfterForbiddenEndsRefusalCooldown(t *testing.T) { // PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		r, rd, c := refusalCoolingRig(t, mk)
+		failTransiently(r, rd, c, "d2")
+		if n, err := r.events.Repair(t.Context()); err != nil || n != 1 {
+			t.Fatalf("Repair = %d, %v, want 1: no stale cooldown skip", n, err)
+		}
+	})
+}
+
+func TestEvents_ForgeInvalidDeadLetterSettlesSubject(t *testing.T) { // SEC-3, PIP-2
+	t.Parallel()
+	forEachStore(t, func(t *testing.T, mk storeMaker) {
+		t.Helper()
+		var rd *gatedReader
+		r := newRig(t, mk, gated(&rd))
+		c := r.comment(r.alice, "hello")
+		r.deliver("d1", c)
+		rd.set(func(g *gatedReader) { g.err = fmt.Errorf("get comment: %w", forge.ErrInvalid) })
+		for range 3 {
+			r.drain()
+			r.clock.Advance(time.Hour)
+		}
+		s := r.subject(c.ID)
+		if s.Outstanding != "" || s.Dirty() {
+			t.Fatalf("subject = %+v, want a forge-invalid dead letter to settle it", s)
+		}
+		if n, err := r.events.Repair(t.Context()); err != nil || n != 0 {
+			t.Fatalf("Repair = %d, %v, want nothing scheduled", n, err)
+		}
+	})
 }

@@ -26,7 +26,7 @@ import (
 )
 
 // Forge is what the verifier reads from, and the little it writes to, the forge. The fake and the GitHub adapter
-// satisfy it. The only writes are the factory's own check run, labels and, for a factory pull request of a plan, the
+// satisfy it. The only writes are the factory's own check run (created, and an unfinished one completed as cancelled), labels and, for a factory pull request of a plan, the
 // merge queue entry.
 type Forge interface {
 	GetRepo(ctx context.Context, repo forge.RepoID) (forge.Repo, error)
@@ -40,6 +40,7 @@ type Forge interface {
 	ListJobExecutions(ctx context.Context, repo forge.RepoID, sha string) ([]forge.JobExecution, error)
 	ListCheckRuns(ctx context.Context, repo forge.RepoID, sha string) ([]forge.CheckRun, error)
 	CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge.CheckRunInput) (forge.CheckRun, error)
+	UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string, status forge.CheckStatus, conclusion forge.CheckConclusion, out *forge.CheckOutput) (forge.CheckRun, error)
 	MergeGroups(ctx context.Context, repo forge.RepoID) ([]forge.MergeGroup, error)
 	QueueEntries(ctx context.Context, repo forge.RepoID) ([]forge.QueueEntry, error)
 	ObservedMerges(ctx context.Context, repo forge.RepoID) ([]forge.ObservedMerge, error)
@@ -232,6 +233,9 @@ type Config struct {
 	PendingTimeout time.Duration
 	// RevokeEvery is how often [Verifier.RevokeHalted] should run: the same as the halt fence's period. Default 2 seconds.
 	RevokeEvery time.Duration
+	// DepartedEvery is how often [Verifier.SettleDeparted] runs: the drain of the departed list, which cancels the
+	// run of a candidate that left the merge queue even when no repository pass follows. Default 1 minute.
+	DepartedEvery time.Duration
 }
 
 // Deps are the verifier's dependencies. Required unless marked optional.
@@ -306,7 +310,7 @@ func New(d Deps, cfg Config) (*Verifier, error) {
 		return nil, errors.New("verify: nil logger")
 	case cfg.Forge == "" || cfg.FactoryAppID == "" || cfg.FactoryActorID == "" || cfg.TemplateVersion == "":
 		return nil, errors.New("verify: the forge, the factory App ID and actor ID and the build version are required")
-	case cfg.PendingTimeout < 0 || cfg.RevokeEvery < 0:
+	case cfg.PendingTimeout < 0 || cfg.RevokeEvery < 0 || cfg.DepartedEvery < 0:
 		return nil, errors.New("verify: negative configuration")
 	}
 	if _, err := authz.New(cfg.Authz, noRoles{}, d.Denials, d.Clock); err != nil {
@@ -317,6 +321,9 @@ func New(d Deps, cfg Config) (*Verifier, error) {
 	}
 	if cfg.RevokeEvery == 0 {
 		cfg.RevokeEvery = 2 * time.Second
+	}
+	if cfg.DepartedEvery == 0 {
+		cfg.DepartedEvery = time.Minute
 	}
 	g, err := loop.NewGrammar(map[string]bool{VerbApproveLightsOn: false, VerbApprovePathException: false})
 	if err != nil {

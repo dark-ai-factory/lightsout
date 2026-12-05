@@ -146,9 +146,109 @@ func (v *Verifier) RereadRepo(ctx context.Context, repo forge.RepoID) (func(ctx 
 			return nil, err
 		}
 	}
+	var departed []departedCandidate
+	if groupsKnown {
+		departed = v.settleDeparted(ctx, repo, &prev, groups)
+	}
 	return func(ctx context.Context, tx store.Txn) error {
-		return v.applyRepo(ctx, tx, repo, branch, decision, required, groups, fresh, groupsKnown, mergesKnown, now, cutoff)
+		return v.applyRepo(ctx, tx, repo, branch, decision, required, groups, fresh, departed, groupsKnown, mergesKnown, now, cutoff)
 	}, nil
+}
+
+// Bounds of the departed list: how many candidates a pass follows, and how many passes follow one that never settles.
+const (
+	maxDeparted      = 64
+	maxDepartedTries = 5
+)
+
+// settleDeparted completes the factory's in-progress verify run on every candidate that left the merge queue, in place
+// and as cancelled, so a Retrying check written for a member that was then ejected, merged or closed does not stay in
+// progress with nothing to clear it (PIP-2). It is only called when the groups were read. The candidates are the ones
+// the row remembers as members and the ones an earlier pass kept in Departed, less every candidate of a member of an
+// active group now.
+//
+// Each pass reads the candidate's runs. No factory run, or a completed one, settles the entry. An in-progress run is
+// cancelled with [Verifier.cancelRun] and the entry is kept with one more try: the next pass confirms it, and catches a
+// Retrying run that a re-read racing this pass wrote after the list. A read or write that failed is logged by type and
+// kept for the next pass, and an entry that is still unsettled after [maxDepartedTries] passes, or past the cap of
+// [maxDeparted], is dropped with a log line. It never returns an error: the repository pass carries the SEC-2 refusals
+// and breach records, and a cleanup that cannot finish must not stop them.
+//
+// A merged member needs no exclusion. The update keeps the run's start time, so the run is the same latest run for
+// [Verifier.latestFactoryRun], [Verifier.publishedRun] and [Verifier.hadPass], and one that is still in progress is
+// never a pass. The cancel can only touch the run that was latest when the list was read: a success written after
+// the list is a newer run and stays the latest.
+func (v *Verifier) settleDeparted(ctx context.Context, repo forge.RepoID, prev *repoState, groups []forge.MergeGroup) []departedCandidate {
+	live := memberCandidates(groups)
+	tries := map[string]int{}
+	for _, d := range prev.Departed {
+		tries[d.SHA] = d.Tries
+	}
+	var shas []string
+	add := func(sha string) {
+		if sha != "" && !live[sha] && !slices.Contains(shas, sha) {
+			shas = append(shas, sha)
+		}
+	}
+	for gi := range prev.Groups {
+		for _, m := range prev.Groups[gi].Members {
+			add(m.Candidate)
+		}
+	}
+	for _, d := range prev.Departed {
+		add(d.SHA)
+	}
+	return v.settleCandidates(ctx, repo, prev, shas, tries, live)
+}
+
+// memberCandidates is the set of candidate SHAs of the members of every active group.
+func memberCandidates(groups []forge.MergeGroup) map[string]bool {
+	live := map[string]bool{}
+	for gi := range groups {
+		if groups[gi].State != forge.GroupActive {
+			continue
+		}
+		for _, m := range groups[gi].Members {
+			live[m.CandidateSHA] = true
+		}
+	}
+	return live
+}
+
+// settleCandidates is the settling half of [Verifier.settleDeparted], shared with the departed drain task: it cancels
+// the in-progress factory run of each candidate in shas that is not live, and returns the entries to keep, with one
+// more try each. shas is capped at [maxDeparted]; tries holds the tries each candidate already has.
+func (v *Verifier) settleCandidates(ctx context.Context, repo forge.RepoID, rs *repoState, shas []string, tries map[string]int, live map[string]bool) []departedCandidate {
+	if len(shas) > maxDeparted {
+		for _, sha := range shas[maxDeparted:] {
+			v.d.Logger.WarnContext(ctx, "verify_departed_dropped", "repo", string(repo), "candidate", sha, "reason", "cap")
+		}
+		shas = shas[:maxDeparted]
+	}
+	var kept []departedCandidate
+	for _, sha := range shas {
+		if live[sha] {
+			continue // a member of an active group again: its run is the verdict's to write
+		}
+		runs, err := v.d.Forge.ListCheckRuns(ctx, repo, sha)
+		if err == nil {
+			latest := v.latestFactoryRun(runs)
+			if latest == nil || latest.Status == forge.CheckCompleted {
+				continue // settled
+			}
+			err = v.cancelRun(ctx, repo, *latest, LeftQueueOutput(rs))
+		}
+		if err != nil {
+			v.d.Logger.WarnContext(ctx, "verify_departed_check_not_settled", "repo", string(repo), "candidate", sha, "error_type", fmt.Sprintf("%T", err))
+		}
+		d := departedCandidate{SHA: sha, Tries: tries[sha] + 1}
+		if d.Tries > maxDepartedTries {
+			v.d.Logger.WarnContext(ctx, "verify_departed_dropped", "repo", string(repo), "candidate", sha, "reason", "tries")
+			continue
+		}
+		kept = append(kept, d)
+	}
+	return kept
 }
 
 // readRules reads the rules once and runs the install check. An incomplete answer is a refusal, never an error.
@@ -362,7 +462,7 @@ func publishTitle() string { return Render(Verdict{Disposition: Pass}).Title }
 
 // applyRepo is the repository pass's transaction. Subjects are woken before any row is written, so every transaction
 // takes the subject's lock before the row's.
-func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoID, branch string, rules RulesDecision, required []checkRef, groups []forge.MergeGroup, fresh []observedMerge, groupsKnown, mergesKnown bool, now, cutoff time.Time) error {
+func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoID, branch string, rules RulesDecision, required []checkRef, groups []forge.MergeGroup, fresh []observedMerge, departed []departedCandidate, groupsKnown, mergesKnown bool, now, cutoff time.Time) error {
 	prev, prevRow, err := getRepoState(ctx, tx, repo)
 	if err != nil {
 		return err
@@ -373,6 +473,10 @@ func (v *Verifier) applyRepo(ctx context.Context, tx store.Txn, repo forge.RepoI
 	}
 	if next.WatchedSince == "" {
 		next.WatchedSince = cutoff.Format(time.RFC3339Nano)
+	}
+	next.Departed = prev.Departed
+	if groupsKnown {
+		next.Departed = departed
 	}
 	groupRows, wake, active := groupStates(groups)
 	next.Groups = groupRows

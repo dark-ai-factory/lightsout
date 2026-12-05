@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/elliott-davis/lightsout/internal/nonswitch"
 	"github.com/elliott-davis/lightsout/internal/specplan"
 	"github.com/elliott-davis/lightsout/internal/store"
+	"github.com/elliott-davis/lightsout/internal/yamlsafe"
 )
 
 // Labels, one of which a pull request carries (PIP-1).
@@ -40,7 +42,9 @@ func noAction(context.Context, store.Txn) error { return nil }
 
 // work is what a pull request's re-read decided and the transaction applies. The forge writes (the check runs, the
 // labels, the queue entry) are made before the transaction, and each is safe to repeat: the state the transaction
-// writes says what was done, and a crash between the two is found again on the next re-read.
+// writes says what was done, and a crash between the two is found again on the next re-read. The label is a
+// convenience and the check run is the record (PIP-2): a label write that fails is logged and the row keeps the old
+// label, so the next re-read tries it again, and it never blocks the verdict.
 type work struct {
 	repo  forge.RepoID
 	pr    int
@@ -179,13 +183,14 @@ func (v *Verifier) wakeRepoPass(ctx context.Context, repo forge.RepoID) error {
 	return nil
 }
 
-// mergedWork labels a merged pull request.
+// mergedWork labels a merged pull request. The label is its only effect, so a failed write is returned: the loop's
+// disposition retries it and the repair scan converges it, and nothing else is lost in the meantime.
 func (v *Verifier) mergedWork(ctx context.Context, repo forge.RepoID, issue *forge.Issue, st *prState, row store.Row) (func(ctx context.Context, tx store.Txn) error, error) {
 	if row.Version == 0 || st.Merged == nil || st.Label == labelMerged {
 		return noAction, nil
 	}
 	if err := v.setLabel(ctx, repo, issue, labelMerged); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("label merged pull request %d: %w", st.PR, err)
 	}
 	w := &work{repo: repo, pr: st.PR, next: *st, base: row}
 	w.next.Label = labelMerged
@@ -481,7 +486,9 @@ func (st *prState) blockedHead(head, contentVersion string) *candidateState {
 	return nil
 }
 
-// labelFor sets the one verify label from the state of the pull request.
+// labelFor sets the one verify label from the state of the pull request. The label is a convenience and the check
+// run is the record (PIP-2), so a failed label write is logged and not returned: the row keeps the old label and the
+// next re-read writes the difference.
 func (v *Verifier) labelFor(ctx context.Context, w *work, issue *forge.Issue, verdict *Verdict, admission string) error {
 	admission = strings.TrimSuffix(admission, admissionAdvisorySuffix)
 	label := labelAdmitted
@@ -508,10 +515,20 @@ func (v *Verifier) labelFor(ctx context.Context, w *work, issue *forge.Issue, ve
 		}
 	}
 	if err := v.setLabel(ctx, w.repo, issue, label); err != nil {
-		return err
+		v.labelNotWritten(ctx, w.pr, label, err)
+		return nil
 	}
 	w.next.Label = label
 	return nil
+}
+
+// labelNotWritten logs a label write that failed. The error text may derive from the forge's response, so only its
+// type is at warn level.
+func (v *Verifier) labelNotWritten(ctx context.Context, pr int, label string, err error) {
+	v.d.Logger.WarnContext(ctx, "verify_label_not_written", "pr", pr, "label", label, "error_type", fmt.Sprintf("%T", err))
+	if v.d.Logger.Enabled(ctx, slog.LevelDebug) {
+		v.d.Logger.DebugContext(ctx, "verify_label_failure_detail", "error", yamlsafe.Escape(err.Error(), 2048))
+	}
 }
 
 func (st *prState) latestCandidate() *candidateState {
@@ -537,25 +554,22 @@ func labelOf(d Disposition) string {
 	return labelBlocked
 }
 
-// setLabel makes label the one verify label of the pull request, writing only the differences.
+// setLabel makes label the one verify label of the pull request, writing only the differences. It adds the wanted
+// label first, so a failed add leaves the old label in place and the pull request is never without one, then removes
+// every other verify label. It returns the first error.
 func (v *Verifier) setLabel(ctx context.Context, repo forge.RepoID, issue *forge.Issue, label string) error {
 	want := LabelPrefix + label
-	have := false
-	for _, l := range issue.Labels {
-		if !strings.HasPrefix(l, LabelPrefix) {
-			continue
+	if !slices.Contains(issue.Labels, want) {
+		if err := v.d.Forge.AddLabels(ctx, repo, issue.Number, want); err != nil {
+			return fmt.Errorf("add label %s: %w", want, err)
 		}
-		if l == want {
-			have = true
+	}
+	for _, l := range issue.Labels {
+		if l == want || !strings.HasPrefix(l, LabelPrefix) {
 			continue
 		}
 		if err := v.d.Forge.RemoveLabel(ctx, repo, issue.Number, l); err != nil && !errors.Is(err, forge.ErrNotFound) {
 			return fmt.Errorf("remove label %s: %w", l, err)
-		}
-	}
-	if !have {
-		if err := v.d.Forge.AddLabels(ctx, repo, issue.Number, want); err != nil {
-			return fmt.Errorf("add label %s: %w", want, err)
 		}
 	}
 	return nil
@@ -638,10 +652,16 @@ func (v *Verifier) maybeEnqueue(ctx context.Context, w *work, pr *forge.PullRequ
 // retrying publishes in_progress on the candidate of a member whose re-read failed with an error a retry may clear, so
 // the merge queue waits and never sees a stale verdict as final, and labels the pull request. It writes only where no
 // verdict stands: a candidate with no row entry or one that is evaluated or withdrawn. A published pass, an intent, a
-// block, a revocation or an ejection is never overwritten (PIP-1); the next look reconciles any drift.
+// block, a revocation or an ejection is never overwritten (PIP-1); the next look reconciles any drift. It writes
+// nothing when the cause is a permanent forge refusal ([loop.ForgeRefusal]: forbidden, invalid, unsupported): the loop
+// dead-letters that and does not retry it, so a Retrying check would stay in progress with nothing to clear it
+// (PIP-2). A not-found is retried, so it still writes Retrying.
 func (v *Verifier) retrying(ctx context.Context, repo forge.RepoID, pr *forge.PullRequest, issue *forge.Issue, rs *repoState, cause error) {
 	if rs.RulesMode == string(RulesRefused) || errors.Is(cause, context.Canceled) {
 		return
+	}
+	if reason, ok := loop.ForgeRefusal(cause); ok && reason != loop.ReasonForgeNotFound {
+		return // a not-found is retried by the loop, so it still writes Retrying
 	}
 	groups, err := v.d.Forge.MergeGroups(ctx, repo)
 	if err != nil {
@@ -664,11 +684,32 @@ func (v *Verifier) retrying(ctx context.Context, repo forge.RepoID, pr *forge.Pu
 	if cs := st.candidate(sha); cs != nil && cs.State != stateEvaluated && cs.State != stateWithdrawn {
 		return
 	}
-	if _, werr := v.writeCheck(ctx, repo, sha, forge.CheckInProgress, forge.ConclusionNone, retryingOutput(rs)); werr != nil {
+	run, werr := v.writeCheck(ctx, repo, sha, forge.CheckInProgress, forge.ConclusionNone, retryingOutput(rs))
+	if werr != nil {
 		v.d.Logger.WarnContext(ctx, "retrying_check_not_written")
+	} else {
+		v.cancelIfLeft(ctx, repo, sha, run, rs)
 	}
 	if lerr := v.setLabel(ctx, repo, issue, labelRetrying); lerr != nil {
 		v.d.Logger.WarnContext(ctx, "retrying_label_not_written")
+	}
+}
+
+// cancelIfLeft is the writer-side recheck of a Retrying check: the candidate may have left the queue between the
+// group read that chose it and the write that created the run, and the repository pass or webhook that records the
+// departure may already have run, finding nothing to cancel. The groups are read again, and a candidate that is no
+// longer a member of an active group has the run it just wrote cancelled (PIP-2). A read error leaves things as they
+// are, because the repository pass and the departed drain task cover it.
+func (v *Verifier) cancelIfLeft(ctx context.Context, repo forge.RepoID, sha string, run forge.CheckRun, rs *repoState) {
+	groups, err := v.d.Forge.MergeGroups(ctx, repo)
+	if err != nil {
+		return
+	}
+	if memberCandidates(groups)[sha] {
+		return
+	}
+	if cerr := v.cancelRun(ctx, repo, run, LeftQueueOutput(rs)); cerr != nil {
+		v.d.Logger.WarnContext(ctx, "verify_departed_check_not_settled", "repo", string(repo), "candidate", sha, "error_type", fmt.Sprintf("%T", cerr))
 	}
 }
 

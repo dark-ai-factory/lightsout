@@ -81,9 +81,30 @@ type createCheckBody struct {
 }
 
 type updateCheckBody struct {
-	Status      string `json:"status"`
-	Conclusion  string `json:"conclusion,omitempty"`
-	CompletedAt string `json:"completed_at,omitempty"`
+	Status      string           `json:"status"`
+	Conclusion  string           `json:"conclusion,omitempty"`
+	CompletedAt string           `json:"completed_at,omitempty"`
+	Output      *checkOutputBody `json:"output,omitempty"`
+}
+
+// checkOutputLimits validates an output against GitHub's size limit. It never truncates: an over-limit field is
+// ErrTooLarge and no request is made.
+func checkOutputLimits(out forge.CheckOutput) error {
+	fields := [...]struct{ name, v string }{{"title", out.Title}, {"summary", out.Summary}, {"text", out.Text}}
+	for _, f := range fields {
+		if n := utf8.RuneCountInString(f.v); n > forge.MaxCheckOutputChars {
+			return fmt.Errorf("check run output %s has %d characters, over the limit of %d: %w", f.name, n, forge.MaxCheckOutputChars, forge.ErrTooLarge)
+		}
+	}
+	return nil
+}
+
+// checkOutputFor is the body of an output, or nil for an empty one.
+func checkOutputFor(out forge.CheckOutput) *checkOutputBody {
+	if out == (forge.CheckOutput{}) {
+		return nil
+	}
+	return &checkOutputBody{Title: out.Title, Summary: out.Summary, Text: out.Text}
 }
 
 // CreateCheckRun implements [forge.CheckWriter]. The output is sent exactly as given: an output field over
@@ -108,18 +129,12 @@ func (c *Client) CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge
 	if err != nil {
 		return forge.CheckRun{}, err
 	}
-	fields := [...]struct{ name, v string }{{"title", in.Output.Title}, {"summary", in.Output.Summary}, {"text", in.Output.Text}}
-	for _, f := range fields {
-		if n := utf8.RuneCountInString(f.v); n > forge.MaxCheckOutputChars {
-			return forge.CheckRun{}, fmt.Errorf("check run output %s has %d characters, over the limit of %d: %w", f.name, n, forge.MaxCheckOutputChars, forge.ErrTooLarge)
-		}
+	if oerr := checkOutputLimits(in.Output); oerr != nil {
+		return forge.CheckRun{}, oerr
 	}
-	body := createCheckBody{Name: in.Name, HeadSHA: in.HeadSHA, Status: status, Conclusion: conclusion}
+	body := createCheckBody{Name: in.Name, HeadSHA: in.HeadSHA, Status: status, Conclusion: conclusion, Output: checkOutputFor(in.Output)}
 	if in.Status == forge.CheckCompleted {
 		body.CompletedAt = c.cfg.Clock().UTC().Format(time.RFC3339)
-	}
-	if in.Output != (forge.CheckOutput{}) {
-		body.Output = &checkOutputBody{Title: in.Output.Title, Summary: in.Output.Summary, Text: in.Output.Text}
 	}
 	var d checkRunDTO
 	if err = c.send(ctx, "create check run", http.MethodPost, rp+"/check-runs", body, &d); err != nil {
@@ -135,8 +150,12 @@ func (c *Client) CreateCheckRun(ctx context.Context, repo forge.RepoID, in forge
 }
 
 // UpdateCheckRun implements [forge.CheckWriter]. The run is read first, and a run another app produced is
-// ErrForbidden with no write (SEC-11). The answer must be the same run.
-func (c *Client) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string, status forge.CheckStatus, conclusion forge.CheckConclusion) (forge.CheckRun, error) {
+// ErrForbidden with no write (SEC-11). The answer must be the same run. A nil out leaves the output as it is; an
+// output is validated like CreateCheckRun's, and an over-limit field is ErrTooLarge with no request.
+func (c *Client) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id string, status forge.CheckStatus, conclusion forge.CheckConclusion, out *forge.CheckOutput) (forge.CheckRun, error) {
+	if out != nil && *out == (forge.CheckOutput{}) {
+		return forge.CheckRun{}, fmt.Errorf("update check run %q: an empty output would blank the run's output: %w", id, forge.ErrInvalid)
+	}
 	if err := c.requireFactory(); err != nil {
 		return forge.CheckRun{}, err
 	}
@@ -151,6 +170,13 @@ func (c *Client) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id strin
 	if err != nil {
 		return forge.CheckRun{}, err
 	}
+	var outBody *checkOutputBody
+	if out != nil {
+		if oerr := checkOutputLimits(*out); oerr != nil {
+			return forge.CheckRun{}, oerr
+		}
+		outBody = checkOutputFor(*out)
+	}
 	path := rp + "/check-runs/" + id
 	var pre checkRunDTO
 	if _, err = c.get(ctx, "get check run", path, nil, &pre); err != nil {
@@ -162,7 +188,7 @@ func (c *Client) UpdateCheckRun(ctx context.Context, repo forge.RepoID, id strin
 	if strconv.FormatInt(pre.App.ID, 10) != c.cfg.Factory.AppID {
 		return forge.CheckRun{}, fmt.Errorf("check run %s was produced by app %d: %w", id, pre.App.ID, forge.ErrForbidden)
 	}
-	body := updateCheckBody{Status: sName, Conclusion: cName}
+	body := updateCheckBody{Status: sName, Conclusion: cName, Output: outBody}
 	if status == forge.CheckCompleted {
 		body.CompletedAt = c.cfg.Clock().UTC().Format(time.RFC3339)
 	}
