@@ -38,34 +38,10 @@ func (s scenarios) statusIntentFailureIsAnError(t *testing.T) { // INT-9, NFR-4
 		name  string
 		setup func(t *testing.T) *env
 	}{
-		{"eligible active head", func(t *testing.T) *env {
-			t.Helper()
-			e := newEnv(t, s.nb)
-			e.active()
-			return e
-		}},
-		{"proposed head", func(t *testing.T) *env {
-			t.Helper()
-			e := newEnv(t, s.nb)
-			e.propose(bundle("", intentV1))
-			return e
-		}},
-		{"active head after a rejection", func(t *testing.T) *env {
-			t.Helper()
-			e := newEnv(t, s.nb)
-			e.reject(e.propose(bundle("", intentV1)))
-			n := bundle("", intentV1)
-			n.Files[0].Bytes = []byte("second")
-			if err := e.review(credReviewer, e.propose(n), intentV1); err != nil {
-				t.Fatal(err)
-			}
-			return e
-		}},
-		{"unattestable head at the limit", func(t *testing.T) *env {
-			t.Helper()
-			e, _ := s.unattestableAtLimit(t)
-			return e
-		}},
+		{"eligible active head", s.setupEligibleHead},
+		{"proposed head", s.setupProposedHead},
+		{"active head after a rejection", s.setupRejectedHead},
+		{"unattestable head at the limit", s.setupUnattestableHead},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -103,6 +79,41 @@ func (s scenarios) statusIntentFailureIsAnError(t *testing.T) { // INT-9, NFR-4
 			t.Errorf("intent source calls = %d, want %d", n, calls)
 		}
 	})
+}
+
+// The setups of statusIntentFailureIsAnError are methods, not closures, so that function names no backend factory: its
+// parallel subtests each open their own backend, and the parent opens none (INT-6, SEC-11).
+
+func (s scenarios) setupEligibleHead(t *testing.T) *env {
+	t.Helper()
+	e := newEnv(t, s.nb)
+	e.active()
+	return e
+}
+
+func (s scenarios) setupProposedHead(t *testing.T) *env {
+	t.Helper()
+	e := newEnv(t, s.nb)
+	e.propose(bundle("", intentV1))
+	return e
+}
+
+func (s scenarios) setupRejectedHead(t *testing.T) *env {
+	t.Helper()
+	e := newEnv(t, s.nb)
+	e.reject(e.propose(bundle("", intentV1)))
+	n := bundle("", intentV1)
+	n.Files[0].Bytes = []byte("second")
+	if err := e.review(credReviewer, e.propose(n), intentV1); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func (s scenarios) setupUnattestableHead(t *testing.T) *env {
+	t.Helper()
+	e, _ := s.unattestableAtLimit(t)
+	return e
 }
 
 // Read fails closed the same way: no private byte leaves the store and no ok entry is written (INT-6, INT-9).

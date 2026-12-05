@@ -678,6 +678,23 @@ func (failingRunIndex) SuiteOfRun(context.Context, string) (holdout.SuiteID, boo
 
 func (s scenarios) backendErrorsAreNotDenials(t *testing.T) { // SEC-11, NFR-4
 	t.Parallel()
+	t.Run("run lookup fails", s.backendErrorsRunLookupFails)
+	t.Run("cancelled caller", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, s.nb)
+		cctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := e.store.Open(cctx, credRunnerA, run1, 1); !errors.Is(err, context.Canceled) || errors.Is(err, holdout.ErrDenied) {
+			t.Fatalf("Open err = %v, want context.Canceled and not ErrDenied", err)
+		}
+		if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); len(got) != 1 {
+			t.Errorf("denied holdout.open entries = %v, want one", got)
+		}
+	})
+}
+
+func (s scenarios) backendErrorsRunLookupFails(t *testing.T) { // SEC-11, NFR-4
+	t.Parallel()
 	e := newEnv(t, s.nb)
 	st := e.storeOn(e.wrap(failingRunIndex{e.backend}))
 	pins := jobPinsOf(runRecord(e.active(), run1, asg1))
@@ -727,18 +744,6 @@ func (s scenarios) backendErrorsAreNotDenials(t *testing.T) { // SEC-11, NFR-4
 			}
 		}
 	}
-	t.Run("cancelled caller", func(t *testing.T) {
-		t.Parallel()
-		e := newEnv(t, s.nb)
-		cctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		if _, err := e.store.Open(cctx, credRunnerA, run1, 1); !errors.Is(err, context.Canceled) || errors.Is(err, holdout.ErrDenied) {
-			t.Fatalf("Open err = %v, want context.Canceled and not ErrDenied", err)
-		}
-		if got := reasonsOf(e.entries(), targetOpen, outcomeDenied); len(got) != 1 {
-			t.Errorf("denied holdout.open entries = %v, want one", got)
-		}
-	})
 }
 
 func (s scenarios) runnerLookupHasNoExistenceOracle(t *testing.T) { // SEC-11, INT-6

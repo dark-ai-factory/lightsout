@@ -38,9 +38,17 @@ type NewBackend func(t *testing.T, clock func() time.Time) Backend
 type scenarios struct{ nb NewBackend }
 
 // Run runs every scenario as a parallel subtest of t, each over a Backend of its own from newBackend.
+//
+// A test that holds a Backend from the factory must (i) not open another Backend while it or any ancestor test holds
+// one, (ii) not start a parallel subtest, at any depth, and (iii) call t.Parallel(), if at all, before it opens a
+// Backend. Otherwise a factory that blocks on a cap, such as the PostgreSQL suite's, could wait on a test that waits
+// on it: the cleanup of a test with parallel subtests runs only after them. Run enforces (i) at runtime and fails the
+// test that breaks it. A source check in this package's tests checks (ii) and (iii) on a best-effort basis. The PostgreSQL suite
+// also bounds its cap wait, so a breach that slips through fails the test instead of hanging the package.
 func Run(t *testing.T, newBackend NewBackend) {
 	t.Helper()
-	s := scenarios{nb: newBackend}
+	h := &backendHolders{names: map[string]bool{}}
+	s := scenarios{nb: h.guard(newBackend)}
 	t.Run("AbandonedAttemptNeverRecordsAfterAClockStep", s.abandonedAttemptNeverRecordsAfterAClockStep)
 	t.Run("AbandonmentIsAuditedOnceAndOnlyForOpenedAttempts", s.abandonmentIsAuditedOnceAndOnlyForOpenedAttempts)
 	t.Run("ApprovalClearsTheLastRejection", s.approvalClearsTheLastRejection)

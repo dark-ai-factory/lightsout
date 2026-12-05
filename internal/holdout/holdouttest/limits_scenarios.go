@@ -398,7 +398,7 @@ func (s scenarios) unattestableHead(t *testing.T) { // PIP-15, INT-9
 // HeadNumber is the head's depth in its Parent chain: public, stable per revision, never derived from the private bundle (INT-9, SEC-11).
 func (s scenarios) statusHeadNumberIsStablePerRevision(t *testing.T) { // INT-9, SEC-11
 	t.Parallel()
-	status := func(e *env) holdout.SuiteStatus {
+	status := func(t *testing.T, e *env) holdout.SuiteStatus {
 		t.Helper()
 		st, err := e.store.Status(e.ctx(), credScheduler, suite)
 		if err != nil {
@@ -406,40 +406,46 @@ func (s scenarios) statusHeadNumberIsStablePerRevision(t *testing.T) { // INT-9,
 		}
 		return st
 	}
-	e := newEnv(t, s.nb)
-	if st := status(e); st.HeadNumber != 0 || st.Head != "" {
-		t.Fatalf("empty suite: head %q number %d, want none", st.Head, st.HeadNumber)
-	}
-	rev := e.active()
-	if st := status(e); st.HeadNumber != 1 || st.Head != rev {
-		t.Fatalf("after the first revision: head %q number %d, want %q and 1", st.Head, st.HeadNumber, rev)
-	}
-	e.failRun(rev, run1, asg1, credRunnerA)
-	corr := e.propose(capCorrection(e, rev))
-	if st := status(e); st.HeadNumber != 2 || st.Head != corr {
-		t.Fatalf("after a correction: head %q number %d, want %q and 2", st.Head, st.HeadNumber, corr)
-	}
-	// A rejected proposal is not counted: the head returns to its parent, which keeps its number.
-	e.reject(corr)
-	if st := status(e); st.Head != rev || st.HeadNumber != 1 {
-		t.Fatalf("after the rejection: head %q number %d, want %q and 1", st.Head, st.HeadNumber, rev)
-	}
-	again := capCorrection(e, rev)
-	again.Files[0].Bytes = []byte("corrected again") // the rejected bundle's content address is not reusable
-	corr2 := e.propose(again)
-	if st := status(e); st.HeadNumber != 2 || st.Head != corr2 {
-		t.Fatalf("after the next proposal: head %q number %d, want %q and 2", st.Head, st.HeadNumber, corr2)
-	}
+	t.Run("revision chain", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, s.nb)
+		if st := status(t, e); st.HeadNumber != 0 || st.Head != "" {
+			t.Fatalf("empty suite: head %q number %d, want none", st.Head, st.HeadNumber)
+		}
+		rev := e.active()
+		if st := status(t, e); st.HeadNumber != 1 || st.Head != rev {
+			t.Fatalf("after the first revision: head %q number %d, want %q and 1", st.Head, st.HeadNumber, rev)
+		}
+		e.failRun(rev, run1, asg1, credRunnerA)
+		corr := e.propose(capCorrection(e, rev))
+		if st := status(t, e); st.HeadNumber != 2 || st.Head != corr {
+			t.Fatalf("after a correction: head %q number %d, want %q and 2", st.Head, st.HeadNumber, corr)
+		}
+		// A rejected proposal is not counted: the head returns to its parent, which keeps its number.
+		e.reject(corr)
+		if st := status(t, e); st.Head != rev || st.HeadNumber != 1 {
+			t.Fatalf("after the rejection: head %q number %d, want %q and 1", st.Head, st.HeadNumber, rev)
+		}
+		again := capCorrection(e, rev)
+		again.Files[0].Bytes = []byte("corrected again") // the rejected bundle's content address is not reusable
+		corr2 := e.propose(again)
+		if st := status(t, e); st.HeadNumber != 2 || st.Head != corr2 {
+			t.Fatalf("after the next proposal: head %q number %d, want %q and 2", st.Head, st.HeadNumber, corr2)
+		}
+	})
 	// Rejected root revisions are leaves: the active one after them is number 1, whatever the limit.
-	f := newEnv(t, s.nb)
-	f.fill(holdout.BaseRevisionLimit - 1)
-	if st := status(f); st.HeadNumber != 0 {
-		t.Fatalf("a suite of rejected revisions has head number %d, want 0", st.HeadNumber)
-	}
-	last := f.active()
-	if st := status(f); !st.AtLimit || st.HeadNumber != 1 || st.Head != last {
-		t.Errorf("at the limit: head %q number %d limit %d at limit %v", st.Head, st.HeadNumber, st.Limit, st.AtLimit)
-	}
+	t.Run("rejected roots", func(t *testing.T) {
+		t.Parallel()
+		f := newEnv(t, s.nb)
+		f.fill(holdout.BaseRevisionLimit - 1)
+		if st := status(t, f); st.HeadNumber != 0 {
+			t.Fatalf("a suite of rejected revisions has head number %d, want 0", st.HeadNumber)
+		}
+		last := f.active()
+		if st := status(t, f); !st.AtLimit || st.HeadNumber != 1 || st.Head != last {
+			t.Errorf("at the limit: head %q number %d limit %d at limit %v", st.Head, st.HeadNumber, st.Limit, st.AtLimit)
+		}
+	})
 }
 
 // A Parent chain the walk cannot follow (dangling parent, cycle, missing head record) is a corrupt backend: Status

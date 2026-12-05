@@ -827,3 +827,21 @@ availability of INT-6's PG store writes, not its access clauses.
    absent (no approved intent and no pending edit), and only if it is stored as `active`. Status, Read and LeakCheck never mark. A `frozen-after-failure` revision is never marked.
    The mark is permanent: stale moves only to superseded.
 3. Test: `StaleMarkIsPermanentOnReapproval` in the holdouttest conformance suite.
+
+## Revisions for WI-21fa (2026-12-05)
+
+1. The cause: `TestHoldoutStoreSuite_PG` caps open stores at 3 and frees each slot in `t.Cleanup`. A test with parallel subtests runs its
+   cleanups only after they finish, and the subtests need `-parallel` slots. A test that held a store and started parallel subtests, or opened a
+   second store while holding one, could therefore wait on tests that wait on it, and hang the package.
+2. The rules: a test that holds a Backend from the suite's factory (i) opens no other Backend while it or any ancestor test holds one, (ii) starts
+   no parallel subtest, at any depth, and (iii) calls `t.Parallel()`, if at all, before it opens a Backend. Without (iii), three siblings that open and then pause
+   hold every cap slot, and a fourth sibling that opens before pausing blocks the parent's `t.Run` forever. Three scenarios were restructured to follow
+   the rules: `proposeValidation` runs its subtests in sequence, `backendErrorsAreNotDenials` moved its body into a parallel `run lookup fails`
+   subtest, and `statusHeadNumberIsStablePerRevision` split into the parallel subtests `revision chain` and `rejected roots`. The setups of
+   `statusIntentFailureIsAnError` and the bind helper of `proposeRefusalsNeverNameTheUnboundNode` became methods, so the source check sees that the parent opens nothing. No assertion changed.
+3. The guards: `holdouttest.Run` wraps the factory with a holder registry and fails a test that breaks rule (i) at runtime. `TestNoParallelSubtestUnderABackendHolder`
+   parses the package's sources and fails on a breach of rules (ii) and (iii). The check is syntactic and best-effort: it treats as a holder any body
+   that mentions `nb`, calls a function or method (matched by name) that opens, or calls something it cannot resolve (by name and kind) while passing a `*testing.T` parameter, and it treats
+   an unresolved subtest function as parallel. Its known blind spots are a table field that shares its name and kind with a declaration (for example `tc.run` and a sequential method `run`), a helper that calls `t.Parallel()` after an open, and `holders.go`, which the check does not scan.
+   `TestHolderViolations_FlagsPlantedSources` shows it flags planted breaches. The tests run on memholdout in `make check`, so the PostgreSQL run does not
+   need to hang to find a breach. `TestHoldoutStoreSuite_PG` also bounds its wait for a free store at 5 minutes, so a breach the checks miss fails the test and names it. That wait is the backstop.

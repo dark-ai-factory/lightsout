@@ -563,8 +563,8 @@ func (s scenarios) proposeValidation(t *testing.T) { // INT-6
 		},
 	}
 	for name, mut := range tests {
+		// Sequential: the subtests share the holder's backend, and a backend holder must not wait on parallel subtests (see Run).
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			b := bundle("", intentV1)
 			mut(&b)
 			if _, err := e.store.Propose(e.ctx(), "qe", b); !errors.Is(err, holdout.ErrInvalid) {

@@ -79,21 +79,24 @@ func (e *env) nonOKProposeEntries(t *testing.T) []audit.Entry {
 	return nonOK
 }
 
+// bindUnboundNode returns an env whose suite is bound to node A and whose forge now reports A+"_moved". It is a
+// method, not a closure, so proposeRefusalsNeverNameTheUnboundNode names no backend factory: its parallel subtests
+// each open their own backend (INT-6, SEC-11).
+func (s scenarios) bindUnboundNode(t *testing.T) (*env, holdout.Revision) {
+	t.Helper()
+	e := newEnv(t, s.nb)
+	rev := e.active()
+	e.issues.SetMode(IssueOtherNode)
+	return e, rev
+}
+
 // ProposeRefusalsNeverNameTheUnboundNode: a refusal that is decided before the transaction compared the forge's node
 // with the bound one is audited without that node, even when the forge now reports another one (NFR-4, AGT-6).
 func (s scenarios) proposeRefusalsNeverNameTheUnboundNode(t *testing.T) { // NFR-4, AGT-6
 	t.Parallel()
-	// bind returns an env whose suite is bound to node A and whose forge now reports A+"_moved".
-	bind := func(t *testing.T) (*env, holdout.Revision) {
-		t.Helper()
-		e := newEnv(t, s.nb)
-		rev := e.active()
-		e.issues.SetMode(IssueOtherNode)
-		return e, rev
-	}
 	t.Run("a bundle that fails validation", func(t *testing.T) {
 		t.Parallel()
-		e, _ := bind(t)
+		e, _ := s.bindUnboundNode(t)
 		over := paddedBundle(t)
 		over.Scenarios[2].Entry += "x" // one byte past the metadata cap
 		capped := e.storeWith(e.top, func(c *holdout.Config) { c.LayerCaps = holdout.LayerCaps{layerCypress: 1} })
@@ -111,7 +114,7 @@ func (s scenarios) proposeRefusalsNeverNameTheUnboundNode(t *testing.T) { // NFR
 	})
 	t.Run("a backend whose Update fails before the body runs", func(t *testing.T) {
 		t.Parallel()
-		e, rev := bind(t)
+		e, rev := s.bindUnboundNode(t)
 		errDown := errors.New("database down")
 		st := e.storeOn(e.wrap(failUpdateBackend{Backend: e.raw, err: errDown}))
 		_, err := st.Propose(e.ctx(), "qe", e.successor(rev, "next"))
@@ -157,7 +160,7 @@ func (s scenarios) proposeRefusalsNeverNameTheUnboundNode(t *testing.T) { // NFR
 	})
 	t.Run("a valid bundle for a node that differs", func(t *testing.T) {
 		t.Parallel()
-		e, rev := bind(t)
+		e, rev := s.bindUnboundNode(t)
 		if _, err := e.store.Propose(e.ctx(), "qe", e.successor(rev, "next")); !errors.Is(err, holdout.ErrIssueUnavailable) {
 			t.Fatalf("Propose = %v, want ErrIssueUnavailable", err)
 		}
