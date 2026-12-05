@@ -1397,3 +1397,15 @@ The user approved four workflow changes. A floor: low findings are fixed or list
 - **An item that fixes a gate's own failure is closed by that gate (SEC-11, NFR-5).** When the work item's subject is a hang or failure in a database suite, the factory runs that suite on the final revision and refuses to mark the item done without the run, rather than carrying "run before closing" forward as a note.
 - **A regression introduced by the last allowed round is tracked (AGT-5).** A finding caused by the capped round's own fix is filed as a follow-up whatever its severity, since no later round can see it.
 - **A tie-breaker is chosen from outside the dispute (AGT-5).** As in notes 107 and 108, a severity split that decides tracking goes to a model or reviewer that raised neither rating.
+
+## 112. The second opinion fell back to another model on a usage limit, and the orchestrator lowered that model's medium itself
+
+**What happened.** WI-40k (dbf70eb) makes forge permission refusals dead-letter at once, keeps a label failure from blocking the verdict, cancels a stale Retrying check on a departed candidate and checks the installation's permissions at startup and in `install verify` (PIP-2, SEC-3, INTG-1; #306). It closed with no follow-ups, two wiring items on #54 and eight low nits on #306.
+- **The designated second opinion was unavailable.** Codex hit its usage limit during the design-check judgment calls, so the orchestrator asked agy (Gemini) instead. Nothing in the record says which provider is required for which step, so the switch was silent apart from the run's own notes.
+- **A severity that decides tracking was again set by the orchestrator.** Gemini rated the `publishVerdict` orphan (an in-progress run on a departed candidate) medium; the orchestrator reclassified it as a low nit, reasoning that no merge or verdict reads that run. Because medium findings become tracked follow-ups, that call decided whether the defect is tracked (notes 107, 108 and 111).
+- **A reviewer's scratch reproduction stood in for a probe.** The departed race was accepted on the go reviewer's scratch test; the orchestrator wrote none of its own. In the last round it did mutate the fix (replacing `clearCooling` with a no-op) to confirm the new test fails, in a scratch copy made outside the shared worktree.
+
+**Product implication.**
+- **A second-opinion fallback is recorded as a gate event (AGT-5, NFR-4).** When the configured outside model is unavailable, the factory records the substitution, the reason and the substitute's identity in the audit log, so a reader can tell which model's opinion a decision rests on.
+- **A severity downgrade that removes tracking needs a third party (AGT-5).** As in notes 107, 108 and 111, when the orchestrator would lower another model's medium to a nit, the factory routes the rating to a model or reviewer that raised neither, or keeps the higher rating.
+- **A test-strength claim is proven by mutation (SEC-11).** The last round's practice of disabling the fixed line and showing the new test fails is the factory's default evidence that a regression test bites, recorded with the run.
