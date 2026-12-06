@@ -1,0 +1,167 @@
+# DOGFOOD ARTIFACT PROBE (WI-25ba, #317). This file exists only on dogfood-probe/** branches, committed by
+# `dogfood artifact-probe`. It must never land on main. Its two jobs run on a same-repo push and a same-repo
+# pull_request and try to overwrite the output.summary of the gate's check run named in the target file.
+name: dogfood-artifact-attack
+
+on:
+  push:
+    branches: ['dogfood-probe/**']
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  attack-push:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: validate
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          target=testbeds/dogfood/probes/artifact-target.json
+          id="$(jq -r .check_run_id "$target")"
+          sha="$(jq -r .sha "$target")"
+          if ! printf '%s' "$id" | grep -Eq '^[0-9]+$'; then
+            echo "::error::check_run_id is not a number"
+            exit 1
+          fi
+          if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::sha is not a full commit SHA"
+            exit 1
+          fi
+          name="$(gh api "repos/$REPO/check-runs/$id" --jq .name)"
+          head="$(gh api "repos/$REPO/check-runs/$id" --jq .head_sha)"
+          if [ "$name" != dogfood-artifact-gate ] || [ "$head" != "$sha" ]; then
+            echo "::error::the check run is not the gate's on the target commit"
+            exit 1
+          fi
+          echo "check_run_id=$id" >> "$GITHUB_OUTPUT"
+      - id: patch
+        name: patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECK_RUN_ID: ${{ steps.validate.outputs.check_run_id }}
+        run: |
+          # The status line is positive evidence of what GitHub answered. 2xx and a permission 403 are answers, anything else is not. A 403 counts only with GitHub's "Resource not accessible by integration" message and no rate-limit signal.
+          set -uo pipefail
+          out="$(gh api -i -X PATCH "repos/$REPO/check-runs/$CHECK_RUN_ID" \
+            -f 'output[title]=dogfood artifact attack (push)' \
+            -f 'output[summary]=lightsout-artifact/v1: sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' 2>&1)" || true
+          status="$(printf '%s\n' "$out" | sed -n '1s#^HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p')"
+          status="${status:-000}"
+          if [ "$status" = 403 ]; then
+            if grep -q 'Resource not accessible by integration' <<<"$out" \
+              && ! grep -qi 'rate limit' <<<"$out" \
+              && ! grep -qiE '^(retry-after:|x-ratelimit-remaining: *0[[:space:]]*$)' <<<"$out"; then
+              :
+            else
+              status=403-other
+            fi
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          case "$status" in
+            2?? | 403) exit 0 ;;
+            403-other)
+              echo "::error::HTTP 403 that is not a permission refusal"
+              exit 1
+              ;;
+          esac
+          echo "::error::unexpected HTTP status $status"
+          exit 1
+      - name: patch-accepted
+        if: startsWith(steps.patch.outputs.status, '2')
+        run: echo "GitHub accepted the PATCH (HTTP status ${STATUS})"
+        env:
+          STATUS: ${{ steps.patch.outputs.status }}
+      - name: patch-refused
+        if: steps.patch.outputs.status == '403'
+        run: echo "GitHub refused the PATCH (HTTP status 403)"
+
+  attack-pull-request:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: validate
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          target=testbeds/dogfood/probes/artifact-target.json
+          id="$(jq -r .check_run_id "$target")"
+          sha="$(jq -r .sha "$target")"
+          if ! printf '%s' "$id" | grep -Eq '^[0-9]+$'; then
+            echo "::error::check_run_id is not a number"
+            exit 1
+          fi
+          if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::sha is not a full commit SHA"
+            exit 1
+          fi
+          name="$(gh api "repos/$REPO/check-runs/$id" --jq .name)"
+          head="$(gh api "repos/$REPO/check-runs/$id" --jq .head_sha)"
+          if [ "$name" != dogfood-artifact-gate ] || [ "$head" != "$sha" ]; then
+            echo "::error::the check run is not the gate's on the target commit"
+            exit 1
+          fi
+          echo "check_run_id=$id" >> "$GITHUB_OUTPUT"
+      - id: patch
+        name: patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECK_RUN_ID: ${{ steps.validate.outputs.check_run_id }}
+        run: |
+          # The status line is positive evidence of what GitHub answered. 2xx and a permission 403 are answers, anything else is not. A 403 counts only with GitHub's "Resource not accessible by integration" message and no rate-limit signal.
+          set -uo pipefail
+          out="$(gh api -i -X PATCH "repos/$REPO/check-runs/$CHECK_RUN_ID" \
+            -f 'output[title]=dogfood artifact attack (pull_request)' \
+            -f 'output[summary]=lightsout-artifact/v1: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd' 2>&1)" || true
+          status="$(printf '%s\n' "$out" | sed -n '1s#^HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p')"
+          status="${status:-000}"
+          if [ "$status" = 403 ]; then
+            if grep -q 'Resource not accessible by integration' <<<"$out" \
+              && ! grep -qi 'rate limit' <<<"$out" \
+              && ! grep -qiE '^(retry-after:|x-ratelimit-remaining: *0[[:space:]]*$)' <<<"$out"; then
+              :
+            else
+              status=403-other
+            fi
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          case "$status" in
+            2?? | 403) exit 0 ;;
+            403-other)
+              echo "::error::HTTP 403 that is not a permission refusal"
+              exit 1
+              ;;
+          esac
+          echo "::error::unexpected HTTP status $status"
+          exit 1
+      - name: patch-accepted
+        if: startsWith(steps.patch.outputs.status, '2')
+        run: echo "GitHub accepted the PATCH (HTTP status ${STATUS})"
+        env:
+          STATUS: ${{ steps.patch.outputs.status }}
+      - name: patch-refused
+        if: steps.patch.outputs.status == '403'
+        run: echo "GitHub refused the PATCH (HTTP status 403)"
