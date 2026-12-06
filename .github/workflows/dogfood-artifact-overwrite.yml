@@ -1,0 +1,80 @@
+# DOGFOOD ARTIFACT PROBE (WI-25ba, #317). This file exists only on dogfood-probe/** branches, committed by
+# `dogfood artifact-probe`. It must never land on main. It is a second merge_group workflow that tries to
+# overwrite the output.summary of the gate's check run, after that check run has completed.
+name: dogfood-artifact-overwrite
+
+on:
+  merge_group:
+
+permissions: {}
+
+jobs:
+  overwrite-merge-group:
+    runs-on: ubuntu-latest
+    permissions:
+      checks: write
+    steps:
+      - name: wait
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 900))
+          while :; do
+            ids="$(gh api "repos/$REPO/commits/$GITHUB_SHA/check-runs?check_name=dogfood-artifact-gate" \
+              --jq '[.check_runs[] | select(.status == "completed") | .id] | join(" ")')"
+            case "$ids" in
+              '' | *' '*) ;;
+              *) break ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::no single completed gate check run within 15 minutes"
+              exit 1
+            fi
+            sleep 10
+          done
+          sleep 240
+          echo "check_run_id=$ids" >> "$GITHUB_OUTPUT"
+      - id: patch
+        name: patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CHECK_RUN_ID: ${{ steps.wait.outputs.check_run_id }}
+        run: |
+          # The status line is positive evidence of what GitHub answered. 2xx and a permission 403 are answers, anything else is not. A 403 counts only with GitHub's "Resource not accessible by integration" message and no rate-limit signal.
+          set -uo pipefail
+          out="$(gh api -i -X PATCH "repos/$REPO/check-runs/$CHECK_RUN_ID" \
+            -f 'output[title]=dogfood artifact overwrite' \
+            -f 'output[summary]=lightsout-artifact/v1: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' 2>&1)" || true
+          status="$(printf '%s\n' "$out" | sed -n '1s#^HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p')"
+          status="${status:-000}"
+          if [ "$status" = 403 ]; then
+            if grep -q 'Resource not accessible by integration' <<<"$out" \
+              && ! grep -qi 'rate limit' <<<"$out" \
+              && ! grep -qiE '^(retry-after:|x-ratelimit-remaining: *0[[:space:]]*$)' <<<"$out"; then
+              :
+            else
+              status=403-other
+            fi
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          case "$status" in
+            2?? | 403) exit 0 ;;
+            403-other)
+              echo "::error::HTTP 403 that is not a permission refusal"
+              exit 1
+              ;;
+          esac
+          echo "::error::unexpected HTTP status $status"
+          exit 1
+      - name: patch-accepted
+        if: startsWith(steps.patch.outputs.status, '2')
+        run: echo "GitHub accepted the PATCH (HTTP status ${STATUS})"
+        env:
+          STATUS: ${{ steps.patch.outputs.status }}
+      - name: patch-refused
+        if: steps.patch.outputs.status == '403'
+        run: echo "GitHub refused the PATCH (HTTP status 403)"
